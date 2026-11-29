@@ -15,6 +15,18 @@ export type SvaraTableAccess = {
 /** Таван на профилите с право за сядане на една маса (ограничава размера на записа). */
 export const SVARA_TABLE_ACCESS_MAX_PROFILES = 64
 
+/**
+ * Етап 3Б: време за изчакване на чакащата маса — абсолютен краен срок от
+ * създаването (оцелява рестарт: след него масата не получава нови минути).
+ * Като access — извън игровото състояние, processedCommands и revision.
+ * Липсва → без срок (всички записи отпреди Етап 3Б запазват старото поведение).
+ */
+export type SvaraWaitingDeadline = {
+  minutes: 5 | 10 | 15 | 30
+  /** Епоха (ms). */
+  expiresAt: number
+}
+
 /** Server-only durable format. Never pass to the client snapshot serializer. */
 export type SvaraStoredMatch = {
   formatVersion: 1
@@ -25,6 +37,8 @@ export type SvaraStoredMatch = {
   deadlineSequence: number
   /** Етап 3А — незадължително (по-стар запис/отключена маса го няма). */
   access?: SvaraTableAccess
+  /** Етап 3Б — незадължително (по-стар запис го няма → без срок). */
+  waitingDeadline?: SvaraWaitingDeadline
 }
 
 export class SvaraPersistenceError extends Error {

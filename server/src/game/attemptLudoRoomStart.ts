@@ -38,6 +38,8 @@ import { ludoRoomAccessForRoom, type LudoInitialMatchData, type LudoMatchSnapsho
 
 export type AttemptLudoRoomStartResult =
   | { outcome: 'not_found' }
+  /** Етап 3Б: срокът за изчакване е изтекъл — стаята е премахната, без удържане. */
+  | { outcome: 'expired' }
   | { outcome: 'ejected'; ejectedProfileIds: string[]; room: LudoRoom | null }
   | { outcome: 'started'; matchId: string; room: LudoRoom }
 
@@ -61,6 +63,9 @@ export function createAttemptLudoRoomStart(
   deps: AttemptLudoRoomStartDeps,
 ): (roomId: string) => AttemptLudoRoomStartResult {
   return function attemptLudoRoomStart(roomId: string): AttemptLudoRoomStartResult {
+    // Етап 3Б: срокът за изчакване печели преди всяко удържане. Функцията е
+    // синхронна, затова изтичане между тази проверка и finalizeRoomStart няма.
+    if (deps.ludoRoomsStore.expireIfDue(roomId)) return { outcome: 'expired' }
     const room = deps.ludoRoomsStore.getRoomById(roomId)
     if (!room) return { outcome: 'not_found' }
     // Defensive — ако вече не е пълна (напр. предходен duplicate trigger вече

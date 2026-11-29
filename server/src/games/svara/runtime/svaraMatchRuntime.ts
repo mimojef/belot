@@ -38,7 +38,7 @@
 import { performance } from 'node:perf_hooks'
 import { planSvaraDeadlines, svaraEpochNow, type SvaraDeadline } from './svaraDeadlines.js'
 import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
-import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch, type SvaraTableAccess } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
@@ -191,6 +191,8 @@ export type SvaraRegisterMatchInput = {
   anteIncreaseIntervalMs?: number
   /** Етап 3А: заключена маса — сяда само създателят и профилите с приета покана. */
   locked?: boolean
+  /** Етап 3Б: краен срок за изчакване на играчи (абсолютен, от създаването). Липсва → без срок. */
+  waitingDeadline?: SvaraWaitingDeadline
 }
 
 export type SvaraMatchRuntime = {
@@ -226,6 +228,8 @@ export type SvaraMatchRuntime = {
    * false — масата не е чакаща/заключена или е достигнат таванът.
    */
   authorizeTablePlayer(matchId: string, playerId: string): boolean
+  /** Етап 3Б: крайният срок за изчакване (копие); null — без срок (вкл. стари записи). */
+  getWaitingDeadline(matchId: string): SvaraWaitingDeadline | null
 }
 
 /** Методите, които бъдещ клиентски (WS) слой има право да вика. */
@@ -324,6 +328,8 @@ type MatchEntry = {
   deadlineSequence: number
   /** Етап 3А: заключена маса (липсва → отключена). Извън игровото състояние. */
   access?: SvaraTableAccess
+  /** Етап 3Б: краен срок за изчакване (липсва → без срок). Извън игровото състояние. */
+  waitingDeadline?: SvaraWaitingDeadline
   stats: { applied: number; duplicate: number; rejected: number; totalMs: number; maxMs: number; lastMs: number }
 }
 
@@ -333,9 +339,10 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   const env: SvaraMatchEnv = { ...(options.random ? { random: options.random } : {}), ...(options.seatOrder ? { seatOrder: options.seatOrder } : {}) }
   const now = options.now ?? svaraEpochNow
   const writing = new Set<string>()
-  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access'>): SvaraStoredMatch =>
+  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access' | 'waitingDeadline'>): SvaraStoredMatch =>
     ({ formatVersion: 1, matchId, state: entry.state, revision: entry.revision, deadlines: entry.deadlines, deadlineSequence: entry.deadlineSequence,
-      ...(entry.access ? { access: entry.access } : {}) })
+      ...(entry.access ? { access: entry.access } : {}),
+      ...(entry.waitingDeadline ? { waitingDeadline: entry.waitingDeadline } : {}) })
 
   const entryOf = (matchId: string): MatchEntry => {
     const entry = typeof matchId === 'string' ? matches.get(matchId) : undefined
@@ -360,7 +367,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at)
         // The candidate remains private until the synchronous SQLite COMMIT returns.
         // Failure leaves state, revision, IDs and absolute deadlines untouched.
-        options.persistence?.save(stored(matchId, { state: result.state, revision, ...planned, access: entry.access }), entry.revision)
+        options.persistence?.save(stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline }), entry.revision)
         entry.state = result.state
         entry.revision = revision
         entry.deadlines = planned.deadlines
@@ -397,6 +404,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
           deadlines: structuredClone(snapshot.deadlines), deadlineSequence: snapshot.deadlineSequence,
           // Етап 3А: заключването и правата за сядане се възстановяват; по-стар запис → отключена.
           ...(snapshot.access ? { access: structuredClone(snapshot.access) } : {}),
+          // Етап 3Б: абсолютният срок се пази (без нови минути след рестарт); стар запис → без срок.
+          ...(snapshot.waitingDeadline ? { waitingDeadline: { ...snapshot.waitingDeadline } } : {}),
           stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } })
       }
       for (const [matchId, entry] of prepared) matches.set(matchId, entry)
@@ -419,6 +428,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       try {
         const entry: MatchEntry = { state: state!, revision: 0, deadlines: [], deadlineSequence: 0,
           ...(input.locked === true ? { access: { locked: true as const, authorizedProfileIds: [creatorId] } } : {}),
+          ...(input.waitingDeadline ? { waitingDeadline: { minutes: input.waitingDeadline.minutes, expiresAt: input.waitingDeadline.expiresAt } } : {}),
           stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } }
         options.persistence?.save(stored(matchId, entry), null)
         matches.set(matchId, entry)
@@ -473,6 +483,11 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         fail('table-locked', 'the table is locked')
       }
       return apply(entry, normalized)
+    },
+
+    getWaitingDeadline(matchId) {
+      const deadline = entryOf(matchId).waitingDeadline
+      return deadline ? { ...deadline } : null
     },
 
     getTableAccess(matchId) {

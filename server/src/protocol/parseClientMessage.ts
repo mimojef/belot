@@ -1,6 +1,7 @@
 import { parseVoicePresenceMessage } from '../voice/voiceChatProtocol.js'
 import { GAME_TABLE_ID_MAX_LENGTH, isGameTableGameId } from '../tables/gameTableRegistry.js'
 import { TABLE_INVITE_MAX_TARGETS } from '../tables/tableInviteService.js'
+import { parseTableWaitMinutes } from '../tables/tableWaitTimeout.js'
 import {
   SUPPORTED_MATCH_STAKES,
   type MatchStake,
@@ -531,12 +532,16 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
       if (!isPositiveIntegerStake(parsed.stake)) return null
       if (parsed.playerCount !== 2 && parsed.playerCount !== 4) return null
       if (parsed.locked !== undefined && typeof parsed.locked !== 'boolean') return null
+      // Етап 3Б: само 5/10/15/30; липса → без срок; друга стойност → отказ (без тихо коригиране).
+      const wait = parseTableWaitMinutes(parsed.waitMinutes)
+      if (wait === null) return null
       return {
         type: 'create_ludo_room',
         stake: parsed.stake,
         playerCount: parsed.playerCount,
         manualStart: parsed.manualStart === true,
         ...(parsed.locked === true ? { locked: true as const } : {}),
+        ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}),
       }
     }
 

@@ -15,6 +15,7 @@ import { serializeSvaraSnapshotForClient, type SvaraPublicTable } from './protoc
 import { participantsIfCommandStartsMatch, reconcileSvaraPaidMatches, type SvaraPaidEconomy } from './svaraPaidEconomy.js'
 import { getSvaraProgressionParticipants, type SvaraProgression } from './svaraProgression.js'
 import { activeEntryFees, pinGameMatchFinancialTerms, SVARA_DEFAULT_FINANCIAL_CONFIG, type GameFinancialConfig } from '../../economy/gameFinancialConfig.js'
+import { tableWaitMs } from '../../tables/tableWaitTimeout.js'
 
 type Transport = {
   /** Handshake identity used only to skip unrelated connections during broadcast. */
@@ -247,6 +248,49 @@ export function createSvaraLobby(deps: {
     }, hasPendingFinishedViewer(matchId) ? SVARA_FINISHED_REVIEW_RETENTION_MS : 0))
   }
 
+  // ── Етап 3Б: време за изчакване на чакащата маса ──────────────────────────
+  // Абсолютният срок е в записа на масата (runtime.getWaitingDeadline) —
+  // оцелява рестарт без нови минути; стар запис без срок не изтича никога.
+  // Изтичането закрива масата с обичайното освобождаване на мястото на
+  // създателя (като releaseShortSeat) — без удържане/изплащане: входът се
+  // удържа едва при реален старт. Срокът се проверява и синхронно преди всяка
+  // заявка за масата, затова закъснял таймер не позволява старт след срока,
+  // а стар таймер не пипа вече започнал мач (проверка на фазата).
+  const waitingExpiries = new Map<string, () => void>()
+  function cancelWaitingExpiry(matchId: string): void {
+    waitingExpiries.get(matchId)?.()
+    waitingExpiries.delete(matchId)
+  }
+  function scheduleWaitingExpiry(matchId: string): void {
+    if (stopped || waitingExpiries.has(matchId) || !runtime.hasMatch(matchId)) return
+    const deadline = runtime.getWaitingDeadline(matchId)
+    if (!deadline || runtime.getPublicTable(matchId).phase !== 'lobby') return
+    waitingExpiries.set(matchId, clock.schedule(() => {
+      waitingExpiries.delete(matchId)
+      if (stopped || recoveryState !== 'ready') return
+      try {
+        // Ранно задействан таймер (разлика в часовниците) → нов опит до срока.
+        if (!expireWaitingIfDue(matchId)) scheduleWaitingExpiry(matchId)
+      } catch (cause) { deps.onError?.(cause) }
+    }, Math.max(0, deadline.expiresAt - clock.now())))
+  }
+  /** true — срокът е изтекъл и чакащата маса е закрита сега. */
+  function expireWaitingIfDue(matchId: string): boolean {
+    if (!runtime.hasMatch(matchId)) return false
+    const deadline = runtime.getWaitingDeadline(matchId)
+    const table = runtime.getPublicTable(matchId)
+    if (!deadline || table.phase !== 'lobby' || clock.now() < deadline.expiresAt) return false
+    cancelWaitingExpiry(matchId)
+    const seated = table.players.map((p) => p.playerId)
+    runtime.executeParticipantCommand(matchId, { playerId: table.creatorId }, `waiting-expired:${randomUUID()}`, { type: 'leave-seat' })
+    lifecycle.refresh(matchId)
+    for (const transport of connections.values()) {
+      if (transport.profileId !== null && seated.includes(transport.profileId)) deliver(transport, { type: 'svara_table_expired', matchId })
+    }
+    publish(matchId, seated)
+    return true
+  }
+
   // ── Нива и рангове при приключен мач ───────────────────────────────────────
   // Отделно от финансовото уреждане: грешка тук не го спира и не се спира от
   // него. Двойно начисляване няма — ledger-ът в базата е защитата; паметта
@@ -446,6 +490,7 @@ export function createSvaraLobby(deps: {
       table_closed_insufficient_balance: 'Масата беше закрита: създателят няма достатъчно жълтици за входа.',
       seat_taken: 'Мястото вече е заето. Избери друго свободно място.',
       table_locked: 'Масата е заключена — нужна е покана.',
+      table_expired: 'Времето за изчакване на масата изтече.',
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
     else deliver(transport, { type: 'svara_lobby_error', code, message: messages[code], ...(requestId ? { requestId } : {}) })
@@ -518,6 +563,7 @@ export function createSvaraLobby(deps: {
     if (recoveryState !== 'ready') return
     const table = runtime.getPublicTable(matchId)
     if (table.phase !== 'lobby') {
+      cancelWaitingExpiry(matchId) // Етап 3Б: започнал/закрит — срокът отпада
       try { deps.onTableLeftLobby?.(matchId) } catch (cause) { deps.onError?.(cause) }
     }
     const tables = publicChanged ? publicTables() : []
@@ -607,6 +653,12 @@ export function createSvaraLobby(deps: {
           }
         }
         recoverRecentProgression()
+        // Етап 3Б: чакащите маси със срок — изтекъл → закриване сега; иначе —
+        // таймер за оставащото време (без нови минути). Грешка при една маса не
+        // спира възстановяването: заявките към нея проверяват срока отново.
+        for (const matchId of runtime.listMatchIds()) {
+          try { if (!expireWaitingIfDue(matchId)) scheduleWaitingExpiry(matchId) } catch (cause) { deps.onError?.(cause) }
+        }
         // ВРЕМЕННО — тестови ботове: възстановените мачове продължават след рестарт.
         for (const matchId of runtime.listMatchIds()) testBots?.onMatchChanged(matchId)
         // Мач, приключил още при възстановяването (напр. изтекло чакане → all-absent).
@@ -636,6 +688,8 @@ export function createSvaraLobby(deps: {
       if (!access.allowed && !(access.reason === 'forbidden_role' && isContinuingParticipant(transport.profileId))) return
       const table = findCommitment(transport.profileId) ?? finishedView(transport.profileId)
       if (!table || !runtime.hasMatch(table.matchId)) return
+      // Етап 3Б: изтекла чакаща маса се закрива преди възстановяването на изгледа.
+      try { if (expireWaitingIfDue(table.matchId)) return } catch (cause) { deps.onError?.(cause) }
       progress(table.matchId)
       if (runtime.getPublicTable(table.matchId).players.some((p) => p.playerId === transport.profileId && p.status !== 'exited')) {
         snapshot(transport, table.matchId, transport.profileId)
@@ -651,6 +705,8 @@ export function createSvaraLobby(deps: {
       finishedReleases.clear()
       for (const cancel of progressionRetries.values()) cancel()
       progressionRetries.clear()
+      for (const cancel of waitingExpiries.values()) cancel()
+      waitingExpiries.clear()
       finishedDismissals.clear()
     },
     findCommitment,
@@ -700,6 +756,18 @@ export function createSvaraLobby(deps: {
         // Expire due work before a command/read/reconnect, even if its Node
         // timer callback has not been dispatched. Admission stays synchronous.
         if ('matchId' in message && runtime.hasMatch(message.matchId)) lifecycle.sync(message.matchId)
+        // Етап 3Б: срокът за изчакване печели — проверява се синхронно преди
+        // заявката (закъснял таймер не позволява сядане/старт след срока).
+        if ('matchId' in message && expireWaitingIfDue(message.matchId)) {
+          if (message.type === 'leave_svara_table') {
+            currentViews.delete(transport)
+            deliver(transport, { type: 'svara_table_left', matchId: message.matchId, requestId })
+            return
+          }
+          if (message.type === 'join_svara_table' || message.type === 'start_svara_table' || message.type === 'fill_svara_table_with_bots') {
+            error(transport, 'table_expired', requestId); return
+          }
+        }
         if (message.type === 'submit_svara_command') {
           if (!runtime.hasMatch(message.matchId)) { reject('match_not_found'); return }
           const before = runtime.getPublicTable(message.matchId)
@@ -772,7 +840,11 @@ export function createSvaraLobby(deps: {
           let anteIncreaseIntervalMs: number | undefined
           try { anteIncreaseIntervalMs = deps.getAnteIncreaseIntervalMs?.() } catch (cause) { deps.onError?.(cause) }
           runtime.registerMatch({ matchId, creator: { playerId }, capacity: message.capacity, entryFee: message.entryFee, entryPercent: message.entryPercent, startMode: message.startMode,
-            ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}) })
+            ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}),
+            // Етап 3Б: само изрично избран срок (без него — без срок, както досега);
+            // тече от създаването; абсолютен — в записа на масата.
+            ...(message.waitMinutes !== undefined ? { waitingDeadline: { minutes: message.waitMinutes, expiresAt: clock.now() + tableWaitMs(message.waitMinutes) } } : {}) })
+          scheduleWaitingExpiry(matchId)
           deps.onAdmission?.(playerId)
           currentViews.set(transport, matchId)
           deliver(transport, { type: 'svara_table_updated', table: runtime.getPublicTable(matchId), requestId })

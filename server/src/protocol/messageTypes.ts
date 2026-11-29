@@ -24,6 +24,7 @@ import type { ProfileCustomizationDisplay } from '../profileCustomization/profil
 import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/voiceChatProtocol.js'
 import type { LudoEngineEvent } from '../game/ludoEngine/ludoEngineEvents.js'
 import type { LudoColor, LudoGameState, LudoPieceSlot } from '../game/ludoEngine/ludoEngineTypes.js'
+import type { TableWaitMinutes } from '../tables/tableWaitTimeout.js'
 
 export type TournamentMatchAssignedMessage = {
   type: 'tournament_match_assigned'
@@ -336,7 +337,8 @@ export type ClientMessage =
     }
   | { type: 'request_ludo_rooms_list' }
   // locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true }
+  // waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutes }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -1539,6 +1541,15 @@ export type LudoRoomKickedMessage = {
   ludoRoomId: string
   reason?: 'insufficient_balance'
 }
+/**
+ * Етап 3Б: времето за изчакване изтече — чакащата стая е закрита (без
+ * удържане). Към седналите; веднага след него идва обичайното ludo_room_left
+ * (сегашните клиенти се връщат към списъка с него).
+ */
+export type LudoRoomExpiredMessage = {
+  type: 'ludo_room_expired'
+  ludoRoomId: string
+}
 export type LudoRoomStartedMessage = {
   type: 'ludo_room_started'
   ludoRoomId: string
@@ -2178,6 +2189,7 @@ export type ServerMessage =
   | LudoRoomUpdatedMessage
   | LudoRoomLeftMessage
   | LudoRoomKickedMessage
+  | LudoRoomExpiredMessage
   | LudoRoomStartedMessage
   | LudoGameStartedMessage
   | LudoGameStateMessage

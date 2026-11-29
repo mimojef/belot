@@ -3,13 +3,17 @@ import type { SvaraParticipantCommand } from '../runtime/svaraMatchRuntime.js'
 import type { SvaraDeadlineKind } from '../runtime/svaraDeadlines.js'
 import type { SvaraMatchSnapshotMessage, SvaraPublicTable } from './svaraSnapshotProtocol.js'
 import { isSvaraEntryFeeShape, SVARA_TEST_ENTRY_PERCENT } from '../svaraTableCreationOptions.js'
+import { parseTableWaitMinutes, type TableWaitMinutes } from '../../../tables/tableWaitTimeout.js'
 export type { SvaraPublicTable } from './svaraSnapshotProtocol.js'
 
 export type SvaraLobbyClientMessage =
   | SvaraGameplayClientMessage
   | { type: 'request_svara_tables_list' }
-  /** locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана. */
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true }
+  /**
+   * locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
+   * waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
+   */
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutes }
   /** seat — избраното свободно място (0..capacity-1); без него — първото свободно. */
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
@@ -41,6 +45,8 @@ export type SvaraLobbyErrorCode =
   | 'seat_taken'
   // Етап 3А: заключена маса — нужна е приета покана.
   | 'table_locked'
+  // Етап 3Б: времето за изчакване на масата изтече (масата е закрита).
+  | 'table_expired'
 
 /** Приключил мач за раздела „Приключили“ — без карти и вътрешно състояние. */
 export type SvaraFinishedMatch = {
@@ -76,6 +82,12 @@ export type SvaraLobbyServerMessage =
    * след повторен опит/рестарт) — клиентът презарежда профила. Без данни.
    */
   | { type: 'svara_progress_updated'; matchId: string }
+  /**
+   * Етап 3Б: времето за изчакване изтече — чакащата маса е закрита (без
+   * удържане). Към седналите в момента; веднага след него идва обичайното
+   * svara_table_left (сегашните клиенти излизат от масата с него).
+   */
+  | { type: 'svara_table_expired'; matchId: string }
   | SvaraMatchSnapshotMessage
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
@@ -121,9 +133,12 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     if (input.startMode !== 'auto' && input.startMode !== 'manual') return null
     if (input.entryPercent !== undefined && input.entryPercent !== SVARA_TEST_ENTRY_PERCENT) return null
     if (input.locked !== undefined && typeof input.locked !== 'boolean') return null
+    // Етап 3Б: само разрешените стойности; липса → без срок; друга стойност → отказ.
+    const wait = parseTableWaitMinutes(input.waitMinutes)
+    if (wait === null) return null
     const entryPercent = SVARA_TEST_ENTRY_PERCENT
     return { type: input.type, requestId: input.requestId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode,
-      ...(input.locked === true ? { locked: true as const } : {}) }
+      ...(input.locked === true ? { locked: true as const } : {}), ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}) }
   }
   if (input.type === 'join_svara_table') {
     if (!validId(input.matchId)) return null

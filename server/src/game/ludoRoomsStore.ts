@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { MatchStake } from '../matchmaking/matchmakingTypes.js'
 import type { LudoInitialMatchData } from './ludoMatchRuntime.js'
+import { tableWaitMs, type TableWaitMinutes } from '../tables/tableWaitTimeout.js'
 
 export type LudoRoomPlayer = {
   connectionId: string
@@ -28,11 +29,19 @@ export type LudoRoom = {
    * премахване. Само в паметта (чакащите маси не оцеляват рестарт).
    */
   authorizedProfileIds?: Set<string>
+  /**
+   * Етап 3Б: време за изчакване (5/10/15/30 мин) и крайният срок — от
+   * създаването на стаята. Отпада само при реален старт (finalizeRoomStart).
+   * Липсва → без срок (заявка без waitMinutes — сегашните клиенти).
+   */
+  waitMinutes?: TableWaitMinutes
+  expiresAt?: number
 }
 
 export type LudoRoomErrorCode =
   | 'ludo_room_not_found'
   | 'ludo_room_locked'
+  | 'ludo_room_expired'
   | 'ludo_room_full'
   | 'ludo_room_duplicate_member'
   | 'ludo_room_not_host'
@@ -55,11 +64,64 @@ type Callbacks = {
   onMemberKicked: (room: LudoRoom, player: LudoRoomPlayer) => void
   /** Етап 3А: стаята излезе от чакалнята (старт или последният напусна) — отмяна на поканите. */
   onRoomRemoved?: (room: LudoRoom) => void
+  /**
+   * Етап 3Б: срокът за изчакване изтече — стаята вече е премахната (местата и
+   * правата за сядане са освободени, onRoomRemoved е извикан). Без удържане.
+   */
+  onRoomExpired?: (room: LudoRoom) => void
 }
 
-export function createLudoRoomsStore(callbacks: Callbacks) {
+/** Етап 3Б: часовник за срока за изчакване (тестовете подават собствен). */
+export type LudoRoomsClock = {
+  now: () => number
+  schedule: (callback: () => void, delayMs: number) => () => void
+}
+
+const realLudoRoomsClock: LudoRoomsClock = {
+  now: () => Date.now(),
+  schedule: (callback, delayMs) => {
+    const timer = setTimeout(callback, delayMs)
+    timer.unref?.()
+    return () => clearTimeout(timer)
+  },
+}
+
+export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock = realLudoRoomsClock) {
   const rooms = new Map<string, LudoRoom>()
   const connectionToRoom = new Map<string, string>()
+  const expiryTimers = new Map<string, () => void>()
+
+  // ── Етап 3Б: срок за изчакване (по образеца на privateRoomsStore.scheduleExpiry) ──
+  function cancelExpiry(roomId: string): void {
+    expiryTimers.get(roomId)?.()
+    expiryTimers.delete(roomId)
+  }
+  function scheduleExpiry(room: LudoRoom): void {
+    if (room.expiresAt === undefined) return
+    cancelExpiry(room.id)
+    expiryTimers.set(room.id, clock.schedule(() => {
+      expiryTimers.delete(room.id)
+      // Ранно задействан таймер → нов опит до срока; изчезнала/започнала стая → нищо.
+      if (!expireIfDue(room.id) && rooms.get(room.id) === room) scheduleExpiry(room)
+    }, Math.max(0, room.expiresAt - clock.now())))
+  }
+  /**
+   * true — срокът е изтекъл и стаята е премахната сега. Вика се и синхронно
+   * преди сядане/старт, затова закъснял таймер не позволява старт след срока.
+   * Започнала стая вече не е в rooms → стар таймер не може да я засегне.
+   */
+  function expireIfDue(roomId: string): boolean {
+    const room = rooms.get(roomId)
+    if (!room || room.expiresAt === undefined || clock.now() < room.expiresAt) return false
+    cancelExpiry(room.id)
+    rooms.delete(room.id)
+    room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
+    callbacks.onRoomsChanged()
+    callbacks.onRoomRemoved?.(room)
+    callbacks.onRoomExpired?.(room)
+    return true
+  }
+  const expiredFailure = (): Failure => fail('ludo_room_expired', 'Времето за изчакване на масата изтече.')
 
   const fail = (code: LudoRoomErrorCode, message: string): Failure => ({ ok: false, code, message })
   const findByConnection = (connectionId: string): LudoRoom | null => {
@@ -82,6 +144,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
   function finalizeRoomStart(roomId: string, matchId: string, precomputed?: LudoInitialMatchData): LudoRoom | null {
     const room = rooms.get(roomId)
     if (!room) return null
+    cancelExpiry(room.id) // Етап 3Б: реален старт → срокът отпада
     rooms.delete(room.id)
     room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
     callbacks.onRoomsChanged()
@@ -99,6 +162,8 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     playerCount: 2 | 4
     manualStart: boolean
     locked?: boolean
+    /** Етап 3Б: само изрично избран срок от заявката; липса → без срок (досегашното поведение). */
+    waitMinutes?: TableWaitMinutes
   }): { ok: true; room: LudoRoom } | Failure {
     if (findByConnection(input.connectionId) || findByProfile(input.profileId)) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
@@ -117,9 +182,11 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
       }],
       createdAt: Date.now(),
       ...(input.locked === true ? { locked: true, authorizedProfileIds: new Set([input.profileId]) } : {}),
+      ...(input.waitMinutes !== undefined ? { waitMinutes: input.waitMinutes, expiresAt: clock.now() + tableWaitMs(input.waitMinutes) } : {}),
     }
     rooms.set(room.id, room)
     connectionToRoom.set(input.connectionId, room.id)
+    scheduleExpiry(room)
     callbacks.onRoomsChanged()
     return { ok: true, room }
   }
@@ -131,6 +198,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     displayName: string
     avatarUrl: string | null
   }): { ok: true; room: LudoRoom; readyToStart: boolean } | Failure {
+    if (expireIfDue(input.roomId)) return expiredFailure()
     const room = rooms.get(input.roomId)
     if (!room) return fail('ludo_room_not_found', 'Тази Ludo игра вече не е налична.')
     if (findByProfile(input.profileId) || findByConnection(input.connectionId)) {
@@ -167,7 +235,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     const player = room.players.find((item) => item.connectionId === connectionId)
     connectionToRoom.delete(connectionId)
     room.players = room.players.filter((item) => item.connectionId !== connectionId)
-    if (room.players.length === 0) rooms.delete(room.id)
+    if (room.players.length === 0) { rooms.delete(room.id); cancelExpiry(room.id) }
     else if (player?.profileId === room.hostProfileId) room.hostProfileId = room.players[0]!.profileId
     callbacks.onRoomsChanged()
     if (!rooms.has(room.id)) callbacks.onRoomRemoved?.(room)
@@ -206,6 +274,8 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     if (!room) return fail('ludo_room_not_found', 'Не си в Ludo чакалня.')
     const caller = room.players.find((player) => player.connectionId === connectionId)
     if (!caller || caller.profileId !== room.hostProfileId) return fail('ludo_room_not_host', 'Само създателят може да стартира играта.')
+    // Етап 3Б: изтекла стая не може да стартира (дори при всички заети места).
+    if (expireIfDue(room.id)) return expiredFailure()
     if (!room.manualStart || room.players.length !== room.playerCount) return fail('ludo_room_not_full', 'Играта може да стартира само когато всички места са заети.')
     // Само validation тук — реалният detach минава през finalizeRoomStart(),
     // викан от attemptLudoRoomStart() СЛЕД успешен balance recheck + debit.
@@ -216,6 +286,8 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
   function reconnectMember(connectionId: string, profileId: string): LudoRoom | null {
     const room = findByProfile(profileId)
     if (!room) return null
+    if (expireIfDue(room.id)) return null // Етап 3Б: изтеклата стая не се възстановява
+
     const player = room.players.find((item) => item.profileId === profileId)!
     connectionToRoom.delete(player.connectionId)
     player.connectionId = connectionId
@@ -232,6 +304,9 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     reconnectMember,
     finalizeRoomStart,
     authorizeProfile,
+    expireIfDue,
+    /** Етап 3Б: спиране на таймерите (при спиране на сървъра). */
+    shutdown: () => { for (const cancel of expiryTimers.values()) cancel(); expiryTimers.clear() },
     listRooms: () => [...rooms.values()],
     getRoomById: findById,
     getRoomByConnectionId: findByConnection,

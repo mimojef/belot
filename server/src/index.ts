@@ -7421,6 +7421,16 @@ const ludoRoomsStore = createLudoRoomsStore({
   },
   // Етап 3А: стаята започна или се изпразни → висящите покани за нея се отменят.
   onRoomRemoved: (room) => tableInvites.clearTable('ludo', room.id),
+  // Етап 3Б: времето за изчакване изтече — стаята е закрита (поканите и правата
+  // са премахнати с onRoomRemoved/самата стая). Без удържане: входът се взема
+  // само при реален старт. ludo_room_left връща сегашните клиенти към списъка.
+  onRoomExpired: (room) => {
+    if (isServerShuttingDown) return
+    for (const player of room.players) {
+      safeSendToConnection(player.connectionId, { type: 'ludo_room_expired', ludoRoomId: room.id })
+      safeSendToConnection(player.connectionId, { type: 'ludo_room_left', ludoRoomId: room.id })
+    }
+  },
 })
 
 // Canonical единствена orchestration точка за ВСЕКИ реален Ludo start path
@@ -29807,6 +29817,8 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           playerCount: message.playerCount,
           manualStart: message.manualStart,
           ...(message.locked === true ? { locked: true } : {}),
+          // Етап 3Б: само изрично избран срок; без него — без срок (досегашното поведение).
+          ...(message.waitMinutes !== undefined ? { waitMinutes: message.waitMinutes } : {}),
         })
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         else {
@@ -33096,6 +33108,7 @@ function clearMutationTimersForShutdown(): void {
 
   clearPrivateRoomInviteTimers()
   tableInvites.shutdown()
+  ludoRoomsStore.shutdown()
   tournamentScheduler?.stop()
   tournamentCoordinator?.stop()
   monitoringSampler?.stop()

@@ -190,6 +190,10 @@ export function validateSvaraStoredMatch(value: unknown, full = true): asserts v
       && strings(access.authorizedProfileIds) && access.authorizedProfileIds.length >= 1
       && access.authorizedProfileIds.length <= SVARA_TABLE_ACCESS_MAX_PROFILES
       && access.authorizedProfileIds.every((id: string) => id.length <= 128) && access.authorizedProfileIds.includes(state.config.creatorId)))
+    // Етап 3Б: срок за изчакване (незадължително — по-старите записи го нямат).
+    const waiting = (snapshot as { waitingDeadline?: unknown }).waitingDeadline
+    require(waiting === undefined || (object(waiting) && exactKeys(waiting, ['minutes', 'expiresAt'])
+      && [5, 10, 15, 30].includes(waiting.minutes) && integer(waiting.expiresAt) && waiting.expiresAt > 0))
     if (full) validateStructure(state)
     assertSvaraMatchInvariants(state)
     const kinds = new Set<string>(), generations = new Set<number>(), view = describeSvaraLifecycle(state)
