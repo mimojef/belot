@@ -73,6 +73,7 @@ import {
   type MissionTemplateSnapshot,
   type MatchRoomSnapshot,
   type AdminMatchRoomGamePrizes,
+  type LudoEntryPrizes,
   type AdminMatchRoomInput,
   type PlayerMissionProgressSnapshot,
   type PlayerPublicProfileSnapshot,
@@ -6001,7 +6002,7 @@ async function deleteAdminMission(
   }
 }
 
-type MatchRoomsApiResponse = { ok: boolean; rooms?: MatchRoomSnapshot[]; gamePrizes?: AdminMatchRoomGamePrizes[]; message?: string }
+type MatchRoomsApiResponse = { ok: boolean; rooms?: MatchRoomSnapshot[]; gamePrizes?: AdminMatchRoomGamePrizes[]; ludoPrizes?: LudoEntryPrizes[]; message?: string }
 type AdminMatchRoomsResult = { ok: true; rooms: MatchRoomSnapshot[]; gamePrizes: AdminMatchRoomGamePrizes[] } | { ok: false; message: string }
 
 /** Етап 4В: общият каталог на масите с наградите по игри (само за админ). */
@@ -6033,14 +6034,15 @@ async function loadAdminMatchRooms(): Promise<AdminMatchRoomsResult> {
   }
 }
 
-async function loadMatchRooms(): Promise<{ ok: true; rooms: MatchRoomSnapshot[] } | { ok: false; message: string }> {
+async function loadMatchRooms(): Promise<{ ok: true; rooms: MatchRoomSnapshot[]; ludoPrizes?: LudoEntryPrizes[] } | { ok: false; message: string }> {
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/rooms`, { credentials: 'include' })
     const data = (await response.json()) as MatchRoomsApiResponse
     if (!response.ok || !data.ok || !Array.isArray(data.rooms)) {
       return { ok: false, message: data.message ?? 'Стаите не бяха заредени.' }
     }
-    return { ok: true, rooms: data.rooms }
+    // Етап 4: наградите на „Човече“ — само от сървъра (стар сървър без полето → не се показват).
+    return { ok: true, rooms: data.rooms, ...(Array.isArray(data.ludoPrizes) ? { ludoPrizes: data.ludoPrizes } : {}) }
   } catch {
     return { ok: false, message: 'Няма връзка.' }
   }
@@ -7686,7 +7688,7 @@ lobby = createLobbyFlowController({
   onLudoRoomsOpen: () => { client.requestLudoRoomsList() },
   onLudoGamesOpen: () => { client.requestLudoGamesList() },
   onLudoInsufficientBalanceEjected: () => { showLudoInsufficientBalanceModal() },
-  onLudoRoomCreate: (stake, playerCount, manualStart) => { client.createLudoRoom(stake, playerCount, manualStart) },
+  onLudoRoomCreate: (stake, playerCount, manualStart, settings) => { client.createLudoRoom(stake, playerCount, manualStart, settings) },
   onLudoRoomJoin: (ludoRoomId) => { client.joinLudoRoom(ludoRoomId) },
   onLudoRoomLeave: () => { client.leaveLudoRoom() },
   onLudoRoomKick: (profileId) => { client.kickFromLudoRoom(profileId) },
@@ -7732,7 +7734,7 @@ lobby = createLobbyFlowController({
   // закъснял отговор), след като сървърът вече е удържал/изплатил.
   onSvaraWalletRefresh: () => refreshAuthSessionInBackground(),
   // The form chooses capacity/entry/start mode; new-table admission fixes 1% on the server.
-  onSvaraTableCreate: (capacity, entryFee, startMode) => { client.createSvaraTable(capacity, entryFee, 1, startMode) },
+  onSvaraTableCreate: (capacity, entryFee, startMode, settings) => { client.createSvaraTable(capacity, entryFee, 1, startMode, settings) },
   onSvaraTableJoin: (matchId, seat) => { client.joinSvaraTable(matchId, seat) },
   onSvaraTableLeave: (matchId) => { client.leaveSvaraTable(matchId) },
   onSvaraTableStart: (matchId) => { client.startSvaraTable(matchId) },

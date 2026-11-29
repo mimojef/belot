@@ -448,7 +448,12 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     },
 
     getPublicTable(matchId) {
-      return createSvaraPublicTable(matchId, entryOf(matchId).state)
+      const entry = entryOf(matchId)
+      const table = createSvaraPublicTable(matchId, entry.state)
+      if (entry.state.phase !== 'lobby') return table
+      // Етап 4: заключването и срокът за изчакване — само за чакащата маса.
+      return { ...table, ...(entry.access ? { locked: true as const } : {}),
+        ...(entry.waitingDeadline ? { waitMinutes: entry.waitingDeadline.minutes, waitExpiresAt: entry.waitingDeadline.expiresAt } : {}) }
     },
 
     isParticipant(matchId, playerId) {

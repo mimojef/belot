@@ -969,9 +969,18 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
   // рендираха ПРЕДИ turnStartedAt да е синхронизиран с новата фаза (виж
   // handleMoveTimeout fix-а по-долу — scheduleNextDeadline() ПРЕДИ render()
   // навсякъде, established pattern).
+  /**
+   * Етап 3В/4: дължината на избора на ход в сървърния мач — изборът при
+   * създаването (snapshot.turnSeconds 20/30; липсва → 15 s). Само за лентата —
+   * кога изтича решава сървърът (deadlineAt). Зарът остава 5 s.
+   */
+  function authoritativeMoveTimeoutMs(snapshot: { turnSeconds?: number } | null): number {
+    const seconds = snapshot?.turnSeconds
+    return seconds === 20 || seconds === 30 ? seconds * 1000 : LUDO_MOVE_TIMEOUT_MS
+  }
   function currentTurnCountdownMs(): number {
     if (authoritativeSnapshot?.deadlineAt != null) {
-      return engineState.turnPhase === 'awaiting_move_selection' ? LUDO_MOVE_TIMEOUT_MS : LUDO_ROLL_TIMEOUT_MS
+      return engineState.turnPhase === 'awaiting_move_selection' ? authoritativeMoveTimeoutMs(authoritativeSnapshot) : LUDO_ROLL_TIMEOUT_MS
     }
     const pending = resolveLudoPendingDeadlineKind(engineState.turnPhase, engineState.activeColor, orchestrator.botControlledColors)
     if (pending === 'roll') return LUDO_ROLL_TIMEOUT_MS // (A) human roll deadline — НИКОГА bot delay
@@ -2146,7 +2155,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
       turnStartedAt = Date.now()
       return
     }
-    const duration = snapshot.state.turnPhase === 'awaiting_move_selection' ? LUDO_MOVE_TIMEOUT_MS : LUDO_ROLL_TIMEOUT_MS
+    const duration = snapshot.state.turnPhase === 'awaiting_move_selection' ? authoritativeMoveTimeoutMs(snapshot) : LUDO_ROLL_TIMEOUT_MS
     const localDeadline = Date.now() + Math.max(0, snapshot.deadlineAt - snapshot.serverNow)
     turnStartedAt = localDeadline - duration
   }

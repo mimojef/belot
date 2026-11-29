@@ -32,7 +32,6 @@ import { createSvaraSceneShell, svaraSceneStageZ } from '../scene/svaraSceneShel
 import { svaraBelotHandsSpec } from './svaraBelotHands'
 import { detectSvaraFinalCall } from './svaraBetAnimationTracker'
 import { renderSvaraBelotSeatCardHtml, renderSvaraBelotSpeechBubbleHtml, svaraBelotCardScale, svaraBelotCardSize, SVARA_BELOT_BID_BUBBLE_LIFETIME_MS, SVARA_BELOT_CARD_EDGE_MARGIN_PX } from './svaraBelotSeatCard'
-import { SVARA_DEADLINE_TOTAL_MS } from './svaraCountdown'
 import { playSvaraSound } from './svaraSound'
 import { sharedServerClock } from '../../../network/serverClock'
 import { getSvaraVisualSlot } from './svaraSeatLayout'
@@ -987,7 +986,7 @@ export function createSvaraRealScene(options: { onOpenProfile?: (playerId: strin
         cardCache.set(sceneSeat, cardKey)
         node.card.innerHTML = renderSvaraBelotSeatCardHtml({
           slot, name: hud.name, avatarSrc: hud.avatarSrc, isBot: hud.isBot, isLocal: hud.isLocal, isDealer: hud.isDealer,
-          turn: hud.turnTimer ? { remainingMs: hud.turnTimer.fraction * SVARA_DEADLINE_TOTAL_MS.turn, totalMs: SVARA_DEADLINE_TOTAL_MS.turn, key: String(hud.turnTimer.deadlineAt) } : null,
+          turn: hud.turnTimer ? { remainingMs: hud.turnTimer.fraction * hud.turnTimer.totalMs, totalMs: hud.turnTimer.totalMs, key: String(hud.turnTimer.deadlineAt) } : null,
           scale: cardScale,
         })
       }

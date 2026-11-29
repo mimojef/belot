@@ -1,0 +1,217 @@
+// Обща форма „Нова маса“ за „Свара“ и „Не се сърди човече“ (Етап 4).
+//
+// Само тялото на формата и четенето ѝ: обвивката на диалога, отварянето и
+// изпращането остават в контролера на всяка игра. Видът е този на Белот
+// (mobileCreateForm.ts — светъл мобилен и тъмен десктоп вариант) и на
+// одобрения избор на вход (mobileEntryPicker.ts). Формата на Белот не се
+// ползва и не се променя.
+//
+// Сървърът е авторитетен: стойностите са само предложение (сървърът ги
+// проверява отново), наградите са сървърни, а входът се удържа при старта.
+
+import {
+  MOBILE_CREATE_ICONS,
+  renderMobileCreateSegmented,
+  renderMobileCreateSelect,
+  renderMobileCreateSubmit,
+  renderMobileCreateToggleRow,
+} from '../lobby/mobileCreateForm'
+import {
+  renderMobileEntryPickerField,
+  renderMobileEntryPickerScreen,
+  type MobileEntryPickerConfig,
+  type MobileEntryPickerState,
+} from '../lobby/mobileEntryPicker'
+
+/** Времето за изчакване на играчи (Етап 3Б) — формата го изпраща винаги изрично. */
+export const TABLE_CREATE_WAIT_MINUTES = [5, 10, 15, 30] as const
+export type TableCreateWaitMinutes = (typeof TABLE_CREATE_WAIT_MINUTES)[number]
+export const TABLE_CREATE_DEFAULT_WAIT_MINUTES: TableCreateWaitMinutes = 15
+
+/** Времето за реакция при ход (Етап 3В) — формата го изпраща винаги изрично. */
+export const TABLE_CREATE_TURN_SECONDS = [15, 20, 30] as const
+export type TableCreateTurnSeconds = (typeof TABLE_CREATE_TURN_SECONDS)[number]
+export const TABLE_CREATE_DEFAULT_TURN_SECONDS: TableCreateTurnSeconds = 15
+
+/**
+ * „Заключена маса“ във формата — временно изключено до Етап 5 (интерфейсът за
+ * покани в „Свара“ и „Човече“). Сървърната поддръжка (Етап 3А) остава: протоколът
+ * приема `locked`, а формата засега създава само отключени маси. След Етап 5 —
+ * true, и превключвателят се показва и чете отново (без други промени).
+ */
+export const TABLE_CREATE_LOCKED_OPTION_ENABLED: boolean = false
+
+export type TableCreateDraft = {
+  playerCount: number
+  entry: number | null
+  manualStart: boolean
+  locked: boolean
+  waitMinutes: TableCreateWaitMinutes
+  turnSeconds: TableCreateTurnSeconds
+}
+
+export function createDefaultTableCreateDraft(playerCount: number, entry: number | null = null): TableCreateDraft {
+  return {
+    playerCount,
+    entry,
+    manualStart: false,
+    locked: false,
+    waitMinutes: TABLE_CREATE_DEFAULT_WAIT_MINUTES,
+    turnSeconds: TABLE_CREATE_DEFAULT_TURN_SECONDS,
+  }
+}
+
+/** Вход от сървъра: награда по брой играчи (null — недостъпна) и изисквано ниво, ако играта го прилага. */
+export type TableCreateEntry = {
+  value: number
+  prizeByPlayerCount: Partial<Record<number, number | null>>
+  minLevel?: number | null
+}
+
+/**
+ * Гласов чат. В Етап 4 сървърът на „Свара“ и „Човече“ още няма гласова маса
+ * (гласовият адаптер е само на Белот) → редът е само информативен („Скоро“),
+ * без поле във формата. Етапи 6/7 ще добавят състояние с истински избор.
+ */
+export type TableCreateVoiceOption = 'hidden' | 'coming-soon'
+
+export type TableCreateFormConfig = {
+  /** Атрибутът на <form> (data-* на играта — пазят се съществуващите куки). */
+  formAttribute: string
+  theme: 'light' | 'dark'
+  /** Имената на полетата за брой играчи и вход в тази игра (напр. capacity/entryFee). */
+  fieldNames: { playerCount: string; entry: string }
+  playerCounts: readonly number[]
+  iconUrl: string
+  draft: TableCreateDraft
+  entries: readonly TableCreateEntry[]
+  balance: number | null
+  level: number | null
+  entryPicker: MobileEntryPickerState
+  /** Допълнителен ред под входа (напр. чипове и анте в „Свара“). */
+  infoHtml?: string
+  voice: TableCreateVoiceOption
+  /** Заявката е изпратена — бутонът е заключен до отговора (без двойно създаване). */
+  pending: boolean
+  errorText: string | null
+  submitLabel: string
+  submitClass: string
+}
+
+export function tableCreateEntryPickerConfig(config: TableCreateFormConfig): MobileEntryPickerConfig {
+  return {
+    fieldName: config.fieldNames.entry,
+    iconUrl: config.iconUrl,
+    selected: config.draft.entry ?? config.entries[0]?.value ?? null,
+    variant: String(config.draft.playerCount),
+    variantFieldName: config.fieldNames.playerCount,
+    variantUnavailableText: 'Недостъпен за {n} играчи',
+    open: config.entryPicker.open,
+    pending: config.entryPicker.pending,
+    theme: config.theme,
+    rows: config.entries.map((entry) => ({
+      value: entry.value,
+      prizes: Object.fromEntries(config.playerCounts.map((count) => [String(count), entry.prizeByPlayerCount[count] ?? null])),
+      unavailableReason: tableCreateEntryUnavailableReason(entry, config.balance, config.level),
+    })),
+  }
+}
+
+/** Същите ограничения като сървърните при създаване (ниво — само ако играта го прилага; баланс). */
+export function tableCreateEntryUnavailableReason(entry: TableCreateEntry, balance: number | null, level: number | null): string | null {
+  if (typeof entry.minLevel === 'number' && entry.minLevel > (level ?? 1)) return `Изисква ниво ${entry.minLevel}`
+  if (balance !== null && balance < entry.value) return 'Недостатъчен баланс'
+  return null
+}
+
+const VIP_BADGE = '<span style="display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:999px;background:linear-gradient(180deg,#F8D978 0%,#D9A520 100%);color:#3B2600;font-size:10px;font-weight:900;letter-spacing:0.04em;">VIP</span>'
+
+function renderVoiceRow(voice: TableCreateVoiceOption): string {
+  if (voice !== 'coming-soon') return ''
+  // Само информация: без поле във формата и без действие — гласът за тази игра
+  // ще бъде включен, когато сървърът може да го обслужи (Етапи 6/7).
+  return `<div class="mcf-row" data-table-create-voice="coming-soon" aria-disabled="true" style="cursor:default;opacity:0.62;">
+      <span class="mcf-row-icon">${MOBILE_CREATE_ICONS.mic}</span>
+      <span class="mcf-row-text"><span class="mcf-row-title">Гласов чат ${VIP_BADGE}</span><span class="mcf-row-hint">Скоро и в тази игра</span></span>
+      <span class="mcf-row-lock">${MOBILE_CREATE_ICONS.lock}</span>
+    </div>`
+}
+
+/** Съдържанието на формата + екранът „Избери вход“ (пряк наследник на картата). */
+export function renderTableCreateForm(config: TableCreateFormConfig): { formHtml: string; pickerScreenHtml: string } {
+  const picker = tableCreateEntryPickerConfig(config)
+  const d = config.draft
+  const option = (value: number, label: string, selected: boolean): string => `<option value="${value}"${selected ? ' selected' : ''}>${label}</option>`
+  const submit = renderMobileCreateSubmit(config.pending ? 'Създаване…' : config.submitLabel, config.submitClass)
+    .replace('<button type="submit"', `<button type="submit" data-table-create-submit="1"${config.pending ? ' disabled aria-busy="true"' : ''}`)
+  const formHtml = `<form ${config.formAttribute} data-table-create-form="1" class="mcf-form"${config.pending ? ' aria-busy="true"' : ''}>
+      ${renderMobileEntryPickerField(picker)}
+      ${renderMobileCreateSelect('Брой играчи', MOBILE_CREATE_ICONS.players, `name="${config.fieldNames.playerCount}"`, config.playerCounts.map((count) => option(count, `${count} играчи`, count === d.playerCount)).join(''))}
+      ${config.infoHtml ?? ''}
+      ${TABLE_CREATE_LOCKED_OPTION_ENABLED ? renderMobileCreateToggleRow(`name="locked" data-table-create-locked="1"${d.locked ? ' checked' : ''}`, MOBILE_CREATE_ICONS.lock, 'Заключена маса', 'Сядат само поканени приятели') : ''}
+      ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: !d.manualStart }, { value: 'manual', label: 'Ръчен старт', checked: d.manualStart }])}
+      ${renderVoiceRow(config.voice)}
+      ${renderMobileCreateSelect('Време за изчакване на играчи', MOBILE_CREATE_ICONS.clock, 'name="waitMinutes" data-table-create-wait="1"', TABLE_CREATE_WAIT_MINUTES.map((minutes) => option(minutes, `${minutes} минути`, minutes === d.waitMinutes)).join(''))}
+      ${renderMobileCreateSelect('Време за реакция', MOBILE_CREATE_ICONS.bolt, 'name="turnSeconds" data-table-create-turn="1"', TABLE_CREATE_TURN_SECONDS.map((seconds) => option(seconds, `${seconds} секунди`, seconds === d.turnSeconds)).join(''))}
+      ${config.errorText ? `<p class="mcf-message" role="alert" data-table-create-error="1" style="color:${config.theme === 'dark' ? '#FCA5A5' : '#B42318'};font-weight:700;">${escapeText(config.errorText)}</p>` : ''}
+      <div class="mcf-actions">${submit}</div>
+    </form>`
+  return { formHtml, pickerScreenHtml: renderMobileEntryPickerScreen(picker) }
+}
+
+export type TableCreateFormValues = TableCreateDraft & { entry: number }
+
+/**
+ * Чете формата. null — непълни или непознати стойности (не се изпраща нищо).
+ * Само разрешените стойности; сървърът проверява всичко отново.
+ */
+export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCreateFormConfig, 'fieldNames' | 'playerCounts' | 'entries'>): TableCreateFormValues | null {
+  const data = new FormData(form)
+  const playerCount = Number(data.get(config.fieldNames.playerCount))
+  const entry = Number(data.get(config.fieldNames.entry))
+  const waitMinutes = Number(data.get('waitMinutes'))
+  const turnSeconds = Number(data.get('turnSeconds'))
+  const startMode = data.get('startMode')
+  if (!config.playerCounts.includes(playerCount) || !config.entries.some((option) => option.value === entry)) return null
+  if (!(TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) || !(TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds)) return null
+  if (startMode !== 'auto' && startMode !== 'manual') return null
+  return {
+    playerCount,
+    entry,
+    manualStart: startMode === 'manual',
+    locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
+    waitMinutes: waitMinutes as TableCreateWaitMinutes,
+    turnSeconds: turnSeconds as TableCreateTurnSeconds,
+  }
+}
+
+/** Черновата при промяна (без проверка на входа — изборът може да е временно невалиден). */
+export function readTableCreateDraft(form: HTMLFormElement, fieldNames: TableCreateFormConfig['fieldNames'], previous: TableCreateDraft): TableCreateDraft {
+  const data = new FormData(form)
+  const entry = Number(data.get(fieldNames.entry))
+  const playerCount = Number(data.get(fieldNames.playerCount))
+  const waitMinutes = Number(data.get('waitMinutes'))
+  const turnSeconds = Number(data.get('turnSeconds'))
+  return {
+    playerCount: Number.isSafeInteger(playerCount) && playerCount > 0 ? playerCount : previous.playerCount,
+    entry: Number.isSafeInteger(entry) && entry > 0 ? entry : previous.entry,
+    manualStart: data.get('startMode') === 'manual',
+    locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
+    waitMinutes: (TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) ? waitMinutes as TableCreateWaitMinutes : previous.waitMinutes,
+    turnSeconds: (TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds) ? turnSeconds as TableCreateTurnSeconds : previous.turnSeconds,
+  }
+}
+
+/**
+ * Срокът за изчакване на чакащата маса за показване: „Чака до 14:32“ —
+ * абсолютният сървърен момент в местно време (без брояч, който остарява
+ * между прерисуванията). Закриването решава сървърът.
+ */
+export function formatTableWaitUntil(expiresAt: number): string {
+  const time = new Date(expiresAt).toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })
+  return `Чака до ${time}`
+}
+
+function escapeText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}

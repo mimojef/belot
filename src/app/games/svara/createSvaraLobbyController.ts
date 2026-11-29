@@ -16,12 +16,14 @@ import type {
   SvaraPublicTable,
   SvaraSeatStatus,
   SvaraStartMode,
+  TableCreateSettings,
 } from '../../network/createGameServerClient'
 import { sharedServerClock } from '../../network/serverClock'
 import { resolveSvaraMatchEndOutcome, SVARA_MATCH_END_ANIMATION_MS } from './table/svaraMatchEndPopup'
 import { detectSvaraAnteChange, formatSvaraAnteCountdown, SVARA_ANTE_FLASH_MS, type SvaraAnteSeen } from './table/svaraAnteIndicator'
-import { DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_CARD_STYLE, MOBILE_CREATE_ICONS, renderMobileCreateHeader, renderMobileCreateSegmented, renderMobileCreateSelect, renderMobileCreateSubmit } from '../../lobby/mobileCreateForm'
-import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, renderMobileEntryPickerField, renderMobileEntryPickerScreen, type MobileEntryPickerConfig, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
+import { DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
+import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
+import { createDefaultTableCreateDraft, formatTableWaitUntil, readTableCreateDraft, readTableCreateForm, renderTableCreateForm, type TableCreateDraft, type TableCreateFormConfig } from '../../tables/tableCreateForm'
 import { isGameSoundsEnabled, setGameSoundsEnabled } from '../../audio/gameSoundSettings'
 import {
   renderSvaraActiveTable,
@@ -52,8 +54,23 @@ import { computeSvaraResultVisualState } from './table/svaraResultAnimation'
 
 export type SvaraCreateDialogState = {
   open: boolean
-  draft: { capacity: 2 | 3 | 4; entryFee: number; startMode: SvaraStartMode }
+  /** Етап 4: черновата на общата форма (playerCount = capacity, entry = entryFee). */
+  draft: TableCreateDraft
   options: SvaraTableCreationOptions | null
+  /** Етап 4: заявката е изпратена — бутонът е заключен до отговора (без двойно създаване). */
+  pending?: boolean
+  /** Етап 4: отказът на сървъра — показва се във формата. */
+  errorText?: string | null
+}
+
+/** Етап 4: имената на полетата в общата форма — досегашните (тестовете и обработчиците не се променят). */
+const SVARA_CREATE_FIELDS = { playerCount: 'capacity', entry: 'entryFee' } as const
+const SVARA_PLAYER_COUNTS = [2, 3, 4] as const
+/** Без отговор на заявката за създаване — бутонът се отключва (сървърът пак пази от двойна маса). */
+const SVARA_CREATE_PENDING_TIMEOUT_MS = 15_000
+
+export function createSvaraCreateDialogState(): SvaraCreateDialogState {
+  return { open: false, draft: createDefaultTableCreateDraft(2, 5000), options: null }
 }
 
 type Options = {
@@ -64,7 +81,9 @@ type Options = {
   /** Текущият баланс (null — неизвестен) — недостъпните входове се обозначават в мобилния избор на вход. */
   getBalance?: () => number | null
   onRefresh: () => void
-  onCreate: (capacity: 2 | 3 | 4, entryFee: number, startMode: SvaraStartMode) => void
+  onCreate: (capacity: 2 | 3 | 4, entryFee: number, startMode: SvaraStartMode, settings: TableCreateSettings) => void
+  /** Етап 4: видимостта на гласовия чат в „Нова маса“ (общите правила на Белот); null — скрит. */
+  loadVoiceCreateOption?: () => Promise<{ visible: boolean } | null>
   /** seat — избраното свободно място (зеленият „+“ — единственият начин за присъединяване от списъка). */
   onJoin: (matchId: string, seat: number) => void
   onLeave: (matchId: string) => void
@@ -129,13 +148,27 @@ export function createSvaraLobbyController(options: Options) {
   let myTable: SvaraPublicTable | null = null
   let snapshot: SvaraMatchSnapshotMessage | null = null
   let timing: SvaraMatchTimingMessage | null = null
-  const dialogState: SvaraCreateDialogState = options.createDialogState ?? { open: false, draft: { capacity: 2, entryFee: 5000, startMode: 'auto' }, options: null }
+  const dialogState: SvaraCreateDialogState = options.createDialogState ?? createSvaraCreateDialogState()
   let createOpen = dialogState.open
   let createDialogElement: HTMLDialogElement | null = null
   let creationOptions: SvaraTableCreationOptions | null = dialogState.options
   let creationLoading = false
   let creationRequest = 0
   let createDraft = dialogState.draft
+  // Етап 4: гласовият чат се показва само като „Скоро“ (сървърът на „Свара“ още няма гласова маса).
+  let voiceVisible = false
+  let createPendingTimer: ReturnType<typeof setTimeout> | null = null
+  function setCreatePending(pending: boolean, errorText: string | null = null): void {
+    dialogState.pending = pending
+    dialogState.errorText = errorText
+    if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
+    if (pending) createPendingTimer = setTimeout(() => { createPendingTimer = null; if (dialogState.pending) { setCreatePending(false, 'Няма отговор от сървъра. Опитай отново.'); render() } }, SVARA_CREATE_PENDING_TIMEOUT_MS)
+  }
+  function closeCreateDialog(): void {
+    dialogState.open = createOpen = false
+    creationRequest++
+    setCreatePending(false)
+  }
   // Мобилният избор на вход (светлият вариант) — пази се при прерисуване.
   let entryPicker: MobileEntryPickerState = { open: false, pending: null }
   let message = ''
@@ -451,7 +484,7 @@ export function createSvaraLobbyController(options: Options) {
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
         <div style="flex:1;min-width:0;">
           <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Маса ${esc(table.matchId.slice(0, 8))}</strong>
-          <div data-svara-list-meta="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${status}</div>
+          <div data-svara-list-meta="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
       </div>
@@ -462,7 +495,7 @@ export function createSvaraLobbyController(options: Options) {
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
         <div>
           <strong>Маса ${esc(table.matchId.slice(0, 8))}</strong>
-          <div data-svara-list-meta="1" style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${status}</div>
+          <div data-svara-list-meta="1" style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
       </div>
@@ -518,10 +551,14 @@ export function createSvaraLobbyController(options: Options) {
     </div>`
   }
 
-  /** Етап 3В.2: текстът на наградата във формата — само от сървърната стойност. */
-  function createPrizeText(prize: number | null): string {
-    if (prize === null) return ''
-    return `Награда за победителя: ${formatAmount(prize)} жълтици`
+  /** Етап 4: заключване, време за ход и сървърният срок за изчакване на чакащата маса. */
+  function waitingMetaSuffix(table: SvaraPublicTable): string {
+    if (table.phase !== 'lobby') return ''
+    const parts: string[] = []
+    if (table.locked) parts.push('Заключена')
+    if (table.turnSeconds !== undefined && table.turnSeconds !== 15) parts.push(`Ход ${table.turnSeconds} s`)
+    if (table.waitExpiresAt !== undefined) parts.push(`<span data-svara-wait-until="1">${formatTableWaitUntil(table.waitExpiresAt)}</span>`)
+    return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
   }
 
   function tableAmountsHtml(table: SvaraPublicTable): string {
@@ -547,7 +584,7 @@ export function createSvaraLobbyController(options: Options) {
     if (light) {
       return `<div data-svara-waiting="1" style="${LIGHT_PANEL_STYLE}">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px;">
-        <div style="flex:1;min-width:0;"><strong style="font-size:15px;font-weight:800;color:#17233C;">Чакаща маса</strong><div data-svara-waiting-capacity="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}</div>${tableAmountsHtml(table)}</div>
+        <div style="flex:1;min-width:0;"><strong style="font-size:15px;font-weight:800;color:#17233C;">Чакаща маса</strong><div data-svara-waiting-capacity="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}</div>${tableAmountsHtml(table)}</div>
         <button type="button" data-svara-table-leave="1" ${leavePending ? 'disabled' : ''} style="${LIGHT_DANGER_BUTTON_STYLE}flex:0 0 auto;height:40px;padding:0 14px;font-size:14px;${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button>
       </div>
       <div style="display:grid;grid-template-columns:minmax(0,1fr);gap:8px;">${slotsHtml}</div>
@@ -556,7 +593,7 @@ export function createSvaraLobbyController(options: Options) {
     }
     return `<div data-svara-waiting="1" style="${panel}">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap;margin-bottom:16px;">
-        <div style="min-width:0;"><strong>Чакаща маса</strong><div data-svara-waiting-capacity="1" style="color:rgba(255,255,255,.62);margin-top:5px;font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}</div>${tableAmountsHtml(table)}</div>
+        <div style="min-width:0;"><strong>Чакаща маса</strong><div data-svara-waiting-capacity="1" style="color:rgba(255,255,255,.62);margin-top:5px;font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}</div>${tableAmountsHtml(table)}</div>
         <button data-svara-table-leave="1" ${leavePending ? 'disabled' : ''} style="${button}${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:8px;">${slotsHtml}</div>
@@ -1100,85 +1137,60 @@ export function createSvaraLobbyController(options: Options) {
     if (newFolds.length > 0 || newLook) render()
   }
 
-  // Светлият вариант на „Създай игра“ (като светлото Ludo): същата форма,
-  // същите data-атрибути и обработчици — различен е само видът. Диалогът се
-  // мести в document.body (извън рамката), затова шрифтът е зададен изрично.
-  function renderLightCreateModal(): string {
-    // Мобилният дизайн на прозореца (mobileCreateForm.ts) — общ с Белот и Ludo.
-    ensureMobileCreateFormStyles()
-    const entry = creationOptions?.entries.find((option) => option.entryFee === createDraft.entryFee)
-    // Мобилен избор на вход: входовете и наградите (prizeByCapacity) са сървърните.
-    const balance = options.getBalance?.() ?? null
-    const entryPickerConfig: MobileEntryPickerConfig | null = entry && creationOptions ? {
-      fieldName: 'entryFee',
+  // „Създай игра“ — общата форма „Нова маса“ (Етап 4, src/app/tables/tableCreateForm.ts),
+  // общa със „Не се сърди човече“; светъл мобилен и тъмен десктоп вариант. Диалогът
+  // се мести в document.body (извън рамката), затова шрифтът е зададен изрично.
+  function createFormConfig(dark: boolean): TableCreateFormConfig | null {
+    const entry = creationOptions?.entries.find((option) => option.entryFee === createDraft.entry)
+    if (!entry || !creationOptions) return null
+    return {
+      formAttribute: 'data-svara-create-form="1"',
+      theme: dark ? 'dark' : 'light',
+      fieldNames: SVARA_CREATE_FIELDS,
+      playerCounts: SVARA_PLAYER_COUNTS,
       iconUrl: '/assets/lobby-mobile/icons/icon-private-tables-svara.webp',
-      selected: createDraft.entryFee,
-      variant: String(createDraft.capacity),
-      variantFieldName: 'capacity',
-      variantUnavailableText: 'Недостъпен за {n} играчи',
-      open: entryPicker.open,
-      pending: entryPicker.pending,
-      rows: creationOptions.entries.map((option) => ({
-        value: option.entryFee,
-        prizes: { '2': option.prizeByCapacity?.[2] ?? null, '3': option.prizeByCapacity?.[3] ?? null, '4': option.prizeByCapacity?.[4] ?? null },
-        unavailableReason: balance !== null && balance < option.entryFee ? 'Недостатъчен баланс' : null,
-      })),
-    } : null
-    const content = entry && creationOptions && entryPickerConfig ? `<form data-svara-create-form="1" class="mcf-form">
-      ${renderMobileEntryPickerField(entryPickerConfig)}
-      ${renderMobileCreateSelect('Брой играчи', MOBILE_CREATE_ICONS.players, 'name="capacity"', [2, 3, 4].map((count) => `<option value="${count}" ${count === createDraft.capacity ? 'selected' : ''}>${count} играчи</option>`).join(''))}
-      <div class="mcf-info" aria-live="polite">
+      draft: createDraft,
+      // Входовете и наградите (prizeByCapacity) са сървърните; „Свара“ не прилага ниво при създаване.
+      entries: creationOptions.entries.map((option) => ({ value: option.entryFee, prizeByPlayerCount: { 2: option.prizeByCapacity?.[2] ?? null, 3: option.prizeByCapacity?.[3] ?? null, 4: option.prizeByCapacity?.[4] ?? null } })),
+      balance: options.getBalance?.() ?? null,
+      level: null,
+      entryPicker,
+      infoHtml: `<div class="mcf-info" aria-live="polite">
         <div data-svara-create-chips="1">Получаваш: ${formatAmount(entry.startingChips)} виртуални чипа</div>
         <div data-svara-create-ante="1">Анте за раздаване: ${formatAmount(entry.entryChips)} чипа</div>
-      </div>
-      ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: createDraft.startMode === 'auto' }, { value: 'manual', label: 'Ръчен старт', checked: createDraft.startMode === 'manual' }])}
-      <div class="mcf-actions">${renderMobileCreateSubmit('Създай игра', LIGHT_PRIMARY_CLASS)}</div>
-    </form>${renderMobileEntryPickerScreen(entryPickerConfig)}` : `<p role="status" class="mcf-message">${creationLoading ? 'Зареждане на настройките…' : 'Настройките за създаване не са достъпни. Опитай отново.'}</p>
-      ${creationLoading ? '' : `<div class="mcf-actions"><button type="button" data-svara-create-retry="1" class="mcf-secondary">Опитай отново</button></div>`}`
-    // Затварянето е бутонът × в заглавието (същият data-svara-create-close).
-    return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(30,14,78,0.55);color:#1C1442;font-family:${LIGHT_FONT_FAMILY};font-size:16px;display:grid;place-items:center;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom));"><div data-svara-create-panel="1" ${entryPickerConfig ? mobileEntryPickerCardAttributes(entryPicker.open) : ''} style="${MOBILE_CREATE_CARD_STYLE}width:min(100%,420px);min-width:0;">
-      <div>${renderMobileCreateHeader('Създай игра', 'data-svara-create-close="1"', 'svara-create-title')}</div>${content}</div></dialog>`
+      </div>`,
+      voice: voiceVisible ? 'coming-soon' : 'hidden',
+      pending: dialogState.pending === true,
+      errorText: dialogState.errorText ?? null,
+      submitLabel: 'Създай маса',
+      submitClass: dark ? '' : LIGHT_PRIMARY_CLASS,
+    }
   }
 
   function renderCreateModal(): string {
-    if (light) return renderLightCreateModal()
-    // Десктоп (тъмна тема): същите полета, data-атрибути и обработчици като
-    // светлия вариант; картата е същата като на Ludo (DESKTOP_CREATE_CARD_STYLE).
     ensureMobileCreateFormStyles()
-    const entry = creationOptions?.entries.find((option) => option.entryFee === createDraft.entryFee)
-    // Наградата (prizeByCapacity от сървъра) е в картата „Вход / Награда“ — без дублиращ ред.
-    const balance = options.getBalance?.() ?? null
-    const entryPickerConfig: MobileEntryPickerConfig | null = entry && creationOptions ? {
-      fieldName: 'entryFee',
-      iconUrl: '/assets/lobby-mobile/icons/icon-private-tables-svara.webp',
-      selected: createDraft.entryFee,
-      variant: String(createDraft.capacity),
-      variantFieldName: 'capacity',
-      variantUnavailableText: 'Недостъпен за {n} играчи',
-      open: entryPicker.open,
-      pending: entryPicker.pending,
-      theme: 'dark',
-      rows: creationOptions.entries.map((option) => ({
-        value: option.entryFee,
-        prizes: { '2': option.prizeByCapacity?.[2] ?? null, '3': option.prizeByCapacity?.[3] ?? null, '4': option.prizeByCapacity?.[4] ?? null },
-        unavailableReason: balance !== null && balance < option.entryFee ? 'Недостатъчен баланс' : null,
-      })),
-    } : null
-    // Затварянето е бутонът × в заглавието (същият data-svara-create-close, във формата).
-    const header = `<div>${renderMobileCreateHeader('Създай игра', 'data-svara-create-close="1"', 'svara-create-title')}</div>`
-    const content = entry && creationOptions && entryPickerConfig ? `<form data-svara-create-form="1" class="mcf-form">
-      ${header}
-      ${renderMobileEntryPickerField(entryPickerConfig)}
-      ${renderMobileCreateSelect('Брой играчи', MOBILE_CREATE_ICONS.players, 'name="capacity"', [2, 3, 4].map((count) => `<option value="${count}" ${count === createDraft.capacity ? 'selected' : ''}>${count} играчи</option>`).join(''))}
-      <div class="mcf-info" aria-live="polite">
-        <div data-svara-create-chips="1">Получаваш: ${formatAmount(entry.startingChips)} виртуални чипа</div>
-        <div data-svara-create-ante="1">Анте за раздаване: ${formatAmount(entry.entryChips)} чипа</div>
-      </div>
-      ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: createDraft.startMode === 'auto' }, { value: 'manual', label: 'Ръчен старт', checked: createDraft.startMode === 'manual' }])}
-      <div class="mcf-actions">${renderMobileCreateSubmit('Създай игра', '')}</div>
-    </form>${renderMobileEntryPickerScreen(entryPickerConfig)}` : `${header}<p role="status" class="mcf-message">${creationLoading ? 'Зареждане на настройките…' : 'Настройките за създаване не са достъпни. Опитай отново.'}</p>
+    const dark = !light
+    const config = createFormConfig(dark)
+    const rendered = config ? renderTableCreateForm(config) : null
+    // Затварянето е бутонът × в заглавието (същият data-svara-create-close).
+    const header = `<div>${renderMobileCreateHeader('Нова маса', 'data-svara-create-close="1"', 'svara-create-title')}</div>`
+    const content = rendered ? `${header}${rendered.formHtml}${rendered.pickerScreenHtml}` : `${header}<p role="status" class="mcf-message">${creationLoading ? 'Зареждане на настройките…' : 'Настройките за създаване не са достъпни. Опитай отново.'}</p>
       ${creationLoading ? '' : `<div class="mcf-actions"><button type="button" data-svara-create-retry="1" class="mcf-secondary">Опитай отново</button></div>`}`
-    return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(4,2,10,0.74);color:#F3EEFF;font-family:Arial,sans-serif;font-size:16px;display:grid;place-items:center;padding:14px;"><div data-svara-create-panel="1" ${DESKTOP_CREATE_THEME_ATTRIBUTE} ${entryPickerConfig ? mobileEntryPickerCardAttributes(entryPicker.open) : ''} style="${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc(100dvh - 28px);">${content}</div></dialog>`
+    const pickerAttributes = rendered ? mobileEntryPickerCardAttributes(entryPicker.open) : ''
+    if (!dark) {
+      return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(30,14,78,0.55);color:#1C1442;font-family:${LIGHT_FONT_FAMILY};font-size:16px;display:grid;place-items:center;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom));"><div data-svara-create-panel="1" ${pickerAttributes} style="${MOBILE_CREATE_CARD_STYLE}width:min(100%,420px);min-width:0;">${content}</div></dialog>`
+    }
+    return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(4,2,10,0.74);color:#F3EEFF;font-family:Arial,sans-serif;font-size:16px;display:grid;place-items:center;padding:14px;"><div data-svara-create-panel="1" ${DESKTOP_CREATE_THEME_ATTRIBUTE} ${pickerAttributes} style="${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc(100dvh - 28px);">${content}</div></dialog>`
+  }
+
+  /** Етап 4: общите правила за видимост на гласовия чат (Белот) — тук само като „Скоро“. */
+  async function loadVoiceVisibility(): Promise<void> {
+    if (!options.loadVoiceCreateOption) return
+    let visible = false
+    try { visible = (await options.loadVoiceCreateOption())?.visible === true } catch { visible = false }
+    if (visible === voiceVisible || !createOpen) { voiceVisible = visible; return }
+    voiceVisible = visible
+    render()
   }
 
   async function loadCreationOptions(): Promise<void> {
@@ -1193,8 +1205,8 @@ export function createSvaraLobbyController(options: Options) {
     dialogState.options = result
     // Етап 4В: входовете са от сървъра (админ може да изключи 5 000) — ако
     // избраният го няма, се избира първият разрешен, без твърдо зададен списък.
-    if (result && result.entries.length > 0 && !result.entries.some((entry) => entry.entryFee === createDraft.entryFee)) {
-      dialogState.draft = createDraft = { ...createDraft, entryFee: result.entries[0]!.entryFee }
+    if (result && result.entries.length > 0 && !result.entries.some((entry) => entry.entryFee === createDraft.entry)) {
+      dialogState.draft = createDraft = { ...createDraft, entry: result.entries[0]!.entryFee }
     }
     creationLoading = false
     render()
@@ -1218,8 +1230,7 @@ export function createSvaraLobbyController(options: Options) {
       if (!createDialog.open) createDialog.showModal()
       on(createDialog, 'cancel', (event) => {
         event.preventDefault()
-        dialogState.open = createOpen = false
-        creationRequest++
+        closeCreateDialog()
         render()
       })
     }
@@ -1229,12 +1240,14 @@ export function createSvaraLobbyController(options: Options) {
     }))
     on(options.root.querySelector('[data-svara-create-open]'), 'click', () => {
       dialogState.open = createOpen = true
-      dialogState.draft = createDraft = { capacity: 2, entryFee: 5000, startMode: 'auto' }
+      dialogState.draft = createDraft = createDefaultTableCreateDraft(2, 5000)
+      setCreatePending(false)
       entryPicker = { open: false, pending: null }
       void loadCreationOptions()
+      void loadVoiceVisibility()
     })
     on(createDialog?.querySelector('[data-svara-create-retry]'), 'click', () => { void loadCreationOptions() })
-    on(createDialog?.querySelector('[data-svara-create-close]'), 'click', () => { dialogState.open = createOpen = false; creationRequest++; render() })
+    on(createDialog?.querySelector('[data-svara-create-close]'), 'click', () => { closeCreateDialog(); render() })
     options.root.querySelectorAll<HTMLElement>('[data-svara-seat-join]').forEach((el) => on(el, 'click', () => {
       const raw = el.dataset.svaraSeatJoin ?? ''
       const separator = raw.lastIndexOf(':')
@@ -1268,31 +1281,24 @@ export function createSvaraLobbyController(options: Options) {
     const createForm = createDialog?.querySelector<HTMLFormElement>('[data-svara-create-form]')
     bindMobileEntryPicker(createDialog?.querySelector<HTMLElement>('[data-svara-create-panel][data-entry-picker-card]') ?? null, { onStateChange: (next) => { entryPicker = next } })
     if (createForm) on(createForm, 'change', () => {
-      const data = new FormData(createForm)
-      const capacity = Number(data.get('capacity'))
-      const entry = creationOptions?.entries.find((option) => option.entryFee === Number(data.get('entryFee')))
-      if (!entry || (capacity !== 2 && capacity !== 3 && capacity !== 4)) return
-      dialogState.draft = createDraft = { capacity, entryFee: entry.entryFee, startMode: data.get('startMode') === 'manual' ? 'manual' : 'auto' }
+      dialogState.draft = createDraft = readTableCreateDraft(createForm, SVARA_CREATE_FIELDS, createDraft)
+      const entry = creationOptions?.entries.find((option) => option.entryFee === createDraft.entry)
+      if (!entry) return
       const chips = createForm.querySelector('[data-svara-create-chips]')
       const ante = createForm.querySelector('[data-svara-create-ante]')
-      const prize = createForm.querySelector('[data-svara-create-prize]')
       if (chips) chips.textContent = `Получаваш: ${formatAmount(entry.startingChips)} виртуални чипа`
       if (ante) ante.textContent = `Анте за раздаване: ${formatAmount(entry.entryChips)} чипа`
-      // Етап 3В.2: сървърната награда за избрания брой играчи (без локален разчет).
-      const serverPrize = entry.prizeByCapacity?.[capacity as 2 | 3 | 4] ?? null
-      if (prize instanceof HTMLElement) { prize.textContent = createPrizeText(serverPrize); prize.hidden = serverPrize === null }
     })
     if (createForm) on(createForm, 'submit', (event) => {
       event.preventDefault()
-      const data = new FormData(event.currentTarget as HTMLFormElement)
-      const capacity = Number(data.get('capacity'))
-      const entryFee = Number(data.get('entryFee'))
-      const startMode = data.get('startMode')
-      if ((capacity !== 2 && capacity !== 3 && capacity !== 4) || !creationOptions?.entries.some((entry) => entry.entryFee === entryFee)
-        || (startMode !== 'auto' && startMode !== 'manual')) return
-      dialogState.open = createOpen = false
-      creationRequest++
-      options.onCreate(capacity, entryFee, startMode)
+      // Етап 4: една заявка до отговора на сървъра (бързо двойно натискане не създава втора).
+      if (dialogState.pending) return
+      const values = readTableCreateForm(event.currentTarget as HTMLFormElement, { fieldNames: SVARA_CREATE_FIELDS, playerCounts: SVARA_PLAYER_COUNTS, entries: creationOptions?.entries.map((entry) => ({ value: entry.entryFee, prizeByPlayerCount: {} })) ?? [] })
+      if (!values || (values.playerCount !== 2 && values.playerCount !== 3 && values.playerCount !== 4)) return
+      dialogState.draft = createDraft = values
+      setCreatePending(true)
+      // Прозорецът остава отворен до отговора: успех → собствената маса (setMyTable), отказ → съобщение във формата.
+      options.onCreate(values.playerCount, values.entry, values.manualStart ? 'manual' : 'auto', { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds })
       render()
     })
     tableElementRef = options.root.querySelector<HTMLElement>('[data-svara-table="1"]')
@@ -1381,7 +1387,7 @@ export function createSvaraLobbyController(options: Options) {
           leavePending = false
           joinPendingMatchId = null
           // Формата (напр. отворена от "Създай игра" в основното лоби) не важи при собствена маса.
-          if (createOpen) { dialogState.open = createOpen = false; creationRequest++ }
+          if (createOpen) closeCreateDialog()
           if (owned.phase !== 'lobby') options.onRequestTableState(owned.matchId)
         }
       }
@@ -1390,6 +1396,8 @@ export function createSvaraLobbyController(options: Options) {
     /** myTable===null напуска локално (lobby list); иначе актуализира текущата маса (lobby или активна фаза). */
     setMyTable(table: SvaraPublicTable | null) {
       if (table?.matchId !== myTable?.matchId) { settingsOpen = false; exitConfirmOpen = false }
+      // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (собствената маса).
+      if (table !== null && createOpen) closeCreateDialog()
       myTable = table
       if (table === null) { snapshot = null; timing = null; pendingDecision = null; actionPending = false; pendingActionCommandId = null }
       leavePending = false
@@ -1414,7 +1422,18 @@ export function createSvaraLobbyController(options: Options) {
     // Отказана lobby заявка (вкл. напускане) освобождава бутоните — иначе
     // „Изход“ остава завинаги неактивен („…“) до следващо обновяване на масата,
     // което при приключил мач никога не идва.
-    showMessage(next: string) { joinPendingMatchId = null; leavePending = false; message = next; render() },
+    showMessage(next: string) {
+      joinPendingMatchId = null
+      leavePending = false
+      // Етап 4: отказ на чакащата заявка за създаване — съобщението е във формата.
+      // Празен текст (напр. прозорецът „Зареди“ при недостатъчен баланс) затваря формата.
+      if (createOpen && dialogState.pending) {
+        if (next === '') closeCreateDialog()
+        else { setCreatePending(false, next); render(); return }
+      }
+      message = next
+      render()
+    },
     // Задание §15 — само СЪЩАТА (или вече изчистената) commandId освобождава
     // бутоните; закъснял отговор за по-стара/отменена команда никога не
     // засяга по-новото pending действие.
@@ -1445,6 +1464,7 @@ export function createSvaraLobbyController(options: Options) {
     destroy() {
       creationRequest++
       createOpen = false
+      if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
       createDialogElement?.remove()
       createDialogElement = null
       options.root.removeEventListener('click', handleDecisionClick)

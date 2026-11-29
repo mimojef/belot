@@ -1,21 +1,36 @@
-import type { LudoRoomMatchSnapshot, LudoRoomSnapshot, MatchStake } from '../../network/createGameServerClient'
+import type { LudoRoomMatchSnapshot, LudoRoomSnapshot, MatchStake, TableCreateSettings } from '../../network/createGameServerClient'
 import { VIOLET_3D_BUTTON_CLASS } from '../../../ui/layout/violet3dButton'
-import { computeLudoEntryPrize } from './ludoFormulaPrize'
-import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, MOBILE_CREATE_ICONS, renderMobileCreateHeader, renderMobileCreateSegmented, renderMobileCreateSelect, renderMobileCreateSubmit } from '../../lobby/mobileCreateForm'
-import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, renderMobileEntryPickerField, renderMobileEntryPickerScreen, type MobileEntryPickerConfig, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
+import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
+import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
+import { createDefaultTableCreateDraft, formatTableWaitUntil, readTableCreateDraft, readTableCreateForm, renderTableCreateForm, type TableCreateDraft, type TableCreateEntry, type TableCreateFormConfig } from '../../tables/tableCreateForm'
+
+/** Етап 4: имената на полетата в общата форма — досегашните (тестовете и обработчиците не се променят). */
+const LUDO_CREATE_FIELDS = { playerCount: 'playerCount', entry: 'stake' } as const
+const LUDO_PLAYER_COUNTS = [2, 4] as const
+/** Без отговор на заявката за създаване — бутонът се отключва (сървърът пак пази от двойна стая). */
+const LUDO_CREATE_PENDING_TIMEOUT_MS = 15_000
 
 type Options = {
   root: HTMLElement
   localProfileId: string
   stakes: MatchStake[]
-  /** Общата комисиона на входа (match_rooms; null — по подразбиране) — за наградата в мобилния избор на вход. */
-  siteCommissionBpsByStake?: Record<number, number | null | undefined>
+  /**
+   * Етап 4: реалната награда за 2/4 играчи по вход — изчислена от СЪРВЪРА
+   * (/api/rooms → ludoPrizes); липсва → „—“ (без клиентска формула).
+   */
+  prizesByStake?: Record<number, Partial<Record<2 | 4, number | null>>>
+  /** Етап 4: изискваното ниво по вход (match_rooms) — „Човече“ го прилага при създаване. */
+  minLevelByStake?: Record<number, number>
   /** Текущият баланс (null — неизвестен) — недостъпните входове се обозначават. */
   getBalance?: () => number | null
+  /** Етап 4: текущото ниво на профила (null — неизвестно → 1). */
+  getLevel?: () => number | null
+  /** Етап 4: видимостта на гласовия чат в „Нова маса“ (общите правила на Белот); null — скрит. */
+  loadVoiceCreateOption?: () => Promise<{ visible: boolean } | null>
   onBack: () => void
   onRefresh: () => void
   onRefreshGames: () => void
-  onCreate: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean) => void
+  onCreate: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean, settings: TableCreateSettings) => void
   onJoin: (roomId: string) => void
   onLeave: () => void
   onKick: (profileId: string) => void
@@ -148,7 +163,32 @@ export function createLudoLobbyController(options: Options) {
   let lifecycleTab: LifecycleTab = 'waiting'
   let createOpen = false
   // Изборът във формата „Създай игра“ — пази се при прерисуване, докато е отворена.
-  let createDraft: { stake: number | null; playerCount: 2 | 4; manualStart: boolean } = { stake: null, playerCount: 2, manualStart: false }
+  let createDraft: TableCreateDraft = createDefaultTableCreateDraft(2)
+  // Етап 4: заключване до отговора на сървъра и отказът във формата.
+  let createPending = false
+  let createError: string | null = null
+  let createPendingTimer: ReturnType<typeof setTimeout> | null = null
+  // Етап 4: гласовият чат се показва само като „Скоро“ (сървърът на „Човече“ още няма гласова маса).
+  let voiceVisible = false
+  function setCreatePending(pending: boolean, errorText: string | null = null): void {
+    createPending = pending
+    createError = errorText
+    if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
+    if (pending) createPendingTimer = setTimeout(() => { createPendingTimer = null; if (createPending) { setCreatePending(false, 'Няма отговор от сървъра. Опитай отново.'); render() } }, LUDO_CREATE_PENDING_TIMEOUT_MS)
+  }
+  function closeCreate(): void {
+    createOpen = false
+    entryPicker = { open: false, pending: null }
+    setCreatePending(false)
+  }
+  async function loadVoiceVisibility(): Promise<void> {
+    if (!options.loadVoiceCreateOption) return
+    let visible = false
+    try { visible = (await options.loadVoiceCreateOption())?.visible === true } catch { visible = false }
+    const changed = visible !== voiceVisible
+    voiceVisible = visible
+    if (changed && createOpen) render()
+  }
   let entryPicker: MobileEntryPickerState = { open: false, pending: null }
   let message = ''
   let messageKind: LudoLobbyMessageKind = 'error'
@@ -321,7 +361,7 @@ export function createLudoLobbyController(options: Options) {
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:12px;">
         <div style="flex:1;min-width:0;">
           <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(host?.displayName ?? 'Играч')}</strong>
-          <div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}</div>
+          <div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
         <button data-ludo-room-join="${esc(room.id)}" aria-label="Влез в играта" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" style="${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;width:44px;height:44px;padding:0;font-size:24px;line-height:1;">+</button>
       </div>
@@ -332,7 +372,7 @@ export function createLudoLobbyController(options: Options) {
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;margin-bottom:12px;">
         <div>
           <strong>${esc(host?.displayName ?? 'Играч')}</strong>
-          <div style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}</div>
+          <div style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
         <button data-ludo-room-join="${esc(room.id)}" aria-label="Влез в играта" style="${button}width:46px;padding:0;font-size:25px;">+</button>
       </div>
@@ -449,6 +489,15 @@ export function createLudoLobbyController(options: Options) {
       ${content}`
   }
 
+  /** Етап 4: заключване, време за ход и сървърният срок за изчакване в реда на чакащата стая. */
+  function waitingMetaSuffix(room: LudoRoomSnapshot): string {
+    const parts: string[] = []
+    if (room.locked) parts.push('Заключена')
+    if (room.turnSeconds !== undefined && room.turnSeconds !== 15) parts.push(`Ход ${room.turnSeconds} s`)
+    if (room.expiresAt !== undefined) parts.push(`<span data-ludo-room-wait-until="1">${formatTableWaitUntil(room.expiresAt)}</span>`)
+    return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
+  }
+
   function renderWaiting(room: LudoRoomSnapshot): string {
     const isHost = room.players.some((player) => player.profileId === options.localProfileId && player.isHost)
     const slotsHtml = Array.from({ length: room.playerCount }, (_, index) => {
@@ -467,62 +516,65 @@ export function createLudoLobbyController(options: Options) {
     }).join('')
     if (light) {
       return `<div style="${LIGHT_PANEL_STYLE}">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px;"><div style="flex:1;min-width:0;"><strong style="font-size:15px;font-weight:800;color:#17233C;">Чакаща</strong><div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}</div></div><button data-ludo-room-leave="1" ${leavePending ? 'disabled' : ''} style="${LIGHT_DANGER_BUTTON_STYLE}flex:0 0 auto;height:40px;padding:0 14px;font-size:14px;${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button></div>
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px;"><div style="flex:1;min-width:0;"><strong style="font-size:15px;font-weight:800;color:#17233C;">Чакаща</strong><div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div></div><button data-ludo-room-leave="1" ${leavePending ? 'disabled' : ''} style="${LIGHT_DANGER_BUTTON_STYLE}flex:0 0 auto;height:40px;padding:0 14px;font-size:14px;${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button></div>
       <div class="ludo-slots">${slotsHtml}</div>
       ${room.manualStart && isHost ? `<button data-ludo-room-start="1" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" ${room.canManualStart ? '' : 'disabled'} style="${LIGHT_PRIMARY_BUTTON_STYLE}width:100%;height:44px;margin-top:14px;font-size:15px;cursor:${room.canManualStart ? 'pointer' : 'not-allowed'};">Старт</button>` : ''}
     </div>`
     }
     return `<div style="${panel}">
-      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px;"><div><strong>Чакаща</strong><div style="color:rgba(255,255,255,.62);margin-top:5px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}</div></div><button data-ludo-room-leave="1" ${leavePending ? 'disabled' : ''} style="${button}${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button></div>
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:18px;"><div><strong>Чакаща</strong><div style="color:rgba(255,255,255,.62);margin-top:5px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div></div><button data-ludo-room-leave="1" ${leavePending ? 'disabled' : ''} style="${button}${leavePending ? 'opacity:.55;cursor:wait;' : ''}">${leavePending ? 'Напускане…' : 'Напусни'}</button></div>
       <div class="ludo-slots">${slotsHtml}</div>
       ${room.manualStart && isHost ? `<button data-ludo-room-start="1" ${room.canManualStart ? '' : 'disabled'} style="${button}width:100%;margin-top:16px;background:${room.canManualStart ? '#d4a520' : '#242424'};color:${room.canManualStart ? '#050505' : '#777'};cursor:${room.canManualStart ? 'pointer' : 'not-allowed'};">Старт</button>` : ''}
     </div>`
   }
 
   function renderCreateModal(): string {
-    const stakes = options.stakes.length ? options.stakes : [0]
-    // Мобилен (светъл) и десктоп (тъмен) вариант — една структура, същите
-    // полета и data-* атрибути. Видът — mobileCreateForm.ts / mobileEntryPicker.ts.
+    const stakes = options.stakes
+    // Общата форма „Нова маса“ (Етап 4, src/app/tables/tableCreateForm.ts) — обща със
+    // „Свара“; светъл мобилен и тъмен десктоп вариант (mobileCreateForm.ts).
     ensureMobileCreateFormStyles()
     const dark = !light
-    // Избор на вход: наградата — по общата сървърна формула (огледало на
-    // ludoEconomyStore — ludoFormulaPrize.ts) с комисионата на входа.
-    const balance = options.getBalance?.() ?? null
-    const entryPickerConfig: MobileEntryPickerConfig = {
-      fieldName: 'stake',
-      iconUrl: LIGHT_TITLE_ICON_URL,
-      selected: createDraft.stake ?? stakes[0] ?? null,
-      variant: String(createDraft.playerCount),
-      variantFieldName: 'playerCount',
-      variantUnavailableText: 'Недостъпен за {n} играчи',
-      open: entryPicker.open,
-      pending: entryPicker.pending,
+    // Наградите — само сървърните (ludoPrizes); ограниченията — същите като
+    // сървърните при създаване (ниво от match_rooms, баланс).
+    const entries: TableCreateEntry[] = stakes.map((stake) => ({
+      value: stake,
+      prizeByPlayerCount: { 2: options.prizesByStake?.[stake]?.[2] ?? null, 4: options.prizesByStake?.[stake]?.[4] ?? null },
+      minLevel: options.minLevelByStake?.[stake] ?? null,
+    }))
+    const config: TableCreateFormConfig = {
+      formAttribute: 'data-ludo-create-form="1"',
       theme: dark ? 'dark' : 'light',
-      rows: stakes.map((stake) => {
-        const bps = options.siteCommissionBpsByStake?.[stake] ?? null
-        const prizeFor = (paidEntries: number): number | null => computeLudoEntryPrize(stake, paidEntries, bps)
-        return {
-          value: stake,
-          prizes: { '2': prizeFor(2), '4': prizeFor(4) },
-          unavailableReason: balance !== null && balance < stake ? 'Недостатъчен баланс' : null,
-        }
-      }),
+      fieldNames: LUDO_CREATE_FIELDS,
+      playerCounts: LUDO_PLAYER_COUNTS,
+      iconUrl: LIGHT_TITLE_ICON_URL,
+      draft: createDraft,
+      entries,
+      balance: options.getBalance?.() ?? null,
+      level: options.getLevel?.() ?? null,
+      entryPicker,
+      voice: voiceVisible ? 'coming-soon' : 'hidden',
+      pending: createPending,
+      errorText: createError,
+      submitLabel: 'Създай маса',
+      submitClass: dark ? '' : `lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}`,
     }
-    const playerCountOption = (count: 2 | 4): string => `<option value="${count}"${createDraft.playerCount === count ? ' selected' : ''}>${count} играчи</option>`
     // Мобилен: z-index 9500 — над общия хедър (120), менюто (140) и долната
     // навигация (110) в същия stacking context на лобито. Десктоп: досегашният
     // слой (z-index 2) и отстъп.
     const backdropStyle = dark ? `${DESKTOP_CREATE_BACKDROP_STYLE}z-index:2;padding:14px;` : MOBILE_CREATE_BACKDROP_STYLE
     const cardStyle = dark ? `${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc((100dvh - 28px) / var(--lobby-scale, 1));` : `${MOBILE_CREATE_CARD_STYLE}width:min(100%,420px);min-width:0;`
+    if (entries.length === 0) {
+      return `<div data-ludo-create-backdrop="1" style="${backdropStyle}"><div ${dark ? `${DESKTOP_CREATE_THEME_ATTRIBUTE} ` : ''}role="dialog" aria-modal="true" aria-label="Нова маса" style="${cardStyle}">
+      <div>${renderMobileCreateHeader('Нова маса', 'data-ludo-create-close="1"')}</div>
+      <p class="mcf-message">В момента няма налични конфигурирани залози.</p></div></div>`
+    }
+    const rendered = renderTableCreateForm(config)
     // Затварянето е бутонът × в заглавието (същият data-ludo-create-close).
-    return `<div data-ludo-create-backdrop="1" style="${backdropStyle}"><form data-ludo-create-form="1" class="mcf-form" ${dark ? `${DESKTOP_CREATE_THEME_ATTRIBUTE} ` : ''}${mobileEntryPickerCardAttributes(entryPicker.open)} role="dialog" aria-modal="true" aria-label="Създай игра" style="${cardStyle}">
-      <div>${renderMobileCreateHeader('Създай игра', 'data-ludo-create-close="1"')}</div>
-      ${renderMobileEntryPickerField(entryPickerConfig)}
-      ${renderMobileCreateSelect('Брой играчи', MOBILE_CREATE_ICONS.players, 'name="playerCount"', `${playerCountOption(2)}${playerCountOption(4)}`)}
-      ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: !createDraft.manualStart }, { value: 'manual', label: 'Ръчен старт', checked: createDraft.manualStart }])}
-      <div class="mcf-actions">${renderMobileCreateSubmit('Създай игра', dark ? '' : `lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}`)}</div>
-      ${renderMobileEntryPickerScreen(entryPickerConfig)}
-    </form></div>`
+    return `<div data-ludo-create-backdrop="1" style="${backdropStyle}"><div data-ludo-create-card="1" ${dark ? `${DESKTOP_CREATE_THEME_ATTRIBUTE} ` : ''}${mobileEntryPickerCardAttributes(entryPicker.open)} role="dialog" aria-modal="true" aria-label="Нова маса" style="${cardStyle}">
+      <div>${renderMobileCreateHeader('Нова маса', 'data-ludo-create-close="1"')}</div>
+      ${rendered.formHtml}
+      ${rendered.pickerScreenHtml}
+    </div></div>`
   }
 
   function wire(): void {
@@ -537,23 +589,19 @@ export function createLudoLobbyController(options: Options) {
     }))
     options.root.querySelector('[data-ludo-create-open]')?.addEventListener('click', () => {
       createOpen = true
-      createDraft = { stake: null, playerCount: 2, manualStart: false }
+      createDraft = createDefaultTableCreateDraft(2)
       entryPicker = { open: false, pending: null }
+      setCreatePending(false)
       render()
+      void loadVoiceVisibility()
     })
-    options.root.querySelector('[data-ludo-create-close]')?.addEventListener('click', () => { createOpen = false; entryPicker = { open: false, pending: null }; render() })
+    options.root.querySelector('[data-ludo-create-close]')?.addEventListener('click', () => { closeCreate(); render() })
     const createForm = options.root.querySelector<HTMLFormElement>('[data-ludo-create-form]')
     if (createForm) {
       createForm.addEventListener('change', () => {
-        const data = new FormData(createForm)
-        const stake = Number(data.get('stake'))
-        createDraft = {
-          stake: Number.isSafeInteger(stake) && stake > 0 ? stake : null,
-          playerCount: Number(data.get('playerCount')) === 4 ? 4 : 2,
-          manualStart: data.get('startMode') === 'manual',
-        }
+        createDraft = readTableCreateDraft(createForm, LUDO_CREATE_FIELDS, createDraft)
       })
-      bindMobileEntryPicker(createForm, { onStateChange: (next) => { entryPicker = next } })
+      bindMobileEntryPicker(options.root.querySelector<HTMLElement>('[data-ludo-create-card][data-entry-picker-card]'), { onStateChange: (next) => { entryPicker = next } })
     }
     options.root.querySelectorAll<HTMLElement>('[data-ludo-room-join]').forEach((el) => el.addEventListener('click', () => options.onJoin(el.dataset.ludoRoomJoin!)))
     options.root.querySelector('[data-ludo-room-leave]')?.addEventListener('click', () => {
@@ -564,10 +612,14 @@ export function createLudoLobbyController(options: Options) {
     options.root.querySelectorAll<HTMLElement>('[data-ludo-watch-match]').forEach((el) => el.addEventListener('click', () => options.onWatch(el.dataset.ludoWatchMatch!)))
     options.root.querySelector<HTMLFormElement>('[data-ludo-create-form]')?.addEventListener('submit', (event) => {
       event.preventDefault()
-      const data = new FormData(event.currentTarget as HTMLFormElement)
-      createOpen = false
-      entryPicker = { open: false, pending: null }
-      options.onCreate(Number(data.get('stake')), Number(data.get('playerCount')) as 2 | 4, data.get('startMode') === 'manual')
+      // Етап 4: една заявка до отговора на сървъра (бързо двойно натискане не създава втора).
+      if (createPending) return
+      const values = readTableCreateForm(event.currentTarget as HTMLFormElement, { fieldNames: LUDO_CREATE_FIELDS, playerCounts: LUDO_PLAYER_COUNTS, entries: options.stakes.map((stake) => ({ value: stake, prizeByPlayerCount: {} })) })
+      if (!values || (values.playerCount !== 2 && values.playerCount !== 4)) return
+      createDraft = values
+      setCreatePending(true)
+      // Прозорецът остава отворен до отговора: успех → собствената стая (setMyRoom), отказ → съобщение във формата.
+      options.onCreate(values.entry, values.playerCount, values.manualStart, { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds })
       render()
     })
   }
@@ -589,12 +641,31 @@ export function createLudoLobbyController(options: Options) {
   options.onRefreshGames()
   return {
     setRooms(next: LudoRoomSnapshot[]) { rooms = next; myRoom = next.find((room) => room.players.some((player) => player.profileId === options.localProfileId)) ?? null; render() },
-    setMyRoom(room: LudoRoomSnapshot | null) { myRoom = room; leavePending = false; render() },
+    setMyRoom(room: LudoRoomSnapshot | null) {
+      // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (чакащата стая).
+      if (room !== null && createOpen) closeCreate()
+      myRoom = room
+      leavePending = false
+      render()
+    },
     setGames(playing: LudoRoomMatchSnapshot[], finished: LudoRoomMatchSnapshot[]) { playingGames = playing; finishedGames = finished; render() },
     // kind — само визуален (светлият вариант); по подразбиране 'error' —
     // сървърните грешки минават без втори аргумент.
-    showMessage(next: string, kind: LudoLobbyMessageKind = 'error') { message = next; messageKind = kind; render() },
+    showMessage(next: string, kind: LudoLobbyMessageKind = 'error') {
+      // Етап 4: отказ на чакащата заявка за създаване — съобщението е във формата
+      // (празен текст — напр. отделен прозорец за баланса — затваря формата).
+      if (createOpen && createPending) {
+        if (next === '') closeCreate()
+        else { setCreatePending(false, next); render(); return }
+      }
+      message = next
+      messageKind = kind
+      render()
+    },
     requestExit,
-    destroy() { options.root.innerHTML = '' },
+    destroy() {
+      if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
+      options.root.innerHTML = ''
+    },
   }
 }

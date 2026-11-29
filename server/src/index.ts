@@ -6711,6 +6711,8 @@ function buildLudoRoomSnapshot(room: LudoRoom): LudoRoomSnapshot {
     createdAt: room.createdAt,
     canManualStart: room.manualStart && room.players.length === room.playerCount,
     turnSeconds: tableTurnSecondsOrDefault(room.turnSeconds),
+    ...(room.locked === true ? { locked: true as const } : {}),
+    ...(room.waitMinutes !== undefined && room.expiresAt !== undefined ? { waitMinutes: room.waitMinutes, expiresAt: room.expiresAt } : {}),
   }
 }
 
@@ -25832,7 +25834,13 @@ async function handlePublicRoomsRequest(
   const entryCatalog = tryBuildPublicEntryCatalogPayload(entryLevelCatalogReader, (error) => {
     console.warn('[entry-catalog] /api/rooms: каталогът не беше изграден', error)
   })
-  sendJsonResponse(res, 200, { ok: true, rooms: matchRoomsStore.listRooms(), entryCatalog })
+  // Етап 4: реалната награда в „Не се сърди човече“ за 2/4 играчи — същата
+  // сървърна функция като при изплащането (само за показване във формата).
+  const ludoPrizes = matchRoomsStore.listRooms().filter((room) => room.isEnabled).map((room) => ({
+    stakeAmount: room.stakeAmount,
+    byPlayerCount: { 2: computeLudoFormulaPrize(room.stakeAmount, 2, room.siteCommissionBps), 4: computeLudoFormulaPrize(room.stakeAmount, 4, room.siteCommissionBps) },
+  }))
+  sendJsonResponse(res, 200, { ok: true, rooms: matchRoomsStore.listRooms(), entryCatalog, ludoPrizes })
   return true
 }
 

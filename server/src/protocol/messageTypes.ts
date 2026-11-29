@@ -1531,6 +1531,11 @@ export type LudoRoomSnapshot = {
   canManualStart: boolean
   /** Етап 3В: време за избор на ход (s) — изборът при създаването; без избор — 15. */
   turnSeconds: TableTurnSeconds
+  /** Етап 4: заключена стая (Етап 3А); кой има право остава на сървъра. */
+  locked?: true
+  /** Етап 4: срокът за изчакване (Етап 3Б) — само при изрично избран срок; абсолютен сървърен момент (ms). */
+  waitMinutes?: TableWaitMinutes
+  expiresAt?: number
 }
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }

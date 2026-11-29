@@ -28,6 +28,9 @@ export type MatchRoomSnapshot = {
   siteCommissionBps?: number | null
 }
 
+/** Етап 4: реалната награда в „Не се сърди човече“ по вход (GET /api/rooms → ludoPrizes; сървърна формула). */
+export type LudoEntryPrizes = { stakeAmount: number; byPlayerCount: Partial<Record<'2' | '4', number | null>> }
+
 /** Етап 4В: сървърно изчислените награди по игри за вход от общия каталог (само за админ). */
 export type AdminMatchRoomGamePrizes = {
   stakeAmount: number
@@ -1084,7 +1087,7 @@ export type ClientMessage =
       type: 'request_private_rooms_list'
     }
   | { type: 'request_ludo_rooms_list' }
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean }
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -1109,7 +1112,7 @@ export type ClientMessage =
   // SVARA_TEST_ENABLED + тестовите роли (виж svaraAccess.ts); сървърът е
   // единственият авторитет за маси/карти/банки — тук само транспортни типове.
   | { type: 'request_svara_tables_list' }
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode }
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption }
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table'; matchId: string; requestId: string }
   | { type: 'start_svara_table'; matchId: string; requestId: string }
@@ -1289,7 +1292,19 @@ export type LudoRoomSnapshot = {
   players: LudoRoomPlayerSnapshot[]
   createdAt: number
   canManualStart: boolean
+  /** Етап 3В/4: време за избор на ход (s); липсва при по-стар сървър → 15. */
+  turnSeconds?: TableTurnSecondsOption
+  /** Етап 4: заключена стая (Етап 3А). */
+  locked?: true
+  /** Етап 4: срокът за изчакване — само при избран срок; абсолютен сървърен момент (ms). */
+  waitMinutes?: TableWaitMinutesOption
+  expiresAt?: number
 }
+
+/** Етап 3Б/3В/4: стойностите от общата форма „Нова маса“ (Свара и Човече). */
+export type TableWaitMinutesOption = 5 | 10 | 15 | 30
+export type TableTurnSecondsOption = 15 | 20 | 30
+export type TableCreateSettings = { locked: boolean; waitMinutes: TableWaitMinutesOption; turnSeconds: TableTurnSecondsOption }
 
 // ─── Свара (Етап 2Б.3.7.2) ──────────────────────────────────────────────────
 // Клиентски типове, mirror 1:1 на сървърния протокол (НЕ отделен модел на
@@ -1329,6 +1344,13 @@ export type SvaraPublicTable = {
   payout?: { status: 'paid' | 'held' | 'pending' | 'refunded'; winnerId: string | null; amount: number | null }
   /** Етап 3В.2: true — платена маса. */
   paid?: boolean
+  /** Етап 3В: време за действие при ход (s); липсва при по-стар сървър → 15. */
+  turnSeconds?: TableTurnSecondsOption
+  /** Етап 4: заключена чакаща маса (Етап 3А). */
+  locked?: true
+  /** Етап 4: срокът за изчакване на чакащата маса — само при избран срок; абсолютен сървърен момент (ms). */
+  waitMinutes?: number
+  waitExpiresAt?: number
 }
 
 export type SvaraBettingAction =
@@ -1493,6 +1515,8 @@ export type SvaraMatchSnapshotMessage = {
     entryPercent: SvaraEntryPercent
     startingChips: number
     entryChips: number
+    /** Етап 3В: време за действие при ход (s); липсва при по-стар сървър → 15. */
+    turnSeconds?: TableTurnSecondsOption
     /** Динамично анте: срок на следващото времево увеличение и момент на последната промяна (сървърно време). */
     ante?: { nextIncreaseAt: number | null; changedAt: number | null }
   }
@@ -2433,10 +2457,14 @@ export type SvaraTablesListMessage = { type: 'svara_tables_list'; tables: SvaraP
 export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
+/** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
+export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
 export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot }
 export type LudoRoomLeftMessage = { type: 'ludo_room_left'; ludoRoomId: string }
+/** Етап 3Б: чакащата стая е закрита след срока за изчакване (идва преди ludo_room_left). */
+export type LudoRoomExpiredMessage = { type: 'ludo_room_expired'; ludoRoomId: string }
 export type LudoRoomKickedMessage = {
   type: 'ludo_room_kicked'
   ludoRoomId: string
@@ -2466,6 +2494,8 @@ export type LudoGameStateSnapshot = {
   events: readonly LudoEngineEvent[]
   botControlledColors: readonly ('red' | 'blue' | 'green' | 'yellow')[]
   winnerProfileId: string | null
+  /** Етап 3В: време за избор на ход (s) — само при избор, различен от 15; липсва → 15. */
+  turnSeconds?: TableTurnSecondsOption
 }
 export type LudoGameStartedMessage = {
   type: 'ludo_game_started'
@@ -3633,10 +3663,12 @@ export type ServerMessage =
   | SvaraTableUpdatedMessage
   | SvaraTableLeftMessage
   | SvaraLobbyErrorMessage
+  | SvaraTableExpiredMessage
   | SvaraMatchSnapshotMessage
   | LudoRoomsListMessage
   | LudoRoomUpdatedMessage
   | LudoRoomLeftMessage
+  | LudoRoomExpiredMessage
   | LudoRoomKickedMessage
   | LudoRoomStartedMessage
   | LudoGameStartedMessage
@@ -3881,7 +3913,7 @@ export type GameServerClient = {
   ) => void
   requestPrivateRoomsList: () => void
   requestLudoRoomsList: () => void
-  createLudoRoom: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean) => void
+  createLudoRoom: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean, settings?: TableCreateSettings) => void
   joinLudoRoom: (ludoRoomId: string) => void
   leaveLudoRoom: () => void
   kickFromLudoRoom: (profileId: string) => void
@@ -3904,7 +3936,8 @@ export type GameServerClient = {
   // другите send-and-forget convenience методи в тоя клиент; само
   // submitSvaraCommand приема commandId от caller-а (идемпотентност/retry).
   requestSvaraTablesList: () => void
-  createSvaraTable: (capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode) => void
+  /** Връща requestId на заявката (отказът svara_lobby_error носи същия). */
+  createSvaraTable: (capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings) => string
   /** seat — избраното свободно място; без него сървърът дава първото свободно. */
   joinSvaraTable: (matchId: string, seat?: number) => void
   leaveSvaraTable: (matchId: string) => void
@@ -3960,6 +3993,12 @@ function getDefaultServerUrl(): string {
     return `${protocol}//${hostname}:3001/ws`
   }
   return `${protocol}//${window.location.host}/ws`
+}
+
+/** Етап 4: полетата от общата форма — срокът и времето за реакция винаги изрично; locked — само при заключена маса. */
+function tableCreateSettingsFields(settings: TableCreateSettings | undefined): { locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption } {
+  if (settings === undefined) return {}
+  return { ...(settings.locked ? { locked: true as const } : {}), waitMinutes: settings.waitMinutes, turnSeconds: settings.turnSeconds }
 }
 
 function isServerMessage(value: unknown): value is ServerMessage {
@@ -4346,8 +4385,9 @@ export function createGameServerClient(
   }
 
   function requestLudoRoomsList(): void { send({ type: 'request_ludo_rooms_list' }) }
-  function createLudoRoom(stake: MatchStake, playerCount: 2 | 4, manualStart: boolean): void {
-    send({ type: 'create_ludo_room', stake, playerCount, manualStart })
+  function createLudoRoom(stake: MatchStake, playerCount: 2 | 4, manualStart: boolean, settings?: TableCreateSettings): void {
+    // Етап 4: общата форма изпраща срока и времето за реакция ИЗРИЧНО; без settings — досегашната заявка.
+    send({ type: 'create_ludo_room', stake, playerCount, manualStart, ...tableCreateSettingsFields(settings) })
   }
   function joinLudoRoom(ludoRoomId: string): void { send({ type: 'join_ludo_room', ludoRoomId }) }
   function leaveLudoRoom(): void { send({ type: 'leave_ludo_room' }) }
@@ -4374,8 +4414,10 @@ export function createGameServerClient(
   function watchBelotRoom(roomId: string): void { send({ type: 'watch_belot_room', roomId }) }
   function unwatchBelotRoom(roomId: string): void { send({ type: 'unwatch_belot_room', roomId }) }
   function requestSvaraTablesList(): void { send({ type: 'request_svara_tables_list' }) }
-  function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode): void {
-    send({ type: 'create_svara_table', requestId: crypto.randomUUID(), capacity, entryFee, entryPercent, startMode })
+  function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
+    const requestId = crypto.randomUUID()
+    send({ type: 'create_svara_table', requestId, capacity, entryFee, entryPercent, startMode, ...tableCreateSettingsFields(settings) })
+    return requestId
   }
   function joinSvaraTable(matchId: string, seat?: number): void {
     send({ type: 'join_svara_table', matchId, requestId: crypto.randomUUID(), ...(seat === undefined ? {} : { seat }) })

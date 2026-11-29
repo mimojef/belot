@@ -20,7 +20,7 @@ import type {
   SvaraSnapshotRound,
   SvaraSnapshotSeat,
 } from '../../../network/createGameServerClient'
-import { computeSvaraRingState, SVARA_DEADLINE_LABEL, SVARA_DEADLINE_TOTAL_MS } from './svaraCountdown'
+import { computeSvaraRingState, SVARA_DEADLINE_LABEL, SVARA_DEADLINE_TOTAL_MS, svaraTurnTotalMs } from './svaraCountdown'
 import { svaraPlaceholderAvatarSrc, svaraPlaceholderName } from './svaraTableAssets'
 import { renderSvaraMatchEndPopupHtml, resolveSvaraMatchEndOutcome } from './svaraMatchEndPopup'
 import { deriveSvaraActionButtons, type SvaraActionButton } from './svaraBettingActions'
@@ -113,7 +113,8 @@ export type SvaraSceneSeatHud = {
   isDealer: boolean
   isToAct: boolean
   /** Таймерът за хода (в полето с името, както в Белот): оставаща част 0..1; null — не е на ход. */
-  turnTimer: { fraction: number; isDanger: boolean; deadlineAt: number } | null
+  /** totalMs — пълната дължина на хода в този мач (15/20/30 s, Етап 3В). */
+  turnTimer: { fraction: number; isDanger: boolean; deadlineAt: number; totalMs: number } | null
   /** Информацията до аватара: САМО наличният баланс (статусите/точките — за четци на екрана). */
   infoHtml: string
   /** Сумата на текущия залог (вноската в раздаването) — до чиповете; 0 = няма. */
@@ -180,8 +181,11 @@ export function renderSvaraSceneSeatHuds(rawInput: RenderSvaraActiveTableInput):
     const foldEffect = input.activeFoldEffects.find((e) => e.seatIndex === seat.seatIndex) ?? null
     let turnTimer: SvaraSceneSeatHud['turnTimer'] = null
     if (seat.isToAct && turnDeadline) {
-      const state = computeSvaraRingState(turnDeadline.deadlineAt, SVARA_DEADLINE_TOTAL_MS.turn, input.serverNow)
-      turnTimer = { fraction: Math.min(1, Math.max(0, state.fraction)), isDanger: state.isDanger, deadlineAt: turnDeadline.deadlineAt }
+      // Етап 3В/4: реалната дължина на хода в мача (не фиксирани 15 s) — иначе при 20/30 s
+      // оставащото време се отрязва до 15 и пръстенът „стои пълен“ в началото.
+      const totalMs = svaraTurnTotalMs(snapshot.table.turnSeconds)
+      const state = computeSvaraRingState(turnDeadline.deadlineAt, totalMs, input.serverNow)
+      turnTimer = { fraction: Math.min(1, Math.max(0, state.fraction)), isDanger: state.isDanger, deadlineAt: turnDeadline.deadlineAt, totalMs }
     }
     const compared = round?.kind === 'showdown-display' && round.comparedPlayers.includes(seat.playerId) && visual.showCards
     const revealedWinner = round?.kind === 'reveal-choice' && round.decision === 'revealed' && round.winnerId === seat.playerId && visual.showCards

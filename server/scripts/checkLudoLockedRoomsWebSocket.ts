@@ -377,7 +377,8 @@ try {
     const f = await request(host, { type: 'create_ludo_room', stake, playerCount: 2, manualStart: true, locked: true }, (x) => x.type === 'ludo_room_updated', 'room created')
     roomId = f.room.id
     assert(typeof roomId === 'string' && f.room.players.length === 1, JSON.stringify(f))
-    assert(!('locked' in f.room) && !('authorizedProfileIds' in f.room), 'snapshot shape unchanged (no auth list leak)')
+    // Етап 4: стаята показва само, че е заключена (за „Заключена“ в чакалнята); списъкът с правоимащи не излиза.
+    assert(f.room.locked === true && !('authorizedProfileIds' in f.room), 'locked flag only (no auth list leak)')
   })
 
   await check('[W2] непоканен → ludo_room_locked; директна заявка не заобикаля', async () => {

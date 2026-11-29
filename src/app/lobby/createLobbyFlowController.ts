@@ -148,6 +148,8 @@ import type {
   MatchRoomSnapshot,
   AdminMatchRoomGamePrizes,
   AdminMatchRoomInput,
+  LudoEntryPrizes,
+  TableCreateSettings,
   MatchStake,
   MissionTemplateInput,
   MissionTemplateSnapshot,
@@ -195,6 +197,7 @@ import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
+import { createDefaultTableCreateDraft } from '../tables/tableCreateForm'
 import {
   applyTournamentMatchLiveScore,
   isTournamentMatchesLiveRelevant,
@@ -1010,7 +1013,7 @@ export type CreateLobbyFlowControllerOptions = {
     | { ok: true; activeMissions: MissionTemplateSnapshot[]; stagedMissions: MissionTemplateSnapshot[] }
     | { ok: false; message: string }
   >
-  onMatchRoomsLoad?: () => Promise<{ ok: true; rooms: MatchRoomSnapshot[] } | { ok: false; message: string }>
+  onMatchRoomsLoad?: () => Promise<{ ok: true; rooms: MatchRoomSnapshot[]; ludoPrizes?: LudoEntryPrizes[] } | { ok: false; message: string }>
   /** „Свара“ — задържани изплащания (Админ → Настройки). */
   onAdminSvaraHeldLoad?: () => Promise<{ ok: true; data: AdminSvaraHeldData } | { ok: false; message: string }>
   onAdminSvaraHeldSettle?: (input: AdminSvaraHeldSettleInput) => Promise<{ ok: true; data: AdminSvaraHeldData } | { ok: false; message: string }>
@@ -1050,7 +1053,7 @@ export type CreateLobbyFlowControllerOptions = {
   // баланс (виж attemptLudoRoomStart.ts) — main.ts отваря non-dismissing
   // modal при това извикване (виж task spec §3).
   onLudoInsufficientBalanceEjected?: () => void
-  onLudoRoomCreate?: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean) => void
+  onLudoRoomCreate?: (stake: MatchStake, playerCount: 2 | 4, manualStart: boolean, settings: TableCreateSettings) => void
   onLudoRoomJoin?: (ludoRoomId: string) => void
   onLudoRoomLeave?: () => void
   onLudoRoomKick?: (profileId: string) => void
@@ -1111,7 +1114,7 @@ export type CreateLobbyFlowControllerOptions = {
   canAutoOpenSvaraMatch?: () => boolean
   /** Баланс от сървъра (/api/auth/me): старт (удържан вход), край (изплащане), напускане на масата. */
   onSvaraWalletRefresh?: () => void
-  onSvaraTableCreate?: (capacity: 2 | 3 | 4, entryFee: number, startMode: 'auto' | 'manual') => void
+  onSvaraTableCreate?: (capacity: 2 | 3 | 4, entryFee: number, startMode: 'auto' | 'manual', settings: TableCreateSettings) => void
   onSvaraTableJoin?: (matchId: string, seat?: number) => void
   onSvaraTableLeave?: (matchId: string) => void
   onSvaraTableStart?: (matchId: string) => void
@@ -2435,6 +2438,8 @@ type InternalLobbyFlowState = {
   matchRoomsErrorText: string | null
   adminMatchRoomEdit: MatchRoomSnapshot | 'new' | null
   adminMatchRoomPrizes: AdminMatchRoomGamePrizes[]
+  /** Етап 4: реалните награди в „Не се сърди човече“ (сървърни, от /api/rooms). */
+  ludoPrizes: LudoEntryPrizes[]
   adminSvaraHeld: AdminSvaraHeldState
   privateRoomsCreatePopupOpen: boolean
   /** Избраните настройки в отворения прозорец „Нова маса“ (null = по подразбиране; нулира се при отваряне). */
@@ -3260,6 +3265,7 @@ function createInitialState(): InternalLobbyFlowState {
     matchRoomsErrorText: null,
     adminMatchRoomEdit: null,
     adminMatchRoomPrizes: [],
+    ludoPrizes: [],
     adminSvaraHeld: { data: null, loading: false, errorText: null, pending: false },
     privateRoomsCreatePopupOpen: false,
     privateRoomCreateDraft: null,
@@ -4014,7 +4020,7 @@ export function createLobbyFlowController(
   let _isOpeningSvaraLobbyOverlay = false
   let _svaraLobbyModule: typeof import('../games/svara/createSvaraLobbyController') | null = null
   // A parent UI refresh may remount the view while the user edits this form.
-  const svaraCreateDialogState: SvaraCreateDialogState = { open: false, draft: { capacity: 2, entryFee: 5000, startMode: 'auto' }, options: null }
+  const svaraCreateDialogState: SvaraCreateDialogState = { open: false, draft: createDefaultTableCreateDraft(2, 5000), options: null }
   // Пази последната приложена ревизия ПО matchId, независимо от mount
   // lifecycle-а на _svaraLobbyController — пазим срещу презаписване с
   // по-стар/равен snapshot (напр. duplicate-command resend, виж §15 "never
@@ -4206,12 +4212,16 @@ export function createLobbyFlowController(
         root: liveMountRoot,
         localProfileId: profileId,
         stakes: state.matchRooms.filter((room) => room.isEnabled).map((room) => room.stakeAmount),
-        siteCommissionBpsByStake: Object.fromEntries(state.matchRooms.map((room) => [room.stakeAmount, room.siteCommissionBps ?? null])),
+        // Етап 4: наградите — сървърните (ludoPrizes); нивото — от общия каталог (сървърът го проверява при създаване).
+        prizesByStake: Object.fromEntries(state.ludoPrizes.map((entry) => [entry.stakeAmount, { 2: entry.byPlayerCount['2'] ?? null, 4: entry.byPlayerCount['4'] ?? null }])),
+        minLevelByStake: Object.fromEntries(state.matchRooms.map((room) => [room.stakeAmount, room.minLevel])),
         getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
+        getLevel: () => options.getAuthSession?.()?.profile?.level ?? null,
+        loadVoiceCreateOption: options.loadVoiceCreateOption,
         onBack: showMoreGamesPage,
         onRefresh: () => options.onLudoRoomsOpen?.(),
         onRefreshGames: () => options.onLudoGamesOpen?.(),
-        onCreate: (stake, playerCount, manualStart) => options.onLudoRoomCreate?.(stake, playerCount, manualStart),
+        onCreate: (stake, playerCount, manualStart, settings) => options.onLudoRoomCreate?.(stake, playerCount, manualStart, settings),
         onJoin: (roomId) => options.onLudoRoomJoin?.(roomId),
         onLeave: () => options.onLudoRoomLeave?.(),
         onKick: (targetProfileId) => options.onLudoRoomKick?.(targetProfileId),
@@ -4255,7 +4265,8 @@ export function createLobbyFlowController(
         getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         onOpenProfile: (profileId, displayNameHint) => { void openProtectedProfileById(profileId, displayNameHint, 'other') },
         onRefresh: () => options.onSvaraTablesOpen?.(),
-        onCreate: (capacity, entryFee, startMode) => options.onSvaraTableCreate?.(capacity, entryFee, startMode),
+        onCreate: (capacity, entryFee, startMode, settings) => options.onSvaraTableCreate?.(capacity, entryFee, startMode, settings),
+        loadVoiceCreateOption: options.loadVoiceCreateOption,
         onJoin: (matchId, seat) => options.onSvaraTableJoin?.(matchId, seat),
         onLeave: (matchId) => options.onSvaraTableLeave?.(matchId),
         onStart: (matchId) => options.onSvaraTableStart?.(matchId),
@@ -22541,6 +22552,12 @@ export function createLobbyFlowController(
       _ludoLobbyController?.setGames(message.playing, message.finished)
       return true
     }
+    if (message.type === 'ludo_room_expired') {
+      // Етап 3Б/4: срокът за изчакване изтече — сървърът закри стаята (без удържане);
+      // следва ludo_room_left (досегашното връщане към списъка), съобщението остава.
+      _ludoLobbyController?.showMessage('Времето за изчакване изтече — масата беше закрита. Входът не е удържан.', 'warning')
+      return true
+    }
     if (message.type === 'ludo_room_left') {
       // Leaving a WAITING ROOM, не напускане на самия ludo-lobby ЕКРАН —
       // controller-ът трябва да остане mount-нат и просто да превключи
@@ -22651,6 +22668,12 @@ export function createLobbyFlowController(
       _svaraWalletPhase = null
       options.onSvaraWalletRefresh?.()
       if (state.currentScreen === 'svara') options.onSvaraTablesOpen?.()
+      return true
+    }
+    if (message.type === 'svara_table_expired') {
+      // Етап 3Б/4: срокът за изчакване изтече — сървърът закри масата (без удържане);
+      // следва svara_table_left (досегашното връщане към списъка), съобщението остава.
+      _svaraLobbyController?.showMessage('Времето за изчакване изтече — масата беше закрита. Входът не е удържан.')
       return true
     }
     if (message.type === 'svara_lobby_error') {
@@ -25421,6 +25444,7 @@ export function createLobbyFlowController(
       return
     }
     state.matchRooms = result.rooms
+    state.ludoPrizes = result.ludoPrizes ?? []
     state.matchRoomsErrorText = null
     scheduleRender()
   }

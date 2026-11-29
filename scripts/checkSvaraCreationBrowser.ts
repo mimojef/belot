@@ -134,7 +134,8 @@ try {
           return { background: css.backgroundColor, borderColor: css.borderColor, borderStyle: css.borderStyle,
             borderWidth: element.style.borderWidth, radius: css.borderRadius, padding: css.padding, width: Math.round(parseFloat(css.width)) }
         }
-        const reference = await ludo.locator('[data-ludo-create-form]').evaluate(style)
+        // Етап 4: картата на Ludo е обвивката на общата форма (data-ludo-create-card).
+        const reference = await ludo.locator('[data-ludo-create-card]').evaluate(style)
         const actual = await first.locator('[data-svara-create-panel]').evaluate(style)
         assert.deepEqual(actual, reference, 'Svara modal differs from Ludo panel styles')
         assert.equal(await form.locator('[name="capacity"]').inputValue(), '4', 'Parent refresh lost the draft')
@@ -149,12 +150,12 @@ try {
           })
           assert(bounds.left >= 0 && bounds.top >= 0 && bounds.right <= width! && bounds.bottom <= height! && !bounds.overflow)
           assert.equal(Math.round(bounds.width), Math.min(600, width! - 28), 'Shell scaling made the modal too small')
-          await form.locator('[data-svara-create-close]').scrollIntoViewIfNeeded()
-          assert(await form.locator('[data-svara-create-close]').isVisible())
+          await first.locator('[data-svara-create-panel] [data-svara-create-close]').scrollIntoViewIfNeeded()
+          assert(await first.locator('[data-svara-create-panel] [data-svara-create-close]').isVisible())
           await first.screenshot({ path: join(artifacts, `create-${width}x${height}.png`) })
         }
         await first.setViewportSize({ width: 1280, height: 900 })
-        await form.locator('[data-svara-create-close]').click()
+        await first.locator('[data-svara-create-panel] [data-svara-create-close]').click()
         assert.equal(await first.locator('[data-svara-create-backdrop]').count(), 0, 'Cancel leaked the body dialog')
         assert.equal(frames.filter((frame) => frame.type === 'create_svara_table').length, 0, 'Cancel sent a command')
         await first.click('[data-svara-create-open]')

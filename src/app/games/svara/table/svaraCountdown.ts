@@ -31,6 +31,15 @@ export const SVARA_DEADLINE_TOTAL_MS: Record<SvaraDeadlineKind, number> = {
   'payout-display': 1_200,
 }
 
+/**
+ * Етап 3В/4: дължината на срока 'turn' за конкретния мач — изборът при
+ * създаването (snapshot.table.turnSeconds: 15/20/30); липсва (по-стар сървър)
+ * → 15 s. Само за пръстена — кога изтича решава сървърът (deadlineAt).
+ */
+export function svaraTurnTotalMs(turnSeconds: number | undefined): number {
+  return turnSeconds === 15 || turnSeconds === 20 || turnSeconds === 30 ? turnSeconds * 1000 : SVARA_DEADLINE_TOTAL_MS.turn
+}
+
 export const SVARA_DEADLINE_LABEL: Record<SvaraDeadlineKind, string> = {
   dealing: 'Раздаване',
   turn: 'Ход',
