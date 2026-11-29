@@ -80,8 +80,9 @@ const screenshotsDir = join(tmpdir(), 'active-room-soft-reconnect-e2e')
 
 const randomTableTarget = (points: number): ServerSourcePatch => ({
   file: 'index.ts',
-  find: "activityCounters.incrementRooms('matchmakingMatchFound')\n\n    const initializedRoom = initializeRoomAuthoritativeGameState(result.room)",
-  replace: `activityCounters.incrementRooms('matchmakingMatchFound')\n\n    const initializedRoom = initializeRoomAuthoritativeGameState({ ...result.room, config: { ...result.room.config, targetScore: ${points} } })`,
+  // Само targetScore на входа; фиксирането на финансовите условия и initialize остават реални.
+  find: "withPinnedBelotFinancialTerms(result.room, resolveCurrentBelotPrizeForPinning, 'matchmaking-room-created')",
+  replace: `withPinnedBelotFinancialTerms({ ...result.room, config: { ...result.room.config, targetScore: ${points} } }, resolveCurrentBelotPrizeForPinning, 'matchmaking-room-created')`,
 })
 const EXISTING_HUMANS_PATCHES: ServerSourcePatch[] = [
   {

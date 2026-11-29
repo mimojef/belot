@@ -67,9 +67,13 @@ async function createIsolatedServerRoot(patches: ServerSourcePatch[] = []) {
   for (const patch of patches) {
     const file = join(serverDir, 'src', patch.file)
     const code = await readFile(file, 'utf8')
-    const occurrences = code.split(patch.find).length - 1
+    // LF и CRLF: търсеният и заместващият текст приемат окончанията на файла.
+    const eol = code.includes('\r\n') ? '\r\n' : '\n'
+    const find = patch.find.replace(/\r?\n/g, eol)
+    const replace = patch.replace.replace(/\r?\n/g, eol)
+    const occurrences = code.split(find).length - 1
     if (occurrences !== 1) throw new Error(`patch ${patch.file}: expected exactly 1 match, got ${occurrences}`)
-    await writeFile(file, code.replace(patch.find, patch.replace), 'utf8')
+    await writeFile(file, code.replace(find, () => replace), 'utf8')
   }
   await cp(join(projectRoot, 'server', 'dist'), join(serverDir, 'dist'), { recursive: true, preserveTimestamps: true })
   await mkdir(join(serverDir, 'database', 'data'), { recursive: true })
