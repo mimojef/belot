@@ -23,6 +23,7 @@ import {
   VOICE_CHAT_DEFAULT_MAX_TABLES,
   VOICE_CHAT_DEFAULT_MODE,
   VOICE_CHAT_MAX_TABLES_UPPER_BOUND,
+  VOICE_DEFAULT_GAME_ID,
   isVoiceChatMode,
   type VoiceChatActor,
   type VoiceChatAdminChange,
@@ -137,8 +138,27 @@ export type ReconcileOnBootResult =
     }
   | VoiceStoreBusy
 
+/**
+ * Обща форма (Етап 2): възстановена след рестарт маса на конкретна игра.
+ * Масата се пази само при съвпадение на играта, фазата и id-то на стаята
+ * (waiting -> private_room_id, in_game -> server_room_id) с активния ред.
+ */
+export type VoiceBootRestoredTable = {
+  gameId: string
+  phase: VoiceTablePhase
+  /** id на чакащата маса (phase 'waiting') или на мача (phase 'in_game'). */
+  roomId: string
+  /** По избор: допълнително изискване редът да е точно тази гласова маса. */
+  voiceTableId?: string
+  /** profileId-тата на активните участници; останалите участия се приключват. Липсва = всички се пазят. */
+  activeProfileIds?: ReadonlySet<string>
+}
+
 export type ReconcileOnBootInput = {
-  /** ServerRoom.id на възстановените от snapshot игрови стаи с гласова маса. */
+  /**
+   * Белот (досегашната форма): ServerRoom.id на възстановените от snapshot
+   * игрови стаи с гласова маса. Важи само за редове с game_id 'belot'.
+   */
   restoredServerRoomIds: ReadonlySet<string>
   /**
    * serverRoomId -> profileId-тата на АКТИВНИТЕ човешки участници (без
@@ -146,6 +166,8 @@ export type ReconcileOnBootInput = {
    * ключ = всички участия на масата се пазят (консервативно само при тест).
    */
   restoredActiveProfileIds?: ReadonlyMap<string, ReadonlySet<string>>
+  /** Общата форма за всички игри (вкл. Белот през адаптера). */
+  restoredTables?: readonly VoiceBootRestoredTable[]
   /** Авариен стоп при старт: освобождава ВСИЧКИ активни маси ('mode_off'). */
   releaseAll?: boolean
   now?: Date
@@ -158,7 +180,7 @@ export type VoiceChatStore = {
   listAdminChanges: (limit?: number) => VoiceChatAdminChange[]
 
   /** Режим + свободен слот се проверяват АТОМАРНО (BEGIN IMMEDIATE). VIP/бан — от caller-а (evaluateVoiceTableCreation). */
-  reserveVoiceTable: (input: { emergencyStop: boolean; requesterIsFullAdmin: boolean; now?: Date }) => ReserveVoiceTableResult
+  reserveVoiceTable: (input: { emergencyStop: boolean; requesterIsFullAdmin: boolean; now?: Date; gameId?: string }) => ReserveVoiceTableResult
   bindPrivateRoom: (voiceTableId: VoiceTableId, privateRoomId: string) => BindVoiceTableResult
   /** waiting -> in_game на СЪЩИЯ ред (никога второ резервиране); идемпотентно за същия serverRoomId. */
   markInGame: (voiceTableId: VoiceTableId, serverRoomId: string, now?: Date) => BindVoiceTableResult
@@ -252,6 +274,7 @@ type AdminChangeRow = {
 
 type VoiceTableRow = {
   voice_table_id: string
+  game_id: string
   status: VoiceTableStatus
   phase: VoiceTablePhase
   private_room_id: string | null
@@ -282,6 +305,7 @@ type GenerationRow = {
 function toVoiceTableRecord(row: VoiceTableRow): VoiceTableRecord {
   return {
     voiceTableId: row.voice_table_id,
+    gameId: row.game_id,
     status: row.status,
     phase: row.phase,
     privateRoomId: row.private_room_id,
@@ -397,11 +421,11 @@ export async function createVoiceChatStore(
     LIMIT ?;
   `)
 
-  const tableColumns = `voice_table_id, status, phase, private_room_id, server_room_id, match_seq, created_at, in_game_at, released_at, release_reason`
+  const tableColumns = `voice_table_id, game_id, status, phase, private_room_id, server_room_id, match_seq, created_at, in_game_at, released_at, release_reason`
   const countActiveStatement = database.prepare(`SELECT COUNT(*) AS c FROM voice_tables WHERE status = 'active';`)
   const insertTableStatement = database.prepare(`
-    INSERT INTO voice_tables (voice_table_id, status, phase, match_seq, created_at)
-    VALUES (?, 'active', 'waiting', 1, ?);
+    INSERT INTO voice_tables (voice_table_id, game_id, status, phase, match_seq, created_at)
+    VALUES (?, ?, 'active', 'waiting', 1, ?);
   `)
   const selectTableStatement = database.prepare(`SELECT ${tableColumns} FROM voice_tables WHERE voice_table_id = ?;`)
   const selectActiveByPrivateRoomStatement = database.prepare(`
@@ -715,7 +739,7 @@ export async function createVoiceChatStore(
 
   // ─── Слотове ────────────────────────────────────────────────────────────
 
-  function reserveVoiceTable(input: { emergencyStop: boolean; requesterIsFullAdmin: boolean; now?: Date }): ReserveVoiceTableResult {
+  function reserveVoiceTable(input: { emergencyStop: boolean; requesterIsFullAdmin: boolean; now?: Date; gameId?: string }): ReserveVoiceTableResult {
     const nowIso = (input.now ?? new Date()).toISOString()
     const result = runWriteTransaction((): ReserveVoiceTableResult => {
       const settings = readSettings()
@@ -729,7 +753,7 @@ export async function createVoiceChatStore(
         return { ok: false, code: 'capacity_reached', activeCount, maxTables: settings.maxTables }
       }
       const voiceTableId = randomUUID()
-      insertTableStatement.run(voiceTableId, nowIso)
+      insertTableStatement.run(voiceTableId, input.gameId ?? VOICE_DEFAULT_GAME_ID, nowIso)
       return { ok: true, table: readTable(voiceTableId)!, activeCount: activeCount + 1, maxTables: settings.maxTables }
     })
     return result.ok ? result.value : result
@@ -975,13 +999,26 @@ export async function createVoiceChatStore(
       const retainedVoiceTableIds: VoiceTableId[] = []
       const retiredRoomNames: string[] = []
       const endedMembershipIds: string[] = []
+      // Белот (досегашната форма) -> обща форма; редовете на други игри никога
+      // не се пазят по нея (само game_id 'belot').
+      const restored: VoiceBootRestoredTable[] = [...(input.restoredTables ?? [])]
+      for (const serverRoomId of input.restoredServerRoomIds) {
+        const activeProfileIds = input.restoredActiveProfileIds?.get(serverRoomId)
+        restored.push({ gameId: VOICE_DEFAULT_GAME_ID, phase: 'in_game', roomId: serverRoomId, ...(activeProfileIds === undefined ? {} : { activeProfileIds }) })
+      }
+      const findRestored = (row: VoiceTableRow): VoiceBootRestoredTable | null => {
+        const roomId = row.phase === 'waiting' ? row.private_room_id : row.server_room_id
+        if (roomId === null) return null
+        return restored.find((entry) =>
+          entry.gameId === row.game_id &&
+          entry.phase === row.phase &&
+          entry.roomId === roomId &&
+          (entry.voiceTableId === undefined || entry.voiceTableId === row.voice_table_id),
+        ) ?? null
+      }
       for (const row of listActiveTablesStatement.all() as VoiceTableRow[]) {
-        if (
-          input.releaseAll === true ||
-          row.phase === 'waiting' ||
-          row.server_room_id === null ||
-          !input.restoredServerRoomIds.has(row.server_room_id)
-        ) {
+        const restoredEntry = input.releaseAll === true ? null : findRestored(row)
+        if (restoredEntry === null) {
           const reason: VoiceTableReleaseReason =
             input.releaseAll === true ? 'mode_off' : row.phase === 'waiting' ? 'boot_waiting_room_lost' : 'boot_server_room_missing'
           const retired = releaseTableInTransaction(row.voice_table_id, reason, 'table_released', nowIso)
@@ -999,7 +1036,7 @@ export async function createVoiceChatStore(
         // Участията оцеляват само за профилите, които все още са активни
         // участници във възстановената игрова стая (окончателно напусналите
         // и изчезналите — край на участието и на правото за говорене).
-        const activeProfiles = input.restoredActiveProfileIds?.get(row.server_room_id)
+        const activeProfiles = restoredEntry.activeProfileIds
         if (activeProfiles !== undefined) {
           for (const membership of listActiveMembershipsForTableStatement.all(row.voice_table_id) as MembershipRow[]) {
             if (activeProfiles.has(membership.profile_id)) continue

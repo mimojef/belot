@@ -82,6 +82,8 @@ const sourceMigrationsDirectoryPath = join(sourceServerRoot, 'database', 'migrat
 const VOICE_MIGRATION = '20261112_001_create_voice_chat.sql'
 const VOICE_MEMBERSHIP_MIGRATION = '20261113_001_voice_chat_memberships.sql'
 const VOICE_WATCH_MIGRATION = '20261113_002_voice_room_generation_watch.sql'
+/** Обща гласова архитектура (Етап 2): към коя игра принадлежи масата. */
+const VOICE_GAME_ID_MIGRATION = '20261128_001_voice_tables_game_id.sql'
 
 console.log('\ncheckVoiceChatStage2a')
 console.log(`Server root: ${sourceServerRoot}`)
@@ -168,12 +170,13 @@ try {
     assert(db.prepare(`SELECT 1 FROM server_migrations WHERE filename = ?;`).get(VOICE_MIGRATION) !== undefined, 'ledger ред')
     assert(db.prepare(`SELECT 1 FROM server_migrations WHERE filename = ?;`).get(VOICE_MEMBERSHIP_MIGRATION) !== undefined, 'ledger ред 2б')
     assert(db.prepare(`SELECT 1 FROM server_migrations WHERE filename = ?;`).get(VOICE_WATCH_MIGRATION) !== undefined, 'ledger ред 2в')
+    assert(db.prepare(`SELECT 1 FROM server_migrations WHERE filename = ?;`).get(VOICE_GAME_ID_MIGRATION) !== undefined, 'ledger ред game_id')
     const generationColumns = (db.prepare(`PRAGMA table_info(voice_room_generations);`).all() as Array<{ name: string }>).map((c) => c.name)
     assert(generationColumns.includes('uncertain_create_at') && generationColumns.includes('watch_until'), 'колони за наблюдение')
   })
 
   await check('[M2] Добавящи миграции (2а, после 2б): върху база с всички предишни миграции + данни; повторен старт ги пропуска', async () => {
-    const root = await createTempServerRoot((name) => name !== VOICE_MIGRATION && name !== VOICE_MEMBERSHIP_MIGRATION && name !== VOICE_WATCH_MIGRATION)
+    const root = await createTempServerRoot((name) => name !== VOICE_MIGRATION && name !== VOICE_MEMBERSHIP_MIGRATION && name !== VOICE_WATCH_MIGRATION && name !== VOICE_GAME_ID_MIGRATION)
     const { databaseFilePath: path } = await ensureServerDatabaseReady({ serverRootOverride: root })
     const before = new sqliteModule.DatabaseSync(path, { open: true })
     const tablesBefore = Number((before.prepare(`SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table';`).get() as { c: number }).c)
@@ -221,6 +224,37 @@ try {
       after2c.close()
     }
     assertEqual((await ensureServerDatabaseReady({ serverRootOverride: root })).appliedCount, 0, 'повторен старт пропуска 2в')
+    // Обща архитектура (Етап 2): game_id върху съществуваща схема с данни —
+    // само добавяща; старите редове стават 'belot'; id-та и генерации непокътнати.
+    const preRelease = new sqliteModule.DatabaseSync(path, { open: true })
+    try {
+      preRelease.prepare(`INSERT INTO voice_tables (voice_table_id, status, phase, server_room_id, created_at, in_game_at, released_at, release_reason) VALUES ('t-pre-game-released', 'released', 'in_game', 'room-old', 'x', 'y', 'z', 'server_room_removed');`).run()
+    } finally {
+      preRelease.close()
+    }
+    await cp(join(sourceMigrationsDirectoryPath, VOICE_GAME_ID_MIGRATION), join(root, 'database', 'migrations', VOICE_GAME_ID_MIGRATION))
+    assertEqual((await ensureServerDatabaseReady({ serverRootOverride: root })).appliedCount, 1, 'само миграцията game_id')
+    assertEqual((await ensureServerDatabaseReady({ serverRootOverride: root })).appliedCount, 0, 'повторен старт пропуска game_id')
+    const afterGame = new sqliteModule.DatabaseSync(path, { open: true })
+    try {
+      const rows = afterGame.prepare(`SELECT voice_table_id AS id, game_id AS g, status, phase, server_room_id AS s FROM voice_tables WHERE voice_table_id IN ('t-pre-2c', 't-pre-game-released') ORDER BY voice_table_id;`).all() as Array<{ id: string; g: string; status: string; phase: string; s: string | null }>
+      assertEqual(rows.map((r) => `${r.id}:${r.g}:${r.status}:${r.phase}:${r.s ?? '-'}`).join(','), 't-pre-2c:belot:active:waiting:-,t-pre-game-released:belot:released:in_game:room-old', 'старите редове -> belot, останалото непокътнато')
+      const generation = afterGame.prepare(`SELECT voice_table_id AS t, status FROM voice_room_generations WHERE livekit_room_name = 'pv_local_pre';`).get() as { t: string; status: string }
+      assert(generation.t === 't-pre-2c' && generation.status === 'live', 'генерацията е непокътната')
+      assertEqual(Number((afterGame.prepare(`SELECT COUNT(*) AS c FROM sqlite_master WHERE type = 'table';`).get() as { c: number }).c), tablesBefore + 5, 'без нови таблици (game_id)')
+      const column = (afterGame.prepare('PRAGMA table_info(voice_tables);').all() as Array<{ name: string; notnull: number; dflt_value: string | null }>).find((c) => c.name === 'game_id')
+      assert(column !== undefined && column.notnull === 1 && column.dflt_value === "'belot'", `колоната: ${JSON.stringify(column)}`)
+      assertEqual(Number((afterGame.prepare('PRAGMA foreign_key_check;').all() as unknown[]).length), 0, 'foreign_key_check game_id')
+      afterGame.prepare(`INSERT INTO voice_tables (voice_table_id, game_id, status, phase, created_at) VALUES ('t-new-svara', 'svara', 'active', 'waiting', 'x');`).run()
+      assertThrows(() => afterGame.prepare(`INSERT INTO voice_tables (voice_table_id, game_id, status, phase, created_at) VALUES ('t-bad-1', 'Svara!', 'active', 'waiting', 'x');`).run(), 'CHECK', 'невалиден game_id')
+      assertThrows(() => afterGame.prepare(`INSERT INTO voice_tables (voice_table_id, game_id, status, phase, created_at) VALUES ('t-bad-2', 'x', 'active', 'waiting', 'x');`).run(), 'CHECK', 'твърде кратък game_id')
+      assertThrows(() => afterGame.prepare(`INSERT INTO voice_tables (voice_table_id, game_id, status, phase, created_at) VALUES ('t-bad-3', NULL, 'active', 'waiting', 'x');`).run(), 'NOT NULL', 'NULL game_id')
+      // По-стар backend (INSERT без game_id) продължава да работи -> 'belot'.
+      afterGame.prepare(`INSERT INTO voice_tables (voice_table_id, status, phase, created_at) VALUES ('t-old-insert', 'active', 'waiting', 'x');`).run()
+      assertEqual((afterGame.prepare(`SELECT game_id AS g FROM voice_tables WHERE voice_table_id = 't-old-insert';`).get() as { g: string }).g, 'belot', 'стар INSERT -> belot')
+    } finally {
+      afterGame.close()
+    }
   })
 
   await check('[M3] CHECK ограниченията: невалиден режим/лимит, in_game без стая, released без причина', () => {

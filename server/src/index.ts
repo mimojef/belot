@@ -91,7 +91,7 @@ import { isProfileCustomizationEmergencyStopActive } from './profileCustomizatio
 import { createVoiceChatStore } from './voice/voiceChatStore.js'
 import { createVoiceChatAdminRequestHandler } from './voice/voiceChatAdminApi.js'
 import { createVoiceChatHttpRequestHandler } from './voice/voiceChatHttpApi.js'
-import { createVoiceChatService, type VoiceSeatLookup } from './voice/voiceChatService.js'
+import { createVoiceChatService, type VoiceRestoredTable, type VoiceSeatLookup } from './voice/voiceChatService.js'
 import { createVoiceLiveKitApi, readVoiceLiveKitConfig } from './voice/voiceLiveKitApi.js'
 import { createVoiceLiveKitDispatcher } from './voice/voiceLiveKitDispatcher.js'
 import { createVoiceTokenSigner } from './voice/voiceTokenIssuer.js'
@@ -1233,17 +1233,26 @@ const voiceChatService = createVoiceChatService({
           roomNamespace: voiceLiveKitConfig.roomNamespace,
         },
   dispatcher: voiceLiveKitDispatcher,
-  resolveSeat: (profileId, table) => resolveVoiceSeat(profileId, table),
-  // Край на мача: напусканията се обединяват в една ротация (етап Б).
-  isTableAtMatchEnd: (table) => {
-    const room = table.serverRoomId === null ? null : (serverState.rooms[table.serverRoomId] ?? null)
-    if (room === null || room.config.voiceTableId !== table.voiceTableId) return false
-    if (isRoomAtMatchEndedPhase(room)) return true
-    // Крайният резултат вече е известен (екранът с резултата преди фазата
-    // match-ended) — оттук нататък напусканията са „край на мача“.
-    const state = room.game.authoritativeState
-    return isRuntimeAuthoritativeState(state) && state.matchEnded != null
-  },
+  // Регистърът на игрите с глас (обща архитектура, Етап 2). Белот е първата
+  // игра — същите функции като преди регистъра. Свара и Човече се добавят в
+  // техните етапи; маса на нерегистрирана игра няма гласов достъп.
+  games: [
+    {
+      gameId: 'belot',
+      resolveSeat: (profileId, table) => resolveVoiceSeat(profileId, table),
+      // Край на мача: напусканията се обединяват в една ротация (етап Б).
+      isAtMatchEnd: (table) => {
+        const room = table.serverRoomId === null ? null : (serverState.rooms[table.serverRoomId] ?? null)
+        if (room === null || room.config.voiceTableId !== table.voiceTableId) return false
+        if (isRoomAtMatchEndedPhase(room)) return true
+        // Крайният резултат вече е известен (екранът с резултата преди фазата
+        // match-ended) — оттук нататък напусканията са „край на мача“.
+        const state = room.game.authoritativeState
+        return isRuntimeAuthoritativeState(state) && state.matchEnded != null
+      },
+      listRestoredTables: () => listRestoredBelotVoiceTables(),
+    },
+  ],
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
   sendToConnection: (connectionId, message) => safeSendToConnection(connectionId, message),
   isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
@@ -22809,21 +22818,25 @@ const handleVoiceChatApiRequest = createVoiceChatHttpRequestHandler({
   readJsonBody: (req) => readJsonRequestBody(req),
   clientDiagnostics: voiceClientDiagnostics,
 })
-// Гласов чат — reconciliation при старт: освобождава изгубените чакални и
-// невъзстановените игри, пази възстановените (с участията на активните
-// играчи) и ротира живите им стаи; LiveKit почистването е асинхронно.
-voiceChatService.boot(
-  Object.values(serverState.rooms).map((room) => ({
-    serverRoomId: room.id,
-    voiceTableId: room.config.voiceTableId ?? null,
-    activeProfileIds: SERVER_SEAT_ORDER.flatMap((seat) => {
-      const participant = room.seats[seat].participant
-      if (participant?.kind !== 'human' || participant.permanentlyLeftAt != null) return []
-      const profileId = participant.identity.profileId ?? participant.publicProfile?.profileId ?? null
-      return profileId === null ? [] : [profileId]
-    }),
-  })),
-)
+// Гласов чат — възстановените игрови стаи на Белот за boot(): само стаите с
+// гласова маса; участията оцеляват за активните човешки участници (без
+// окончателно напусналите). Чакалните на Белот не оцеляват рестарт — не се
+// изброяват (освобождават се). Същите данни като преди регистъра на игрите.
+function listRestoredBelotVoiceTables(): VoiceRestoredTable[] {
+  return Object.values(serverState.rooms).flatMap((room) => {
+    if ((room.config.voiceTableId ?? null) === null) return []
+    return [{
+      phase: 'in_game' as const,
+      roomId: room.id,
+      activeProfileIds: SERVER_SEAT_ORDER.flatMap((seat) => {
+        const participant = room.seats[seat].participant
+        if (participant?.kind !== 'human' || participant.permanentlyLeftAt != null) return []
+        const profileId = participant.identity.profileId ?? participant.publicProfile?.profileId ?? null
+        return profileId === null ? [] : [profileId]
+      }),
+    }]
+  })
+}
 
 async function handleAdminCampaignsRequest(
   req: IncomingMessage,
@@ -33196,6 +33209,13 @@ process.once('SIGTERM', () => {
 // All game/tournament startup work and admission guards are installed. This
 // synchronous barrier finishes (or isolates Svara) before accepting any socket.
 console.log(`[svara-recovery] status=${startupTimeline.measure('svaraLobby.initializeRecovery', () => svaraLobby.initializeRecovery())}`)
+// Гласов чат — reconciliation при старт, СЛЕД възстановяването на всички игри
+// (Белот и Човече — по-горе, Свара — точно преди това) и преди първата заявка:
+// адаптерите на игрите изброяват възстановените си маси; изгубените чакални и
+// невъзстановените мачове се освобождават, възстановените се пазят (с
+// участията на активните играчи) и живите им стаи се ротират; LiveKit
+// почистването е асинхронно.
+voiceChatService.boot()
 // "Визия на Белот" — изчиства неизползвани файлове ПРЕДИ първата заявка
 // (никакъв паралелен upload не може да е започнал).
 try {

@@ -106,11 +106,18 @@ export const VOICE_TABLE_RELEASE_REASONS: readonly VoiceTableReleaseReason[] = [
   'boot_server_room_missing',
 ]
 
+/** Играта на маси без изричен gameId (всички записи отпреди Етап 2 на общата архитектура). */
+export const VOICE_DEFAULT_GAME_ID = 'belot'
+
 export type VoiceTableRecord = {
   voiceTableId: VoiceTableId
+  /** Играта (регистърът в voiceChatService.ts); старите записи — 'belot'. */
+  gameId: string
   status: VoiceTableStatus
   phase: VoiceTablePhase
+  /** id на чакащата маса на играта (Белот: PrivateRoom.id). */
   privateRoomId: string | null
+  /** id на започналия мач на играта (Белот: ServerRoom.id). Игра с един id може да ползва същата стойност. */
   serverRoomId: string | null
   /** Наследено от Етап 2а (match-scoped grace); от Етап 2б винаги 1 и не се използва. */
   matchSeq: number

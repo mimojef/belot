@@ -77,14 +77,16 @@ import type {
   VoiceSpeakPreview,
   VoiceSpeakState,
 } from './voiceChatProtocol.js'
-import type { SetModeResult, VoiceChatStore } from './voiceChatStore.js'
-import type {
-  VoiceChatMode,
-  VoiceMembershipEndReason,
-  VoiceRoomRetireReason,
-  VoiceTableId,
-  VoiceTableRecord,
-  VoiceTableReleaseReason,
+import type { SetModeResult, VoiceBootRestoredTable, VoiceChatStore } from './voiceChatStore.js'
+import {
+  VOICE_DEFAULT_GAME_ID,
+  type VoiceChatMode,
+  type VoiceMembershipEndReason,
+  type VoiceRoomRetireReason,
+  type VoiceTableId,
+  type VoiceTablePhase,
+  type VoiceTableRecord,
+  type VoiceTableReleaseReason,
 } from './voiceChatTypes.js'
 import type { VoiceLiveKitApi } from './voiceLiveKitApi.js'
 import type { VoiceDispatchResult, VoiceLiveKitDispatcher } from './voiceLiveKitDispatcher.js'
@@ -139,12 +141,51 @@ export type VoiceSeatLookup =
     }
   | { relation: 'spectator' | 'none' }
 
+/**
+ * Възстановена след рестарт маса на игра с глас (Етап 2 — обща архитектура).
+ * Масата се пази само ако активният ред в базата е на същата игра, в същата
+ * фаза и със същия id на стаята; иначе — освобождава се.
+ */
+export type VoiceRestoredTable = {
+  /** 'waiting' — възстановена чакаща маса (напр. Свара); 'in_game' — възстановен мач. */
+  phase: VoiceTablePhase
+  /** id на чакащата маса (waiting) или на мача (in_game) — както е подаден при attachWaitingTable/onMatchStarted. */
+  roomId: string
+  /**
+   * По избор: масата трябва да е точно тази гласова маса. Белот не го подава
+   * (досегашното правило сравнява само id-то на игровата стая).
+   */
+  voiceTableId?: string
+  /** profileId-тата на активните реални участници (без окончателно напуснали/отпаднали). */
+  activeProfileIds: readonly string[]
+}
+
+/**
+ * Адаптер на игра в общия гласов механизъм. Всичко идва от авторитетното
+ * състояние на играта; без адаптер (непозната игра) няма гласов достъп.
+ */
+export type VoiceGameAdapter = {
+  gameId: string
+  /** Мястото на профила спрямо гласовата маса (чакалня или мач). */
+  resolveSeat: (profileId: string, table: VoiceTableRecord) => VoiceSeatLookup
+  /** Мачът е приключил (финален екран) — ротациите при напускане се обединяват. */
+  isAtMatchEnd?: (table: VoiceTableRecord) => boolean
+  /** Вика се веднъж от boot(): възстановените маси с глас (след възстановяването на играта). */
+  listRestoredTables: () => readonly VoiceRestoredTable[]
+}
+
 export type VoiceChatServiceDeps = {
   store: VoiceChatStore
   /** null -> LiveKit не е конфигуриран: гласът е недостъпен, играта продължава. */
   liveKit: { api: VoiceLiveKitApi; wsUrl: string; signToken: VoiceTokenSigner; roomNamespace?: string } | null
   dispatcher: VoiceLiveKitDispatcher
-  resolveSeat: (profileId: string, table: VoiceTableRecord) => VoiceSeatLookup
+  /** Регистрираните игри (Етап 2). Белот е първата; непозната игра -> без гласов достъп. */
+  games?: readonly VoiceGameAdapter[]
+  /**
+   * Досегашната форма (Белот): resolveSeat/isTableAtMatchEnd се регистрират
+   * като адаптер на 'belot'. Не се комбинира с games, съдържащ 'belot'.
+   */
+  resolveSeat?: (profileId: string, table: VoiceTableRecord) => VoiceSeatLookup
   /**
    * Мачът на масата е приключил (финален екран) — напусканията там идват
    * едно след друго и ротациите се обединяват (виж holdReadyAfterRotation).
@@ -259,6 +300,9 @@ export type VoiceAdminTableRow = {
 
 export type VoiceChatService = {
   // Създаване и чакалня
+  /** Обща резервация за регистрирана игра; непозната игра -> voice_chat_unavailable. */
+  reserveVoiceTable: (input: { gameId: string; profileId: string; isFullAdmin: boolean }) => VoiceTableCreationResult
+  /** Белот (съвместима обвивка): reserveVoiceTable({ gameId: 'belot', ... }). */
   reserveVoiceTableForPrivateRoom: (input: { profileId: string; isFullAdmin: boolean }) => VoiceTableCreationResult
   /** Само четене (формата за създаване) — без резервация, без I/O. */
   describeCreationOption: (input: { profileId: string; isFullAdmin: boolean }) => VoiceTableCreationOption
@@ -268,12 +312,21 @@ export type VoiceChatService = {
    * binding или право; null = масата не е активна.
    */
   describeSpeakPreview: (voiceTableId: VoiceTableId, profileId: string) => VoiceSpeakPreview | null
+  /** Свързва резервацията с чакащата маса на играта; създателят получава участие. */
+  attachWaitingTable: (voiceTableId: VoiceTableId, waitingTableId: string, creatorProfileId: string) => void
+  /** Белот (съвместима обвивка) на attachWaitingTable. */
   attachPrivateRoom: (voiceTableId: VoiceTableId, privateRoomId: string, creatorProfileId: string) => void
   abortReservation: (voiceTableId: VoiceTableId) => void
   onMemberSeated: (voiceTableId: VoiceTableId, profileId: string) => void
   onMemberRemoved: (voiceTableId: VoiceTableId, profileId: string, reason: 'left_waiting_room' | 'kicked' | 'permanently_left') => void
   onWaitingRoomEnded: (voiceTableId: VoiceTableId, reason: 'waiting_room_closed' | 'waiting_room_expired' | 'waiting_room_empty') => void
   // Игра
+  /** Същата гласова маса преминава в мача (същият ред, без второ резервиране). */
+  onMatchStarted: (voiceTableId: VoiceTableId, matchId: string) => void
+  onMatchStartFailed: (voiceTableId: VoiceTableId) => void
+  /** Мачът е премахнат окончателно -> слотът се освобождава. */
+  onMatchRemoved: (voiceTableId: VoiceTableId) => void
+  /** Белот (съвместими обвивки). */
   onGameStarted: (voiceTableId: VoiceTableId, serverRoomId: string) => void
   onGameStartFailed: (voiceTableId: VoiceTableId) => void
   onServerRoomRemoved: (voiceTableId: VoiceTableId) => void
@@ -289,7 +342,12 @@ export type VoiceChatService = {
   handleSpeakAccessRequest: (claim: { profileId: string; voiceTableId: string; clientInstanceId: string }, respond: (result: VoiceHttpResult) => void) => Promise<void>
   // Админ и старт
   onModeChanged: (result: Extract<SetModeResult, { ok: true }>) => void
-  boot: (restoredRooms: readonly VoiceRestoredRoom[]) => void
+  /**
+   * Reconciliation при старт — СЛЕД възстановяването на всички игри.
+   * Възстановените маси идват от адаптерите (listRestoredTables); restoredRooms
+   * е досегашната форма на Белот (тестове), обединява се със същото правило.
+   */
+  boot: (restoredRooms?: readonly VoiceRestoredRoom[]) => void
   stats: () => VoiceRuntimeStats
   /** Етап 6: активните гласови маси (само in-memory + индексирани четения). */
   adminTables: () => VoiceAdminTableRow[]
@@ -391,6 +449,29 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
   const matchEndHoldMaxMs = deps.timing?.matchEndRotationHoldMaxMs ?? 6_000
   const tokenMinLeaseMs = Math.min(deps.timing?.tokenMinLeaseMs ?? VOICE_TOKEN_MIN_LEASE_MS, Math.floor(leaseTtlMs / 2))
   const leaseRenewMs = deps.timing?.leaseRenewMs ?? VOICE_LEASE_RENEW_MS
+
+  // Регистърът на игрите. Досегашната форма (resolveSeat/isTableAtMatchEnd) е
+  // адаптерът на Белот — същото поведение като преди регистъра.
+  const gameAdapters = new Map<string, VoiceGameAdapter>()
+  for (const adapter of deps.games ?? []) {
+    if (gameAdapters.has(adapter.gameId)) throw new Error(`voice_game_duplicate:${adapter.gameId}`)
+    gameAdapters.set(adapter.gameId, adapter)
+  }
+  if (deps.resolveSeat !== undefined) {
+    if (gameAdapters.has(VOICE_DEFAULT_GAME_ID)) throw new Error('voice_game_duplicate:belot')
+    const legacyResolveSeat = deps.resolveSeat
+    gameAdapters.set(VOICE_DEFAULT_GAME_ID, {
+      gameId: VOICE_DEFAULT_GAME_ID,
+      resolveSeat: legacyResolveSeat,
+      ...(deps.isTableAtMatchEnd === undefined ? {} : { isAtMatchEnd: deps.isTableAtMatchEnd }),
+      listRestoredTables: () => [],
+    })
+  }
+  /** Мястото спрямо масата — само през адаптера на нейната игра; непозната игра -> без отношение. */
+  const resolveSeat = (profileId: string, table: VoiceTableRecord): VoiceSeatLookup => {
+    const adapter = gameAdapters.get(table.gameId)
+    return adapter === undefined ? { relation: 'none' } : adapter.resolveSeat(profileId, table)
+  }
 
   const bindings = new Map<string, BindingState>()
   const epochs = new Map<string, number>()
@@ -646,11 +727,12 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
   }
 
   function isAtMatchEnd(voiceTableId: VoiceTableId): boolean {
-    if (deps.isTableAtMatchEnd === undefined) return false
     const table = store.getVoiceTable(voiceTableId)
     if (table === null || table.status !== 'active' || table.phase !== 'in_game') return false
+    const isTableAtMatchEnd = gameAdapters.get(table.gameId)?.isAtMatchEnd
+    if (isTableAtMatchEnd === undefined) return false
     try {
-      return deps.isTableAtMatchEnd(table)
+      return isTableAtMatchEnd(table)
     } catch {
       return false
     }
@@ -831,7 +913,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     if (hold !== undefined) return { ok: false, status: 503, code: 'voice_rotation_pending', retryAfterMs: Math.max(200, hold.until - now()) }
 
     const isBanned = deps.isBanned(claim.profileId)
-    const seat = deps.resolveSeat(claim.profileId, table)
+    const seat = resolveSeat(claim.profileId, table)
     const bindingKey = key(table.voiceTableId, claim.profileId)
     const binding = bindings.get(bindingKey) ?? null
     const seatConnectionId = seat.relation === 'player' ? seat.seatConnectionId : null
@@ -973,7 +1055,15 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
       const speak = currentSpeakState(voiceTableId, profileId)
       return { canSpeak: speak.canSpeak, blockedReason: speak.blockedReason, mutedUntil: speak.mutedUntil }
     },
-    reserveVoiceTableForPrivateRoom({ profileId, isFullAdmin }) {
+    reserveVoiceTableForPrivateRoom(input) {
+      return service.reserveVoiceTable({ gameId: VOICE_DEFAULT_GAME_ID, ...input })
+    },
+
+    reserveVoiceTable({ gameId, profileId, isFullAdmin }) {
+      // Само регистрирана игра (адаптер) може да има гласова маса.
+      if (!gameAdapters.has(gameId)) {
+        return { ok: false, code: 'voice_chat_unavailable', message: 'Гласовият чат не е достъпен за тази игра.' }
+      }
       const settings = store.getSettings()
       const emergencyStop = isVoiceChatEmergencyStopActive(env)
       const decision = evaluateVoiceTableCreation({
@@ -997,7 +1087,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
       if (liveKit === null || !bootComplete) {
         return { ok: false, code: 'voice_chat_unavailable', message: 'Гласовият чат временно не е наличен. Можете да създадете масата без гласов чат.' }
       }
-      const reserved = store.reserveVoiceTable({ emergencyStop, requesterIsFullAdmin: isFullAdmin, now: new Date(now()) })
+      const reserved = store.reserveVoiceTable({ emergencyStop, requesterIsFullAdmin: isFullAdmin, now: new Date(now()), gameId })
       if (reserved.ok) return { ok: true, voiceTableId: reserved.table.voiceTableId }
       switch (reserved.code) {
         case 'capacity_reached':
@@ -1018,8 +1108,12 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     },
 
     attachPrivateRoom(voiceTableId, privateRoomId, creatorProfileId) {
+      service.attachWaitingTable(voiceTableId, privateRoomId, creatorProfileId)
+    },
+
+    attachWaitingTable(voiceTableId, waitingTableId, creatorProfileId) {
       const bind = (): 'done' | 'busy' => {
-        const result = store.bindPrivateRoom(voiceTableId, privateRoomId)
+        const result = store.bindPrivateRoom(voiceTableId, waitingTableId)
         if (!result.ok && result.code === 'busy') return 'busy'
         if (!result.ok) log(`[voice-chat] bindPrivateRoom voiceTable=${voiceTableId} failed: ${result.code}`)
         return 'done'
@@ -1050,8 +1144,12 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     },
 
     onGameStarted(voiceTableId, serverRoomId) {
+      service.onMatchStarted(voiceTableId, serverRoomId)
+    },
+
+    onMatchStarted(voiceTableId, matchId) {
       const mark = (): 'done' | 'busy' => {
-        const result = store.markInGame(voiceTableId, serverRoomId, new Date(now()))
+        const result = store.markInGame(voiceTableId, matchId, new Date(now()))
         if (!result.ok && result.code === 'busy') return 'busy'
         if (!result.ok) log(`[voice-chat] markInGame voiceTable=${voiceTableId} failed: ${result.code}`)
         return 'done'
@@ -1060,10 +1158,18 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     },
 
     onGameStartFailed(voiceTableId) {
+      service.onMatchStartFailed(voiceTableId)
+    },
+
+    onMatchStartFailed(voiceTableId) {
       releaseTable(voiceTableId, 'game_start_failed')
     },
 
     onServerRoomRemoved(voiceTableId) {
+      service.onMatchRemoved(voiceTableId)
+    },
+
+    onMatchRemoved(voiceTableId) {
       releaseTable(voiceTableId, 'server_room_removed')
     },
 
@@ -1105,7 +1211,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
         if (membership.profileId !== profileId || bindings.has(key(membership.voiceTableId, profileId))) continue
         const table = store.getVoiceTable(membership.voiceTableId)
         if (table === null || table.status !== 'active') continue
-        const seat = deps.resolveSeat(profileId, table)
+        const seat = resolveSeat(profileId, table)
         if (seat.relation !== 'player' || seat.permanentlyLeft || seat.seatConnectionId === null) continue
         send(seat.seatConnectionId, {
           type: 'voice_speak_access_updated',
@@ -1165,7 +1271,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
       if (table === null) return reply('table_not_found')
       if (table.status !== 'active') return reply('table_released')
       if (deps.isBanned(profileId)) return reply('banned')
-      const seat = deps.resolveSeat(profileId, table)
+      const seat = resolveSeat(profileId, table)
       if (seat.relation !== 'player' || seat.permanentlyLeft) return reply('not_a_player')
       if (seat.seatConnectionId !== connectionId) return reply('not_seat_connection')
 
@@ -1363,7 +1469,23 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
       reconciler.kick()
     },
 
-    boot(restoredRooms) {
+    boot(restoredRooms = []) {
+      // Възстановените маси на всички регистрирани игри (адаптерите четат
+      // авторитетното си състояние в този момент — затова boot() се вика след
+      // възстановяването на игрите). Непозната игра -> нищо не се пази.
+      const restoredTables: VoiceBootRestoredTable[] = []
+      for (const adapter of gameAdapters.values()) {
+        for (const table of adapter.listRestoredTables()) {
+          restoredTables.push({
+            gameId: adapter.gameId,
+            phase: table.phase,
+            roomId: table.roomId,
+            ...(table.voiceTableId === undefined ? {} : { voiceTableId: table.voiceTableId }),
+            activeProfileIds: new Set(table.activeProfileIds),
+          })
+        }
+      }
+      // Досегашната форма на Белот (тестове) — същото правило в хранилището.
       const restoredServerRoomIds = new Set<string>()
       const restoredActiveProfileIds = new Map<string, Set<string>>()
       for (const room of restoredRooms) {
@@ -1375,6 +1497,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
         const result = store.reconcileOnBoot({
           restoredServerRoomIds,
           restoredActiveProfileIds,
+          restoredTables,
           releaseAll: isVoiceChatEmergencyStopActive(env),
           now: new Date(now()),
         })

@@ -23,6 +23,9 @@
  *   [I8] network reconnect на същата страница: без ротация
  *   [I9] гостът напуска с токен -> ротация; последният напуска -> слотът е
  *        освободен (празна чакалня), стаята е изтрита
+ *   [I10] рестарт на игровия сървър (обща гласова архитектура, Етап 2):
+ *        гласовата маса на започнал мач на Белот се пази (game_id 'belot'),
+ *        гласовата маса на чакалня се освобождава — както досега
  *
  *   node node_modules/tsx/dist/cli.mjs scripts/checkVoiceChatWebSocketIntegration.ts --server-root=.
  *
@@ -503,6 +506,56 @@ try {
     }
     assert(active === 0, `слотът не е освободен: ${active}`)
     await waitFor('all voice rooms deleted', () => [...fakeRooms.keys()].every((name) => !name.startsWith(`pv_${NAMESPACE}_`)), 10_000)
+  })
+
+  await check('[I10] Рестарт: гласовата маса на започнал мач на Белот се пази, на чакалня — освобождава се (boot след възстановяването на игрите)', async () => {
+    withDb((db) => {
+      db.prepare(`INSERT INTO vip_status (profile_id, active_until, updated_at) VALUES (?, '2031-01-01T00:00:00.000Z', CURRENT_TIMESTAMP)`).run(outsider.profileId)
+    })
+    // Мач: домакин (A) + гост (B) + по един бот на отбор -> автоматичен старт.
+    let from = host.frames.length
+    send(host, { type: 'create_private_room', stake: 5000, isLocked: false, waitMinutes: 15, voiceEnabled: true })
+    const created = await frameAfter(host, from, (f) => f.type === 'private_room_updated' && f.room.voiceEnabled === true, 'create game room')
+    const gameVoiceTableId: string = created.room.voiceTableId
+    const gameRoomId: string = created.room.id
+    from = host.frames.length
+    send(guest, { type: 'join_private_room', privateRoomId: gameRoomId, team: 'B', slotIndex: 0 })
+    await frameAfter(host, from, (f) => f.type === 'private_room_updated' && f.room.slots.filter((s: any) => s.occupant !== null).length === 2, 'guest joined')
+    send(host, { type: 'add_bot_to_private_room_team', team: 'A' })
+    await frameAfter(host, from, (f) => f.type === 'private_room_updated' && f.room.slots.filter((s: any) => s.occupant !== null).length === 3, 'bot A')
+    send(guest, { type: 'add_bot_to_private_room_team', team: 'B' })
+    await waitFor('game started (voice table in_game)', () => withDb((db) => (db.prepare(`SELECT phase FROM voice_tables WHERE voice_table_id = ?`).get(gameVoiceTableId) as { phase: string } | undefined)?.phase === 'in_game'), 15_000)
+    // Чакалня с глас (друг VIP), която не оцелява рестарт.
+    from = outsider.frames.length
+    send(outsider, { type: 'create_private_room', stake: 5000, isLocked: false, waitMinutes: 15, voiceEnabled: true })
+    const waiting = await frameAfter(outsider, from, (f) => f.type === 'private_room_updated' && f.room.voiceEnabled === true, 'create waiting room')
+    const waitingVoiceTableId: string = waiting.room.voiceTableId
+    const serverRoomId = withDb((db) => (db.prepare(`SELECT server_room_id AS s FROM voice_tables WHERE voice_table_id = ?`).get(gameVoiceTableId) as { s: string }).s)
+    await sleep(500)
+
+    for (const client of clients) { try { client.ws.close() } catch { /* ignore */ } }
+    await stopServer(server)
+    const restartPort = await findFreePort()
+    server = startServer(isolated.serverDir, restartPort, fakePort)
+    try {
+      await waitFor('server ready after restart', () => server!.output().includes('server is running'), 90_000)
+    } catch (error) {
+      console.error(server.output().slice(-3000))
+      throw error
+    }
+    const output = server.output()
+    const bootLine = output.split(/\r?\n/).find((line) => line.includes('[voice-chat] boot reconcile')) ?? ''
+    const readyAt = output.indexOf('server is running')
+    const svaraAt = output.indexOf('[svara-recovery]')
+    assert(bootLine.includes('retained=1') && bootLine.includes('released=1'), `boot: ${bootLine}`)
+    assert(svaraAt >= 0 && output.indexOf('[voice-chat] boot reconcile') > svaraAt && output.indexOf('[voice-chat] boot reconcile') < readyAt, 'boot е след възстановяването на Свара и преди приемането на заявки')
+    const rows = withDb((db) => db.prepare(`SELECT voice_table_id AS id, game_id AS g, status, phase, server_room_id AS s, release_reason AS r FROM voice_tables WHERE voice_table_id IN (?, ?)`).all(gameVoiceTableId, waitingVoiceTableId) as Array<{ id: string; g: string; status: string; phase: string; s: string | null; r: string | null }>)
+    const game = rows.find((r) => r.id === gameVoiceTableId)
+    const lost = rows.find((r) => r.id === waitingVoiceTableId)
+    assert(game?.status === 'active' && game.phase === 'in_game' && game.g === 'belot' && game.s === serverRoomId, `мачът: ${JSON.stringify(game)}`)
+    assert(lost?.status === 'released' && lost.r === 'boot_waiting_room_lost' && lost.g === 'belot', `чакалнята: ${JSON.stringify(lost)}`)
+    const memberships = withDb((db) => db.prepare(`SELECT profile_id AS p FROM voice_table_memberships WHERE voice_table_id = ? AND ended_at IS NULL ORDER BY profile_id`).all(gameVoiceTableId) as Array<{ p: string }>)
+    assert(memberships.map((m) => m.p).sort().join(',') === [host.profileId, guest.profileId].sort().join(','), `участията на активните играчи: ${JSON.stringify(memberships)}`)
   })
 } finally {
   for (const client of clients) {
