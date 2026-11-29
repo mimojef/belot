@@ -4,6 +4,7 @@ import type { SvaraDeadlineKind } from '../runtime/svaraDeadlines.js'
 import type { SvaraMatchSnapshotMessage, SvaraPublicTable } from './svaraSnapshotProtocol.js'
 import { isSvaraEntryFeeShape, SVARA_TEST_ENTRY_PERCENT } from '../svaraTableCreationOptions.js'
 import { parseTableWaitMinutes, type TableWaitMinutes } from '../../../tables/tableWaitTimeout.js'
+import { parseTableTurnSeconds, type TableTurnSeconds } from '../../../tables/tableTurnTime.js'
 export type { SvaraPublicTable } from './svaraSnapshotProtocol.js'
 
 export type SvaraLobbyClientMessage =
@@ -12,8 +13,9 @@ export type SvaraLobbyClientMessage =
   /**
    * locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
    * waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
+   * turnSeconds (Етап 3В) — време за действие при ход 15/20/30 s; липсва → 15 s (досегашното поведение).
    */
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutes }
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds }
   /** seat — избраното свободно място (0..capacity-1); без него — първото свободно. */
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
@@ -136,9 +138,13 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     // Етап 3Б: само разрешените стойности; липса → без срок; друга стойност → отказ.
     const wait = parseTableWaitMinutes(input.waitMinutes)
     if (wait === null) return null
+    // Етап 3В: само 15/20/30; липса → 15 s (прилага се от сървъра); друга стойност → отказ.
+    const turn = parseTableTurnSeconds(input.turnSeconds)
+    if (turn === null) return null
     const entryPercent = SVARA_TEST_ENTRY_PERCENT
     return { type: input.type, requestId: input.requestId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode,
-      ...(input.locked === true ? { locked: true as const } : {}), ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}) }
+      ...(input.locked === true ? { locked: true as const } : {}), ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}),
+      ...(turn.seconds !== undefined ? { turnSeconds: turn.seconds } : {}) }
   }
   if (input.type === 'join_svara_table') {
     if (!validId(input.matchId)) return null

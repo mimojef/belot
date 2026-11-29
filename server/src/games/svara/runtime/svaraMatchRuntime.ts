@@ -51,6 +51,7 @@ import {
   describeSvaraMatchOptions,
   describeSvaraLifecycle,
   type SvaraEntryPercent,
+  type SvaraMatchConfig,
   type SvaraMatchCommand,
   type SvaraMatchEnv,
   type SvaraMatchPlayerView,
@@ -193,6 +194,8 @@ export type SvaraRegisterMatchInput = {
   locked?: boolean
   /** Етап 3Б: краен срок за изчакване на играчи (абсолютен, от създаването). Липсва → без срок. */
   waitingDeadline?: SvaraWaitingDeadline
+  /** Етап 3В: време за действие при ход (15/20/30 s) — в config на мача. Липсва → 15 s. */
+  turnSeconds?: SvaraMatchConfig['turnSeconds']
 }
 
 export type SvaraMatchRuntime = {
@@ -418,7 +421,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       let state: SvaraMatchState
       try {
         state = createSvaraMatch({ tableId: matchId, capacity: input.capacity, entryFee: input.entryFee, entryPercent: input.entryPercent, startMode: input.startMode, creatorId,
-          ...(input.anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs: input.anteIncreaseIntervalMs } : {}) })
+          ...(input.anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs: input.anteIncreaseIntervalMs } : {}),
+          ...(input.turnSeconds !== undefined ? { turnSeconds: input.turnSeconds } : {}) })
       } catch (error) {
         if (error instanceof SvaraInvalidInputError) fail('invalid-input', error.message)
         throw error

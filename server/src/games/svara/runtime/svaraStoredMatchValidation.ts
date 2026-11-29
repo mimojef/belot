@@ -4,6 +4,7 @@ import { svaraStartingChipsForEntry } from '../engine/svaraChips.js'
 import { planSvaraDeadlines } from './svaraDeadlines.js'
 import { svaraAbsenceLimitTarget } from './svaraAbsenceBudget.js'
 import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraStoredMatch } from './svaraPersistence.js'
+import { isTableTurnSeconds } from '../../../tables/tableTurnTime.js'
 
 const require = (condition: unknown): void => { if (!condition) throw new Error() }
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -76,6 +77,8 @@ function validateStructure(state: SvaraMatchState): void {
   const s: any = state
   require(object(s.config) && [2, 3, 4].includes(s.config.capacity) && [1, 2, 3, 5].includes(s.config.entryPercent) && ['auto', 'manual'].includes(s.config.startMode))
   require(text(s.config.creatorId) && integer(s.config.entryFee) && s.startingChips === svaraStartingChipsForEntry(s.config.entryFee))
+  // Етап 3В: време за ход (незадължително — по-старите записи и масите с 15 s го нямат).
+  require(s.config.turnSeconds === undefined || isTableTurnSeconds(s.config.turnSeconds))
   // Етап 4Б: при динамично анте текущото анте следва записания процент; иначе — фиксираното.
   if (s.dynamicAnte === undefined) require(s.entryChips === Math.ceil(s.startingChips * s.config.entryPercent / 100))
   else {

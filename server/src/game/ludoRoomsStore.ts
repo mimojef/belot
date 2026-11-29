@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { MatchStake } from '../matchmaking/matchmakingTypes.js'
 import type { LudoInitialMatchData } from './ludoMatchRuntime.js'
 import { tableWaitMs, type TableWaitMinutes } from '../tables/tableWaitTimeout.js'
+import { DEFAULT_TABLE_TURN_SECONDS, type TableTurnSeconds } from '../tables/tableTurnTime.js'
 
 export type LudoRoomPlayer = {
   connectionId: string
@@ -36,6 +37,11 @@ export type LudoRoom = {
    */
   waitMinutes?: TableWaitMinutes
   expiresAt?: number
+  /**
+   * Етап 3В: време за избор на ход (s) — от създаването, преминава в мача при
+   * старта. Записва се само избор, различен от 15 s; липсва → 15 s.
+   */
+  turnSeconds?: TableTurnSeconds
 }
 
 export type LudoRoomErrorCode =
@@ -164,6 +170,8 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     locked?: boolean
     /** Етап 3Б: само изрично избран срок от заявката; липса → без срок (досегашното поведение). */
     waitMinutes?: TableWaitMinutes
+    /** Етап 3В: време за избор на ход; липса → 15 s. */
+    turnSeconds?: TableTurnSeconds
   }): { ok: true; room: LudoRoom } | Failure {
     if (findByConnection(input.connectionId) || findByProfile(input.profileId)) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
@@ -183,6 +191,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
       createdAt: Date.now(),
       ...(input.locked === true ? { locked: true, authorizedProfileIds: new Set([input.profileId]) } : {}),
       ...(input.waitMinutes !== undefined ? { waitMinutes: input.waitMinutes, expiresAt: clock.now() + tableWaitMs(input.waitMinutes) } : {}),
+      ...(input.turnSeconds !== undefined && input.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? { turnSeconds: input.turnSeconds } : {}),
     }
     rooms.set(room.id, room)
     connectionToRoom.set(input.connectionId, room.id)

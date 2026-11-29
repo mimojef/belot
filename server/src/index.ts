@@ -522,6 +522,7 @@ import { createPrivateRoomChatStore } from './game/privateRoomChatStore.js'
 import { createGameTableRegistry, type GameTableAdapter } from './tables/gameTableRegistry.js'
 import { createTableChatService } from './tables/tableChatService.js'
 import { createTableInviteService, type TableInviteTableView } from './tables/tableInviteService.js'
+import { tableTurnSecondsOrDefault } from './tables/tableTurnTime.js'
 import { createGuestTrialRoom } from './core/createGuestTrialRoom.js'
 import { createServerRoom } from './core/createServerRoom.js'
 import { createHumanParticipant } from './core/createHumanParticipant.js'
@@ -6709,6 +6710,7 @@ function buildLudoRoomSnapshot(room: LudoRoom): LudoRoomSnapshot {
     })),
     createdAt: room.createdAt,
     canManualStart: room.manualStart && room.players.length === room.playerCount,
+    turnSeconds: tableTurnSecondsOrDefault(room.turnSeconds),
   }
 }
 
@@ -6809,7 +6811,8 @@ function toLudoGameProtocolSnapshot(snapshot: LudoMatchSnapshot) {
   // през която LudoMatchSnapshot се превръща в client protocol payload.
   // Етап 3А: roomAccess (правото за гледане на мач от заключена стая) е
   // също само сървърно — не стига до клиента.
-  const { diceLuckByColor: _diceLuckByColor, roomAccess: _roomAccess, ...clientSnapshot } = snapshot
+  // Етап 3В: deadlineTurn (за кой ход е записаният срок) е само за възстановяването.
+  const { diceLuckByColor: _diceLuckByColor, roomAccess: _roomAccess, deadlineTurn: _deadlineTurn, ...clientSnapshot } = snapshot
   return {
     ...clientSnapshot,
     winnerProfileId: snapshot.state.winnerColor === null
@@ -29819,6 +29822,8 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           ...(message.locked === true ? { locked: true } : {}),
           // Етап 3Б: само изрично избран срок; без него — без срок (досегашното поведение).
           ...(message.waitMinutes !== undefined ? { waitMinutes: message.waitMinutes } : {}),
+          // Етап 3В: само изрично избрано време за ход; без него — 15 s (досегашното поведение).
+          ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}),
         })
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         else {

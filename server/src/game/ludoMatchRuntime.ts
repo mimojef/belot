@@ -6,6 +6,7 @@ import { createLudoAuthoritativeInitialState } from './ludoEngine/ludoEngineStat
 import type { LudoColor, LudoDiceValue, LudoGameState, LudoPieceSlot } from './ludoEngine/ludoEngineTypes.js'
 import type { LudoEngineEvent } from './ludoEngine/ludoEngineEvents.js'
 import { pickLudoBotMoveForState } from './ludoEngine/ludoBotPolicy.js'
+import { DEFAULT_TABLE_TURN_SECONDS, isTableTurnSeconds, tableTurnMs, type TableTurnSeconds } from '../tables/tableTurnTime.js'
 
 // Виж task-а "Ludo turn timeouts" — ROLL намален от 10s на 5s (MOVE остава
 // 15s, непроменено). Единственият authoritative source of truth за реалния
@@ -16,6 +17,7 @@ import { pickLudoBotMoveForState } from './ludoEngine/ludoBotPolicy.js'
 // отделни TS проекти/bundles, established convention). Regression guard
 // за числово разминаване между двете: server/scripts/checkLudoTurnTimeouts.ts.
 export const LUDO_SERVER_ROLL_TIMEOUT_MS = 5_000
+/** Срокът за избор на ход по подразбиране (стаи без избор и по-стари мачове). */
 export const LUDO_SERVER_MOVE_TIMEOUT_MS = 15_000
 export const LUDO_SERVER_BOT_THINK_DELAY_MS = 1_500
 export const LUDO_FINISHED_MATCH_RETENTION_MS = 10_000
@@ -124,6 +126,58 @@ export type LudoMatchSnapshot = {
   diceLuckByColor: LudoDiceLuckByColor
   /** Етап 3А — само при мач от заключена стая (виж LudoMatchRoomAccess). */
   roomAccess?: LudoMatchRoomAccess
+  /**
+   * Етап 3В: време за избор на ход (s) от стаята — постоянно за мача, пази се в
+   * записа му. Само при избор, различен от 15 s; липсва → 15 s (стари мачове).
+   * Не засяга зара (5 s) и закъснението на бота.
+   */
+  turnSeconds?: TableTurnSeconds
+  /**
+   * Етап 3В: за кой ход е deadlineAt — само при човешки избор на ход
+   * (awaiting_move_selection). Пази се в записа, за да продължи СЪЩИЯТ срок
+   * след рестарт (оставащото време); никога не стига до клиента (виж
+   * toLudoGameProtocolSnapshot в index.ts). Липсва → досегашното поведение.
+   */
+  deadlineTurn?: LudoMatchDeadlineTurn
+}
+
+export type LudoMatchDeadlineTurn = {
+  color: LudoColor
+  turnPhase: 'awaiting_move_selection'
+  turnVersion: number
+}
+
+/**
+ * Етап 3В: записаният срок на човешкия ход след рестарт. Валиден само ако е
+ * за същия ход (цвят, фаза, версия) — иначе null (досегашният пълен прозорец).
+ */
+export function readPersistedLudoMoveDeadline(
+  persisted: { deadlineAt?: unknown; deadlineTurn?: unknown },
+  state: Pick<LudoGameState, 'activeColor' | 'turnPhase' | 'turnVersion'>,
+): number | null {
+  const at = persisted.deadlineAt, turn = persisted.deadlineTurn as Partial<LudoMatchDeadlineTurn> | null | undefined
+  if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) return null
+  if (!turn || typeof turn !== 'object') return null
+  return turn.color === state.activeColor && turn.turnPhase === 'awaiting_move_selection' && state.turnPhase === 'awaiting_move_selection'
+    && turn.turnVersion === state.turnVersion ? at : null
+}
+
+/** Етап 3В: изборът на стаята за нейния мач (null — 15 s, без поле в записа). */
+export function ludoTurnSecondsForRoom(room: Pick<LudoRoom, 'turnSeconds'>): TableTurnSeconds | null {
+  return isTableTurnSeconds(room.turnSeconds) && room.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? room.turnSeconds : null
+}
+
+/**
+ * Етап 3В: изборът от записан мач. Липсва (стар мач / 15 s) → null; повредена
+ * стойност → също null, т.е. досегашните 15 s, без да блокира възстановяването.
+ */
+export function normalizePersistedLudoTurnSeconds(value: unknown): TableTurnSeconds | null {
+  return isTableTurnSeconds(value) && value !== DEFAULT_TABLE_TURN_SECONDS ? value : null
+}
+
+/** Етап 3В: срокът за избор на ход на конкретния мач (ms). */
+export function ludoMoveTimeoutMs(match: Pick<LudoMatchSnapshot, 'turnSeconds'>): number {
+  return match.turnSeconds !== undefined ? tableTurnMs(match.turnSeconds) : LUDO_SERVER_MOVE_TIMEOUT_MS
 }
 
 /** Етап 3А: правата от стаята за нейния мач (null — отключена стая). */
@@ -175,6 +229,11 @@ type Match = Omit<LudoMatchSnapshot, 'serverNow' | 'players' | 'events' | 'botCo
   pendingReclaims: Set<LudoColor>
   /** Етап 3А — мач от заключена стая (липсва → отключен). */
   roomAccess?: LudoMatchRoomAccess
+  /**
+   * Етап 3В: действието при изтичане на текущия срок (същото като на таймера).
+   * Изпълнява се и синхронно, ако ход пристигне в/след срока, преди таймерът.
+   */
+  runDueDeadline: (() => void) | null
 }
 
 type Options = {
@@ -234,11 +293,20 @@ export function createLudoMatchRuntime(options: Options) {
     botControlledColors: [...match.botControlledColors],
     diceLuckByColor: match.diceLuckByColor,
     ...(match.roomAccess ? { roomAccess: { locked: true as const, authorizedProfileIds: [...match.roomAccess.authorizedProfileIds] } } : {}),
+    ...(match.turnSeconds !== undefined ? { turnSeconds: match.turnSeconds } : {}),
+    ...(match.deadlineAt !== null && match.deadlineTurn ? { deadlineTurn: { ...match.deadlineTurn } } : {}),
   })
 
-  function scheduleDeadline(match: Match): void {
+  /**
+   * resumeAt (Етап 3В) — записан абсолютен срок на СЪЩИЯ човешки ход след
+   * рестарт (вече проверен с readPersistedLudoMoveDeadline); ползва се само за
+   * човешки избор на ход, никога за зара или бота (там — досегашното поведение).
+   */
+  function scheduleDeadline(match: Match, resumeAt: number | null = null): void {
     if (match.deadlineTimer) clearTimeout(match.deadlineTimer)
     match.deadlineTimer = null
+    match.runDueDeadline = null
+    match.deadlineTurn = undefined
     if (match.state.status === 'finished') {
       match.deadlineAt = null
       return
@@ -253,10 +321,17 @@ export function createLudoMatchRuntime(options: Options) {
       : match.state.turnPhase === 'waiting_for_roll'
         ? LUDO_SERVER_ROLL_TIMEOUT_MS
         : match.state.turnPhase === 'awaiting_move_selection'
-          ? LUDO_SERVER_MOVE_TIMEOUT_MS
+          ? ludoMoveTimeoutMs(match)
           : null
-    match.deadlineAt = delay === null ? null : now() + delay
-    if (delay === null) return
+    const isHumanMoveSelection = !isBotControlled && match.state.turnPhase === 'awaiting_move_selection'
+    // Етап 3В: след рестарт — оставащото време на същия ход (най-много пълния срок).
+    match.deadlineAt = delay === null
+      ? null
+      : isHumanMoveSelection && resumeAt !== null ? Math.min(resumeAt, now() + delay) : now() + delay
+    if (delay === null || match.deadlineAt === null) return
+    if (isHumanMoveSelection) {
+      match.deadlineTurn = { color: match.state.activeColor, turnPhase: 'awaiting_move_selection', turnVersion: match.state.turnVersion }
+    }
     const expectedDeadlineAt = match.deadlineAt
     const expectedActiveColor = match.state.activeColor
     const expectedTurnPhase = match.state.turnPhase
@@ -267,8 +342,9 @@ export function createLudoMatchRuntime(options: Options) {
       } finally {
         safeInvokeTimingHook(options.onTimerTiming, 'ludoDeadline', performance.now() - timerStartedAt)
       }
-    }, delay)
+    }, Math.max(0, match.deadlineAt - now()))
     match.deadlineTimer.unref()
+    match.runDueDeadline = runDeadline
 
     function runDeadline(): void {
       if (
@@ -397,6 +473,14 @@ export function createLudoMatchRuntime(options: Options) {
     if (match.state.status === 'finished') return { ok: false, code: 'ludo_match_finished', message: 'Ludo играта вече е приключила.' }
     const player = match.players.find((item) => item.profileId === profileId)
     if (!player) return { ok: false, code: 'ludo_match_not_participant', message: 'Не участваш в тази Ludo игра.' }
+    // Етап 3В: срокът печели. Ход в/след крайния момент (таймерът още не е
+    // изпълнен) първо прилага изтичането — същото действие като таймера, а
+    // новият commit спира стария таймер (без двойно изпълнение) — после
+    // заявката се отказва като остаряла.
+    if (match.runDueDeadline && match.deadlineAt !== null && now() >= match.deadlineAt) {
+      match.runDueDeadline()
+      if ((match.state.status as string) === 'finished') return { ok: false, code: 'ludo_match_finished', message: 'Ludo играта вече е приключила.' }
+    }
     if (expectedRevision !== match.revision) return { ok: false, code: 'ludo_match_stale_action', message: 'Играта вече е обновена.' }
     if (player.color !== match.state.activeColor) return { ok: false, code: 'ludo_match_not_turn', message: 'Не е твоят ред.' }
     return { match, player }
@@ -452,11 +536,14 @@ export function createLudoMatchRuntime(options: Options) {
       deadlineAt: null, players: assigned, state: data.state,
       lastEvents: [], deadlineTimer: null, finishedCleanupTimer: null,
       botControlledColors: new Set(), pendingReclaims: new Set(),
-      diceLuckByColor: {},
+      diceLuckByColor: {}, runDueDeadline: null,
     }
     // Етап 3А: заключена стая → правата ѝ тръгват с мача (и в записа му).
     const roomAccess = ludoRoomAccessForRoom(room)
     if (roomAccess !== null) match.roomAccess = roomAccess
+    // Етап 3В: времето за ход тръгва с мача (и в записа му).
+    const turnSeconds = ludoTurnSecondsForRoom(room)
+    if (turnSeconds !== null) match.turnSeconds = turnSeconds
     matches.set(match.matchId, match)
     assigned.forEach((player) => profileToMatch.set(player.profileId, match.matchId))
     scheduleDeadline(match)
@@ -476,6 +563,10 @@ export function createLudoMatchRuntime(options: Options) {
   // наново спрямо now() и текущата turnPhase/botControlled статус, никога от
   // стар persisted deadlineAt — затова просто извикването ѝ тук вече дава
   // точно исканото поведение, без допълнителна "remaining time" логика.
+  // ИЗКЛЮЧЕНИЕ (Етап 3В, решение на собственика): човешкият избор на ход
+  // продължава с ОСТАВАЩОТО време — записаният deadlineAt + deadlineTurn за
+  // същия ход (readPersistedLudoMoveDeadline). Зарът, ботът и стари записи
+  // без deadlineTurn — непроменени (пълен прозорец, както по-горе).
   function restoreMatch(persisted: LudoMatchSnapshot): void {
     if (matches.has(persisted.matchId)) return // defensive — не би трябвало да се случи (boot-only извикване, преди connections)
     const players: LudoMatchPlayer[] = persisted.players.map((player) => ({
@@ -515,11 +606,15 @@ export function createLudoMatchRuntime(options: Options) {
       // серия за всеки цвят, идентично на съвсем нов match — никаква
       // migration, никакво чупене на restore.
       diceLuckByColor: persisted.diceLuckByColor ?? {},
+      runDueDeadline: null,
     }
     // Етап 3А: заключеният мач остава заключен след рестарт; стар запис без
     // полето — без промяна; повреден запис — заключен само за участниците.
     const roomAccess = normalizePersistedLudoRoomAccess((persisted as { roomAccess?: unknown }).roomAccess)
     if (roomAccess !== null) match.roomAccess = roomAccess
+    // Етап 3В: изборът оцелява рестарт; стар запис без полето → 15 s.
+    const turnSeconds = normalizePersistedLudoTurnSeconds((persisted as { turnSeconds?: unknown }).turnSeconds)
+    if (turnSeconds !== null) match.turnSeconds = turnSeconds
     matches.set(match.matchId, match)
     // Виж task spec §9 "SERVER RESTART PERSISTENCE": explicit-forfeit-нал
     // profile НЕ влиза в profileToMatch след restore — той вече освободи
@@ -530,7 +625,10 @@ export function createLudoMatchRuntime(options: Options) {
     players
       .filter((player) => !persisted.state.leftColors.includes(player.color))
       .forEach((player) => profileToMatch.set(player.profileId, match.matchId))
-    scheduleDeadline(match)
+    // Етап 3В: човешкият избор на ход продължава със записания абсолютен срок
+    // (оставащото време, вкл. времето на рестарта; изтекъл → веднага). Всичко
+    // друго (зар, бот, стар запис без deadlineTurn) — досегашният пълен прозорец.
+    scheduleDeadline(match, readPersistedLudoMoveDeadline(persisted, match.state))
     scheduleFinishedCleanup(match)
   }
 

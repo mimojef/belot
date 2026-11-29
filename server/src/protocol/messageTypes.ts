@@ -25,6 +25,7 @@ import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/vo
 import type { LudoEngineEvent } from '../game/ludoEngine/ludoEngineEvents.js'
 import type { LudoColor, LudoGameState, LudoPieceSlot } from '../game/ludoEngine/ludoEngineTypes.js'
 import type { TableWaitMinutes } from '../tables/tableWaitTimeout.js'
+import type { TableTurnSeconds } from '../tables/tableTurnTime.js'
 
 export type TournamentMatchAssignedMessage = {
   type: 'tournament_match_assigned'
@@ -338,7 +339,8 @@ export type ClientMessage =
   | { type: 'request_ludo_rooms_list' }
   // locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
   // waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutes }
+  // turnSeconds (Етап 3В) — време за избор на ход 15/20/30 s; липсва → 15 s (досегашното поведение). Зарът остава 5 s.
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -1527,6 +1529,8 @@ export type LudoRoomSnapshot = {
   players: LudoRoomPlayerSnapshot[]
   createdAt: number
   canManualStart: boolean
+  /** Етап 3В: време за избор на ход (s) — изборът при създаването; без избор — 15. */
+  turnSeconds: TableTurnSeconds
 }
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }

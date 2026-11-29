@@ -843,7 +843,9 @@ export function createSvaraLobby(deps: {
             ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}),
             // Етап 3Б: само изрично избран срок (без него — без срок, както досега);
             // тече от създаването; абсолютен — в записа на масата.
-            ...(message.waitMinutes !== undefined ? { waitingDeadline: { minutes: message.waitMinutes, expiresAt: clock.now() + tableWaitMs(message.waitMinutes) } } : {}) })
+            ...(message.waitMinutes !== undefined ? { waitingDeadline: { minutes: message.waitMinutes, expiresAt: clock.now() + tableWaitMs(message.waitMinutes) } } : {}),
+            // Етап 3В: изборът влиза в config на мача (постоянен до края); без него — 15 s.
+            ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}) })
           scheduleWaitingExpiry(matchId)
           deps.onAdmission?.(playerId)
           currentViews.set(transport, matchId)

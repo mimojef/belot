@@ -1,8 +1,18 @@
 import { performance } from 'node:perf_hooks'
 import { describeSvaraLifecycle, type SvaraMatchState } from '../engine/svaraMatch.js'
 import { svaraAbsenceLimitTarget } from './svaraAbsenceBudget.js'
+import { tableTurnMs, tableTurnSecondsOrDefault } from '../../../tables/tableTurnTime.js'
 
+/** Срокът за действие по подразбиране (маси без избор и по-стари мачове). */
 export const SVARA_TURN_MS = 15_000
+/**
+ * Етап 3В: срокът 'turn' на конкретния мач — изборът от създаването на масата
+ * (15/20/30 s); липсва → 15 s. Само за действието в залагането; всички други
+ * срокове по-долу (вкл. присъединяването към Свара и финалните 15 s) не зависят от него.
+ */
+export function svaraTurnMs(state: Pick<SvaraMatchState, 'config'>): number {
+  return tableTurnMs(tableTurnSecondsOrDefault(state.config.turnSeconds))
+}
 export const SVARA_JOIN_MS = 15_000
 /** Финалният срок, когато остане само един активен (готов) играч: 15 s за завръщане, после край на мача. */
 export const SVARA_PRESENCE_WAIT_MS = 15_000
@@ -59,7 +69,7 @@ export function planSvaraDeadlines(state: SvaraMatchState, revision: number,
       deadlineAt: now + duration, playerId, roundId: view.roundId, actionVersion: view.actionVersion })
   }
   if (view.dealingParticipantCount !== null) want('dealing', JSON.stringify(['dealing', view.roundId]), svaraDealingAnimationMs(view.dealingParticipantCount), null)
-  if (view.actorId && !view.actorAbsent) want('turn', JSON.stringify(['turn', view.roundId, view.actorId, view.actionVersion]), SVARA_TURN_MS, view.actorId)
+  if (view.actorId && !view.actorAbsent) want('turn', JSON.stringify(['turn', view.roundId, view.actorId, view.actionVersion]), svaraTurnMs(state), view.actorId)
   if (view.joining?.open && view.joining.undecided.length > 0) want('svara-joining', JSON.stringify(['join', view.roundId]), SVARA_JOIN_MS, null)
   if (view.revealChoice?.decision === 'pending') want('reveal-choice', JSON.stringify(['reveal-choice', view.roundId]), SVARA_REVEAL_CHOICE_MS, view.revealChoice.winnerId)
   if (view.revealChoice?.decision === 'revealed') want('reveal-display', JSON.stringify(['reveal-display', view.roundId]), SVARA_REVEAL_DISPLAY_MS, view.revealChoice.winnerId)

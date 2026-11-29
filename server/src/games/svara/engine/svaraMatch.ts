@@ -24,6 +24,7 @@ import { evaluateSvaraHand } from './svaraHandEvaluation.js'
 import { buildSvaraPotLayers } from './svaraPots.js'
 import { createCryptoSvaraRandomSource, type SvaraRandomSource } from './svaraRandom.js'
 import { svaraStartingChipsForEntry } from './svaraChips.js'
+import { DEFAULT_TABLE_TURN_SECONDS, isTableTurnSeconds, type TableTurnSeconds } from '../../../tables/tableTurnTime.js'
 import {
   applySvaraBettingAction,
   createSvaraBetting,
@@ -56,6 +57,12 @@ export type SvaraMatchConfig = {
   entryPercent: SvaraEntryPercent
   startMode: SvaraStartMode
   creatorId: string
+  /**
+   * Етап 3В: време за действие на играч при негов ред (само срокът 'turn').
+   * Записва се само избор, различен от 15 s; липсва → 15 s (по-стари мачове и
+   * маси по подразбиране). Не се сменя след създаването на масата.
+   */
+  turnSeconds?: TableTurnSeconds
 }
 
 export type SvaraMatchAccount = 'buy-in' | 'removed' | `stack:${string}` | `round:${string}` | `locked:${string}` | `carried:${string}`
@@ -495,7 +502,10 @@ function applyDueAnteChanges(ctx: Ctx): void {
   }
 }
 
-export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent?: SvaraEntryPercent; startMode: SvaraStartMode; creatorId: string; anteIncreaseIntervalMs?: number }): SvaraMatchState {
+export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent?: SvaraEntryPercent; startMode: SvaraStartMode; creatorId: string; anteIncreaseIntervalMs?: number; turnSeconds?: TableTurnSeconds }): SvaraMatchState {
+  if (input.turnSeconds !== undefined && !isTableTurnSeconds(input.turnSeconds)) {
+    throw new SvaraInvalidInputError(`turnSeconds must be 15, 20 or 30, got ${String(input.turnSeconds)}`)
+  }
   if (input.anteIncreaseIntervalMs !== undefined && (!Number.isSafeInteger(input.anteIncreaseIntervalMs)
     || input.anteIncreaseIntervalMs < SVARA_ANTE_INTERVAL_MIN_MS || input.anteIncreaseIntervalMs > SVARA_ANTE_INTERVAL_MAX_MS)) {
     throw new SvaraInvalidInputError(`anteIncreaseIntervalMs must be an integer from ${SVARA_ANTE_INTERVAL_MIN_MS} to ${SVARA_ANTE_INTERVAL_MAX_MS}`)
@@ -508,7 +518,8 @@ export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; 
   const entryPercent = input.entryPercent ?? 1
   const entryChips = computeSvaraEntryChips(startingChips, entryPercent)
   return {
-    config: { tableId: input.tableId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode, creatorId: input.creatorId },
+    config: { tableId: input.tableId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode, creatorId: input.creatorId,
+      ...(input.turnSeconds !== undefined && input.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? { turnSeconds: input.turnSeconds } : {}) },
     startingChips,
     entryChips,
     phase: 'lobby',

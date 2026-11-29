@@ -24,6 +24,7 @@
 
 import { buildSvaraPotLayers } from '../engine/svaraPots.js'
 import { svaraAbsenceDeadlineAt } from '../runtime/svaraAbsenceBudget.js'
+import { tableTurnSecondsOrDefault, type TableTurnSeconds } from '../../../tables/tableTurnTime.js'
 import { svaraBlindDoubledContributions, svaraBlindPlayers, type SvaraBettingAction, type SvaraBettingOptions, type SvaraBlindStatus } from '../engine/svaraBetting.js'
 import { parseSvaraCardCode, type SvaraCardCode } from '../engine/svaraCards.js'
 import { evaluateSvaraHand } from '../engine/svaraHandEvaluation.js'
@@ -50,6 +51,8 @@ export type SvaraPublicTable = {
   startMode: SvaraStartMode
   entryFee: number
   entryPercent: SvaraEntryPercent
+  /** Етап 3В: време за действие при ход (s) — изборът при създаването; по-стари мачове — 15. */
+  turnSeconds: TableTurnSeconds
   startingChips: number
   entryChips: number
   /** seat — номерът на мястото (0..capacity-1); подредени по него. */
@@ -83,6 +86,7 @@ export function createSvaraPublicTable(matchId: string, state: SvaraMatchState):
     matchId, phase: state.phase, capacity: state.config.capacity,
     creatorId: state.config.creatorId, startMode: state.config.startMode,
     entryFee: state.config.entryFee, entryPercent: state.config.entryPercent,
+    turnSeconds: tableTurnSecondsOrDefault(state.config.turnSeconds),
     startingChips: state.startingChips, entryChips: state.entryChips,
     players: state.seats.map((playerId, index) => ({ playerId, status: state.status[playerId]!, seat: state.seatPositions?.[playerId] ?? index })),
   }
@@ -242,6 +246,8 @@ export type SvaraMatchSnapshotMessage = {
     creatorId: string
     entryFee: number
     entryPercent: SvaraEntryPercent
+    /** Етап 3В: време за действие при ход (s); по-стари мачове — 15. */
+    turnSeconds: TableTurnSeconds
     startingChips: number
     entryChips: number
     /**
@@ -425,6 +431,7 @@ export function createSvaraMatchSnapshotMessage(matchId: string, state: SvaraMat
       creatorId: state.config.creatorId,
       entryFee: state.config.entryFee,
       entryPercent: state.config.entryPercent,
+      turnSeconds: tableTurnSecondsOrDefault(state.config.turnSeconds),
       startingChips: state.startingChips,
       entryChips: state.entryChips,
       ...(state.dynamicAnte ? { ante: {
