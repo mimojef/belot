@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { LudoRoom, LudoRoomsStore } from './ludoRoomsStore.js'
 import type { LudoEconomyStore } from '../db/ludoEconomyStore.js'
-import type { LudoInitialMatchData, LudoMatchSnapshot } from './ludoMatchRuntime.js'
+import { ludoRoomAccessForRoom, type LudoInitialMatchData, type LudoMatchSnapshot } from './ludoMatchRuntime.js'
 
 // Canonical единствена точка, през която ВСЕКИ реален Ludo start path минава
 // (manual "Старт" бутон, auto-full при join) — виж task spec §"AUTO-START
@@ -102,6 +102,9 @@ export function createAttemptLudoRoomStart(
       // Anti-bad-luck dice fairness (виж ludoMatchRuntime.ts::LudoColorDiceLuckState
       // doc коментара) — чисто нов match, никаква roll история все още.
       diceLuckByColor: {},
+      // Етап 3А: заключена стая — правото за гледане е в записа още от
+      // атомарния старт (срив преди createMatch не отваря мача след рестарт).
+      ...(() => { const access = ludoRoomAccessForRoom(room); return access ? { roomAccess: access } : {} })(),
     }
 
     const debitResult = deps.ludoEconomyStore.collectLudoMatchStakesWithInitialSnapshot(

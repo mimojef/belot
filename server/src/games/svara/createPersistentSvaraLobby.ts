@@ -26,6 +26,8 @@ export async function createPersistentSvaraLobby(deps: {
   progression?: SvaraProgression
   /** Общото известие при създадена маса (виж createSvaraLobby). */
   onPrivateTableCreated?: (input: { matchId: string; creatorProfileId: string }) => void
+  /** Етап 3А: масата излезе от лоби фазата → отмяна на висящите покани (виж createSvaraLobby). */
+  onTableLeftLobby?: (matchId: string) => void
 }) {
   let persistence: SvaraMatchPersistence
   let close = () => {}

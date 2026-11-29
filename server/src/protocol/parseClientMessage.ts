@@ -1,5 +1,6 @@
 import { parseVoicePresenceMessage } from '../voice/voiceChatProtocol.js'
 import { GAME_TABLE_ID_MAX_LENGTH, isGameTableGameId } from '../tables/gameTableRegistry.js'
+import { TABLE_INVITE_MAX_TARGETS } from '../tables/tableInviteService.js'
 import {
   SUPPORTED_MATCH_STAKES,
   type MatchStake,
@@ -529,11 +530,13 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     if (parsed.type === 'create_ludo_room') {
       if (!isPositiveIntegerStake(parsed.stake)) return null
       if (parsed.playerCount !== 2 && parsed.playerCount !== 4) return null
+      if (parsed.locked !== undefined && typeof parsed.locked !== 'boolean') return null
       return {
         type: 'create_ludo_room',
         stake: parsed.stake,
         playerCount: parsed.playerCount,
         manualStart: parsed.manualStart === true,
+        ...(parsed.locked === true ? { locked: true as const } : {}),
       }
     }
 
@@ -838,6 +841,30 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
         body: parsed.body,
         ...(requestId !== undefined ? { requestId } : {}),
       }
+    }
+
+    // Общи покани за заключени маси (Етап 3А) — само структурна проверка;
+    // членството, приятелството, достъпът и правото са в tableInviteService.ts.
+    if (parsed.type === 'invite_to_table' || parsed.type === 'cancel_table_invite' || parsed.type === 'respond_table_invite') {
+      const gameId = isGameTableGameId(parsed.gameId) ? parsed.gameId : null
+      if (gameId === null) return null
+      if (parsed.type === 'invite_to_table') {
+        const tableId = normalizeRequiredText(parsed.tableId)
+        if (tableId === null || tableId.length > GAME_TABLE_ID_MAX_LENGTH) return null
+        if (!Array.isArray(parsed.toProfileIds) || parsed.toProfileIds.length === 0 || parsed.toProfileIds.length > TABLE_INVITE_MAX_TARGETS) return null
+        const toProfileIds: string[] = []
+        for (const value of parsed.toProfileIds) {
+          const profileId = normalizeRequiredText(value)
+          if (profileId === null || profileId.length > GAME_TABLE_ID_MAX_LENGTH) return null
+          if (!toProfileIds.includes(profileId)) toProfileIds.push(profileId)
+        }
+        return { type: 'invite_to_table', gameId, tableId, toProfileIds }
+      }
+      const inviteId = normalizeRequiredText(parsed.inviteId)
+      if (inviteId === null || inviteId.length > GAME_TABLE_ID_MAX_LENGTH) return null
+      if (parsed.type === 'cancel_table_invite') return { type: 'cancel_table_invite', gameId, inviteId }
+      if (typeof parsed.accept !== 'boolean') return null
+      return { type: 'respond_table_invite', gameId, inviteId, accept: parsed.accept }
     }
 
     if (parsed.type === 'subscribe_lobby_chat') {

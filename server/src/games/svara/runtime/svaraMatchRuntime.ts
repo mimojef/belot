@@ -38,7 +38,7 @@
 import { performance } from 'node:perf_hooks'
 import { planSvaraDeadlines, svaraEpochNow, type SvaraDeadline } from './svaraDeadlines.js'
 import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
-import { SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch, type SvaraTableAccess } from './svaraPersistence.js'
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
@@ -76,6 +76,8 @@ export type SvaraRuntimeErrorCode =
   | 'command-not-allowed'
   | 'match-not-finished'
   | 'stale-action'
+  /** Етап 3А: заключена маса — профилът няма право да заеме място (няма приета покана). */
+  | 'table-locked'
 
 /** Грешка на runtime слоя; грешките на правилата идват като SvaraMatchError от двигателя. */
 export class SvaraRuntimeError extends Error {
@@ -187,6 +189,8 @@ export type SvaraRegisterMatchInput = {
   startMode: SvaraStartMode
   /** Етап 4Б: интервал за увеличаване на антето (ms); липсва → фиксирано анте (стар режим). */
   anteIncreaseIntervalMs?: number
+  /** Етап 3А: заключена маса — сяда само създателят и профилите с приета покана. */
+  locked?: boolean
 }
 
 export type SvaraMatchRuntime = {
@@ -214,6 +218,14 @@ export type SvaraMatchRuntime = {
   getMatchDiagnostics(matchId: string, options?: { measureBytes?: boolean }): SvaraMatchDiagnostics
   /** Изрично освобождаване; незавършен мач — само с allowUnfinished: true. */
   releaseMatch(matchId: string, options?: { allowUnfinished?: boolean }): { phase: SvaraMatchState['phase'] }
+  /** Етап 3А: правото за сядане (копие); null — отключена маса. */
+  getTableAccess(matchId: string): SvaraTableAccess | null
+  /**
+   * Етап 3А: право за сядане на заключена маса за целия ѝ живот (приета покана).
+   * Само чакаща заключена маса; записва се на място (същата revision).
+   * false — масата не е чакаща/заключена или е достигнат таванът.
+   */
+  authorizeTablePlayer(matchId: string, playerId: string): boolean
 }
 
 /** Методите, които бъдещ клиентски (WS) слой има право да вика. */
@@ -310,6 +322,8 @@ type MatchEntry = {
   revision: number
   deadlines: SvaraDeadline[]
   deadlineSequence: number
+  /** Етап 3А: заключена маса (липсва → отключена). Извън игровото състояние. */
+  access?: SvaraTableAccess
   stats: { applied: number; duplicate: number; rejected: number; totalMs: number; maxMs: number; lastMs: number }
 }
 
@@ -319,8 +333,9 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   const env: SvaraMatchEnv = { ...(options.random ? { random: options.random } : {}), ...(options.seatOrder ? { seatOrder: options.seatOrder } : {}) }
   const now = options.now ?? svaraEpochNow
   const writing = new Set<string>()
-  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence'>): SvaraStoredMatch =>
-    ({ formatVersion: 1, matchId, state: entry.state, revision: entry.revision, deadlines: entry.deadlines, deadlineSequence: entry.deadlineSequence })
+  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access'>): SvaraStoredMatch =>
+    ({ formatVersion: 1, matchId, state: entry.state, revision: entry.revision, deadlines: entry.deadlines, deadlineSequence: entry.deadlineSequence,
+      ...(entry.access ? { access: entry.access } : {}) })
 
   const entryOf = (matchId: string): MatchEntry => {
     const entry = typeof matchId === 'string' ? matches.get(matchId) : undefined
@@ -345,7 +360,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at)
         // The candidate remains private until the synchronous SQLite COMMIT returns.
         // Failure leaves state, revision, IDs and absolute deadlines untouched.
-        options.persistence?.save(stored(matchId, { state: result.state, revision, ...planned }), entry.revision)
+        options.persistence?.save(stored(matchId, { state: result.state, revision, ...planned, access: entry.access }), entry.revision)
         entry.state = result.state
         entry.revision = revision
         entry.deadlines = planned.deadlines
@@ -380,6 +395,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         }
         prepared.set(matchId, { state: copyRestoredSvaraMatchForServer(snapshot.state), revision: snapshot.revision,
           deadlines: structuredClone(snapshot.deadlines), deadlineSequence: snapshot.deadlineSequence,
+          // Етап 3А: заключването и правата за сядане се възстановяват; по-стар запис → отключена.
+          ...(snapshot.access ? { access: structuredClone(snapshot.access) } : {}),
           stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } })
       }
       for (const [matchId, entry] of prepared) matches.set(matchId, entry)
@@ -400,7 +417,9 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       if (writing.has(matchId)) throw new SvaraPersistenceError('revision-conflict')
       writing.add(matchId)
       try {
-        const entry: MatchEntry = { state: state!, revision: 0, deadlines: [], deadlineSequence: 0, stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } }
+        const entry: MatchEntry = { state: state!, revision: 0, deadlines: [], deadlineSequence: 0,
+          ...(input.locked === true ? { access: { locked: true as const, authorizedProfileIds: [creatorId] } } : {}),
+          stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } }
         options.persistence?.save(stored(matchId, entry), null)
         matches.set(matchId, entry)
       } finally { writing.delete(matchId) }
@@ -448,7 +467,38 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       if (!alreadyProcessed && normalized.type !== 'join-seat' && (!entry.state.seats.includes(playerId) || entry.state.status[playerId] === 'exited')) {
         fail('not-a-participant', `${playerId} is not a participant of ${matchId}`)
       }
+      // Етап 3А: заключена маса — последната проверка непосредствено преди
+      // заемането на мястото (всеки път до join-seat минава оттук).
+      if (!alreadyProcessed && normalized.type === 'join-seat' && entry.access && !entry.access.authorizedProfileIds.includes(playerId)) {
+        fail('table-locked', 'the table is locked')
+      }
       return apply(entry, normalized)
+    },
+
+    getTableAccess(matchId) {
+      const access = entryOf(matchId).access
+      return access ? structuredClone(access) : null
+    },
+
+    authorizeTablePlayer(matchId, playerId) {
+      const entry = entryOf(matchId)
+      const id = requireId(playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'playerId')
+      const access = entry.access
+      if (!access || entry.state.phase !== 'lobby') return false
+      if (access.authorizedProfileIds.includes(id)) return true
+      if (access.authorizedProfileIds.length >= SVARA_TABLE_ACCESS_MAX_PROFILES) return false
+      if (writing.has(matchId)) throw new SvaraPersistenceError('revision-conflict')
+      const next: SvaraTableAccess = { locked: true, authorizedProfileIds: [...access.authorizedProfileIds, id] }
+      writing.add(matchId)
+      try {
+        // Записът е преди RAM промяната: при неуспех правото не се дава.
+        if (options.persistence) {
+          if (!options.persistence.saveTableAccess) throw new SvaraPersistenceError('write-failed')
+          options.persistence.saveTableAccess(stored(matchId, { ...entry, access: next }))
+        }
+        entry.access = next
+      } finally { writing.delete(matchId) }
+      return true
     },
 
     getMatchRevision(matchId) {

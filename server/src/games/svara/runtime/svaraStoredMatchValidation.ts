@@ -3,7 +3,7 @@ import { parseSvaraCardCode } from '../engine/svaraCards.js'
 import { svaraStartingChipsForEntry } from '../engine/svaraChips.js'
 import { planSvaraDeadlines } from './svaraDeadlines.js'
 import { svaraAbsenceLimitTarget } from './svaraAbsenceBudget.js'
-import { SvaraPersistenceError, type SvaraStoredMatch } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraStoredMatch } from './svaraPersistence.js'
 
 const require = (condition: unknown): void => { if (!condition) throw new Error() }
 const object = (value: unknown): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value) &&
@@ -184,6 +184,12 @@ export function validateSvaraStoredMatch(value: unknown, full = true): asserts v
     require(object(state.config) && state.config.tableId === snapshot.matchId && ['lobby', 'in-progress', 'finished', 'closed'].includes(state.phase))
     require(integer(snapshot.revision) && object(state.processedCommands) && Object.keys(state.processedCommands).length === snapshot.revision)
     require(integer(snapshot.deadlineSequence) && Array.isArray(snapshot.deadlines))
+    // Етап 3А: заключена маса (незадължително — по-старите записи го нямат).
+    const access = (snapshot as { access?: unknown }).access
+    require(access === undefined || (object(access) && exactKeys(access, ['locked', 'authorizedProfileIds']) && access.locked === true
+      && strings(access.authorizedProfileIds) && access.authorizedProfileIds.length >= 1
+      && access.authorizedProfileIds.length <= SVARA_TABLE_ACCESS_MAX_PROFILES
+      && access.authorizedProfileIds.every((id: string) => id.length <= 128) && access.authorizedProfileIds.includes(state.config.creatorId)))
     if (full) validateStructure(state)
     assertSvaraMatchInvariants(state)
     const kinds = new Set<string>(), generations = new Set<number>(), view = describeSvaraLifecycle(state)

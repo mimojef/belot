@@ -521,6 +521,7 @@ import { mapPrivateRoomSlotToSeat } from './game/mapPrivateRoomSlotToSeat.js'
 import { createPrivateRoomChatStore } from './game/privateRoomChatStore.js'
 import { createGameTableRegistry, type GameTableAdapter } from './tables/gameTableRegistry.js'
 import { createTableChatService } from './tables/tableChatService.js'
+import { createTableInviteService, type TableInviteTableView } from './tables/tableInviteService.js'
 import { createGuestTrialRoom } from './core/createGuestTrialRoom.js'
 import { createServerRoom } from './core/createServerRoom.js'
 import { createHumanParticipant } from './core/createHumanParticipant.js'
@@ -1080,6 +1081,9 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'subscribe_table_chat':
     case 'unsubscribe_table_chat':
     case 'send_table_chat_message':
+    case 'invite_to_table':
+    case 'cancel_table_invite':
+    case 'respond_table_invite':
     case 'subscribe_lobby_chat':
     case 'unsubscribe_lobby_chat':
     case 'send_lobby_chat_message':
@@ -5525,6 +5529,8 @@ const svaraService = await createPersistentSvaraLobby({
   progression: createSvaraProgression(playerProgressStore),
   // Общото известие „създаде маса за Свара“ (само до получатели с достъп до „Свара“).
   onPrivateTableCreated: ({ matchId, creatorProfileId }) => notifyPrivateTableCreated('svara', matchId, creatorProfileId),
+  // Етап 3А: масата започна/закри се → висящите покани за нея се отменят.
+  onTableLeftLobby: (matchId) => tableInvites.clearTable('svara', matchId),
   // Достъпът на всички човешки участници се проверява при старт на нов мач.
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
   // Турнир блокира само след старта; записване в предстоящ ('open') — не
@@ -6801,7 +6807,9 @@ function toLudoGameProtocolSnapshot(snapshot: LudoMatchSnapshot) {
   // spectator, виж buildLudoSpectatorGameStateMessage по-долу, което
   // reuse-ва точно тази функция). Изрично stripped тук, единствената точка,
   // през която LudoMatchSnapshot се превръща в client protocol payload.
-  const { diceLuckByColor: _diceLuckByColor, ...clientSnapshot } = snapshot
+  // Етап 3А: roomAccess (правото за гледане на мач от заключена стая) е
+  // също само сървърно — не стига до клиента.
+  const { diceLuckByColor: _diceLuckByColor, roomAccess: _roomAccess, ...clientSnapshot } = snapshot
   return {
     ...clientSnapshot,
     winnerProfileId: snapshot.state.winnerColor === null
@@ -7411,6 +7419,8 @@ const ludoRoomsStore = createLudoRoomsStore({
     safeSendToConnection(player.connectionId, { type: 'ludo_room_kicked', ludoRoomId: room.id })
     sendLudoRoomUpdate(room)
   },
+  // Етап 3А: стаята започна или се изпразни → висящите покани за нея се отменят.
+  onRoomRemoved: (room) => tableInvites.clearTable('ludo', room.id),
 })
 
 // Canonical единствена orchestration точка за ВСЕКИ реален Ludo start path
@@ -7430,6 +7440,65 @@ const attemptLudoRoomStart = createAttemptLudoRoomStart({
     })
   },
   onRoomUpdated: (room) => sendLudoRoomUpdate(room),
+})
+
+// ─── Общи покани за заключени маси (Етап 3А, tables/tableInviteService.ts) ───
+// Свара и Човече. Белот остава със своите *_private_room_invite (без промяна).
+// Адаптерите отговарят САМО от авторитетното състояние на играта; правото за
+// сядане се проверява наново при самото сядане (createSvaraLobby /
+// ludoRoomsStore.joinRoom), заедно с всички досегашни проверки.
+function buildLudoInviteTableView(room: LudoRoom): TableInviteTableView {
+  return {
+    tableId: room.id,
+    locked: room.locked === true,
+    waiting: true, // стаята е в ludoRoomsStore само преди старта
+    seatedProfileIds: room.players.map((player) => player.profileId),
+    authorizedProfileIds: [...(room.authorizedProfileIds ?? [])],
+    freeSeats: Math.max(0, room.playerCount - room.players.length),
+  }
+}
+
+const tableInvites = createTableInviteService({
+  adapters: [
+    {
+      gameId: 'svara',
+      findSeatedTable: (connectionId, profileId) => svaraLobby.getInviteTableForMember(connectionId, profileId),
+      getTable: (tableId) => svaraLobby.getInviteTable(tableId),
+      authorize: (tableId, profileId) => svaraLobby.authorizeTableInvitee(tableId, profileId),
+      // Поканата не заобикаля ограничения достъп до „Свара“ (ролята на профила).
+      canAccessGame: (profileId) => svaraLobby.canProfileAccess(profileId),
+    },
+    {
+      gameId: 'ludo',
+      findSeatedTable: (connectionId, profileId) => {
+        const room = ludoRoomsStore.getRoomByConnectionId(connectionId)
+        if (room === null || !room.players.some((player) => player.connectionId === connectionId && player.profileId === profileId)) return null
+        return buildLudoInviteTableView(room)
+      },
+      getTable: (tableId) => {
+        const room = ludoRoomsStore.getRoomById(tableId)
+        return room === null ? null : buildLudoInviteTableView(room)
+      },
+      authorize: (tableId, profileId) => ludoRoomsStore.authorizeProfile(tableId, profileId),
+    },
+  ],
+  areFriends: (profileId, otherProfileId) =>
+    friendshipStore.listForProfile(profileId).friends.some((friend) => friend.profile.profileId === otherProfileId),
+  isBlockedEitherWay: (profileId, otherProfileId) =>
+    blockStore.isBlocked(profileId, otherProfileId) || blockStore.isBlocked(otherProfileId, profileId),
+  getPublicProfile: (profileId) => {
+    const profile = playerProgressStore.getPublicProfile(profileId)
+    return profile === null ? null : { displayName: profile.displayName, avatarUrl: profile.avatarUrl ?? null }
+  },
+  sendToProfile: (profileId, message) => sendToOpenProfileConnections(profileId, message),
+  sendToConnection: (connectionId, message) => safeSendToConnection(connectionId, message),
+  schedule: (callback, delayMs) => {
+    const timer = setTimeout(timedTimerCallback('tableInviteExpiry', () => {
+      if (!isServerShuttingDown) callback()
+    }), delayMs)
+    return () => clearTimeout(timer)
+  },
+  onError: (error) => console.error('[table-invites] failed', error instanceof Error ? error.message : String(error)),
 })
 
 for (const room of Object.values(serverState.rooms)) {
@@ -29737,6 +29806,7 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           stake: message.stake,
           playerCount: message.playerCount,
           manualStart: message.manualStart,
+          ...(message.locked === true ? { locked: true } : {}),
         })
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         else {
@@ -29952,6 +30022,15 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
         const snapshot = ludoMatchRuntime.snapshotForMatch(message.matchId)
         if (!snapshot) {
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_found', message: 'Ludo играта не беше намерена.' })
+          return
+        }
+        // Етап 3А: мач от заключена стая — гледат само профилите с право за
+        // сядане (създателят + приелите покана) и участниците; правото е в
+        // записа на активния мач (оцелява рестарт). Отказът е преди всяка
+        // промяна (без прекратяване на Белот гледане и без смяна на абонамента).
+        const lockedWatchers = ludoMatchRuntime.getRoomAccessProfileIds(message.matchId)
+        if (lockedWatchers !== null && !lockedWatchers.has(latestConnection.profileId)) {
+          safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_watch_locked', message: 'Масата е заключена — гледат само поканените.' })
           return
         }
         // Belot/Ludo spectator взаимно изключване: Ludo watch приключва
@@ -30765,6 +30844,34 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           tableId: message.tableId,
           body: message.body,
           ...(message.requestId ? { requestId: message.requestId } : {}),
+        })
+        return
+      }
+
+      // Общи покани за заключени маси (Етап 3А) — profileId е от автентикираната
+      // връзка; всички проверки (членство, приятелство, достъп, срок) са в услугата.
+      if (message.type === 'invite_to_table') {
+        tableInvites.invite(connection.id, getConnectionById(serverState, connection.id)?.profileId, {
+          gameId: message.gameId,
+          tableId: message.tableId,
+          toProfileIds: message.toProfileIds,
+        })
+        return
+      }
+
+      if (message.type === 'cancel_table_invite') {
+        tableInvites.cancel(connection.id, getConnectionById(serverState, connection.id)?.profileId, {
+          gameId: message.gameId,
+          inviteId: message.inviteId,
+        })
+        return
+      }
+
+      if (message.type === 'respond_table_invite') {
+        tableInvites.respond(connection.id, getConnectionById(serverState, connection.id)?.profileId, {
+          gameId: message.gameId,
+          inviteId: message.inviteId,
+          accept: message.accept,
         })
         return
       }
@@ -32988,6 +33095,7 @@ function clearMutationTimersForShutdown(): void {
   }
 
   clearPrivateRoomInviteTimers()
+  tableInvites.shutdown()
   tournamentScheduler?.stop()
   tournamentCoordinator?.stop()
   monitoringSampler?.stop()

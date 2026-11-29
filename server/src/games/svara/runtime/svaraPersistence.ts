@@ -1,6 +1,20 @@
 import type { SvaraMatchState } from '../engine/svaraMatch.js'
 import type { SvaraDeadline } from './svaraDeadlines.js'
 
+/**
+ * Етап 3А: заключена частна маса — кой има право да заеме място (създателят +
+ * приелите покана; за целия живот на масата). Не е част от игровото
+ * състояние на двигателя и не влиза в processedCommands/revision.
+ * Липсва → отключена маса (както всички записи отпреди Етап 3А).
+ */
+export type SvaraTableAccess = {
+  locked: true
+  authorizedProfileIds: string[]
+}
+
+/** Таван на профилите с право за сядане на една маса (ограничава размера на записа). */
+export const SVARA_TABLE_ACCESS_MAX_PROFILES = 64
+
 /** Server-only durable format. Never pass to the client snapshot serializer. */
 export type SvaraStoredMatch = {
   formatVersion: 1
@@ -9,6 +23,8 @@ export type SvaraStoredMatch = {
   state: SvaraMatchState
   deadlines: SvaraDeadline[]
   deadlineSequence: number
+  /** Етап 3А — незадължително (по-стар запис/отключена маса го няма). */
+  access?: SvaraTableAccess
 }
 
 export class SvaraPersistenceError extends Error {
@@ -21,6 +37,12 @@ export class SvaraPersistenceError extends Error {
 export interface SvaraMatchPersistence {
   /** Synchronous commit. null inserts only; a revision replaces exactly that revision. */
   save(snapshot: SvaraStoredMatch, expectedRevision: number | null): void
+  /**
+   * Етап 3А: записва новото право за сядане на ЧАКАЩА заключена маса на място —
+   * същата revision (не е игрова команда). Отказ при друга revision/фаза.
+   * Без него (по-стар store) правото не може да се запише → отказ (fail closed).
+   */
+  saveTableAccess?(snapshot: SvaraStoredMatch): void
   /** Strictly server-only validated reads; never a client snapshot. */
   load(matchId: string): SvaraStoredMatch | null
   loadActiveMatches(): SvaraStoredMatch[]

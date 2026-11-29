@@ -97,6 +97,19 @@ export type LudoMatchPlayer = {
   connectionId: string
 }
 
+/**
+ * Етап 3А: мач, започнал от ЗАКЛЮЧЕНА стая — профилите с право за сядане на
+ * стаята (създателят + приелите покана). Тук само се пазят и възстановяват;
+ * какво разрешават (напр. „Гледай“) решава index.ts. СЪРВЪРНО поле: в записа
+ * на активния мач (оцелява рестарт), никога не стига до клиента (виж
+ * toLudoGameProtocolSnapshot в index.ts). Не участва в играта и финансите.
+ * Липсва → отключена стая или стар мач (досегашното поведение).
+ */
+export type LudoMatchRoomAccess = {
+  locked: true
+  authorizedProfileIds: string[]
+}
+
 export type LudoMatchSnapshot = {
   matchId: string
   ludoRoomId: string
@@ -109,6 +122,28 @@ export type LudoMatchSnapshot = {
   events: readonly LudoEngineEvent[]
   botControlledColors: readonly LudoColor[]
   diceLuckByColor: LudoDiceLuckByColor
+  /** Етап 3А — само при мач от заключена стая (виж LudoMatchRoomAccess). */
+  roomAccess?: LudoMatchRoomAccess
+}
+
+/** Етап 3А: правата от стаята за нейния мач (null — отключена стая). */
+export function ludoRoomAccessForRoom(room: Pick<LudoRoom, 'locked' | 'authorizedProfileIds' | 'hostProfileId'>): LudoMatchRoomAccess | null {
+  if (room.locked !== true) return null
+  return { locked: true, authorizedProfileIds: [...new Set([room.hostProfileId, ...(room.authorizedProfileIds ?? [])])] }
+}
+
+/**
+ * Етап 3А: правата от записан мач. Липсващо поле → null (стар мач или
+ * отключена стая — досегашното поведение). Наличен, но повреден/невалиден
+ * запис НЕ отваря мача: остава заключен само за участниците (fail closed).
+ */
+export function normalizePersistedLudoRoomAccess(value: unknown): LudoMatchRoomAccess | null {
+  if (value === undefined) return null
+  const record = typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
+  const ids = record?.authorizedProfileIds
+  const valid = record !== null && record.locked === true && Array.isArray(ids) && ids.length <= 64
+    && ids.every((id) => typeof id === 'string' && id.trim() !== '' && id.length <= 128)
+  return { locked: true, authorizedProfileIds: valid ? [...new Set(ids as string[])] : [] }
 }
 
 export type LudoMatchFailure = {
@@ -138,6 +173,8 @@ type Match = Omit<LudoMatchSnapshot, 'serverNow' | 'players' | 'events' | 'botCo
   finishedCleanupTimer: ReturnType<typeof setTimeout> | null
   botControlledColors: Set<LudoColor>
   pendingReclaims: Set<LudoColor>
+  /** Етап 3А — мач от заключена стая (липсва → отключен). */
+  roomAccess?: LudoMatchRoomAccess
 }
 
 type Options = {
@@ -196,6 +233,7 @@ export function createLudoMatchRuntime(options: Options) {
     events: includeEvents ? match.lastEvents : [],
     botControlledColors: [...match.botControlledColors],
     diceLuckByColor: match.diceLuckByColor,
+    ...(match.roomAccess ? { roomAccess: { locked: true as const, authorizedProfileIds: [...match.roomAccess.authorizedProfileIds] } } : {}),
   })
 
   function scheduleDeadline(match: Match): void {
@@ -416,6 +454,9 @@ export function createLudoMatchRuntime(options: Options) {
       botControlledColors: new Set(), pendingReclaims: new Set(),
       diceLuckByColor: {},
     }
+    // Етап 3А: заключена стая → правата ѝ тръгват с мача (и в записа му).
+    const roomAccess = ludoRoomAccessForRoom(room)
+    if (roomAccess !== null) match.roomAccess = roomAccess
     matches.set(match.matchId, match)
     assigned.forEach((player) => profileToMatch.set(player.profileId, match.matchId))
     scheduleDeadline(match)
@@ -475,6 +516,10 @@ export function createLudoMatchRuntime(options: Options) {
       // migration, никакво чупене на restore.
       diceLuckByColor: persisted.diceLuckByColor ?? {},
     }
+    // Етап 3А: заключеният мач остава заключен след рестарт; стар запис без
+    // полето — без промяна; повреден запис — заключен само за участниците.
+    const roomAccess = normalizePersistedLudoRoomAccess((persisted as { roomAccess?: unknown }).roomAccess)
+    if (roomAccess !== null) match.roomAccess = roomAccess
     matches.set(match.matchId, match)
     // Виж task spec §9 "SERVER RESTART PERSISTENCE": explicit-forfeit-нал
     // profile НЕ влиза в profileToMatch след restore — той вече освободи
@@ -616,6 +661,15 @@ export function createLudoMatchRuntime(options: Options) {
     snapshotForMatch: (matchId: string, includeEvents = false) => {
       const match = matches.get(matchId)
       return match ? snapshot(match, includeEvents) : null
+    },
+    /**
+     * Етап 3А: правоимащите на заключената стая + сървърно потвърдените
+     * участници в мача (read-only). null — отключена стая или стар мач.
+     */
+    getRoomAccessProfileIds: (matchId: string): ReadonlySet<string> | null => {
+      const match = matches.get(matchId)
+      if (!match?.roomAccess) return null
+      return new Set([...match.roomAccess.authorizedProfileIds, ...match.players.map((player) => player.profileId)])
     },
     destroy() {
       matches.forEach((match) => {

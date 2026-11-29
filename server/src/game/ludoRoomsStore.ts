@@ -17,10 +17,22 @@ export type LudoRoom = {
   hostProfileId: string
   players: LudoRoomPlayer[]
   createdAt: number
+  /**
+   * Етап 3А: заключена маса — сяда само създателят и профилите с приета покана.
+   * Липсва/false → отключена (досегашното поведение).
+   */
+  locked?: boolean
+  /**
+   * Етап 3А: право за сядане за целия живот на стаята (създателят + приелите
+   * покана), както authorizedProfileIds в Белот — не се маха при напускане или
+   * премахване. Само в паметта (чакащите маси не оцеляват рестарт).
+   */
+  authorizedProfileIds?: Set<string>
 }
 
 export type LudoRoomErrorCode =
   | 'ludo_room_not_found'
+  | 'ludo_room_locked'
   | 'ludo_room_full'
   | 'ludo_room_duplicate_member'
   | 'ludo_room_not_host'
@@ -41,6 +53,8 @@ type Callbacks = {
   // 2-player стаи от persisted snapshot-а).
   onRoomReady: (room: LudoRoom, matchId: string, precomputed?: LudoInitialMatchData) => void
   onMemberKicked: (room: LudoRoom, player: LudoRoomPlayer) => void
+  /** Етап 3А: стаята излезе от чакалнята (старт или последният напусна) — отмяна на поканите. */
+  onRoomRemoved?: (room: LudoRoom) => void
 }
 
 export function createLudoRoomsStore(callbacks: Callbacks) {
@@ -71,6 +85,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     rooms.delete(room.id)
     room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
     callbacks.onRoomsChanged()
+    callbacks.onRoomRemoved?.(room)
     callbacks.onRoomReady(room, matchId, precomputed)
     return room
   }
@@ -83,6 +98,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     stake: MatchStake
     playerCount: 2 | 4
     manualStart: boolean
+    locked?: boolean
   }): { ok: true; room: LudoRoom } | Failure {
     if (findByConnection(input.connectionId) || findByProfile(input.profileId)) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
@@ -100,6 +116,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
         avatarUrl: input.avatarUrl,
       }],
       createdAt: Date.now(),
+      ...(input.locked === true ? { locked: true, authorizedProfileIds: new Set([input.profileId]) } : {}),
     }
     rooms.set(room.id, room)
     connectionToRoom.set(input.connectionId, room.id)
@@ -120,6 +137,11 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
     }
     if (room.players.length >= room.playerCount) return fail('ludo_room_full', 'Ludo играта вече е пълна.')
+    // Етап 3А: заключена маса — последната проверка непосредствено преди
+    // заемането на мястото (index.ts вече е минал всички останали проверки).
+    if (room.locked === true && !room.authorizedProfileIds?.has(input.profileId)) {
+      return fail('ludo_room_locked', 'Масата е заключена — нужна е покана.')
+    }
 
     room.players.push({
       connectionId: input.connectionId,
@@ -148,7 +170,17 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     if (room.players.length === 0) rooms.delete(room.id)
     else if (player?.profileId === room.hostProfileId) room.hostProfileId = room.players[0]!.profileId
     callbacks.onRoomsChanged()
+    if (!rooms.has(room.id)) callbacks.onRoomRemoved?.(room)
     return rooms.get(room.id) ?? null
+  }
+
+  /** Етап 3А: приета покана → право за сядане на заключената чакаща стая. false — няма такава/не е заключена. */
+  function authorizeProfile(roomId: string, profileId: string): boolean {
+    const room = rooms.get(roomId)
+    if (!room || room.locked !== true) return false
+    room.authorizedProfileIds ??= new Set([room.hostProfileId])
+    room.authorizedProfileIds.add(profileId)
+    return true
   }
 
   function kickMember(connectionId: string, targetProfileId: string): { ok: true; room: LudoRoom; player: LudoRoomPlayer } | Failure {
@@ -161,6 +193,9 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     if (!player) return fail('ludo_room_invalid_target', 'Играчът вече не е в стаята.')
     room.players = room.players.filter((item) => item.profileId !== targetProfileId)
     connectionToRoom.delete(player.connectionId)
+    // Етап 3А: премахнатият от заключена стая губи правото за сядане — връща
+    // се само с нова валидна покана (за разлика от Белот, който не се променя).
+    if (room.locked === true) room.authorizedProfileIds?.delete(targetProfileId)
     callbacks.onRoomsChanged()
     callbacks.onMemberKicked(room, player)
     return { ok: true, room, player }
@@ -196,6 +231,7 @@ export function createLudoRoomsStore(callbacks: Callbacks) {
     startRoom,
     reconnectMember,
     finalizeRoomStart,
+    authorizeProfile,
     listRooms: () => [...rooms.values()],
     getRoomById: findById,
     getRoomByConnectionId: findByConnection,

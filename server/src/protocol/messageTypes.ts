@@ -335,7 +335,8 @@ export type ClientMessage =
       type: 'request_private_rooms_list'
     }
   | { type: 'request_ludo_rooms_list' }
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean }
+  // locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -438,6 +439,26 @@ export type ClientMessage =
       tableId: string
       body: string
       requestId?: string
+    }
+  // Общите покани за заключени маси (Етап 3А; server/src/tables/tableInviteService.ts) —
+  // засега за Свара и Човече; Белот остава със своите *_private_room_invite.
+  // gameId/tableId/inviteId от клиента само се сравняват с авторитетното състояние.
+  | {
+      type: 'invite_to_table'
+      gameId: string
+      tableId: string
+      toProfileIds: string[]
+    }
+  | {
+      type: 'cancel_table_invite'
+      gameId: string
+      inviteId: string
+    }
+  | {
+      type: 'respond_table_invite'
+      gameId: string
+      inviteId: string
+      accept: boolean
     }
   | {
       type: 'subscribe_lobby_chat'
@@ -1976,6 +1997,88 @@ export type TableChatErrorMessage = {
   reason?: string
 }
 
+// --- Общи покани за заключени маси (Етап 3А, tableInviteService.ts). Приемането
+// НЕ сяда — само дава право за сядане на масата (както поканите на Белот). ---
+
+export type TableInviteRejectionCode =
+  | 'invalid_target'
+  | 'not_friend'
+  | 'blocked'
+  | 'no_game_access'
+  | 'already_seated'
+  | 'already_invited'
+  | 'table_full'
+  | 'invite_limit'
+
+export type TableInviteErrorCode =
+  | 'unauthenticated'
+  | 'unsupported_game'
+  | 'not_seated'
+  | 'table_not_locked'
+  | 'table_not_waiting'
+  | 'table_full'
+  | 'table_unavailable'
+  | 'invite_not_found'
+  | 'invite_expired'
+  | 'no_game_access'
+
+export type TableInviteResultMessage = {
+  type: 'table_invite_result'
+  gameId: string
+  tableId: string
+  sent: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
+  rejected: Array<{ toProfileId: string; code: TableInviteRejectionCode }>
+}
+
+export type TableInviteErrorMessage = {
+  type: 'table_invite_error'
+  gameId: string
+  code: TableInviteErrorCode
+  message: string
+  inviteId?: string
+}
+
+export type TableInviteReceivedMessage = {
+  type: 'table_invite_received'
+  inviteId: string
+  gameId: string
+  tableId: string
+  fromProfileId: string
+  fromDisplayName: string
+  fromAvatarUrl: string | null
+  expiresAt: number
+}
+
+export type TableInviteClosedMessage = {
+  type: 'table_invite_cancelled' | 'table_invite_expired'
+  inviteId: string
+  gameId: string
+  tableId: string
+}
+
+export type TableInviteAnsweredMessage = {
+  type: 'table_invite_accepted' | 'table_invite_declined'
+  inviteId: string
+  gameId: string
+  tableId: string
+  toDisplayName: string
+}
+
+export type TableInviteAcceptConfirmedMessage = {
+  type: 'table_invite_accept_confirmed'
+  inviteId: string
+  gameId: string
+  tableId: string
+}
+
+export type TableInviteOutgoingMessage =
+  | TableInviteResultMessage
+  | TableInviteErrorMessage
+  | TableInviteReceivedMessage
+  | TableInviteClosedMessage
+  | TableInviteAnsweredMessage
+  | TableInviteAcceptConfirmedMessage
+
 // --- Известия за приключил мют (виж topic_mute_end_notices) ---
 export type MuteEndNoticeSnapshot = {
   noticeId: string
@@ -2114,6 +2217,7 @@ export type ServerMessage =
   | TableChatHistoryMessage
   | TableChatMessageReceivedMessage
   | TableChatErrorMessage
+  | TableInviteOutgoingMessage
   | MuteEndNoticesMessage
   | MuteEndNoticesClearedMessage
   | ProfileLikedMessage

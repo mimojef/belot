@@ -40,6 +40,9 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
     const update = database.prepare(`UPDATE svara_match_snapshots SET format_version = ?, revision = ?, match_status = ?, snapshot_json = ?,
       updated_at = CURRENT_TIMESTAMP, finished_at = CASE WHEN ? IN ('finished', 'closed') THEN COALESCE(finished_at, CURRENT_TIMESTAMP) ELSE NULL END
       WHERE match_id = ? AND revision = ? AND format_version = 1 AND match_status NOT IN ('finished', 'closed')`)
+    // Етап 3А: правото за сядане на чакаща заключена маса — на място, същата revision.
+    const updateAccess = database.prepare(`UPDATE svara_match_snapshots SET snapshot_json = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE match_id = ? AND revision = ? AND format_version = 1 AND match_status = 'lobby'`)
     const read = database.prepare('SELECT format_version, revision, match_status, snapshot_json FROM svara_match_snapshots WHERE match_id = ?')
     const active = database.prepare("SELECT match_id FROM svara_match_snapshots WHERE match_status NOT IN ('finished', 'closed') ORDER BY match_id")
     const commitments = database.prepare(`SELECT match_id, match_status, snapshot_json FROM svara_match_snapshots
@@ -60,6 +63,25 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
             ? insert.run(snapshot.matchId, snapshot.formatVersion, snapshot.revision, status, json, status)
             : update.run(snapshot.formatVersion, snapshot.revision, status, json, status, snapshot.matchId, expectedRevision)
           if (result.changes !== 1) throw new SvaraPersistenceError(expectedRevision === null ? 'match-exists' : 'revision-conflict')
+          database.exec('COMMIT')
+          metrics.writes++
+          metrics.serializeMs += serialized - started
+          metrics.sqliteMs += performance.now() - serialized
+          metrics.lastBytes = Buffer.byteLength(json, 'utf8')
+        } catch (cause) {
+          try { database.exec('ROLLBACK') } catch { /* failed BEGIN has no transaction */ }
+          throw cause instanceof SvaraPersistenceError ? cause : new SvaraPersistenceError('write-failed')
+        }
+      },
+      saveTableAccess(snapshot) {
+        const started = performance.now()
+        const json = serializeSvaraStoredMatch(snapshot) // валидира, преди да започне транзакцията
+        if (snapshot.state.phase !== 'lobby' || snapshot.access === undefined) throw new SvaraPersistenceError('invalid-snapshot')
+        const serialized = performance.now()
+        try {
+          database.exec('BEGIN IMMEDIATE')
+          const result = updateAccess.run(json, snapshot.matchId, snapshot.revision)
+          if (result.changes !== 1) throw new SvaraPersistenceError('revision-conflict')
           database.exec('COMMIT')
           metrics.writes++
           metrics.serializeMs += serialized - started

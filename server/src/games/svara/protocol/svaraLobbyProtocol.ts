@@ -8,7 +8,8 @@ export type { SvaraPublicTable } from './svaraSnapshotProtocol.js'
 export type SvaraLobbyClientMessage =
   | SvaraGameplayClientMessage
   | { type: 'request_svara_tables_list' }
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode }
+  /** locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана. */
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true }
   /** seat — избраното свободно място (0..capacity-1); без него — първото свободно. */
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
@@ -38,6 +39,8 @@ export type SvaraLobbyErrorCode =
   | 'insufficient_entry_balance' | 'seat_released_insufficient_balance' | 'table_closed_insufficient_balance'
   // Избраното място вече е заето (едновременни заявки — печели първата).
   | 'seat_taken'
+  // Етап 3А: заключена маса — нужна е приета покана.
+  | 'table_locked'
 
 /** Приключил мач за раздела „Приключили“ — без карти и вътрешно състояние. */
 export type SvaraFinishedMatch = {
@@ -117,8 +120,10 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     if (!isSvaraEntryFeeShape(input.entryFee)) return null
     if (input.startMode !== 'auto' && input.startMode !== 'manual') return null
     if (input.entryPercent !== undefined && input.entryPercent !== SVARA_TEST_ENTRY_PERCENT) return null
+    if (input.locked !== undefined && typeof input.locked !== 'boolean') return null
     const entryPercent = SVARA_TEST_ENTRY_PERCENT
-    return { type: input.type, requestId: input.requestId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode }
+    return { type: input.type, requestId: input.requestId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode,
+      ...(input.locked === true ? { locked: true as const } : {}) }
   }
   if (input.type === 'join_svara_table') {
     if (!validId(input.matchId)) return null

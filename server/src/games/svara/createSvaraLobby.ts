@@ -76,6 +76,12 @@ export function createSvaraLobby(deps: {
   progression?: SvaraProgression
   /** Общото известие „създаде маса за Свара“ — само след успешно създадена маса (notifications/privateTableCreatedNotice.ts). */
   onPrivateTableCreated?: (input: { matchId: string; creatorProfileId: string }) => void
+  /**
+   * Етап 3А: масата вече не е чакаща (започна, закрита или приключи) — висящите
+   * покани за нея се отменят (tableInviteService.clearTable). Вика се при всяка
+   * публикувана промяна извън лоби фазата; трябва да е идемпотентна.
+   */
+  onTableLeftLobby?: (matchId: string) => void
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
@@ -439,6 +445,7 @@ export function createSvaraLobby(deps: {
       seat_released_insufficient_balance: 'Мачът не започна: играч без достатъчно жълтици освободи мястото си.',
       table_closed_insufficient_balance: 'Масата беше закрита: създателят няма достатъчно жълтици за входа.',
       seat_taken: 'Мястото вече е заето. Избери друго свободно място.',
+      table_locked: 'Масата е заключена — нужна е покана.',
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
     else deliver(transport, { type: 'svara_lobby_error', code, message: messages[code], ...(requestId ? { requestId } : {}) })
@@ -510,6 +517,9 @@ export function createSvaraLobby(deps: {
     recordProgressionIfFinished(matchId)
     if (recoveryState !== 'ready') return
     const table = runtime.getPublicTable(matchId)
+    if (table.phase !== 'lobby') {
+      try { deps.onTableLeftLobby?.(matchId) } catch (cause) { deps.onError?.(cause) }
+    }
     const tables = publicChanged ? publicTables() : []
     const finished = publicChanged ? finishedList() : []
     const recipients = new Set([...previousPlayers, ...table.players.map((p) => p.playerId)])
@@ -533,6 +543,23 @@ export function createSvaraLobby(deps: {
     }
     testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
     if (table.phase === 'finished') scheduleFinishedRelease(matchId)
+  }
+
+  /** Етап 3А: изгледът на масата за общите покани — само от авторитетното състояние. */
+  function inviteTableView(matchId: string) {
+    if (stopped || recoveryState !== 'ready' || !runtime.hasMatch(matchId)) return null
+    try {
+      const table = runtime.getPublicTable(matchId)
+      const access = runtime.getTableAccess(matchId)
+      return {
+        tableId: matchId,
+        locked: access !== null,
+        waiting: table.phase === 'lobby',
+        seatedProfileIds: table.players.filter((p) => p.status !== 'exited').map((p) => p.playerId),
+        authorizedProfileIds: access?.authorizedProfileIds ?? [],
+        freeSeats: Math.max(0, table.capacity - table.players.length),
+      }
+    } catch (cause) { deps.onError?.(cause); return null }
   }
 
   function progress(matchId: string) {
@@ -628,6 +655,29 @@ export function createSvaraLobby(deps: {
     },
     findCommitment,
     isContinuingParticipant,
+    // ── Етап 3А: заключени маси и покани (адаптерът на tableInviteService в index.ts) ──
+    /** Чакащата/текущата маса по id за поканите; null — няма такава (или Свара не е готова). */
+    getInviteTable: inviteTableView,
+    /** Масата, на която профилът седи през тази връзка (с достъп до Свара), за поканилия. */
+    getInviteTableForMember(connectionId: string, profileId: string) {
+      const transport = connections.get(connectionId)
+      if (!transport || transport.profileId !== profileId || stopped || recoveryState !== 'ready') return null
+      const session = transport.getSession()
+      if (session?.profile.profileId !== profileId || !evaluateSvaraAccess(session).allowed) return null
+      const commitment = findCommitment(profileId)
+      if (!commitment || !commitment.matchId || !runtime.hasMatch(commitment.matchId)) return null
+      return inviteTableView(commitment.matchId)
+    },
+    /** Приета покана → право за сядане (записва се в чакащата маса, оцелява рестарт). */
+    authorizeTableInvitee(matchId: string, profileId: string): boolean {
+      if (stopped || recoveryState !== 'ready' || !runtime.hasMatch(matchId)) return false
+      try { return runtime.authorizeTablePlayer(matchId, profileId) } catch (cause) { deps.onError?.(cause); return false }
+    },
+    /** Има ли профилът (по роля, без сесия) достъп до Свара — поканата не заобикаля ограничения достъп. */
+    canProfileAccess(profileId: string): boolean {
+      if (testBots?.isBot(profileId)) return false // ВРЕМЕННО — ботовете не се канят
+      return profileMayStartMatch(profileId)
+    },
     handle(connectionId: string, input: SvaraLobbyClientMessage, shuttingDown = false) {
       const transport = connections.get(connectionId)
       if (!transport) return
@@ -722,7 +772,7 @@ export function createSvaraLobby(deps: {
           let anteIncreaseIntervalMs: number | undefined
           try { anteIncreaseIntervalMs = deps.getAnteIncreaseIntervalMs?.() } catch (cause) { deps.onError?.(cause) }
           runtime.registerMatch({ matchId, creator: { playerId }, capacity: message.capacity, entryFee: message.entryFee, entryPercent: message.entryPercent, startMode: message.startMode,
-            ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}) })
+            ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}) })
           deps.onAdmission?.(playerId)
           currentViews.set(transport, matchId)
           deliver(transport, { type: 'svara_table_updated', table: runtime.getPublicTable(matchId), requestId })
@@ -762,6 +812,13 @@ export function createSvaraLobby(deps: {
           }
           snapshot(transport, message.matchId, playerId)
           return
+        }
+        // Етап 3А: заключена маса — само създателят и профилите с приета покана
+        // (преди мястото, баланса и удържането; runtime-ът проверява отново
+        // непосредствено преди заемането на мястото).
+        if (message.type === 'join_svara_table') {
+          const access = runtime.getTableAccess(message.matchId)
+          if (access && !access.authorizedProfileIds.includes(playerId)) { error(transport, 'table_locked', requestId); return }
         }
         if (message.type === 'join_svara_table' && before.phase === 'lobby' && before.players.length >= before.capacity) {
           error(transport, 'table_full', requestId); return
@@ -829,6 +886,7 @@ export function createSvaraLobby(deps: {
             'stale-action': 'stale_action', 'betting:not-your-turn': 'not_your_turn',
             'betting:insufficient-chips': 'insufficient_chips', 'betting:look-required': 'look_required',
             'player-absent': 'player_absent', 'seat-taken': 'seat_taken', 'dealing-in-progress': 'dealing_in_progress',
+            'table-locked': 'table_locked',
           }
           reject(codes[cause.code] ?? (cause.code.startsWith('betting:') ? 'invalid_action' : 'server_unavailable'))
         } else {
