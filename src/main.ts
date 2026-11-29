@@ -125,7 +125,7 @@ import {
 } from './app/network/socketReconnectPolicy'
 import { createLobbySoftReconnect, type ConnectedAuthIdentity, type SoftReconnectSessionCheck, type SoftReconnectSyncFailure } from './app/network/createLobbySoftReconnect'
 import { isOtherGameErrorForBelot } from './app/network/serverErrorCorrelation'
-import { createConnectionLivenessMonitor } from './app/network/createConnectionLivenessMonitor'
+import { createConnectionLivenessMonitor, LIVENESS_IDLE_BEFORE_PING_MS, LIVENESS_PONG_TIMEOUT_MS } from './app/network/createConnectionLivenessMonitor'
 import { createViewportResizeHandler, isPhoneLayoutViewport } from './ui/layout/viewportStage'
 import { MOBILE_LIGHT_PAGE_BACKGROUND } from './ui/layout/mobileLightPageBackground'
 import { MOBILE_LIGHT_FONT_FAMILY, getMobileLightUiContext } from './ui/layout/mobileLightUi'
@@ -8531,10 +8531,33 @@ const activeRoomLivenessMonitor = createConnectionLivenessMonitor({
   onUnresponsive: () => recoverFromUnresponsiveSocket('liveness_timeout'),
 })
 activeRoomLivenessMonitor.start()
+
+// Свара: същата проверка за жива връзка, но отделен инстанс със собствена
+// реакция — пътят на Свара (onClose → 'svara-reconnect' → svara-resync), без
+// да се засяга Белот. Полуотворен socket (readyState OPEN, но нищо не стига)
+// иначе остава незабелязан: масата „замръзва“, ходовете изтичат на сървъра, а
+// екранът „Връзката със сървъра е прекъсната“ чака отговор по мъртвия socket.
+// Изоставя се само OPEN socket на контекст на Свара → повторно извикване (вкл.
+// едновременно от offline/health/liveness) е без ефект, без цикли.
+function abandonSvaraSocket(reason: string): boolean {
+  if (!isSvaraReconnectContext() || !client.isConnected()) return false
+  console.warn('[game-server] unresponsive Svara socket, reconnecting:', reason)
+  return client.abandonUnresponsiveSocket(reason)
+}
+const svaraLivenessMonitor = createConnectionLivenessMonitor({
+  isEnabled: () => isSvaraReconnectContext(),
+  getMsSinceLastServerMessage: () => client.getMsSinceLastServerMessage(),
+  sendPing: () => client.ping(),
+  onUnresponsive: () => { abandonSvaraSocket('svara_liveness_timeout') },
+})
+svaraLivenessMonitor.start()
 // След заспиване/фон на мобилен браузър полуотворена връзка е най-вероятна —
 // проверка веднага при връщане, без да чакаме следващия (throttled) tick.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') activeRoomLivenessMonitor.check()
+  if (document.visibilityState === 'visible') {
+    activeRoomLivenessMonitor.check()
+    svaraLivenessMonitor.check()
+  }
 })
 
 function requestActiveRoomResume(): boolean {
@@ -11160,7 +11183,10 @@ void loadGuestTrialStatus().finally(() => {
       if (shouldReloadLobbyOnReconnect) {
         forceOfflineLobbyReload('health')
       } else if (isSvaraReconnectContext()) {
+        // OPEN не доказва жива връзка: проверката за жива връзка изоставя
+        // полуотворения socket (ping → 5 s без отговор), после ново свързване.
         if (client.isConnected()) {
+          svaraLivenessMonitor.check()
           client.requestSvaraTablesList()
         } else scheduleServerReconnect()
       } else if (!shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext())) {
@@ -11178,6 +11204,18 @@ void loadGuestTrialStatus().finally(() => {
       // изоставя се и минава по тихия път (лента; цял екран след 15 s).
       if (client.isConnected()) client.abandonUnresponsiveSocket('health_unreachable')
       return
+    }
+    // Свара: /health не отговаря, а WS е OPEN. Скорошно съобщение по WS доказва
+    // жива връзка (/health сам не е доказателство) → само проверка с ping, без
+    // екран и без смяна на здрава връзка (иначе — цикъл на всеки 30 s). Мълчал
+    // по-дълго от прага на проверката за жива връзка → изоставя се (пътят на Свара).
+    if (isSvaraReconnectContext() && client.isConnected()) {
+      const idleMs = client.getMsSinceLastServerMessage() ?? 0
+      if (idleMs < LIVENESS_IDLE_BEFORE_PING_MS + LIVENESS_PONG_TIMEOUT_MS) {
+        svaraLivenessMonitor.check()
+        return
+      }
+      if (abandonSvaraSocket('health_unreachable')) return
     }
     showOfflineOverlay()
   }
@@ -11232,6 +11270,9 @@ void loadGuestTrialStatus().finally(() => {
       client.abandonUnresponsiveSocket('browser_offline')
       return
     }
+    // Свара: при 'offline' socket-ът най-често е вече мъртъв, но остава OPEN →
+    // изоставя се сега (пътят на Свара), иначе при 'online' би се чакало по него.
+    if (abandonSvaraSocket('browser_offline')) return
     showOfflineOverlay()
   }
 
@@ -11257,8 +11298,15 @@ void loadGuestTrialStatus().finally(() => {
     if (overlayEl === null && isLobbySoftReconnectEligible()) return
     if (isSvaraReconnectContext()) {
       if (!lobby.hasPendingSvaraReconnect()) lobby.beginSvaraReconnect()
-      if (client.isConnected()) client.requestSvaraTablesList()
-      else scheduleServerReconnect()
+      if (client.isConnected()) {
+        // OPEN не доказва жива връзка (виж handleHealthResult).
+        svaraLivenessMonitor.check()
+        client.requestSvaraTablesList()
+      } else {
+        // Мрежата е обратно — свързване веднага (насрочените опити са без ефект след това).
+        clearReconnectTimer()
+        client.connect()
+      }
       return
     }
     if (!shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive())) {

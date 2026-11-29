@@ -4122,6 +4122,9 @@ export function createLobbyFlowController(
   }
   function finishSvaraReconnect(): void {
     _svaraReconnect = null
+    // Балансът от сървъра след всяко възстановяване (вкл. мач, започнал или
+    // приключил по време на прекъсването, и отказ) — без смятане в клиента.
+    options.onSvaraWalletRefresh?.()
     options.onSvaraReconnectResolved?.()
   }
   options.root.addEventListener('click', (event) => {
@@ -22582,13 +22585,21 @@ export function createLobbyFlowController(
         const profileId = options.getAuthSession?.()?.profile.profileId
         const owned = message.tables.find((table) => table.matchId === _svaraReconnect!.matchId
           && table.players.some((p) => p.playerId === profileId && p.status !== 'exited'))
-        if (!owned) {
-          _svaraDismissedMatches.add(_svaraReconnect.matchId)
-          clearSvaraView()
-          finishSvaraReconnect()
-        } else {
+        if (owned) {
           _svaraReconnect.listed = true
+          // Актуалната сървърна маса (вкл. приключила — с финансовия ѝ резултат)
+          // вместо задържаната от преди прекъсването, както при svara_table_updated.
+          _svaraLobbyController?.setMyTable(owned)
+          if (!_svaraLobbyController && _svaraRemountMyTable) _svaraRemountMyTable = owned
+          setSvaraActiveGame(owned.phase !== 'lobby')
           options.onSvaraTableStateRequest?.(owned.matchId)
+        } else if (!_svaraReconnect.listed) {
+          // Общият списък (broadcast) никога не съдържа приключилите мачове →
+          // липсата не доказва напускане. Решава авторитетният отговор за
+          // конкретния мач: snapshot (вкл. приключил), svara_table_left
+          // (освободен/затворен) или изричен отказ (svara_lobby_error).
+          _svaraReconnect.listed = true
+          options.onSvaraTableStateRequest?.(_svaraReconnect.matchId)
         }
       }
       // Рамката: същото разпознаване като setTables в контролера — само докато
