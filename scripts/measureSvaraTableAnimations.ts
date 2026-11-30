@@ -143,7 +143,7 @@ try {
       const offset = frames.length
       await page.click('[data-svara-create-open]')
       await page.selectOption('[data-svara-create-form] select[name="capacity"]', String(capacity))
-      await page.check('[data-svara-create-form] input[name="startMode"][value="auto"]')
+      await page.uncheck('[data-svara-create-form] input[name="startMode"][value="manual"]')
       await page.click('[data-svara-create-form] button[type="submit"]')
       await wait('table', () => frames.slice(offset).some((f) => f.type === 'svara_table_updated'), 5_000)
       const matchId = frames.slice(offset).findLast((f) => f.type === 'svara_table_updated')!.table.matchId as string

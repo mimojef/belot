@@ -11,7 +11,6 @@
 
 import {
   MOBILE_CREATE_ICONS,
-  renderMobileCreateSegmented,
   renderMobileCreateSelect,
   renderMobileCreateSubmit,
   renderMobileCreateToggleRow,
@@ -129,6 +128,8 @@ export function tableCreateEntryUnavailableReason(entry: TableCreateEntry, balan
 }
 
 const VIP_BADGE = '<span style="display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:999px;background:linear-gradient(180deg,#F8D978 0%,#D9A520 100%);color:#3B2600;font-size:10px;font-weight:900;letter-spacing:0.04em;">VIP</span>'
+// Същият катинар като в заключения ред „Гласов чат“ на Белот (renderLobbyScreen.ts).
+const VOICE_ROW_LOCK_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>'
 
 function renderVoiceRow(voice: TableCreateVoiceOption, checked: boolean): string {
   if (voice === 'available') {
@@ -138,7 +139,7 @@ function renderVoiceRow(voice: TableCreateVoiceOption, checked: boolean): string
     return `<button type="button" class="mcf-row" data-table-create-voice="vip-required">
       <span class="mcf-row-icon">${MOBILE_CREATE_ICONS.mic}</span>
       <span class="mcf-row-text"><span class="mcf-row-title">Гласов чат ${VIP_BADGE}</span><span class="mcf-row-hint">Създаването на гласова маса е VIP привилегия.</span></span>
-      <span class="mcf-row-lock">${MOBILE_CREATE_ICONS.lock}</span>
+      <span class="mcf-row-lock">${VOICE_ROW_LOCK_ICON}</span>
     </button>`
   }
   if (voice !== 'coming-soon') return ''
@@ -147,7 +148,7 @@ function renderVoiceRow(voice: TableCreateVoiceOption, checked: boolean): string
   return `<div class="mcf-row" data-table-create-voice="coming-soon" aria-disabled="true" style="cursor:default;opacity:0.62;">
       <span class="mcf-row-icon">${MOBILE_CREATE_ICONS.mic}</span>
       <span class="mcf-row-text"><span class="mcf-row-title">Гласов чат ${VIP_BADGE}</span><span class="mcf-row-hint">Скоро и в тази игра</span></span>
-      <span class="mcf-row-lock">${MOBILE_CREATE_ICONS.lock}</span>
+      <span class="mcf-row-lock">${VOICE_ROW_LOCK_ICON}</span>
     </div>`
 }
 
@@ -158,12 +159,15 @@ export function renderTableCreateForm(config: TableCreateFormConfig): { formHtml
   const option = (value: number, label: string, selected: boolean): string => `<option value="${value}"${selected ? ' selected' : ''}>${label}</option>`
   const submit = renderMobileCreateSubmit(config.pending ? 'Създаване…' : config.submitLabel, config.submitClass)
     .replace('<button type="submit"', `<button type="submit" data-table-create-submit="1"${config.pending ? ' disabled aria-busy="true"' : ''}`)
+  // Ръчен старт — редът с превключвател на Белот. Полето остава startMode:
+  // включено → "manual"; изключено → не се изпраща = "auto" (readTableCreateForm).
+  const manualStartRow = renderMobileCreateToggleRow(`name="startMode" value="manual" data-table-create-manual-start="1"${d.manualStart ? ' checked' : ''}`, MOBILE_CREATE_ICONS.play, 'Ръчен старт от създателя', 'Пълната маса чака бутон „СТАРТ“')
   const formHtml = `<form ${config.formAttribute} data-table-create-form="1" class="mcf-form"${config.pending ? ' aria-busy="true"' : ''}>
       ${renderMobileEntryPickerField(picker)}
       ${renderMobileCreateSelect('Брой играчи', MOBILE_CREATE_ICONS.players, `name="${config.fieldNames.playerCount}"`, config.playerCounts.map((count) => option(count, `${count} играчи`, count === d.playerCount)).join(''))}
       ${config.infoHtml ?? ''}
-      ${TABLE_CREATE_LOCKED_OPTION_ENABLED ? renderMobileCreateToggleRow(`name="locked" data-table-create-locked="1"${d.locked ? ' checked' : ''}`, MOBILE_CREATE_ICONS.lock, 'Заключена маса', 'Сядат само поканени приятели') : ''}
-      ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: !d.manualStart }, { value: 'manual', label: 'Ръчен старт', checked: d.manualStart }])}
+      ${TABLE_CREATE_LOCKED_OPTION_ENABLED ? renderMobileCreateToggleRow(`name="locked" data-table-create-locked="1"${d.locked ? ' checked' : ''}`, MOBILE_CREATE_ICONS.lock, 'Заключена маса', 'Само с покана') : ''}
+      ${manualStartRow}
       ${renderVoiceRow(config.voice, d.voiceEnabled)}
       ${renderMobileCreateSelect('Време за изчакване на играчи', MOBILE_CREATE_ICONS.clock, 'name="waitMinutes" data-table-create-wait="1"', TABLE_CREATE_WAIT_MINUTES.map((minutes) => option(minutes, `${minutes} минути`, minutes === d.waitMinutes)).join(''))}
       ${renderMobileCreateSelect('Време за реакция', MOBILE_CREATE_ICONS.bolt, 'name="turnSeconds" data-table-create-turn="1"', TABLE_CREATE_TURN_SECONDS.map((seconds) => option(seconds, `${seconds} секунди`, seconds === d.turnSeconds)).join(''))}
@@ -188,7 +192,8 @@ export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCre
   const startMode = data.get('startMode')
   if (!config.playerCounts.includes(playerCount) || !config.entries.some((option) => option.value === entry)) return null
   if (!(TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) || !(TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds)) return null
-  if (startMode !== 'auto' && startMode !== 'manual') return null
+  // Превключвателят „Ръчен старт от създателя“: отметнат → "manual", неотметнат → липсва = "auto".
+  if (startMode !== null && startMode !== 'manual') return null
   return {
     playerCount,
     entry,

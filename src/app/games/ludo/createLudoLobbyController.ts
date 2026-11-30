@@ -637,8 +637,9 @@ export function createLudoLobbyController(options: Options) {
     // Мобилен: z-index 9500 — над общия хедър (120), менюто (140) и долната
     // навигация (110) в същия stacking context на лобито. Десктоп: досегашният
     // слой (z-index 2) и отстъп.
-    const backdropStyle = dark ? `${DESKTOP_CREATE_BACKDROP_STYLE}z-index:2;padding:14px;` : MOBILE_CREATE_BACKDROP_STYLE
-    const cardStyle = dark ? `${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc((100dvh - 28px) / var(--lobby-scale, 1));` : `${MOBILE_CREATE_CARD_STYLE}width:min(100%,420px);min-width:0;`
+    // Прозорецът — същите размери и отстъпи като „Нова маса“ на Белот (renderLobbyScreen.ts).
+    const backdropStyle = dark ? `${DESKTOP_CREATE_BACKDROP_STYLE}z-index:2;` : MOBILE_CREATE_BACKDROP_STYLE
+    const cardStyle = dark ? `${DESKTOP_CREATE_CARD_STYLE}min-width:0;` : `${MOBILE_CREATE_CARD_STYLE}width:400px;min-width:0;`
     if (entries.length === 0) {
       return `<div data-ludo-create-backdrop="1" style="${backdropStyle}"><div ${dark ? `${DESKTOP_CREATE_THEME_ATTRIBUTE} ` : ''}role="dialog" aria-modal="true" aria-label="Нова маса" style="${cardStyle}">
       <div>${renderMobileCreateHeader('Нова маса', 'data-ludo-create-close="1"')}</div>

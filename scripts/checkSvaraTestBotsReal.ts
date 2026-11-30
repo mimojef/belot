@@ -121,7 +121,7 @@ async function createViaUi(p: Peer, capacity: 2 | 3 | 4, startMode: 'auto' | 'ma
   await p.page.click('[data-svara-create-open]')
   await p.page.selectOption('[data-svara-create-form] select[name="capacity"]', String(capacity))
   await p.page.selectOption('[data-svara-create-form] select[name="entryFee"]', '5000')
-  await p.page.check(`[data-svara-create-form] input[name="startMode"][value="${startMode}"]`)
+  await p.page.setChecked(`[data-svara-create-form] input[name="startMode"][value="manual"]`, startMode === 'manual')
   await p.page.click('[data-svara-create-form] button[type="submit"]')
   await wait('table created', () => p.frames.slice(offset).some((f) => f.type === 'svara_table_updated'), 5000)
   return p.frames.slice(offset).findLast((f) => f.type === 'svara_table_updated')!.table.matchId

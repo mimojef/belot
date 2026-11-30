@@ -1260,9 +1260,19 @@ export function createSvaraLobbyController(options: Options) {
       ${creationLoading ? '' : `<div class="mcf-actions"><button type="button" data-svara-create-retry="1" class="mcf-secondary">Опитай отново</button></div>`}`
     const pickerAttributes = rendered ? mobileEntryPickerCardAttributes(entryPicker.open) : ''
     if (!dark) {
-      return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(30,14,78,0.55);color:#1C1442;font-family:${LIGHT_FONT_FAMILY};font-size:16px;display:grid;place-items:center;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom));"><div data-svara-create-panel="1" ${pickerAttributes} style="${MOBILE_CREATE_CARD_STYLE}width:min(100%,420px);min-width:0;">${content}</div></dialog>`
+      return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(30,14,78,0.55);color:#1C1442;font-family:${LIGHT_FONT_FAMILY};font-size:16px;display:grid;place-items:center;padding:max(12px,env(safe-area-inset-top)) 12px max(12px,env(safe-area-inset-bottom));"><div data-svara-create-panel="1" ${pickerAttributes} style="${MOBILE_CREATE_CARD_STYLE}width:min(100%,400px);min-width:0;">${content}</div></dialog>`
     }
-    return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(4,2,10,0.74);color:#F3EEFF;font-family:Arial,sans-serif;font-size:16px;display:grid;place-items:center;padding:14px;"><div data-svara-create-panel="1" ${DESKTOP_CREATE_THEME_ATTRIBUTE} ${pickerAttributes} style="${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc(100dvh - 28px);">${content}</div></dialog>`
+    // Диалогът е в document.body — извън zoom-а на десктоп лобито. Същият мащаб
+    // (--lobby-scale) като „Нова маса“ на Белот/Човече; височината се дели на него.
+    const scale = desktopLobbyScale()
+    return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(4,2,10,0.74);color:#F3EEFF;font-family:Arial,sans-serif;font-size:16px;display:grid;place-items:center;padding:24px;"><div data-svara-create-panel="1" ${DESKTOP_CREATE_THEME_ATTRIBUTE} ${pickerAttributes} style="${DESKTOP_CREATE_CARD_STYLE}min-width:0;zoom:${scale};max-height:calc((100dvh - 48px) / ${scale});">${content}</div></dialog>`
+  }
+
+  function desktopLobbyScale(): number {
+    try {
+      const value = Number.parseFloat(getComputedStyle(options.root).getPropertyValue('--lobby-scale'))
+      return Number.isFinite(value) && value > 0.3 && value <= 2 ? value : 1
+    } catch { return 1 }
   }
 
   /** Етап 6: общите правила за гласовия чат (Белот) — видимост и право за създаване. */

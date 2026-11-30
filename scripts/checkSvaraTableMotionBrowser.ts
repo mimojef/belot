@@ -185,7 +185,7 @@ async function createWithBots(p: Peer, capacity: 2 | 3 | 4): Promise<string> {
   const offset = p.frames.length
   await p.page.click('[data-svara-create-open]')
   await p.page.selectOption('[data-svara-create-form] select[name="capacity"]', String(capacity))
-  await p.page.check('[data-svara-create-form] input[name="startMode"][value="auto"]')
+  await p.page.uncheck('[data-svara-create-form] input[name="startMode"][value="manual"]')
   await p.page.click('[data-svara-create-form] button[type="submit"]')
   await wait('table', () => p.frames.slice(offset).some((f) => f.type === 'svara_table_updated'), 5_000)
   const matchId = p.frames.slice(offset).findLast((f) => f.type === 'svara_table_updated')!.table.matchId as string

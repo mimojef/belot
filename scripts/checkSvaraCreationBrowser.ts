@@ -107,7 +107,7 @@ try {
       await form.waitFor()
       assert.equal(await form.locator('[name="capacity"]').inputValue(), '2')
       assert.equal(await form.locator('[name="entryFee"]').inputValue(), '5000')
-      assert.equal(await form.locator('[name="startMode"]:checked').inputValue(), 'auto')
+      assert.equal(await form.locator('[name="startMode"][value="manual"]').isChecked(), false) // Ръчен старт — изключен = автоматичен
       assert.deepEqual(await form.locator('[name="entryFee"] option').evaluateAll((options) => options.map((option) => Number((option as HTMLOptionElement).value))), fees)
       assert.deepEqual(await form.locator('[name="entryFee"] option').allTextContents(), fees.map((fee) => `${grouped(fee)} жълтици`))
       assert.equal(await form.locator('[data-svara-create-chips]').textContent(), 'Получаваш: 500 виртуални чипа')
@@ -190,7 +190,7 @@ try {
       const fee = passed === 5 ? fees.at(-1)! : fees[passed % fees.length]!
       await form.locator('[name="capacity"]').selectOption(String(capacity))
       await form.locator('[name="entryFee"]').selectOption(String(fee))
-      await form.locator(`[name="startMode"][value="${mode}"]`).check()
+      await form.locator(`[name="startMode"][value="manual"]`).setChecked(mode === 'manual')
       await form.locator('button[type="submit"]').click()
       await first.locator('[data-svara-table-leave]').waitFor()
       const read = () => db((connection) => {

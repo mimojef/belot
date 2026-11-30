@@ -132,7 +132,7 @@ try {
     assert.equal(await selectedValue(a, `${form} [name="waitMinutes"]`), '15')
     assert.deepEqual(await optionValues(a, `${form} [name="turnSeconds"] option`), [15, 20, 30])
     assert.equal(await selectedValue(a, `${form} [name="turnSeconds"]`), '15')
-    assert.equal(await a.page.locator(`${form} [name="startMode"]:checked`).inputValue(), 'auto')
+    assert.equal(await a.page.locator(`${form} input[name="startMode"][value="manual"][data-table-create-manual-start]`).isChecked(), false, 'manual start off = auto')
     // Етап 5: „Заключена маса“ се вижда; по подразбиране — изключена.
     assert.equal(await a.page.locator(`${form} input[name="locked"][data-table-create-locked]`).count(), 1, 'locked option visible (Stage 5)')
     assert.equal(await a.page.locator(`${form} input[name="locked"]`).isChecked(), false, 'unlocked by default')
