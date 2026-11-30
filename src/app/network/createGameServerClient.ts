@@ -1087,7 +1087,7 @@ export type ClientMessage =
       type: 'request_private_rooms_list'
     }
   | { type: 'request_ludo_rooms_list' }
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption }
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption; voiceEnabled?: true }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -1307,12 +1307,16 @@ export type LudoRoomSnapshot = {
   /** Етап 4: срокът за изчакване — само при избран срок; абсолютен сървърен момент (ms). */
   waitMinutes?: TableWaitMinutesOption
   expiresAt?: number
+  /** Етап 7: стаята е с VIP гласов чат (знак в списъка). */
+  voiceChat?: true
+  /** Етап 7: гласовата маса — само в ludo_room_updated към седнал участник. */
+  voiceTableId?: string
 }
 
 /** Етап 3Б/3В/4: стойностите от общата форма „Нова маса“ (Свара и Човече). */
 export type TableWaitMinutesOption = 5 | 10 | 15 | 30
 export type TableTurnSecondsOption = 15 | 20 | 30
-/** voiceEnabled (Етап 6) — само „Свара“ (Човече: „Скоро“); липсва/false → без глас. */
+/** voiceEnabled (Етап 6/7) — „Свара“ и „Човече“; липсва/false → без глас. */
 export type TableCreateSettings = { locked: boolean; waitMinutes: TableWaitMinutesOption; turnSeconds: TableTurnSecondsOption; voiceEnabled?: boolean }
 
 // ─── Свара (Етап 2Б.3.7.2) ──────────────────────────────────────────────────
@@ -2521,7 +2525,9 @@ export type TableInviteServerMessage =
   | TableInviteAcceptConfirmedMessage
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
-export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot }
+/** Етап 7: решението за говорене преди включване (само към участник на стая/мач с глас). */
+export type LudoVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
+export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot; voiceSpeak?: LudoVoiceSpeakSnapshot | null }
 export type LudoRoomLeftMessage = { type: 'ludo_room_left'; ludoRoomId: string }
 /** Етап 3Б: чакащата стая е закрита след срока за изчакване (идва преди ludo_room_left). */
 export type LudoRoomExpiredMessage = { type: 'ludo_room_expired'; ludoRoomId: string }
@@ -2563,6 +2569,9 @@ export type LudoGameStartedMessage = {
   walletBalance: number
   prizeAmount: number | null
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
+  /** Етап 7: гласовата маса — само към участник с право на глас (активен, не напуснал). */
+  voiceTableId?: string
+  voiceSpeak?: LudoVoiceSpeakSnapshot | null
 }
 export type LudoGameStateMessage = {
   type: 'ludo_game_state'
@@ -2570,6 +2579,9 @@ export type LudoGameStateMessage = {
   walletBalance: number
   prizeAmount: number | null
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
+  /** Етап 7: виж LudoGameStartedMessage. */
+  voiceTableId?: string
+  voiceSpeak?: LudoVoiceSpeakSnapshot | null
 }
 // Spectator mode ("Гледай", Ludo Spectator Mode Phase 2) — reuse-ва СЪЩИЯ
 // LudoGameStateSnapshot 1:1 (виж server/src/protocol/messageTypes.ts Phase 1
@@ -4486,7 +4498,9 @@ export function createGameServerClient(
   function requestLudoRoomsList(): void { send({ type: 'request_ludo_rooms_list' }) }
   function createLudoRoom(stake: MatchStake, playerCount: 2 | 4, manualStart: boolean, settings?: TableCreateSettings): void {
     // Етап 4: общата форма изпраща срока и времето за реакция ИЗРИЧНО; без settings — досегашната заявка.
-    send({ type: 'create_ludo_room', stake, playerCount, manualStart, ...tableCreateSettingsFields(settings) })
+    send({ type: 'create_ludo_room', stake, playerCount, manualStart, ...tableCreateSettingsFields(settings),
+      // Етап 7: гласов чат — само при изричен избор (правото решава сървърът).
+      ...(settings?.voiceEnabled === true ? { voiceEnabled: true } : {}) })
   }
   function joinLudoRoom(ludoRoomId: string): void { send({ type: 'join_ludo_room', ludoRoomId }) }
   function leaveLudoRoom(): void { send({ type: 'leave_ludo_room' }) }

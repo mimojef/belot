@@ -112,6 +112,8 @@ export function createAttemptLudoRoomStart(
       ...(() => { const access = ludoRoomAccessForRoom(room); return access ? { roomAccess: access } : {} })(),
       // Етап 3В: времето за ход е в записа още от атомарния старт (оцелява рестарт).
       ...(() => { const turnSeconds = ludoTurnSecondsForRoom(room); return turnSeconds !== null ? { turnSeconds } : {} })(),
+      // Етап 7: гласовата маса е в записа още от атомарния старт (оцелява рестарт).
+      ...(room.voiceTableId !== undefined ? { voiceTableId: room.voiceTableId } : {}),
     }
 
     const debitResult = deps.ludoEconomyStore.collectLudoMatchStakesWithInitialSnapshot(

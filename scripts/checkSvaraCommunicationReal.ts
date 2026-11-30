@@ -8,7 +8,7 @@
  * Реален звук НЕ се проверява тук.
  *
  *  [F1] „Нова маса“: VIP → истински избор „Гласов чат“; без VIP → заключен ред (VIP);
- *       „Не се сърди човече“ остава „Скоро“
+ *       „Не се сърди човече“ — също истински избор (Етап 7)
  *  [W1] създаване с глас (desktop, тъмна): create_svara_table с voiceEnabled; в слота
  *       на чакалнята — една лента на гласа и един панел на чата
  *  [W2] mobile (светла) сяда през „+“: лента + светъл чат; съобщения в двете посоки;
@@ -135,15 +135,16 @@ try {
   const x = await peer('x', DESKTOP, '/games/svara', '[data-svara-lobby="1"]')
   let matchId = ''
 
-  await check('[F1] „Нова маса“: VIP → истински избор; без VIP → заключен ред (VIP); Човече — „Скоро“', async () => {
+  await check('[F1] „Нова маса“: VIP → истински избор; без VIP → заключен ред (VIP); Човече — също (Етап 7)', async () => {
     await b.page.locator('[data-svara-create-open]').first().click()
     await b.page.locator('[data-table-create-voice="vip-required"]').waitFor({ timeout: 10_000 })
     assert.equal(await count(b, '[data-svara-create-form] [name="voiceEnabled"]'), 0, 'без VIP — не е поле')
     await b.page.locator('[data-svara-create-close]').first().click()
     const ludo = await peer('l', DESKTOP, '/games/ludo', '[data-ludo-lobby="1"]', true)
     await ludo.page.locator('[data-ludo-create-open]').first().click()
-    await ludo.page.locator('[data-ludo-create-form] [data-table-create-voice="coming-soon"]').waitFor({ timeout: 10_000 })
-    assert.equal(await count(ludo, '[data-ludo-create-form] [name="voiceEnabled"]'), 0, 'Човече: без поле за глас')
+    // Етап 7: „Човече“ вече има истински избор (VIP) — без „Скоро“.
+    await ludo.page.locator('[data-ludo-create-form] input[name="voiceEnabled"][data-table-create-voice="available"]').waitFor({ state: 'attached', timeout: 10_000 })
+    assert.equal(await count(ludo, '[data-table-create-voice="coming-soon"]'), 0, 'Човече: без „Скоро“')
     await ludo.context.close()
     await a.page.locator('[data-svara-create-open]').first().click()
     await a.page.locator('[data-svara-create-form] input[name="voiceEnabled"][data-table-create-voice="available"]').waitFor({ state: 'attached', timeout: 10_000 })

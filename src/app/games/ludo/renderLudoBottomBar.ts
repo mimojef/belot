@@ -80,6 +80,9 @@ export function renderLudoBottomBar(viewMode: 'player' | 'spectator' = 'player')
         </svg>
       </button>
 
+      ${/* Етап 7: мястото на бутона за гласов чат (общият voiceMobileUi вгражда бутона само при маса с глас) — само за участник. */ ''}
+      ${isSpectator ? '' : '<span data-voice-game-anchor="1" style="display:flex;align-items:center;flex-shrink:0;"></span>'}
+
       <div style="flex:1;"></div>
 
       ${isSpectator ? '' : renderLudoPhraseButtonHtml()}

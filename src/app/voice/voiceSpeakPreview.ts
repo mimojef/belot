@@ -72,6 +72,16 @@ export function createVoiceSpeakPreviewTracker(): VoiceSpeakPreviewTracker {
           const table = m.table as Record<string, unknown> | null | undefined
           return set(table?.voiceTableId, m.voiceSpeak)
         }
+        case 'ludo_room_updated': {
+          // Етап 7: „Човече“, чакалнята — само към седнал участник на стая с глас.
+          if (!('voiceSpeak' in m)) return false
+          const room = m.room as Record<string, unknown> | null | undefined
+          return set(room?.voiceTableId, m.voiceSpeak)
+        }
+        case 'ludo_game_started':
+        case 'ludo_game_state':
+          // Етап 7: „Човече“, мачът — само към участник с право на глас.
+          return 'voiceSpeak' in m ? set(m.voiceTableId, m.voiceSpeak) : false
         case 'voice_speak_access_updated':
           return set(m.voiceTableId, m.speak)
         case 'voice_presence_result':

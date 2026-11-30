@@ -139,6 +139,18 @@ export type LudoMatchSnapshot = {
    * toLudoGameProtocolSnapshot в index.ts). Липсва → досегашното поведение.
    */
   deadlineTurn?: LudoMatchDeadlineTurn
+  /**
+   * Етап 7: гласовата маса от стаята (общият voiceChatService) — същата в
+   * чакалнята и в мача; в записа (оцелява рестарт). СЪРВЪРНО поле: не стига
+   * до клиента в общия snapshot (виж toLudoGameProtocolSnapshot в index.ts) —
+   * всеки участник с право на глас го получава отделно. Липсва → без глас.
+   */
+  voiceTableId?: string
+}
+
+/** Етап 7: гласовата маса от записан мач (повредена стойност → без глас). */
+export function normalizePersistedLudoVoiceTableId(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 && value.length <= 128 ? value : null
 }
 
 export type LudoMatchDeadlineTurn = {
@@ -295,6 +307,7 @@ export function createLudoMatchRuntime(options: Options) {
     ...(match.roomAccess ? { roomAccess: { locked: true as const, authorizedProfileIds: [...match.roomAccess.authorizedProfileIds] } } : {}),
     ...(match.turnSeconds !== undefined ? { turnSeconds: match.turnSeconds } : {}),
     ...(match.deadlineAt !== null && match.deadlineTurn ? { deadlineTurn: { ...match.deadlineTurn } } : {}),
+    ...(match.voiceTableId !== undefined ? { voiceTableId: match.voiceTableId } : {}),
   })
 
   /**
@@ -544,6 +557,8 @@ export function createLudoMatchRuntime(options: Options) {
     // Етап 3В: времето за ход тръгва с мача (и в записа му).
     const turnSeconds = ludoTurnSecondsForRoom(room)
     if (turnSeconds !== null) match.turnSeconds = turnSeconds
+    // Етап 7: гласовата маса на стаята продължава в мача (и в записа му).
+    if (room.voiceTableId !== undefined) match.voiceTableId = room.voiceTableId
     matches.set(match.matchId, match)
     assigned.forEach((player) => profileToMatch.set(player.profileId, match.matchId))
     scheduleDeadline(match)
@@ -615,6 +630,9 @@ export function createLudoMatchRuntime(options: Options) {
     // Етап 3В: изборът оцелява рестарт; стар запис без полето → 15 s.
     const turnSeconds = normalizePersistedLudoTurnSeconds((persisted as { turnSeconds?: unknown }).turnSeconds)
     if (turnSeconds !== null) match.turnSeconds = turnSeconds
+    // Етап 7: гласовата маса оцелява рестарт; стар запис без полето → без глас.
+    const voiceTableId = normalizePersistedLudoVoiceTableId((persisted as { voiceTableId?: unknown }).voiceTableId)
+    if (voiceTableId !== null) match.voiceTableId = voiceTableId
     matches.set(match.matchId, match)
     // Виж task spec §9 "SERVER RESTART PERSISTENCE": explicit-forfeit-нал
     // profile НЕ влиза в profileToMatch след restore — той вече освободи

@@ -340,7 +340,8 @@ export type ClientMessage =
   // locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
   // waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
   // turnSeconds (Етап 3В) — време за избор на ход 15/20/30 s; липсва → 15 s (досегашното поведение). Зарът остава 5 s.
-  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds }
+  // voiceEnabled (Етап 7) — VIP гласов чат (общият voiceChatService); липсва → без глас.
+  | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds; voiceEnabled?: true }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
   | { type: 'kick_from_ludo_room'; profileId: string }
@@ -1542,10 +1543,17 @@ export type LudoRoomSnapshot = {
   /** Етап 4: срокът за изчакване (Етап 3Б) — само при изрично избран срок; абсолютен сървърен момент (ms). */
   waitMinutes?: TableWaitMinutes
   expiresAt?: number
+  /** Етап 7: стаята е с VIP гласов чат (за списъка). */
+  voiceChat?: true
+  /** Етап 7: гласовата маса — само в ludo_room_updated към седнал участник. */
+  voiceTableId?: string
 }
 
+/** Етап 7: решението за говорене преди включване (както voiceSpeak в Белот/Свара). */
+export type LudoVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
+
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
-export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot }
+export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot; voiceSpeak?: LudoVoiceSpeakSnapshot | null }
 export type LudoRoomLeftMessage = { type: 'ludo_room_left'; ludoRoomId: string }
 // reason: undefined = премахнат от host-а (оригиналното значение);
 // 'insufficient_balance' = auto-eject от attemptLudoRoomStart.ts заради
@@ -1607,6 +1615,9 @@ export type LudoGameStartedMessage = {
   prizeAmount: number | null
   /** Виж ActiveLudoGiftSnapshot doc коментара по-долу — reconnect-safe active gift reconciliation. */
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
+  /** Етап 7: гласовата маса — само към участник с право на глас (активен, не напуснал). */
+  voiceTableId?: string
+  voiceSpeak?: LudoVoiceSpeakSnapshot | null
 }
 export type LudoGameStateMessage = {
   type: 'ludo_game_state'
@@ -1614,6 +1625,9 @@ export type LudoGameStateMessage = {
   walletBalance: number
   prizeAmount: number | null
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
+  /** Етап 7: виж LudoGameStartedMessage. */
+  voiceTableId?: string
+  voiceSpeak?: LudoVoiceSpeakSnapshot | null
 }
 
 // Spectator mode ("Гледай", Ludo Spectator Mode Phase 1) — reuse-ва СЪЩИЯ

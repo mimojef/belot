@@ -199,7 +199,7 @@ import { createTableChatPanel, type TableChatPanel } from './app/tables/createTa
 import { createVoiceMobileUi, type VoiceMobileUi } from './app/voice/ui/createVoiceMobileUi'
 import { isInVoice, type VoiceUiSeat } from './app/voice/ui/voiceUiStatus'
 import { setVoiceSpeakingSlotsEnabled } from './app/voice/ui/voiceSpeakingIndicator'
-import type { RoomSnapshotMessage, SvaraPublicTable } from './app/network/createGameServerClient'
+import type { LudoGameStateSnapshot, LudoRoomSnapshot, RoomSnapshotMessage, SvaraPublicTable } from './app/network/createGameServerClient'
 
 // Общият 3D стил на основните виолетови бутони в светлия мобилен дизайн —
 // веднъж, преди първия рендер (класът се слага само в светлите клонове).
@@ -558,8 +558,26 @@ let voiceMobileUi: VoiceMobileUi | null = null
 /** Собственият VIP статус за гласовия интерфейс — от /api/vip/status, НЕ от profile.isVip на сесията (там е винаги null). */
 let voiceOwnVipStatus: VoiceOwnVipStatusSource | null = null
 let isVoiceUiRefreshQueued = false
-/** Етап 6: текстовият чат на масата на „Свара“ (общият tableChatService) — създава се при първата маса. */
-let svaraTableChat: TableChatPanel | null = null
+/**
+ * Етап 6/7: текстовият чат в чакалнята (общият tableChatService) — ЕДИН панел
+ * за „Свара“ и „Човече“ (поглъща всички table_chat_*), създава се при първата
+ * чакалня; tableChatOwner — коя игра го ползва в момента (играч е само в една).
+ */
+let tableChatPanel: TableChatPanel | null = null
+let tableChatOwner: 'svara' | 'ludo' | null = null
+/**
+ * Етап 7: гласовата маса на „Човече“ за този участник — само от авторитетните
+ * съобщения към него (ludo_room_updated / ludo_game_*): чакалнята и мачът са
+ * с една и съща маса. Нулира се при изход/премахване/край и при нова връзка.
+ */
+type LudoVoiceSeat = { profileId: string; displayName: string; avatarUrl: string | null }
+let ludoVoice: { phase: 'waiting'; roomId: string; voiceTableId: string; seats: LudoVoiceSeat[] } | { phase: 'game'; matchId: string; voiceTableId: string; seats: LudoVoiceSeat[] } | null = null
+/**
+ * Етап 7: нова връзка при маса с глас — авторитетното състояние (стая/мач)
+ * още не е пристигнало: гласът се затваря, а намерението се пази до отговора
+ * (същата маса → възстановяване), както awaitingSnapshot при Белот.
+ */
+let ludoVoiceAwaiting: { phase: 'waiting'; roomId: string } | { phase: 'game'; matchId: string } | null = null
 /** Сървърното решение за говорене преди включване — от вече пристигналите WS съобщения (без заявки). */
 const voiceSpeakPreview = createVoiceSpeakPreviewTracker()
 /** Последният room_snapshot на активната маса — само voiceTableId и местата. */
@@ -7750,6 +7768,9 @@ lobby = createLobbyFlowController({
   onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command) },
   // Етап 6: текстовият чат и гласът на „Свара“ — след всяко рендериране.
   onSvaraCommunicationRendered: (input) => syncSvaraCommunication(input),
+  // Етап 7: текстовият чат и гласът на „Човече“ — чакалнята и долната лента на играта.
+  onLudoCommunicationRendered: (input) => syncLudoCommunication(input),
+  onLudoGameRendered: () => syncLudoGameVoiceButton(),
   onTournamentMatchesSubscribe: (tournamentId, token) => { client.subscribeTournamentMatches(tournamentId, token) },
   onTournamentMatchesUnsubscribe: (tournamentId) => { client.unsubscribeTournamentMatches(tournamentId) },
   onSupportMessagesLoad: () => loadSupportMessages(),
@@ -9564,8 +9585,10 @@ client = createGameServerClient({
       // Синхронно, преди activeRoom да рендерира: слотовете „говори“ само на гласова маса.
       setVoiceSpeakingSlotsEnabled((message.voiceTableId ?? null) !== null && message.yourSeat !== null)
     }
-    // Етап 6: чатът на масата на „Свара“ (table_chat_*) — само панелът.
-    if (svaraTableChat !== null && svaraTableChat.handleServerMessage(message)) return
+    // Етап 6/7: чатът в чакалнята на „Свара“/„Човече“ (table_chat_*) — само панелът.
+    if (tableChatPanel !== null && tableChatPanel.handleServerMessage(message)) return
+    // Етап 7: гласовата маса на „Човече“ (само следене — съобщението продължава нататък).
+    try { trackLudoVoice(message) } catch { /* гласът никога не прекъсва играта */ }
     // Решението за говорене преди включване (voiceSpeak / voice_speak_access_updated /
     // voice_presence_result) — преди контролера, който поглъща гласовите съобщения.
     if (voiceSpeakPreview.applyServerMessage(message)) scheduleVoiceUiRefresh()
@@ -9603,7 +9626,7 @@ client = createGameServerClient({
       // Етап 2: + удостоверителната сесия на този handshake (липсва при стар сървър).
       lobbySoftReconnect.noteConnected(message.serverInstanceId, readConnectedAuthIdentity(message))
       // Етап 6: нова връзка → историята на чата на масата отново (пропуснатите съобщения).
-      svaraTableChat?.resync()
+      tableChatPanel?.resync()
       return
     }
 
@@ -11423,6 +11446,20 @@ function resolveVoiceContext(): VoiceContext {
       seats: svaraTable.players.map((player) => ({ profileId: player.isBot ? null : player.playerId, isBot: player.isBot === true })),
     }
   }
+  // Етап 7: „Човече“ — същата гласова маса в чакалнята и в мача. Сървърът праща
+  // voiceTableId само на седнал/активен участник: напуснал, премахнат или
+  // зрител → без контекст (гласът се затваря). Започнал мач → винаги 'game'
+  // (екранът на играта е над всичко; без прекъсване, докато се зарежда).
+  if (ludoVoice !== null) {
+    return {
+      kind: 'table',
+      voiceTableId: ludoVoice.voiceTableId,
+      screen: ludoVoice.phase === 'game' ? 'game' : lobby.getCurrentScreen() === 'ludo-lobby' ? 'waiting' : 'off_table',
+      selfProfileId,
+      seats: ludoVoice.seats.map((seat) => ({ profileId: seat.profileId, isBot: false })),
+    }
+  }
+  if (ludoVoiceAwaiting !== null) return { kind: 'none', awaitingSnapshot: true }
   const privateRoom = lobby.getMyPrivateRoom()
   const voiceTableId = privateRoom?.voiceTableId ?? null
   if (privateRoom === null || voiceTableId === null) return { kind: 'none' }
@@ -11448,6 +11485,9 @@ function resolveVoiceUiSeats(): VoiceUiSeat[] {
     seats = (lobby.getSvaraMyTable()?.players ?? [])
       .filter((player) => !player.isBot && (player.status === 'active' || player.status === 'absent'))
       .map((player) => ({ profileId: player.playerId, displayName: player.displayName ?? 'Играч', avatarUrl: player.avatarUrl ?? null, isBot: false, isSelf: player.playerId === selfProfileId }))
+  } else if (ludoVoice !== null) {
+    // Етап 7: „Човече“ — седналите (чакалня) / активните (мач) участници.
+    seats = ludoVoice.seats.map((seat) => ({ profileId: seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId }))
   } else if (lobby !== undefined) {
     const privateRoom = lobby.getMyPrivateRoom()
     seats = (privateRoom?.slots ?? []).flatMap((slot) => (slot.occupant === null ? [] : [{
@@ -11485,15 +11525,16 @@ function syncSvaraCommunication(input: { root: HTMLElement; table: SvaraPublicTa
     const table = input.table
     const me = table !== null && selfProfileId !== null ? table.players.find((player) => player.playerId === selfProfileId) : undefined
     const chatActive = table !== null && me !== undefined && me.status !== 'exited' && table.phase === 'lobby'
-    if (chatActive || svaraTableChat !== null) {
-      svaraTableChat ??= createTableChatPanel({
-        subscribe: (gameId, tableId) => client.subscribeTableChat(gameId, tableId),
-        unsubscribe: (gameId, tableId) => client.unsubscribeTableChat(gameId, tableId),
-        send: (gameId, tableId, body, requestId) => client.sendTableChatMessage(gameId, tableId, body, requestId),
-        getSelfProfileId: () => currentAuthSession?.profile.profileId ?? null,
-      })
-      svaraTableChat.setTarget(chatActive ? { gameId: 'svara', tableId: table.matchId } : null)
-      if (chatActive) svaraTableChat.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
+    if (chatActive || tableChatPanel !== null) {
+      const panel = ensureTableChatPanel()
+      if (chatActive) {
+        tableChatOwner = 'svara'
+        panel.setTarget({ gameId: 'svara', tableId: table.matchId })
+        panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
+      } else if (tableChatOwner !== 'ludo') {
+        tableChatOwner = null
+        panel.setTarget(null)
+      }
     }
   } catch {
     // Чатът никога не прекъсва играта.
@@ -11508,6 +11549,113 @@ function syncSvaraCommunication(input: { root: HTMLElement; table: SvaraPublicTa
   // честите прерисувания на масата биха пресъздавали отворения панел.
   const anchor = input.root.querySelector('[data-voice-game-anchor="1"]')
   if (anchor !== null && anchor.querySelector('[data-voice-game-toggle="1"]') === null) scheduleVoiceUiRefresh()
+}
+
+/** Етап 6/7: общият панел за текстов чат в чакалнята (един за „Свара“ и „Човече“). */
+function ensureTableChatPanel(): TableChatPanel {
+  tableChatPanel ??= createTableChatPanel({
+    subscribe: (gameId, tableId) => client.subscribeTableChat(gameId, tableId),
+    unsubscribe: (gameId, tableId) => client.unsubscribeTableChat(gameId, tableId),
+    send: (gameId, tableId, body, requestId) => client.sendTableChatMessage(gameId, tableId, body, requestId),
+    getSelfProfileId: () => currentAuthSession?.profile.profileId ?? null,
+  })
+  return tableChatPanel
+}
+
+/**
+ * Етап 7: текстовият чат и гласовата лента в чакалнята на „Човече“ след всяко
+ * рендериране на лобито. Текстов чат — САМО в чакащата стая (след старта
+ * стаята не съществува; сървърът също отказва). Възелът е постоянен.
+ */
+function syncLudoCommunication(input: { root: HTMLElement; room: LudoRoomSnapshot | null; light: boolean }): void {
+  try {
+    const selfProfileId = currentAuthSession?.profile.profileId ?? null
+    const room = input.room
+    const chatActive = room !== null && selfProfileId !== null && room.players.some((player) => player.profileId === selfProfileId)
+    if (chatActive || tableChatPanel !== null) {
+      const panel = ensureTableChatPanel()
+      if (chatActive) {
+        tableChatOwner = 'ludo'
+        panel.setTarget({ gameId: 'ludo', tableId: room.id })
+        panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
+      } else if (tableChatOwner !== 'svara') {
+        tableChatOwner = null
+        panel.setTarget(null)
+      }
+    }
+  } catch {
+    // Чатът никога не прекъсва играта.
+  }
+  // Гласът: лентата в чакалнята (общият voiceMobileUi).
+  try { voiceMobileUi?.syncWaitingStrip(input.root) } catch { /* гласът никога не прекъсва играта */ }
+  if (!isVoiceContextSyncQueued) {
+    isVoiceContextSyncQueued = true
+    queueMicrotask(syncVoiceContext)
+  }
+}
+
+/** Етап 7: играта на „Човече“ е прерисувана — гласовият бутон се вгражда наново в долната лента. */
+function syncLudoGameVoiceButton(): void {
+  const anchor = document.querySelector('[data-ludo-overlay-root="1"] [data-voice-game-anchor="1"]')
+  if (anchor !== null && anchor.querySelector('[data-voice-game-toggle="1"]') === null) scheduleVoiceUiRefresh()
+}
+
+/** Етап 7: гласовата маса на „Човече“ от авторитетните съобщения към този участник. */
+function trackLudoVoice(message: { type: string }): void {
+  const m = message as Record<string, unknown>
+  switch (message.type) {
+    case 'ludo_rooms_list': {
+      // Очакваната чакаща стая вече я няма (напр. рестарт) → без намерение.
+      const rooms = Array.isArray(m.rooms) ? m.rooms as LudoRoomSnapshot[] : []
+      const awaiting = ludoVoiceAwaiting
+      if (awaiting?.phase === 'waiting' && !rooms.some((room) => room.id === awaiting.roomId)) ludoVoiceAwaiting = null
+      return
+    }
+    case 'error':
+      if (ludoVoiceAwaiting?.phase === 'game' && m.code === 'ludo_match_not_found') ludoVoiceAwaiting = null
+      return
+    case 'ludo_room_updated': {
+      ludoVoiceAwaiting = null
+      const room = m.room as LudoRoomSnapshot | undefined
+      if (room && typeof room.voiceTableId === 'string' && room.voiceTableId !== '') {
+        ludoVoice = { phase: 'waiting', roomId: room.id, voiceTableId: room.voiceTableId, seats: room.players.map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl })) }
+      } else if (ludoVoice?.phase === 'waiting') {
+        ludoVoice = null
+      }
+      return
+    }
+    case 'ludo_game_started':
+    case 'ludo_game_state': {
+      const snapshot = m.snapshot as LudoGameStateSnapshot | undefined
+      if (!snapshot) return
+      ludoVoiceAwaiting = null
+      const voiceTableId = m.voiceTableId
+      if (typeof voiceTableId === 'string' && voiceTableId !== '') {
+        const left = new Set<string>(snapshot.state.leftColors)
+        ludoVoice = { phase: 'game', matchId: snapshot.matchId, voiceTableId, seats: snapshot.players.filter((player) => !left.has(player.color)).map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl })) }
+      } else if (ludoVoice !== null && (ludoVoice.phase === 'waiting' || ludoVoice.matchId === snapshot.matchId)) {
+        // Без глас в този мач (или вече без право/край) — гласът се затваря.
+        ludoVoice = null
+      }
+      return
+    }
+    case 'ludo_room_left':
+    case 'ludo_room_kicked':
+      if (ludoVoice?.phase === 'waiting') ludoVoice = null
+      if (ludoVoiceAwaiting?.phase === 'waiting') ludoVoiceAwaiting = null
+      return
+    case 'ludo_match_left':
+      if (ludoVoice?.phase === 'game') ludoVoice = null
+      if (ludoVoiceAwaiting?.phase === 'game') ludoVoiceAwaiting = null
+      return
+    case 'connected':
+      // Нова връзка: чака се авторитетното състояние наново (стая/мач).
+      if (ludoVoice !== null) ludoVoiceAwaiting = ludoVoice.phase === 'waiting' ? { phase: 'waiting', roomId: ludoVoice.roomId } : { phase: 'game', matchId: ludoVoice.matchId }
+      ludoVoice = null
+      return
+    default:
+      return
+  }
 }
 
 function syncVoiceContext(): void {

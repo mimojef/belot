@@ -539,6 +539,8 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
       // Етап 3В: само 15/20/30; липса → 15 s (прилага се от сървъра); друга стойност → отказ.
       const turn = parseTableTurnSeconds(parsed.turnSeconds)
       if (turn === null) return null
+      // Етап 7: гласов чат — само boolean; правото (VIP/режим/лимит) решава voiceChatService.
+      if (parsed.voiceEnabled !== undefined && typeof parsed.voiceEnabled !== 'boolean') return null
       return {
         type: 'create_ludo_room',
         stake: parsed.stake,
@@ -547,6 +549,7 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
         ...(parsed.locked === true ? { locked: true as const } : {}),
         ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}),
         ...(turn.seconds !== undefined ? { turnSeconds: turn.seconds } : {}),
+        ...(parsed.voiceEnabled === true ? { voiceEnabled: true as const } : {}),
       }
     }
 

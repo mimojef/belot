@@ -1130,6 +1130,10 @@ export type CreateLobbyFlowControllerOptions = {
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   /** Етап 6: след всяко рендериране на „Свара“ — текстовият чат и гласът се закачат (main.ts). */
   onSvaraCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
+  /** Етап 7: след всяко рендериране на лобито/чакалнята на „Човече“ — текстовият чат и гласовата лента (main.ts). */
+  onLudoCommunicationRendered?: (input: { root: HTMLElement; room: import('../network/createGameServerClient').LudoRoomSnapshot | null; light: boolean }) => void
+  /** Етап 7: след всяко прерисуване на играта на „Човече“ (участник) — гласовият бутон в долната лента. */
+  onLudoGameRendered?: () => void
   /** "Турнирни срещи" (Виж игрите) — live абонамент за резултатите на срещите в турнир. */
   onTournamentMatchesSubscribe?: (tournamentId: string, token: string) => void
   onTournamentMatchesUnsubscribe?: (tournamentId: string) => void
@@ -4311,6 +4315,12 @@ export function createLobbyFlowController(
         getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         getLevel: () => options.getAuthSession?.()?.profile?.level ?? null,
         loadVoiceCreateOption: options.loadVoiceCreateOption,
+        // Етап 7: „Гласов чат“ без VIP → VIP прозорецът; чатът и гласът след всяко рендериране.
+        onGetVip: () => {
+          state.shopActiveTab = 'vip'
+          void showShopPanel()
+        },
+        onCommunicationRendered: (input) => options.onLudoCommunicationRendered?.(input),
         onBack: showMoreGamesPage,
         onRefresh: () => options.onLudoRoomsOpen?.(),
         onRefreshGames: () => options.onLudoGamesOpen?.(),
@@ -4487,6 +4497,8 @@ export function createLobbyFlowController(
       root: overlayRoot,
       players,
       localColor,
+      // Етап 7: гласовият бутон се вгражда наново след всяко прерисуване (само участник).
+      onRendered: () => options.onLudoGameRendered?.(),
       authoritative: {
         initialSnapshot: snapshot,
         // Виж _ludoGameplayActionResponsesPending doc коментара при
@@ -22600,6 +22612,10 @@ export function createLobbyFlowController(
         state.errorText = MATCHMAKING_INTERRUPTED_TEXT
       }
       if (_svaraReconnect) options.onSvaraTablesOpen?.()
+      // Етап 7: отворена чакалня/лоби на „Човече“ — сървърът привързва
+      // стаята към новата връзка (request_ludo_rooms_list → reconnectMember):
+      // текстовият чат и гласът в чакалнята продължават след прекъсването.
+      if (state.currentScreen === 'ludo-lobby' && _ludoLobbyController) options.onLudoRoomsOpen?.()
       // Етап 5: висящите покани (изпратени и получени) — от сървъра при всяка
       // нова връзка (refresh/reconnect), на която и да е страница.
       if (options.getAuthSession?.()?.profile?.profileId) {

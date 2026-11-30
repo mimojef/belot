@@ -331,6 +331,7 @@ import { computeLudoFormulaPrize, createLudoEconomyStore } from './db/ludoEconom
 import { checkEntryFeePolicy, parseCommissionPercent } from './economy/entryLevelPolicy.js'
 import { createActiveLudoMatchSnapshotStore } from './db/activeLudoMatchSnapshotStore.js'
 import { createAttemptLudoRoomStart } from './game/attemptLudoRoomStart.js'
+import { createLudoTableCommunication, type LudoCommunicationMatch } from './game/ludoTableCommunication.js'
 import { createMatchRoomsStore } from './db/matchRoomsStore.js'
 import { createEntryLevelCatalogReader, tryBuildPublicEntryCatalogPayload } from './economy/entryLevelCatalogReader.js'
 import { pinLegacyBelotFinancialTerms, withPinnedBelotFinancialTerms } from './economy/belotFinancialTerms.js'
@@ -533,6 +534,7 @@ import type {
   ClientMessage,
   CrossGameCommitmentLocation,
   LudoRoomSnapshot,
+  LudoRoomUpdatedMessage,
   PrivateRoomSnapshot,
   PrivateGamesListMessage,
   MatchmakingWaitingCountsMessage,
@@ -1266,6 +1268,15 @@ const voiceChatService = createVoiceChatService({
       gameId: 'svara',
       resolveSeat: (profileId, table) => svaraLobby.resolveVoiceSeat(profileId, table),
       listRestoredTables: () => svaraLobby.listVoiceRestoredTables(),
+    },
+    // Етап 7: „Не се сърди човече“ — същата обща услуга и същият общ лимит.
+    // Чакалнята (стаята) и мачът са с една и съща гласова маса; мястото идва
+    // от авторитетната стая/мач (напуснал → окончателно напуснал). Чакащите
+    // стаи не се възстановяват след рестарт → гласът им се освобождава.
+    {
+      gameId: 'ludo',
+      resolveSeat: (profileId, table) => ludoComm.resolveVoiceSeat(profileId, table),
+      listRestoredTables: () => ludoComm.listVoiceRestoredTables(),
     },
   ],
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
@@ -6648,7 +6659,14 @@ const svaraGameTableAdapter: GameTableAdapter = {
   chatDelivery: 'table',
   findMembership: (connectionId) => svaraLobby.findChatMembership(connectionId),
 }
-const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter])
+// Етап 7: „Човече“ — само чакащата стая (след старта стаята не съществува →
+// няма членство → сървърът отказва чата); разпращане с общите table_chat_*.
+const ludoGameTableAdapter: GameTableAdapter = {
+  gameId: 'ludo',
+  chatDelivery: 'table',
+  findMembership: (connectionId) => ludoComm.findChatMembership(connectionId),
+}
+const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter, ludoGameTableAdapter])
 const tableChat = createTableChatService({
   registry: gameTableRegistry,
   store: privateRoomChatStore,
@@ -6747,6 +6765,30 @@ function buildLudoRoomSnapshot(room: LudoRoom): LudoRoomSnapshot {
     turnSeconds: tableTurnSecondsOrDefault(room.turnSeconds),
     ...(room.locked === true ? { locked: true as const } : {}),
     ...(room.waitMinutes !== undefined && room.expiresAt !== undefined ? { waitMinutes: room.waitMinutes, expiresAt: room.expiresAt } : {}),
+    // Етап 7: само знакът „с глас“ — гласовата маса стига само до седналите (ludoRoomUpdatedMessageFor).
+    ...(room.voiceTableId !== undefined ? { voiceChat: true as const } : {}),
+  }
+}
+
+/**
+ * Етап 7: ludo_room_updated към седнал участник — с гласовата маса и
+ * решението за говорене (само на стая с глас). Списъкът никога не я съдържа.
+ */
+function ludoRoomUpdatedMessageFor(room: LudoRoom, profileId: string | null): LudoRoomUpdatedMessage {
+  const snapshot = buildLudoRoomSnapshot(room)
+  const voiceTableId = ludoComm.roomVoiceTableIdFor(room, profileId)
+  if (voiceTableId === null || profileId === null) return { type: 'ludo_room_updated', room: snapshot }
+  return { type: 'ludo_room_updated', room: { ...snapshot, voiceTableId }, voiceSpeak: ludoComm.describeSpeak(voiceTableId, profileId) }
+}
+
+/** Етап 7: гласовите полета на съобщение за мача към ТОЗИ участник (само с право на глас). */
+function ludoMatchVoiceFieldsFor(snapshot: LudoMatchSnapshot, profileId: string): { voiceTableId?: string; voiceSpeak?: ReturnType<typeof ludoComm.describeSpeak> } {
+  try {
+    const voiceTableId = ludoComm.matchVoiceTableIdFor(snapshot as LudoCommunicationMatch, profileId)
+    return voiceTableId === null ? {} : { voiceTableId, voiceSpeak: ludoComm.describeSpeak(voiceTableId, profileId) }
+  } catch (error) {
+    console.error('[ludo-communication] voice fields failed', error instanceof Error ? error.message : String(error))
+    return {}
   }
 }
 
@@ -6760,8 +6802,7 @@ function broadcastLudoRoomsList(): void {
 }
 
 function sendLudoRoomUpdate(room: LudoRoom): void {
-  const snapshot = buildLudoRoomSnapshot(room)
-  room.players.forEach((player) => safeSendToConnection(player.connectionId, { type: 'ludo_room_updated', room: snapshot }))
+  room.players.forEach((player) => safeSendToConnection(player.connectionId, ludoRoomUpdatedMessageFor(room, player.profileId)))
 }
 
 // ─── "Играещи"/"Приключили" lobby listing за /games/ludo (виж
@@ -6848,7 +6889,8 @@ function toLudoGameProtocolSnapshot(snapshot: LudoMatchSnapshot) {
   // Етап 3А: roomAccess (правото за гледане на мач от заключена стая) е
   // също само сървърно — не стига до клиента.
   // Етап 3В: deadlineTurn (за кой ход е записаният срок) е само за възстановяването.
-  const { diceLuckByColor: _diceLuckByColor, roomAccess: _roomAccess, deadlineTurn: _deadlineTurn, ...clientSnapshot } = snapshot
+  // Етап 7: voiceTableId — само към участник с право на глас (ludoMatchVoiceFieldsFor), не в общия snapshot (и към зрителите).
+  const { diceLuckByColor: _diceLuckByColor, roomAccess: _roomAccess, deadlineTurn: _deadlineTurn, voiceTableId: _voiceTableId, ...clientSnapshot } = snapshot
   return {
     ...clientSnapshot,
     winnerProfileId: snapshot.state.winnerColor === null
@@ -7363,6 +7405,11 @@ const ludoMatchRuntime = createLudoMatchRuntime({
         console.error(`[ludo-room-match] failed to record finish for match=${snapshot.matchId}`, error)
       }
     }
+    // Етап 7: гласът — напуснал губи правото; край → масата се освобождава.
+    // СЛЕД уреждането/изплащането по-горе; грешка тук никога не спира мача.
+    try { ludoComm.matchChanged(snapshot as LudoCommunicationMatch) } catch (error) {
+      console.error(`[ludo-communication] match change failed match=${snapshot.matchId}`, error instanceof Error ? error.message : String(error))
+    }
     const protocolSnapshot = toLudoGameProtocolSnapshot(snapshot)
     const type = snapshot.revision === 0 ? 'ludo_game_started' : 'ludo_game_state'
     // Виж activeLudoGiftsByMatchId doc коментара по-горе — reconciliation на
@@ -7392,6 +7439,7 @@ const ludoMatchRuntime = createLudoMatchRuntime({
         walletBalance: ludoEconomyStore.getWalletBalance(player.profileId),
         prizeAmount: winnerPayout && winnerPayout.profileId === player.profileId ? winnerPayout.prizeAmount : null,
         activeLudoGifts,
+        ...ludoMatchVoiceFieldsFor(snapshot, player.profileId),
       })
     }
     // Spectator fan-out ("Гледай", Phase 1) — чисто additive, СЛЕД
@@ -7453,13 +7501,24 @@ const ludoRoomsStore = createLudoRoomsStore({
     } catch (error) {
       console.error(`[ludo-room-match] failed to record start for match=${matchId}`, error)
     }
+    // Етап 7: същата гласова маса продължава в мача (защитено — не спира старта).
+    ludoComm.matchStarted(room, matchId)
   },
   onMemberKicked: (room, player) => {
+    // Етап 7: премахнатият губи гласа веднага (сървърът прекратява сесията).
+    ludoComm.memberLeft(room, player.profileId, 'kicked')
     safeSendToConnection(player.connectionId, { type: 'ludo_room_kicked', ludoRoomId: room.id })
     sendLudoRoomUpdate(room)
   },
+  // Етап 7: седнал/станал в чакалнята → гласовото участие (общата услуга).
+  onMemberJoined: (room, player) => ludoComm.memberJoined(room, player.profileId),
+  onMemberLeft: (room, player) => ludoComm.memberLeft(room, player.profileId, 'left_waiting_room'),
   // Етап 3А: стаята започна или се изпразни → висящите покани за нея се отменят.
-  onRoomRemoved: (room) => tableInvites.clearTable('ludo', room.id),
+  // Етап 7: + край на текстовия чат; гласът — освобождава се (освен при старт).
+  onRoomRemoved: (room, reason) => {
+    tableInvites.clearTable('ludo', room.id)
+    ludoComm.roomRemoved(room, reason)
+  },
   // Етап 3Б: времето за изчакване изтече — стаята е закрита (поканите и правата
   // са премахнати с onRoomRemoved/самата стая). Без удържане: входът се взема
   // само при реален старт. ludo_room_left връща сегашните клиенти към списъка.
@@ -7470,6 +7529,31 @@ const ludoRoomsStore = createLudoRoomsStore({
       safeSendToConnection(player.connectionId, { type: 'ludo_room_left', ludoRoomId: room.id })
     }
   },
+})
+
+// Етап 7: текстов чат в чакалнята и VIP гласов чат на „Човече“ — само през
+// общите tableChatService и voiceChatService (без нов регистър/лимит/LiveKit).
+const ludoComm = createLudoTableCommunication({
+  voice: {
+    reserve: (profileId) => {
+      const result = voiceChatService.reserveVoiceTable({ gameId: 'ludo', profileId, isFullAdmin: authStore.getAccountRoleForProfile(profileId) === 'admin' })
+      return result.ok ? { ok: true, voiceTableId: result.voiceTableId } : { ok: false, message: result.message }
+    },
+    abortReservation: (voiceTableId) => voiceChatService.abortReservation(voiceTableId),
+    attachWaitingTable: (voiceTableId, roomId, creatorProfileId) => voiceChatService.attachWaitingTable(voiceTableId, roomId, creatorProfileId),
+    memberSeated: (voiceTableId, profileId) => voiceChatService.onMemberSeated(voiceTableId, profileId),
+    memberRemoved: (voiceTableId, profileId, reason) => voiceChatService.onMemberRemoved(voiceTableId, profileId, reason),
+    waitingEnded: (voiceTableId, reason) => voiceChatService.onWaitingRoomEnded(voiceTableId, reason),
+    matchStarted: (voiceTableId, matchId) => voiceChatService.onMatchStarted(voiceTableId, matchId),
+    matchRemoved: (voiceTableId) => voiceChatService.onMatchRemoved(voiceTableId),
+    describeSpeak: (voiceTableId, profileId) => voiceChatService.describeSpeakPreview(voiceTableId, profileId),
+  },
+  getRoomById: (roomId) => ludoRoomsStore.getRoomById(roomId),
+  getRoomByConnectionId: (connectionId) => ludoRoomsStore.getRoomByConnectionId(connectionId),
+  getMatch: (matchId) => ludoMatchRuntime.getMatch(matchId),
+  liveConnectionIdOf: (profileId) => Object.values(serverState.connections).find((candidate) => candidate.profileId === profileId && candidate.status === 'connected')?.id ?? null,
+  onTableChatEnded: (roomId) => tableChat.clearTable('ludo', roomId),
+  onError: (error) => console.error('[ludo-communication] failed', error instanceof Error ? error.message : String(error)),
 })
 
 // Canonical единствена orchestration точка за ВСЕКИ реален Ludo start path
@@ -7583,6 +7667,13 @@ for (const room of Object.values(serverState.rooms)) {
 const restoredLudoMatches = activeLudoMatchSnapshotStore.loadActiveMatches()
 for (const persisted of restoredLudoMatches) {
   ludoMatchRuntime.restoreMatch(persisted)
+  // Етап 7: гласът на възстановения мач (без събития; общата услуга сверява при boot).
+  try {
+    const restored = ludoMatchRuntime.getMatch(persisted.matchId)
+    if (restored) ludoComm.matchRestored(restored)
+  } catch (error) {
+    console.error(`[ludo-communication] restore failed match=${persisted.matchId}`, error instanceof Error ? error.message : String(error))
+  }
   // "Играещи"/"Приключили" lobby history — boot-recovery gap fix: normal
   // start records the "playing" row via ludoRoomsStore.onRoomReady (виж
   // recordLudoRoomMatchStarted по-горе), но restoreMatch() тук инжектира
@@ -29824,7 +29915,7 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
         const latestConnection = getConnectionById(serverState, connection.id)
         if (latestConnection?.profileId) {
           const room = ludoRoomsStore.reconnectMember(connection.id, latestConnection.profileId)
-          if (room) safeSendToConnection(connection.id, { type: 'ludo_room_updated', room: buildLudoRoomSnapshot(room) })
+          if (room) safeSendToConnection(connection.id, ludoRoomUpdatedMessageFor(room, latestConnection.profileId))
         }
         safeSendToConnection(connection.id, {
           type: 'ludo_rooms_list',
@@ -29855,23 +29946,51 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           safeSendToConnection(connection.id, { type: 'error', message: eligibility.message, code: eligibility.code })
           return
         }
-        const result = ludoRoomsStore.createRoom({
-          connectionId: connection.id,
-          profileId: latestConnection.profileId,
-          displayName: profile.displayName,
-          avatarUrl: profile.avatarUrl,
-          stake: message.stake,
-          playerCount: message.playerCount,
-          manualStart: message.manualStart,
-          ...(message.locked === true ? { locked: true } : {}),
-          // Етап 3Б: само изрично избран срок; без него — без срок (досегашното поведение).
-          ...(message.waitMinutes !== undefined ? { waitMinutes: message.waitMinutes } : {}),
-          // Етап 3В: само изрично избрано време за ход; без него — 15 s (досегашното поведение).
-          ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}),
-        })
-        if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
-        else {
-          safeSendToConnection(connection.id, { type: 'ludo_room_updated', room: buildLudoRoomSnapshot(result.room) })
+        // Етап 7: гласовата маса се резервира АТОМАРНО преди стаята (общият
+        // лимит и правата — в voiceChatService). Не може → стаята НЕ се
+        // създава (без автоматична стая без глас); клиентът решава.
+        let voiceTableId: string | undefined
+        if (message.voiceEnabled === true) {
+          // Вече седнал в стая → обичайният отказ по-долу, без да се заема гласов слот.
+          if (ludoRoomsStore.getRoomByConnectionId(connection.id) || ludoRoomsStore.getRoomByProfileId(latestConnection.profileId)) {
+            safeSendToConnection(connection.id, { type: 'error', message: 'Вече участваш в Ludo игра.', code: 'ludo_room_duplicate_member' })
+            return
+          }
+          const reservation = ludoComm.reserveVoice(latestConnection.profileId)
+          if (!reservation.ok) {
+            safeSendToConnection(connection.id, { type: 'error', message: reservation.message, code: 'voice_unavailable' })
+            return
+          }
+          voiceTableId = reservation.voiceTableId
+        }
+        let result: ReturnType<typeof ludoRoomsStore.createRoom>
+        try {
+          result = ludoRoomsStore.createRoom({
+            connectionId: connection.id,
+            profileId: latestConnection.profileId,
+            displayName: profile.displayName,
+            avatarUrl: profile.avatarUrl,
+            stake: message.stake,
+            playerCount: message.playerCount,
+            manualStart: message.manualStart,
+            ...(message.locked === true ? { locked: true } : {}),
+            // Етап 3Б: само изрично избран срок; без него — без срок (досегашното поведение).
+            ...(message.waitMinutes !== undefined ? { waitMinutes: message.waitMinutes } : {}),
+            // Етап 3В: само изрично избрано време за ход; без него — 15 s (досегашното поведение).
+            ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}),
+            ...(voiceTableId !== undefined ? { voiceTableId } : {}),
+          })
+        } catch (error) {
+          // Неуспешно създаване → резервираният гласов слот не остава зает.
+          if (voiceTableId !== undefined) ludoComm.abortVoice(voiceTableId)
+          throw error
+        }
+        if (!result.ok) {
+          if (voiceTableId !== undefined) ludoComm.abortVoice(voiceTableId)
+          safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
+        } else {
+          ludoComm.roomCreated(result.room)
+          safeSendToConnection(connection.id, ludoRoomUpdatedMessageFor(result.room, latestConnection.profileId))
           // Заключена стая — само персоналните покани (Етап 3А), без общото известие.
           if (result.room.locked !== true) notifyPrivateTableCreated('ludo', result.room.id, latestConnection.profileId)
         }
@@ -29956,6 +30075,7 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
             walletBalance: ludoEconomyStore.getWalletBalance(latestConnection.profileId),
             prizeAmount: null,
             activeLudoGifts: buildActiveLudoGiftsSnapshot(snapshot.matchId),
+            ...ludoMatchVoiceFieldsFor(snapshot, latestConnection.profileId),
           })
         } else {
           // Explicit canonical not-found (виж task spec §8) — преди тази

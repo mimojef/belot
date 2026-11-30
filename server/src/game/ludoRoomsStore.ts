@@ -42,6 +42,11 @@ export type LudoRoom = {
    * старта. Записва се само избор, различен от 15 s; липсва → 15 s.
    */
   turnSeconds?: TableTurnSeconds
+  /**
+   * Етап 7: VIP гласовият чат на стаята (общият voiceChatService) — резервиран
+   * атомарно преди стаята; същата гласова маса продължава в мача. Липсва → без глас.
+   */
+  voiceTableId?: string
 }
 
 export type LudoRoomErrorCode =
@@ -68,8 +73,15 @@ type Callbacks = {
   // 2-player стаи от persisted snapshot-а).
   onRoomReady: (room: LudoRoom, matchId: string, precomputed?: LudoInitialMatchData) => void
   onMemberKicked: (room: LudoRoom, player: LudoRoomPlayer) => void
-  /** Етап 3А: стаята излезе от чакалнята (старт или последният напусна) — отмяна на поканите. */
-  onRoomRemoved?: (room: LudoRoom) => void
+  /**
+   * Етап 3А: стаята излезе от чакалнята (старт или последният напусна) — отмяна на поканите.
+   * reason (Етап 7): 'started' — реален старт (следва onRoomReady); 'expired' — изтекъл срок; 'empty' — последният напусна.
+   */
+  onRoomRemoved?: (room: LudoRoom, reason: 'started' | 'expired' | 'empty') => void
+  /** Етап 7: седнал участник (за общия гласов чат). */
+  onMemberJoined?: (room: LudoRoom, player: LudoRoomPlayer) => void
+  /** Етап 7: участникът напусна чакалнята (сам или изваден при старта поради баланс). */
+  onMemberLeft?: (room: LudoRoom, player: LudoRoomPlayer) => void
   /**
    * Етап 3Б: срокът за изчакване изтече — стаята вече е премахната (местата и
    * правата за сядане са освободени, onRoomRemoved е извикан). Без удържане.
@@ -123,7 +135,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     rooms.delete(room.id)
     room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
     callbacks.onRoomsChanged()
-    callbacks.onRoomRemoved?.(room)
+    callbacks.onRoomRemoved?.(room, 'expired')
     callbacks.onRoomExpired?.(room)
     return true
   }
@@ -154,7 +166,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     rooms.delete(room.id)
     room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
     callbacks.onRoomsChanged()
-    callbacks.onRoomRemoved?.(room)
+    callbacks.onRoomRemoved?.(room, 'started')
     callbacks.onRoomReady(room, matchId, precomputed)
     return room
   }
@@ -172,6 +184,8 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     waitMinutes?: TableWaitMinutes
     /** Етап 3В: време за избор на ход; липса → 15 s. */
     turnSeconds?: TableTurnSeconds
+    /** Етап 7: вече резервираната гласова маса (index.ts); липса → без глас. */
+    voiceTableId?: string
   }): { ok: true; room: LudoRoom } | Failure {
     if (findByConnection(input.connectionId) || findByProfile(input.profileId)) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
@@ -192,6 +206,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
       ...(input.locked === true ? { locked: true, authorizedProfileIds: new Set([input.profileId]) } : {}),
       ...(input.waitMinutes !== undefined ? { waitMinutes: input.waitMinutes, expiresAt: clock.now() + tableWaitMs(input.waitMinutes) } : {}),
       ...(input.turnSeconds !== undefined && input.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? { turnSeconds: input.turnSeconds } : {}),
+      ...(input.voiceTableId !== undefined ? { voiceTableId: input.voiceTableId } : {}),
     }
     rooms.set(room.id, room)
     connectionToRoom.set(input.connectionId, room.id)
@@ -220,13 +235,15 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
       return fail('ludo_room_locked', 'Масата е заключена — нужна е покана.')
     }
 
-    room.players.push({
+    const joined: LudoRoomPlayer = {
       connectionId: input.connectionId,
       profileId: input.profileId,
       displayName: input.displayName,
       avatarUrl: input.avatarUrl,
-    })
+    }
+    room.players.push(joined)
     connectionToRoom.set(input.connectionId, room.id)
+    callbacks.onMemberJoined?.(room, joined)
     const readyToStart = !room.manualStart && room.players.length === room.playerCount
     // При readyToStart НЕ викаме onRoomsChanged тук — caller-ът (index.ts)
     // ще извика attemptLudoRoomStart() веднага след return, което или
@@ -246,8 +263,9 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     room.players = room.players.filter((item) => item.connectionId !== connectionId)
     if (room.players.length === 0) { rooms.delete(room.id); cancelExpiry(room.id) }
     else if (player?.profileId === room.hostProfileId) room.hostProfileId = room.players[0]!.profileId
+    if (player) callbacks.onMemberLeft?.(room, player)
     callbacks.onRoomsChanged()
-    if (!rooms.has(room.id)) callbacks.onRoomRemoved?.(room)
+    if (!rooms.has(room.id)) callbacks.onRoomRemoved?.(room, 'empty')
     return rooms.get(room.id) ?? null
   }
 

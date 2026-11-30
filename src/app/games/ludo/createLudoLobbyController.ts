@@ -27,8 +27,15 @@ type Options = {
   getBalance?: () => number | null
   /** Етап 4: текущото ниво на профила (null — неизвестно → 1). */
   getLevel?: () => number | null
-  /** Етап 4: видимостта на гласовия чат в „Нова маса“ (общите правила на Белот); null — скрит. */
-  loadVoiceCreateOption?: () => Promise<{ visible: boolean } | null>
+  /** Видимостта и правото за гласов чат в „Нова маса“ (общите правила на Белот); null — скрит. */
+  loadVoiceCreateOption?: () => Promise<{ visible: boolean; canCreate?: boolean } | null>
+  /** Етап 7: „Гласов чат“ без VIP → VIP прозорецът (магазинът). */
+  onGetVip?: () => void
+  /**
+   * Етап 7: след всяко рендериране — текстовият чат и гласовата лента (общите
+   * услуги) се закачат към мястото си в чакалнята. Възлите им са постоянни.
+   */
+  onCommunicationRendered?: (input: { root: HTMLElement; room: LudoRoomSnapshot | null; light: boolean }) => void
   onBack: () => void
   onRefresh: () => void
   onRefreshGames: () => void
@@ -185,8 +192,9 @@ export function createLudoLobbyController(options: Options) {
   let createPending = false
   let createError: string | null = null
   let createPendingTimer: ReturnType<typeof setTimeout> | null = null
-  // Етап 4: гласовият чат се показва само като „Скоро“ (сървърът на „Човече“ още няма гласова маса).
+  // Етап 7: гласовият чат във „Нова маса“ — общите правила (режим, VIP); сървърът проверява отново.
   let voiceVisible = false
+  let voiceCanCreate = false
   function setCreatePending(pending: boolean, errorText: string | null = null): void {
     createPending = pending
     createError = errorText
@@ -201,9 +209,17 @@ export function createLudoLobbyController(options: Options) {
   async function loadVoiceVisibility(): Promise<void> {
     if (!options.loadVoiceCreateOption) return
     let visible = false
-    try { visible = (await options.loadVoiceCreateOption())?.visible === true } catch { visible = false }
-    const changed = visible !== voiceVisible
+    let canCreate = false
+    try {
+      const option = await options.loadVoiceCreateOption()
+      visible = option?.visible === true
+      canCreate = visible && option?.canCreate === true
+    } catch { visible = false; canCreate = false }
+    const changed = visible !== voiceVisible || canCreate !== voiceCanCreate
     voiceVisible = visible
+    voiceCanCreate = canCreate
+    // Без право — изборът не се изпраща (сървърът пак би отказал).
+    if (!canCreate && createDraft.voiceEnabled) createDraft = { ...createDraft, voiceEnabled: false }
     if (changed && createOpen) render()
   }
   let entryPicker: MobileEntryPickerState = { open: false, pending: null }
@@ -271,6 +287,7 @@ export function createLudoLobbyController(options: Options) {
   }
 
   function render(): void {
+    const chatFocus = captureChatFocus()
     light = options.root.closest('[data-lobby-member-mobile-light="1"]') !== null
     const body = myRoom ? renderWaiting(myRoom) : renderTabbedList()
     if (light) {
@@ -294,6 +311,7 @@ export function createLudoLobbyController(options: Options) {
       ${createOpen ? renderCreateModal() : ''}
     </section>`
       wire()
+      notifyCommunication(chatFocus)
       return
     }
     options.root.innerHTML = `<section data-ludo-lobby="1" class="ludo-lobby-page" style="background:#030303;color:#fff;font-family:Arial,sans-serif;box-sizing:border-box;overflow-x:hidden;">
@@ -333,6 +351,7 @@ export function createLudoLobbyController(options: Options) {
       ${createOpen ? renderCreateModal() : ''}
     </section>`
     wire()
+    notifyCommunication(chatFocus)
   }
 
   function renderActionRow(rightContent: string): string {
@@ -545,6 +564,8 @@ export function createLudoLobbyController(options: Options) {
   function waitingMetaSuffix(room: LudoRoomSnapshot): string {
     const parts: string[] = []
     if (room.locked) parts.push(hasRoomInvite(room.id) || myRoom?.id === room.id ? 'Заключена' : '<span data-ludo-room-invite-required="1">Заключена · Необходима е покана</span>')
+    // Етап 7: стаята е с VIP гласов чат.
+    if (room.voiceChat) parts.push('<span data-ludo-voice-badge="1">Гласов чат</span>')
     if (room.turnSeconds !== undefined && room.turnSeconds !== 15) parts.push(`Ход ${room.turnSeconds} s`)
     if (room.expiresAt !== undefined) parts.push(`<span data-ludo-room-wait-until="1">${formatTableWaitUntil(room.expiresAt)}</span>`)
     return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
@@ -601,6 +622,10 @@ export function createLudoLobbyController(options: Options) {
       startAttributes: 'data-ludo-room-start="1"',
       invite: options.tableInvites ? { available: invite.available, pendingCount: options.tableInvites.pendingCount(room.id) } : null,
       serverNow: sharedServerClock.getServerNow(),
+      // Етап 7: гласът (лентата на общия voiceMobileUi — само при стая с глас и
+      // седнал участник) и текстовият чат (общият tableChatService). Възлите се
+      // закачат след рендерирането (onCommunicationRendered) — не се дублират.
+      communicationHtml: `${room.voiceTableId ? '<div data-voice-waiting-strip="1" style="margin-bottom:10px;"></div>' : ''}<div data-table-chat-host="1"></div>`,
     })
   }
 
@@ -628,7 +653,7 @@ export function createLudoLobbyController(options: Options) {
       balance: options.getBalance?.() ?? null,
       level: options.getLevel?.() ?? null,
       entryPicker,
-      voice: voiceVisible ? 'coming-soon' : 'hidden',
+      voice: !voiceVisible ? 'hidden' : voiceCanCreate ? 'available' : 'vip-required',
       pending: createPending,
       errorText: createError,
       submitLabel: 'Създай маса',
@@ -711,9 +736,36 @@ export function createLudoLobbyController(options: Options) {
       createDraft = values
       setCreatePending(true)
       // Прозорецът остава отворен до отговора: успех → собствената стая (setMyRoom), отказ → съобщение във формата.
-      options.onCreate(values.entry, values.playerCount, values.manualStart, { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds })
+      options.onCreate(values.entry, values.playerCount, values.manualStart, { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds,
+        ...(voiceVisible && voiceCanCreate && values.voiceEnabled ? { voiceEnabled: true } : {}) })
       render()
     })
+    // Етап 7: „Гласов чат“ без VIP → VIP прозорецът (формата се затваря).
+    options.root.querySelector('[data-ludo-create-form] [data-table-create-voice="vip-required"]')?.addEventListener('click', () => {
+      closeCreate()
+      render()
+      options.onGetVip?.()
+    })
+  }
+
+  /**
+   * Етап 7: чатът и гласът се закачат към местата си след всяко рендериране.
+   * Списъкът се обновява често (всяка промяна на стая) — полето за писане в
+   * чата запазва фокуса и курсора при преместването на постоянния възел.
+   */
+  function notifyCommunication(focused: { element: HTMLInputElement | HTMLTextAreaElement; start: number | null; end: number | null } | null = null): void {
+    try { options.onCommunicationRendered?.({ root: options.root, room: myRoom, light }) } catch { /* чатът/гласът никога не спират играта */ }
+    if (focused !== null && focused.element.isConnected && document.activeElement !== focused.element) {
+      try {
+        focused.element.focus({ preventScroll: true })
+        if (focused.start !== null && focused.end !== null) focused.element.setSelectionRange(focused.start, focused.end)
+      } catch { /* без значение */ }
+    }
+  }
+  function captureChatFocus(): { element: HTMLInputElement | HTMLTextAreaElement; start: number | null; end: number | null } | null {
+    const active = document.activeElement
+    if (!(active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) || !options.root.contains(active) || active.closest('[data-table-chat-host="1"]') === null) return null
+    return { element: active, start: active.selectionStart, end: active.selectionEnd }
   }
 
   function requestExit(): void {
@@ -732,7 +784,13 @@ export function createLudoLobbyController(options: Options) {
   options.onRefresh()
   options.onRefreshGames()
   return {
-    setRooms(next: LudoRoomSnapshot[]) { rooms = next; myRoom = next.find((room) => room.players.some((player) => player.profileId === options.localProfileId)) ?? null; render() },
+    setRooms(next: LudoRoomSnapshot[]) {
+      rooms = next
+      const listed = next.find((room) => room.players.some((player) => player.profileId === options.localProfileId)) ?? null
+      // Етап 7: списъкът никога не съдържа гласовата маса — пази се от последния ludo_room_updated за същата стая.
+      myRoom = listed !== null && myRoom?.id === listed.id && myRoom.voiceTableId ? { ...listed, voiceTableId: myRoom.voiceTableId } : listed
+      render()
+    },
     setMyRoom(room: LudoRoomSnapshot | null) {
       // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (чакащата стая).
       if (room !== null && createOpen) closeCreate()

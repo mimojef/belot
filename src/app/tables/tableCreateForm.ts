@@ -71,9 +71,9 @@ export type TableCreateEntry = {
 
 /**
  * Гласов чат (общите правила на Белот — GET /api/voice/create-option):
- * 'hidden' — режимът не го показва; 'coming-soon' — играта още няма гласова
- * маса (Човече; само информация, без поле); 'available' — истински избор
- * (Етап 6: „Свара“); 'vip-required' — заключен ред, който отваря VIP.
+ * 'hidden' — режимът не го показва; 'coming-soon' — игра без гласова маса
+ * (само информация, без поле; в момента не се ползва); 'available' — истински
+ * избор („Свара“ — Етап 6, „Човече“ — Етап 7); 'vip-required' — заключен ред, който отваря VIP.
  * Правото (VIP/режим/лимит) проверява сървърът при създаването.
  */
 export type TableCreateVoiceOption = 'hidden' | 'coming-soon' | 'available' | 'vip-required'

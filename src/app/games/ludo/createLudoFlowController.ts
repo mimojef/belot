@@ -102,6 +102,8 @@ export interface LudoFlowControllerOptions {
   root: HTMLElement
   onExit: (matchId?: string) => void
   onGameEndAcknowledged?: (matchId: string) => void
+  /** Етап 7: след всяко пълно прерисуване (гласовият бутон се вгражда наново в долната лента). */
+  onRendered?: () => void
   players?: Record<LudoColor, LudoPlayer>
   localColor?: LudoColor
   authoritative?: {
@@ -1128,6 +1130,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     wireEvents()
     syncGiftOverlays()
     syncPhraseBubbles()
+    try { options.onRendered?.() } catch { /* гласът никога не спира играта */ }
   }
 
   // Ludo "Настройки" popup (виж task-а "Ludo sound settings") — reuse-ва
