@@ -11,7 +11,7 @@
 //
 // light — светлият мобилен дизайн (renderLobbyScreen.ts,
 // GUEST_MOBILE_LIGHT_INFO_VIEWS), общ за гост и регистриран. Ludo лобито
-// изисква профил, затова за гост картата е data-lobby-guest-auth-gate
+// изисква профил, затова за гост картата е data-lobby-guest-game
 // (подканата за вход), както "Създай игра" в гост лобито; за регистриран
 // (isMember) — data-ludo-play-button.
 // Картите на игрите са в обща мрежа: по 2 на ред при достатъчно ширина
@@ -22,6 +22,10 @@
 const GAMES_GRID_STYLE = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));align-items:start;'
 
 export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, showSvara = false, light = false, isMember = false): string {
+  // Гост (без профил/сесия): „Свара“ и „Човече“ се виждат, но картите само
+  // отварят прозореца „нужен е профил“ (data-lobby-guest-game) — не играта.
+  // Регистриран: досегашното поведение (Свара — само при showSvara).
+  if (!isMember) showSvara = true
   if (light) return renderLightMoreGamesScreen(showLudo, showSvara, isMember)
   const padding = useMobileLayout ? '14px 12px 40px' : '28px 40px 60px'
 
@@ -36,7 +40,7 @@ export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, 
       <div data-more-games-grid="1" style="${GAMES_GRID_STYLE}gap:${useMobileLayout ? '14px' : '18px'};">
       ${showLudo ? `<div
         data-ludo-play-card="1"
-        data-ludo-play-button="1"
+        ${playAttributes('ludo', isMember)}
         role="button"
         tabindex="0"
         aria-label="Играй Не се сърди човече"
@@ -57,7 +61,7 @@ export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, 
 
       <div
         data-svara-play-card="1"
-        data-svara-play-button="1"
+        ${playAttributes('svara', isMember)}
         role="button"
         tabindex="0"
         aria-label="Играй Свара"
@@ -96,7 +100,7 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
       ${showLudo ? `<button
         type="button"
         data-ludo-play-card="1"
-        ${isMember ? 'data-ludo-play-button="1"' : 'data-lobby-guest-auth-gate="1"'}
+        ${playAttributes('ludo', isMember)}
         aria-label="Играй Не се сърди човече"
         style="${card}display:block;width:100%;padding:8px;cursor:pointer;line-height:0;font:inherit;text-align:left;"
       ><img
@@ -107,7 +111,7 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
 
       <div
         data-svara-play-card="1"
-        data-svara-play-button="1"
+        ${playAttributes('svara', isMember)}
         role="button"
         tabindex="0"
         aria-label="Играй Свара"
@@ -120,4 +124,10 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
       </div>
     </article>
   `
+}
+
+/** Регистриран — досегашните куки на играта; гост — само прозорецът „нужен е профил“ (renderLobbyScreen.ts). */
+function playAttributes(game: 'ludo' | 'svara', isMember: boolean): string {
+  if (!isMember) return `data-lobby-guest-game="${game}"`
+  return game === 'ludo' ? 'data-ludo-play-button="1"' : 'data-svara-play-button="1"'
 }

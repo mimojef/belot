@@ -266,7 +266,15 @@ const MISSION_TYPE_LABELS: Record<string, string> = {
   announce_belot: 'Обяви N белота',
 }
 
-export type LobbyAuthModalMode = 'closed' | 'cta' | 'login' | 'register' | 'forgot-password' | 'lobby-chat-guest'
+/**
+ * 'game-guest-svara' / 'game-guest-ludo' — гост натисна картата на игра в
+ * „Игри“: прозорец „нужен е профил“ с „Влез“ / „Регистрирай се“ (играта не се отваря).
+ */
+export type LobbyAuthModalMode = 'closed' | 'cta' | 'login' | 'register' | 'forgot-password' | 'lobby-chat-guest' | 'game-guest-svara' | 'game-guest-ludo'
+
+export function isGuestGameAuthModalMode(mode: LobbyAuthModalMode): mode is 'game-guest-svara' | 'game-guest-ludo' {
+  return mode === 'game-guest-svara' || mode === 'game-guest-ludo'
+}
 
 let _persistentAvatarInput: HTMLInputElement | null = null
 let _persistentGalleryInput: HTMLInputElement | null = null
@@ -3377,6 +3385,9 @@ function renderAuthModal(state: LobbyScreenState, isGuestMobileLobby = false): s
   }
 
   const bonusText = formatAmount(state.signupBonusYellowCoins)
+  if (isGuestGameAuthModalMode(state.authModalMode)) {
+    return renderGuestGameAuthModal(state.authModalMode === 'game-guest-svara' ? 'svara' : 'ludo')
+  }
   if (isGuestMobileLobby && state.authModalMode === 'cta') {
     return renderGuestMobileLobbyAuthCtaModal(state, bonusText)
   }
@@ -3560,6 +3571,39 @@ function renderAuthModal(state: LobbyScreenState, isGuestMobileLobby = false): s
 // (renderAuthModal(state, isGuestMobileLobby)). Същите текстове и data-*
 // атрибути (root/backdrop/close/register/login/error) → същите действия,
 // затваряне и блокиране на лобито; рамката е guestAuthModalLightTheme().
+/**
+ * Гост натисна „Свара“ / „Не се сърди човече“ в „Игри“: играта не се отваря —
+ * прозорец в черно-златния стил (AUTH_MODAL_DARK_THEME) на desktop и mobile.
+ * Същите data-* като останалите режими: X, фон, клик извън прозореца;
+ * „Влез“ / „Регистрирай се“ отварят съществуващите форми (login/register).
+ */
+function renderGuestGameAuthModal(game: 'svara' | 'ludo'): string {
+  const th = AUTH_MODAL_DARK_THEME
+  const name = game === 'svara' ? '„Свара“' : '„Не се сърди човече“'
+  const banner = game === 'svara' ? '/images/games/svara-banner.webp' : '/images/games/ludo-banner.webp'
+  const info = game === 'svara'
+    ? 'Игра с виртуални чипове за 2–4 играчи. Входът е с виртуални жълтици; играта е само за развлечение и жълтиците не се осребряват (раздел 10А от Общите условия).'
+    : 'Класическата игра за 2 или 4 играчи — с приятели или с други играчи от Pika.bg.'
+  return `
+    <div data-lobby-auth-modal-root="1" data-lobby-guest-game-modal="${game}" ${th.root.replace('padding:24px;', 'padding:16px;box-sizing:border-box;')}>
+      <div data-lobby-auth-modal-backdrop="1" ${th.backdrop}></div>
+      <div role="dialog" aria-modal="true" aria-labelledby="lobby-guest-game-title" ${th.dialog.replace('width:min(92vw,480px);', 'width:min(100%,460px);box-sizing:border-box;max-height:calc(100dvh - 32px);overflow-y:auto;')}>
+        ${th.close}
+        <div style="display:grid;gap:14px;text-align:center;">
+          <img src="${banner}" alt="" style="display:block;width:100%;height:auto;border-radius:10px;border:1px solid rgba(212,165,32,0.45);" />
+          <div id="lobby-guest-game-title" style="font-size:22px;line-height:1.25;font-weight:900;${th.title}">За да играете ${name}, е необходим регистриран профил</div>
+          <div style="font-size:14px;line-height:1.55;${th.muted}font-weight:600;">${info}</div>
+          <div style="font-size:14px;line-height:1.55;${th.muted}font-weight:600;">Влезте в профила си или създайте нов, за да сядате на маси и да играете с други играчи.</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:4px;">
+            <button type="button" data-lobby-auth-login-button="1" ${th.ctaSecondary.replace('min-width:130px;', 'min-width:0;')}>Влез</button>
+            <button type="button" data-lobby-auth-register-button="1" ${th.ctaPrimary.replace('min-width:150px;', 'min-width:0;')}>Регистрирай се</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  `
+}
+
 function renderGuestMobileLobbyAuthCtaModal(state: LobbyScreenState, bonusText: string): string {
   const th = guestAuthModalLightTheme()
   return `
@@ -18138,7 +18182,7 @@ export function renderLobbyScreen(
               : state.view === 'terms' || state.view === 'privacy' || state.view === 'contact'
                 ? renderPublicLegalPage(state.view)
               : state.view === 'more-games'
-                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry)
+                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null)
               : state.view === 'ludo-lobby'
                 ? '<div data-ludo-lobby-mount="1"></div>'
               : state.view === 'svara'
@@ -18516,6 +18560,18 @@ export function renderLobbyScreen(
       }
       options.onAuthModeChange('cta')
     })
+  })
+
+  // „Игри“ за гост: картите на „Свара“ / „Човече“ не отварят играта — само
+  // прозореца „нужен е профил“ (сървърът така или иначе отказва на гост).
+  root.querySelectorAll<HTMLElement>('[data-lobby-guest-game]').forEach((card) => {
+    const open = (event: Event) => {
+      event.preventDefault()
+      const game = card.dataset.lobbyGuestGame
+      if (game === 'svara' || game === 'ludo') options.onAuthModeChange(`game-guest-${game}`)
+    }
+    card.addEventListener('click', open)
+    card.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') open(event) })
   })
 
   // Светлите информационни екрани за гост: вътрешните котви ("Съдържание" →

@@ -22603,6 +22603,14 @@ export function createLobbyFlowController(
     render()
   }
 
+  // Прозорецът „нужен е профил“ за игрите в „Игри“ (гост) се затваря и с Escape.
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || (state.authModalMode !== 'game-guest-svara' && state.authModalMode !== 'game-guest-ludo')) return
+    state.authModalMode = 'closed'
+    state.authErrorText = null
+    render()
+  })
+
   function handleServerMessage(message: ServerMessage): boolean {
     if (message.type === 'connected') {
       state.errorText = null
