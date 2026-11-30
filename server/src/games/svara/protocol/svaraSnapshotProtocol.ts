@@ -547,3 +547,77 @@ export function serializeSvaraSnapshotForClient(message: unknown): string {
   if (leaked) throw new SvaraSnapshotAccessError('not-a-snapshot', `snapshot contains internal key ${leaked}`)
   return JSON.stringify(message)
 }
+
+// ── Административно наблюдение (зрител, само роля admin) ──────────────────
+// ОТДЕЛЕН snapshot със СТРОГО изброени публични полета — точно това, което
+// всеки участник вижда за ДРУГИТЕ играчи: места, статуси, чипове, кой е на
+// ход, залози/пот, публичните събития (вкл. картите, разкрити публично на
+// масата) и резултата. Без `you`: без собствени карти, точки, опции за
+// залагане, избор за разкриване или каквото и да е предназначено за участник.
+
+export const SVARA_SPECTATOR_SNAPSHOT_MESSAGE_TYPE = 'svara_spectator_snapshot'
+
+export type SvaraSpectatorSnapshotMessage = {
+  type: typeof SVARA_SPECTATOR_SNAPSHOT_MESSAGE_TYPE
+  protocolVersion: SvaraMatchSnapshotMessage['protocolVersion']
+  matchId: string
+  revision: number
+  phase: SvaraMatchSnapshotMessage['phase']
+  table: SvaraMatchSnapshotMessage['table']
+  seats: SvaraMatchSnapshotMessage['seats']
+  dealerId: SvaraMatchSnapshotMessage['dealerId']
+  toActId: SvaraMatchSnapshotMessage['toActId']
+  round: SvaraMatchSnapshotMessage['round']
+  lockedPots: SvaraMatchSnapshotMessage['lockedPots']
+  carriedTotal: SvaraMatchSnapshotMessage['carriedTotal']
+  removedChips: SvaraMatchSnapshotMessage['removedChips']
+  totalChips: SvaraMatchSnapshotMessage['totalChips']
+  history: SvaraMatchSnapshotMessage['history']
+  result: SvaraMatchSnapshotMessage['result']
+}
+
+const builtSpectatorSnapshots = new WeakSet<object>()
+
+/**
+ * Строи snapshot-а за зрителя. Публичните части са ЕДНАКВИ за всички
+ * участници (не зависят от зрителя) — затова се вземат от проверения
+ * участнически builder за първото място и се копират САМО изброените полета;
+ * `you` (единственото лично поле) никога не се копира.
+ */
+export function createSvaraSpectatorSnapshotMessage(matchId: string, state: SvaraMatchState): SvaraSpectatorSnapshotMessage {
+  const anchor = state.seats[0]
+  if (typeof anchor !== 'string') throw new SvaraSnapshotAccessError('invalid-viewer', `${matchId} has no seats`)
+  const full = createSvaraMatchSnapshotMessage(matchId, state, anchor)
+  const message: SvaraSpectatorSnapshotMessage = {
+    type: SVARA_SPECTATOR_SNAPSHOT_MESSAGE_TYPE,
+    protocolVersion: full.protocolVersion,
+    matchId: full.matchId,
+    revision: full.revision,
+    phase: full.phase,
+    table: full.table,
+    seats: full.seats,
+    dealerId: full.dealerId,
+    toActId: full.toActId,
+    round: full.round,
+    lockedPots: full.lockedPots,
+    carriedTotal: full.carriedTotal,
+    removedChips: full.removedChips,
+    totalChips: full.totalChips,
+    history: full.history,
+    result: full.result,
+  }
+  deepFreeze(message)
+  builtSpectatorSnapshots.add(message)
+  return message
+}
+
+/** Единственият път към зрителя: само построен spectator snapshot, без `you` и без вътрешни ключове. */
+export function serializeSvaraSpectatorSnapshotForClient(message: unknown): SvaraSpectatorSnapshotMessage {
+  if (!message || typeof message !== 'object' || !builtSpectatorSnapshots.has(message)) {
+    throw new SvaraSnapshotAccessError('not-a-snapshot', 'only snapshots built by createSvaraSpectatorSnapshotMessage can be sent to spectators')
+  }
+  if ('you' in message) throw new SvaraSnapshotAccessError('not-a-snapshot', 'spectator snapshot must not contain you')
+  const leaked = findForbiddenKey(message, 'spectator')
+  if (leaked) throw new SvaraSnapshotAccessError('not-a-snapshot', `spectator snapshot contains internal key ${leaked}`)
+  return message as SvaraSpectatorSnapshotMessage
+}

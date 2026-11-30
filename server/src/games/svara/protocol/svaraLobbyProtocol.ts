@@ -1,7 +1,7 @@
 import type { SvaraEntryPercent, SvaraStartMode } from '../engine/svaraMatch.js'
 import type { SvaraParticipantCommand } from '../runtime/svaraMatchRuntime.js'
 import type { SvaraDeadlineKind } from '../runtime/svaraDeadlines.js'
-import type { SvaraMatchSnapshotMessage, SvaraPublicTable } from './svaraSnapshotProtocol.js'
+import type { SvaraMatchSnapshotMessage, SvaraPublicTable, SvaraSpectatorSnapshotMessage } from './svaraSnapshotProtocol.js'
 import { isSvaraEntryFeeShape, SVARA_TEST_ENTRY_PERCENT } from '../svaraTableCreationOptions.js'
 import { parseTableWaitMinutes, type TableWaitMinutes } from '../../../tables/tableWaitTimeout.js'
 import { parseTableTurnSeconds, type TableTurnSeconds } from '../../../tables/tableTurnTime.js'
@@ -21,6 +21,8 @@ export type SvaraLobbyClientMessage =
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
   | { type: 'request_svara_table_state'; matchId: string }
+  /** Административно наблюдение (само роля admin, проверка в lobby-то): начало/край на абонамента за започнал мач. */
+  | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   // ВРЕМЕННО — тестови ботове (docs/svara-test-bots-local.md). Сървърът проверява флаг, роля admin и създател.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
 
@@ -98,11 +100,19 @@ export type SvaraLobbyServerMessage =
    */
   | { type: 'svara_table_expired'; matchId: string }
   | SvaraMatchSnapshotMessage
+  /**
+   * Административно наблюдение: публичната маса (имена/аватари като в списъка,
+   * без гласова маса) + отделният spectator snapshot (без `you`).
+   */
+  | { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshotMessage }
+  /** Край на наблюдението: мачът приключи/липсва, правото отпадна или зрителят излезе. */
+  | { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'left'; requestId?: string }
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_svara_tables_list', 'create_svara_table', 'join_svara_table',
   'leave_svara_table', 'start_svara_table', 'request_svara_table_state',
   'submit_svara_command',
+  'watch_svara_table', 'unwatch_svara_table', // административно наблюдение
   'fill_svara_table_with_bots', // ВРЕМЕННО — тестови ботове
 ])
 
@@ -161,7 +171,8 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     if (typeof input.seat !== 'number' || !Number.isSafeInteger(input.seat) || input.seat < 0 || input.seat > 3) return null
     return { type: input.type, matchId: input.matchId, requestId: input.requestId, seat: input.seat }
   }
-  if (input.type === 'leave_svara_table' || input.type === 'start_svara_table' || input.type === 'fill_svara_table_with_bots') {
+  if (input.type === 'leave_svara_table' || input.type === 'start_svara_table' || input.type === 'fill_svara_table_with_bots'
+    || input.type === 'watch_svara_table' || input.type === 'unwatch_svara_table') {
     return validId(input.matchId) ? { type: input.type, matchId: input.matchId, requestId: input.requestId } : null
   }
   return null

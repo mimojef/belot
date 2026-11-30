@@ -11,7 +11,7 @@ import { exitAndAbortTestBotMatch, isLastHumanLeavingTestBotMatch } from './test
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
 import { isSvaraTestFeatureEnabled } from './svaraFeatureFlag.js'
 import { parseSvaraLobbyMessage, type SvaraFinishedMatch, type SvaraLobbyClientMessage, type SvaraLobbyErrorCode, type SvaraLobbyServerMessage } from './protocol/svaraLobbyProtocol.js'
-import { serializeSvaraSnapshotForClient, type SvaraPublicTable } from './protocol/svaraSnapshotProtocol.js'
+import { serializeSvaraSnapshotForClient, serializeSvaraSpectatorSnapshotForClient, type SvaraPublicTable } from './protocol/svaraSnapshotProtocol.js'
 import { participantsIfCommandStartsMatch, reconcileSvaraPaidMatches, type SvaraPaidEconomy } from './svaraPaidEconomy.js'
 import { getSvaraProgressionParticipants, type SvaraProgression } from './svaraProgression.js'
 import { activeEntryFees, pinGameMatchFinancialTerms, SVARA_DEFAULT_FINANCIAL_CONFIG, type GameFinancialConfig } from '../../economy/gameFinancialConfig.js'
@@ -268,6 +268,7 @@ export function createSvaraLobby(deps: {
     finishedDismissals.delete(matchId)
     progressionDone.delete(matchId)
     endTableChat(matchId)
+    endAllSpectators(matchId, 'unavailable')
   }
   function scheduleFinishedRelease(matchId: string): void {
     if (stopped || !deps.persistence || finishedReleases.has(matchId) || !runtime.hasMatch(matchId)) return
@@ -629,8 +630,60 @@ export function createSvaraLobby(deps: {
       }
       if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished })
     }
+    // Административно наблюдение — СЛЕД участниците; никога не спира доставката към тях.
+    publishSpectators(matchId, event)
     testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
     if (table.phase === 'finished') scheduleFinishedRelease(matchId)
+  }
+
+  // ── Административно наблюдение (зрител; САМО роля admin) ──
+  // Зрителят не заема място и не е участник: командите за игра се отказват
+  // (not_a_participant), няма глас (не е играч) и текстов чат (не е седнал).
+  // Получава само отделния spectator snapshot (публичните полета, без `you`),
+  // публичните таймери и публичните събития. Абонаментът приключва при
+  // излизане, прекъсната връзка, отпаднало право или приключил/липсващ мач.
+  const spectatorsByMatch = new Map<string, Set<string>>()
+  const spectatingByConnection = new Map<string, string>()
+  function isAdminTransport(transport: Transport): boolean {
+    try {
+      const session = transport.getSession()
+      return !!session && session.account.role === 'admin' && !!session.profile.profileId && session.profile.profileId === transport.profileId
+    } catch (cause) { deps.onError?.(cause); return false }
+  }
+  function stopSpectating(connectionId: string): void {
+    const matchId = spectatingByConnection.get(connectionId)
+    if (matchId === undefined) return
+    spectatingByConnection.delete(connectionId)
+    const watchers = spectatorsByMatch.get(matchId)
+    watchers?.delete(connectionId)
+    if (watchers && watchers.size === 0) spectatorsByMatch.delete(matchId)
+  }
+  function endSpectator(connectionId: string, matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'left', requestId?: string): void {
+    stopSpectating(connectionId)
+    const transport = connections.get(connectionId)
+    if (transport) deliver(transport, { type: 'svara_spectator_ended', matchId, reason, ...(requestId ? { requestId } : {}) })
+  }
+  function endAllSpectators(matchId: string, reason: 'finished' | 'unavailable'): void {
+    for (const connectionId of [...spectatorsByMatch.get(matchId) ?? []]) endSpectator(connectionId, matchId, reason)
+  }
+  function deliverSpectator(connectionId: string, matchId: string, event?: SvaraLobbyServerMessage): void {
+    const transport = connections.get(connectionId)
+    if (!transport) { stopSpectating(connectionId); return }
+    if (!isAdminTransport(transport)) { endSpectator(connectionId, matchId, 'forbidden'); return }
+    if (!runtime.hasMatch(matchId)) { endSpectator(connectionId, matchId, 'unavailable'); return }
+    const table = runtime.getPublicTable(matchId)
+    if (table.phase !== 'in-progress') { endSpectator(connectionId, matchId, table.phase === 'finished' ? 'finished' : 'unavailable'); return }
+    // Участник никога не наблюдава собствения си мач като зрител.
+    if (table.players.some((p) => p.playerId === transport.profileId)) { endSpectator(connectionId, matchId, 'forbidden'); return }
+    const snapshot = serializeSvaraSpectatorSnapshotForClient(runtime.getSpectatorSnapshot(matchId))
+    deliver(transport, { type: 'svara_spectator_update', matchId, table: tableWithProfiles(table), snapshot })
+    deliver(transport, lifecycle.timing(matchId))
+    if (event) deliver(transport, event)
+  }
+  function publishSpectators(matchId: string, event?: SvaraLobbyServerMessage): void {
+    for (const connectionId of [...spectatorsByMatch.get(matchId) ?? []]) {
+      try { deliverSpectator(connectionId, matchId, event) } catch (cause) { deps.onError?.(cause); stopSpectating(connectionId) }
+    }
   }
 
   // ── Етап 6: текстов и гласов чат (общите tableChatService / voiceChatService) ──
@@ -850,9 +903,11 @@ export function createSvaraLobby(deps: {
       }
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
-    disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId) },
+    disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId); stopSpectating(connectionId) },
     shutdown() {
       stopped = true
+      spectatorsByMatch.clear()
+      spectatingByConnection.clear()
       lifecycle.shutdown()
       testBots?.shutdown() // ВРЕМЕННО — тестови ботове
       for (const cancel of finishedReleases.values()) cancel()
@@ -970,6 +1025,26 @@ export function createSvaraLobby(deps: {
           if (message.type === 'join_svara_table' || message.type === 'start_svara_table' || message.type === 'fill_svara_table_with_bots') {
             error(transport, 'table_expired', requestId); return
           }
+        }
+        // Административно наблюдение: само роля admin (сървърна проверка), само
+        // започнал мач, в който профилът НЕ е участник. Нищо в мача не се променя.
+        if (message.type === 'unwatch_svara_table') {
+          endSpectator(connectionId, message.matchId, 'left', requestId)
+          return
+        }
+        if (message.type === 'watch_svara_table') {
+          if (!isAdminTransport(transport)) { reject('forbidden_role'); return }
+          if (!runtime.hasMatch(message.matchId)) { reject('match_not_found'); return }
+          const watched = runtime.getPublicTable(message.matchId)
+          if (watched.phase !== 'in-progress') { reject('wrong_phase'); return }
+          if (watched.players.some((p) => p.playerId === playerId)) { reject('not_allowed'); return }
+          stopSpectating(connectionId)
+          spectatingByConnection.set(connectionId, message.matchId)
+          const watchers = spectatorsByMatch.get(message.matchId) ?? new Set<string>()
+          watchers.add(connectionId)
+          spectatorsByMatch.set(message.matchId, watchers)
+          deliverSpectator(connectionId, message.matchId)
+          return
         }
         if (message.type === 'submit_svara_command') {
           if (!runtime.hasMatch(message.matchId)) { reject('match_not_found'); return }

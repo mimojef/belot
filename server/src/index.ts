@@ -1052,6 +1052,8 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'leave_svara_table':
     case 'start_svara_table':
     case 'request_svara_table_state':
+    case 'watch_svara_table':
+    case 'unwatch_svara_table':
     case 'submit_svara_command':
     case 'fill_svara_table_with_bots': // ВРЕМЕННО — тестови ботове
     case 'request_private_games_list':

@@ -1124,6 +1124,8 @@ export type ClientMessage =
   // ВРЕМЕННО — тестови ботове за Свара (docs/svara-test-bots-local.md); сървърът проверява правото.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
   | { type: 'request_svara_table_state'; matchId: string }
+  /** Административно наблюдение (само роля admin — сървърът проверява). */
+  | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   | { type: 'submit_svara_command'; matchId: string; commandId: string; expectedRevision: number; command: SvaraParticipantCommand }
   | {
       // "Играещи"/"Приключили" табове — виж PrivateGamesListMessage.
@@ -2476,6 +2478,13 @@ export type SvaraTablesListMessage = { type: 'svara_tables_list'; tables: SvaraP
 /** voiceSpeak (Етап 6) — решението за говорене преди включване; само към участник с право на глас. */
 export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
+/**
+ * Административно наблюдение: отделният публичен snapshot на зрителя — същите
+ * публични полета като участническия, но БЕЗ `you` (без карти/опции/място).
+ */
+export type SvaraSpectatorSnapshot = Omit<SvaraMatchSnapshotMessage, 'type' | 'you'> & { type: 'svara_spectator_snapshot' }
+export type SvaraSpectatorUpdateMessage = { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshot }
+export type SvaraSpectatorEndedMessage = { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'left'; requestId?: string }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
@@ -3761,6 +3770,8 @@ export type ServerMessage =
   | SvaraTablesListMessage
   | SvaraTableUpdatedMessage
   | SvaraTableLeftMessage
+  | SvaraSpectatorUpdateMessage
+  | SvaraSpectatorEndedMessage
   | SvaraLobbyErrorMessage
   | SvaraTableExpiredMessage
   | TableInviteServerMessage
@@ -4052,6 +4063,9 @@ export type GameServerClient = {
   /** ВРЕМЕННО — тестови ботове за Свара. */
   fillSvaraTableWithBots: (matchId: string) => void
   requestSvaraTableState: (matchId: string) => void
+  /** Административно наблюдение на започнал мач (само admin; сървърът проверява). */
+  watchSvaraTable: (matchId: string) => void
+  unwatchSvaraTable: (matchId: string) => void
   submitSvaraCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   subscribeTournamentMatches: (tournamentId: string, token: string) => void
   unsubscribeTournamentMatches: (tournamentId: string) => void
@@ -4546,6 +4560,8 @@ export function createGameServerClient(
   // ВРЕМЕННО — тестови ботове за Свара.
   function fillSvaraTableWithBots(matchId: string): void { send({ type: 'fill_svara_table_with_bots', matchId, requestId: crypto.randomUUID() }) }
   function requestSvaraTableState(matchId: string): void { send({ type: 'request_svara_table_state', matchId }) }
+  function watchSvaraTable(matchId: string): void { send({ type: 'watch_svara_table', matchId, requestId: crypto.randomUUID() }) }
+  function unwatchSvaraTable(matchId: string): void { send({ type: 'unwatch_svara_table', matchId, requestId: crypto.randomUUID() }) }
   function submitSvaraCommand(matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand): void {
     send({ type: 'submit_svara_command', matchId, commandId, expectedRevision, command })
   }
@@ -4776,6 +4792,8 @@ export function createGameServerClient(
     requestTableInviteState,
     fillSvaraTableWithBots, // ВРЕМЕННО — тестови ботове
     requestSvaraTableState,
+    watchSvaraTable,
+    unwatchSvaraTable,
     submitSvaraCommand,
     subscribeTournamentMatches,
     unsubscribeTournamentMatches,

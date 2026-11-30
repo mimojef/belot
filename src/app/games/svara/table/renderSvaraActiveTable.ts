@@ -82,6 +82,11 @@ export type RenderSvaraActiveTableInput = {
   matchEnd?: { eliminatedEarlier: boolean; animate: boolean }
   /** Общата настройка „Звуци в играта“ (gameSoundSettings.ts). */
   gameSoundsEnabled?: boolean
+  /**
+   * Административно наблюдение: „Наблюдение“ + „Назад“ в горния бар; лентата
+   * за действия е невидима (зрителят не участва). Липсва/false → без промяна.
+   */
+  spectator?: boolean
 }
 
 /** Общата видима продължителност на fold балончето — контролерът спира да подава ефекта след това. */
@@ -454,8 +459,17 @@ function topBarHtml(input: RenderSvaraActiveTableInput): string {
   const fullscreen = input.fullscreenSupported
     ? `<button type="button" data-svara-top-icon="fullscreen" data-svara-fullscreen-toggle="1" title="${input.isFullscreen ? 'Изход от цял екран' : 'Цял екран'}" aria-label="${input.isFullscreen ? 'Изход от цял екран' : 'Цял екран'}" style="${TOP_ICON_BUTTON}">${input.isFullscreen ? FULLSCREEN_OFF_ICON : FULLSCREEN_ON_ICON}</button>`
     : ''
-  return `<div data-svara-top-bar="1" style="flex:0 0 auto;height:${SVARA_TOP_BAR_HEIGHT_PX}px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;padding:0 4px;background:#000;">
-    <button type="button" data-svara-top-icon="leave" data-svara-table-leave="1" title="Напусни масата" aria-label="Напусни масата" aria-haspopup="dialog" ${input.leavePending ? 'disabled' : ''} style="${TOP_ICON_BUTTON}${input.leavePending ? 'opacity:.5;cursor:wait;' : ''}">${EXIT_ICON}</button>
+  const leaveLabel = input.spectator ? 'Назад' : 'Напусни масата'
+  // Административно наблюдение: в средата на горния бар (видимо и на цял екран).
+  const spectatorBar = input.spectator
+    ? `<div data-svara-spectator-bar="1" role="status" style="flex:0 1 auto;min-width:0;display:flex;align-items:center;gap:8px;padding:0 4px 0 10px;height:30px;box-sizing:border-box;border-radius:999px;border:1px solid rgba(212,165,32,.7);background:#0b0b0b;color:#f4c95b;font:800 12.5px/1 Arial,sans-serif;white-space:nowrap;overflow:hidden;">
+      <span aria-hidden="true">👁</span><span>Наблюдение</span>
+      <button type="button" data-svara-spectator-back="1" style="height:24px;padding:0 10px;border-radius:999px;border:1px solid rgba(212,165,32,.55);background:#151515;color:#f8fafc;font:800 12px/1 Arial,sans-serif;cursor:pointer;">Назад</button>
+    </div>`
+    : ''
+  return `<div data-svara-top-bar="1" style="flex:0 0 auto;height:${SVARA_TOP_BAR_HEIGHT_PX}px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:0 4px;background:#000;">
+    <button type="button" data-svara-top-icon="leave" data-svara-table-leave="1" title="${leaveLabel}" aria-label="${leaveLabel}" ${input.spectator ? '' : 'aria-haspopup="dialog"'} ${input.leavePending ? 'disabled' : ''} style="${TOP_ICON_BUTTON}${input.leavePending ? 'opacity:.5;cursor:wait;' : ''}">${EXIT_ICON}</button>
+    ${spectatorBar}
     <div style="display:flex;align-items:center;gap:2px;">
       <span data-voice-game-anchor="1" style="display:flex;align-items:center;"></span>
       ${fullscreen}
@@ -540,7 +554,11 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
   const actionButtons = deriveSvaraActionButtons(snapshot?.you.betting ?? null, snapshot?.you.looked ?? false, snapshot?.table.entryChips)
   // Приключил мач: няма към какво да се върнеш — само „Изход“.
   const showReturnButton = snapshot?.result.finished !== true && snapshot?.you.status === 'absent' && snapshot?.you.returnPending === false
-  const actionBar = renderSvaraActionPanelHtml(actionButtons, input.actionPending, showReturnButton)
+  const panel = renderSvaraActionPanelHtml(actionButtons, input.actionPending, showReturnButton)
+  // Зрител: лентата пази мястото си (същото оформление), но е невидима и неактивна.
+  const actionBar = input.spectator
+    ? panel.replace('<div data-svara-action-bar="1" style="', '<div data-svara-action-bar="1" data-svara-spectator-hidden="1" aria-hidden="true" style="visibility:hidden;pointer-events:none;')
+    : panel
   const decisionWindow = getSvaraDecisionWindow(snapshot, timing, input.serverNow, input.localProfileId)
   const decisionPending = input.decisionPending ?? input.actionPending
   const decisionMessage = input.decisionMessage ?? ''

@@ -1127,6 +1127,9 @@ export type CreateLobbyFlowControllerOptions = {
   /** Етап 5: собствените висящи покани и права за сядане от сървъра (след refresh/повторно отваряне). */
   onTableInviteStateRequest?: (gameId: 'svara' | 'ludo') => void
   onSvaraTableStateRequest?: (matchId: string) => void
+  /** Административно наблюдение на започнал мач на „Свара“ (само admin; сървърът проверява). */
+  onSvaraWatch?: (matchId: string) => void
+  onSvaraUnwatch?: (matchId: string) => void
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   /** Етап 6: след всяко рендериране на „Свара“ — текстовият чат и гласът се закачат (main.ts). */
   onSvaraCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
@@ -4036,6 +4039,11 @@ export function createLobbyFlowController(
     requestExit: () => void
     refreshInvites: () => void
     focusInvitedTable: (matchId: string) => void
+    // Административно наблюдение (само admin).
+    setSpectatorUpdate: (table: SvaraPublicTable, snapshot: import('../network/createGameServerClient').SvaraSpectatorSnapshot) => void
+    setSpectatorTiming: (timing: SvaraMatchTimingMessage) => void
+    endSpectating: (matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'left') => void
+    getSpectatingMatchId: () => string | null
   } | null = null
   let _isOpeningSvaraLobbyOverlay = false
   // Етап 5: общите покани от чакалните на Свара/Човече (src/app/tables/createTableInviteController.ts).
@@ -4379,6 +4387,10 @@ export function createLobbyFlowController(
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
         tableInvites: tableInvitesFor('svara'),
+        // Административно наблюдение: бутонът „Наблюдавай“ само за пълен администратор.
+        isAdmin: () => isFullAdminAuthSession(options.getAuthSession?.() ?? null),
+        onWatch: (matchId) => options.onSvaraWatch?.(matchId),
+        onUnwatch: (matchId) => options.onSvaraUnwatch?.(matchId),
         // Етап 6: „Гласов чат“ без VIP → VIP прозорецът; чатът и гласът след всяко рендериране.
         onGetVip: () => {
           state.shopActiveTab = 'vip'
@@ -22620,6 +22632,9 @@ export function createLobbyFlowController(
         state.errorText = MATCHMAKING_INTERRUPTED_TEXT
       }
       if (_svaraReconnect) options.onSvaraTablesOpen?.()
+      // Административно наблюдение: сървърът забравя абонамента при прекъсване — заявява се наново.
+      const svaraWatched = _svaraLobbyController?.getSpectatingMatchId() ?? null
+      if (svaraWatched) options.onSvaraWatch?.(svaraWatched)
       // Етап 7: отворена чакалня/лоби на „Човече“ — сървърът привързва
       // стаята към новата връзка (request_ludo_rooms_list → reconnectMember):
       // текстовият чат и гласът в чакалнята продължават след прекъсването.
@@ -22874,6 +22889,21 @@ export function createLobbyFlowController(
       // и не се replay-ва: при reconnect/remount не се повтаря).
       if (_svaraDismissedMatches.has(message.matchId)) return true
       _svaraLobbyController?.onPlayerLooked(message)
+      return true
+    }
+    // Административно наблюдение: само към mount-натия контролер (без кеширане —
+    // при нов mount наблюдението се отваря наново с „Наблюдавай“).
+    if (message.type === 'svara_spectator_update') {
+      _svaraLobbyController?.setSpectatorUpdate(message.table, message.snapshot)
+      return true
+    }
+    if (message.type === 'svara_spectator_ended') {
+      _svaraLobbyController?.endSpectating(message.matchId, message.reason)
+      return true
+    }
+    if (message.type === 'svara_match_timing' && _svaraLobbyController?.getMyTableId() == null
+      && _svaraLobbyController?.getSpectatingMatchId() === message.matchId) {
+      _svaraLobbyController.setSpectatorTiming(message)
       return true
     }
     if (message.type === 'svara_match_timing') {

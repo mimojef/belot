@@ -58,7 +58,7 @@ import {
   type SvaraMatchState,
   type SvaraStartMode,
 } from '../engine/svaraMatch.js'
-import { createSvaraMatchSnapshotMessage, createSvaraPublicTable, type SvaraMatchSnapshotMessage, type SvaraPublicTable } from '../protocol/svaraSnapshotProtocol.js'
+import { createSvaraMatchSnapshotMessage, createSvaraPublicTable, createSvaraSpectatorSnapshotMessage, type SvaraMatchSnapshotMessage, type SvaraPublicTable, type SvaraSpectatorSnapshotMessage } from '../protocol/svaraSnapshotProtocol.js'
 
 // ── Типове ──────────────────────────────────────────────────────────────────
 
@@ -220,6 +220,8 @@ export type SvaraMatchRuntime = {
   getPlayerView(matchId: string, actor: SvaraTrustedActor): SvaraRuntimePlayerView
   /** Защитен индивидуален snapshot за клиента (2Б.3.2) — само за самия доверен участник. */
   getPlayerSnapshot(matchId: string, actor: SvaraTrustedActor): SvaraMatchSnapshotMessage
+  /** Административно наблюдение: само публичните полета (без собствени карти/опции); правото (admin) проверява lobby-то. */
+  getSpectatorSnapshot(matchId: string): SvaraSpectatorSnapshotMessage
   /** САМО сървърно: дълбоко копие на пълното състояние (за бъдеща persistence). Никога към клиент. */
   exportInternalStateForServer(matchId: string): SvaraMatchState
   getMatchDiagnostics(matchId: string, options?: { measureBytes?: boolean }): SvaraMatchDiagnostics
@@ -595,6 +597,9 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       }
     },
 
+    getSpectatorSnapshot(matchId) {
+      return createSvaraSpectatorSnapshotMessage(matchId, entryOf(matchId).state)
+    },
     getPlayerSnapshot(matchId, actor) {
       const entry = entryOf(matchId)
       const viewerId = requireId(actor?.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'actor.playerId')
