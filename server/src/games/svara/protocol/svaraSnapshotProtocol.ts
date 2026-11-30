@@ -86,6 +86,13 @@ export type SvaraPublicTable = {
    * неуредено; 'refunded' — върнати входове. Липсва при неплатена маса.
    */
   payout?: { status: 'paid' | 'held' | 'pending' | 'refunded'; winnerId: string | null; amount: number | null }
+  /** Етап 6: масата е с гласов чат (за всички — само знак в списъка). */
+  voiceChat?: true
+  /**
+   * Етап 6: гласовата маса — добавя се от lobby при доставка САМО към участник
+   * с право на глас (активен/„Липсва“ в чакаща или текуща маса).
+   */
+  voiceTableId?: string
 }
 
 /** Explicit public whitelist; never copies cards or internal state. */
@@ -97,6 +104,7 @@ export function createSvaraPublicTable(matchId: string, state: SvaraMatchState):
     turnSeconds: tableTurnSecondsOrDefault(state.config.turnSeconds),
     startingChips: state.startingChips, entryChips: state.entryChips,
     players: state.seats.map((playerId, index) => ({ playerId, status: state.status[playerId]!, seat: state.seatPositions?.[playerId] ?? index })),
+    ...(state.config.voiceTableId !== undefined ? { voiceChat: true as const } : {}),
   }
 }
 

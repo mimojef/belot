@@ -83,8 +83,16 @@ type Options = {
   getBalance?: () => number | null
   onRefresh: () => void
   onCreate: (capacity: 2 | 3 | 4, entryFee: number, startMode: SvaraStartMode, settings: TableCreateSettings) => void
-  /** Етап 4: видимостта на гласовия чат в „Нова маса“ (общите правила на Белот); null — скрит. */
-  loadVoiceCreateOption?: () => Promise<{ visible: boolean } | null>
+  /** Видимостта и правото за гласов чат в „Нова маса“ (общите правила на Белот); null — скрит. */
+  loadVoiceCreateOption?: () => Promise<{ visible: boolean; canCreate?: boolean } | null>
+  /** Етап 6: „Гласов чат“ без VIP → VIP прозорецът (магазинът). */
+  onGetVip?: () => void
+  /**
+   * Етап 6: след всяко рендериране — текстовият чат и гласът (общите услуги)
+   * се закачат към своите места: чакалнята (слотът за комуникация) или горния
+   * бар на масата. Възлите им са постоянни (не се дублират).
+   */
+  onCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
   /** seat — избраното свободно място (зеленият „+“ — единственият начин за присъединяване от списъка). */
   onJoin: (matchId: string, seat: number) => void
   onLeave: (matchId: string) => void
@@ -171,8 +179,9 @@ export function createSvaraLobbyController(options: Options) {
   let creationLoading = false
   let creationRequest = 0
   let createDraft = dialogState.draft
-  // Етап 4: гласовият чат се показва само като „Скоро“ (сървърът на „Свара“ още няма гласова маса).
+  // Етап 6: гласовият чат във „Нова маса“ — общите правила (режим, VIP); сървърът проверява отново.
   let voiceVisible = false
+  let voiceCanCreate = false
   let createPendingTimer: ReturnType<typeof setTimeout> | null = null
   function setCreatePending(pending: boolean, errorText: string | null = null): void {
     dialogState.pending = pending
@@ -280,6 +289,7 @@ export function createSvaraLobbyController(options: Options) {
       wire()
       ensureResultFrame()
       syncTableMotion()
+      notifyCommunication()
       return
     }
     // Активната маса получава по-широк контейнер (нужно за landscape/desktop
@@ -342,6 +352,12 @@ export function createSvaraLobbyController(options: Options) {
     wire()
     ensureResultFrame()
     syncTableMotion()
+    notifyCommunication()
+  }
+
+  /** Етап 6: чатът и гласът се закачат към местата си след всяко рендериране. */
+  function notifyCommunication(): void {
+    try { options.onCommunicationRendered?.({ root: options.root, table: myTable, light }) } catch { /* чатът/гласът никога не спират играта */ }
   }
 
   // Светъл ред с действия (като Ludo): „Назад“ към „Игри“ (същият
@@ -573,6 +589,8 @@ export function createSvaraLobbyController(options: Options) {
     if (table.phase !== 'lobby') return ''
     const parts: string[] = []
     if (table.locked) parts.push('Заключена')
+    // Етап 6: масата е с VIP гласов чат.
+    if (table.voiceChat) parts.push('<span data-svara-voice-badge="1">Гласов чат</span>')
     if (table.turnSeconds !== undefined && table.turnSeconds !== 15) parts.push(`Ход ${table.turnSeconds} s`)
     if (table.waitExpiresAt !== undefined) parts.push(`<span data-svara-wait-until="1">${formatTableWaitUntil(table.waitExpiresAt)}</span>`)
     return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
@@ -649,6 +667,10 @@ export function createSvaraLobbyController(options: Options) {
       startAttributes: 'data-svara-table-start="1"',
       invite: options.tableInvites ? { available: invite.available, pendingCount: options.tableInvites.pendingCount(table.matchId) } : null,
       serverNow: sharedServerClock.getServerNow(),
+      // Етап 6: гласът (лентата на общия voiceMobileUi — само при маса с глас и
+      // право на глас) и текстовият чат (общият tableChatService). Възлите се
+      // закачат след рендерирането (onCommunicationRendered) — не се дублират.
+      communicationHtml: `${table.voiceTableId ? '<div data-voice-waiting-strip="1" style="margin-bottom:10px;"></div>' : ''}<div data-table-chat-host="1"></div>`,
       compat: {
         name: 'data-svara-player-name="1"',
         avatar: 'data-svara-player-avatar="1"',
@@ -1219,7 +1241,7 @@ export function createSvaraLobbyController(options: Options) {
         <div data-svara-create-chips="1">Получаваш: ${formatAmount(entry.startingChips)} виртуални чипа</div>
         <div data-svara-create-ante="1">Анте за раздаване: ${formatAmount(entry.entryChips)} чипа</div>
       </div>`,
-      voice: voiceVisible ? 'coming-soon' : 'hidden',
+      voice: !voiceVisible ? 'hidden' : voiceCanCreate ? 'available' : 'vip-required',
       pending: dialogState.pending === true,
       errorText: dialogState.errorText ?? null,
       submitLabel: 'Създай маса',
@@ -1243,13 +1265,21 @@ export function createSvaraLobbyController(options: Options) {
     return `<dialog data-svara-create-backdrop="1" aria-labelledby="svara-create-title" style="position:fixed;inset:0;margin:0;border:0;width:100vw;height:100dvh;max-width:none;max-height:none;box-sizing:border-box;background:rgba(4,2,10,0.74);color:#F3EEFF;font-family:Arial,sans-serif;font-size:16px;display:grid;place-items:center;padding:14px;"><div data-svara-create-panel="1" ${DESKTOP_CREATE_THEME_ATTRIBUTE} ${pickerAttributes} style="${DESKTOP_CREATE_CARD_STYLE}min-width:0;max-height:calc(100dvh - 28px);">${content}</div></dialog>`
   }
 
-  /** Етап 4: общите правила за видимост на гласовия чат (Белот) — тук само като „Скоро“. */
+  /** Етап 6: общите правила за гласовия чат (Белот) — видимост и право за създаване. */
   async function loadVoiceVisibility(): Promise<void> {
     if (!options.loadVoiceCreateOption) return
     let visible = false
-    try { visible = (await options.loadVoiceCreateOption())?.visible === true } catch { visible = false }
-    if (visible === voiceVisible || !createOpen) { voiceVisible = visible; return }
+    let canCreate = false
+    try {
+      const option = await options.loadVoiceCreateOption()
+      visible = option?.visible === true
+      canCreate = visible && option?.canCreate === true
+    } catch { visible = false; canCreate = false }
+    if ((visible === voiceVisible && canCreate === voiceCanCreate) || !createOpen) { voiceVisible = visible; voiceCanCreate = canCreate; return }
     voiceVisible = visible
+    voiceCanCreate = canCreate
+    // Без право — изборът не се изпраща (сървърът пак би отказал).
+    if (!canCreate && createDraft.voiceEnabled) dialogState.draft = createDraft = { ...createDraft, voiceEnabled: false }
     render()
   }
 
@@ -1373,8 +1403,14 @@ export function createSvaraLobbyController(options: Options) {
       dialogState.draft = createDraft = values
       setCreatePending(true)
       // Прозорецът остава отворен до отговора: успех → собствената маса (setMyTable), отказ → съобщение във формата.
-      options.onCreate(values.playerCount, values.entry, values.manualStart ? 'manual' : 'auto', { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds })
+      options.onCreate(values.playerCount, values.entry, values.manualStart ? 'manual' : 'auto', { locked: values.locked, waitMinutes: values.waitMinutes, turnSeconds: values.turnSeconds,
+        ...(voiceVisible && voiceCanCreate && values.voiceEnabled ? { voiceEnabled: true } : {}) })
       render()
+    })
+    on(createDialog?.querySelector('[data-table-create-voice="vip-required"]'), 'click', () => {
+      closeCreateDialog()
+      render()
+      options.onGetVip?.()
     })
     tableElementRef = options.root.querySelector<HTMLElement>('[data-svara-table="1"]')
     on(options.root.querySelector('[data-svara-fullscreen-toggle]'), 'click', () => { void toggleFullscreen() })

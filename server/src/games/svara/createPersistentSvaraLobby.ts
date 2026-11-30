@@ -1,5 +1,5 @@
 import { createSvaraMatchSnapshotStore } from '../../db/svaraMatchSnapshotStore.js'
-import { createSvaraLobby } from './createSvaraLobby.js'
+import { createSvaraLobby, type SvaraVoiceHooks } from './createSvaraLobby.js'
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
 import type { SvaraClock } from './runtime/createSvaraLifecycle.js'
 import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' // ВРЕМЕННО — тестови ботове
@@ -28,6 +28,10 @@ export async function createPersistentSvaraLobby(deps: {
   onPrivateTableCreated?: (input: { matchId: string; creatorProfileId: string }) => void
   /** Етап 3А: масата излезе от лоби фазата → отмяна на висящите покани (виж createSvaraLobby). */
   onTableLeftLobby?: (matchId: string) => void
+  /** Етап 6: общият гласов чат (voiceChatService) — виж createSvaraLobby. */
+  voice?: SvaraVoiceHooks
+  /** Етап 6: край на историята на текстовия чат на масата (tableChat.clearTable). */
+  onTableChatEnded?: (matchId: string) => void
 }) {
   let persistence: SvaraMatchPersistence
   let close = () => {}

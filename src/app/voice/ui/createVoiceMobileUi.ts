@@ -62,6 +62,12 @@ const LAYER_SELECTOR = '[data-voice-panel-layer="1"]'
 const PROMPT_SELECTOR = '[data-voice-prompt-layer="1"]'
 const STRIP_SELECTOR = '[data-voice-waiting-strip="1"]'
 const DESKTOP_SETTINGS_SELECTOR = '[data-active-room-desktop-action-bar="1"] [data-active-room-settings-button="1"]'
+/**
+ * Етап 6: място за бутона в горния бар на играта (напр. „Свара“) — бутонът се
+ * вгражда там (мобилно и desktop), без да покрива карти/залози/действия.
+ * Белот няма такова място → досегашното разположение без промяна.
+ */
+const GAME_ANCHOR_SELECTOR = '[data-voice-game-anchor="1"]'
 
 const EXTRA_STYLES = `
   .pvs { width:100%; min-height:52px; box-sizing:border-box; display:flex; align-items:center; gap:10px; padding:8px 10px 8px 8px; border:1px solid #D9CCFF; border-radius:12px; background:#FFFFFF; box-shadow:0 1px 2px rgba(16,24,40,0.05); font-family:inherit; text-align:left; cursor:pointer; color:#111827; -webkit-tap-highlight-color:transparent; }
@@ -106,6 +112,8 @@ const EXTRA_STYLES = `
   .pvg--desktop:hover, .pvg--desktop-free:hover { background:rgba(212,165,32,0.16); color:#FFE08A; }
   .pvg--desktop::before, .pvg--desktop-free::before { content:none; }
   .pvl-panel--desk { width:352px; max-height:calc(100dvh - 32px); }
+  .pvg.pvg--anchored { position:relative; right:auto; bottom:auto; z-index:auto; width:34px; height:34px; margin:0 3px; flex:0 0 auto; border-width:1.5px; box-shadow:none; }
+  .pvg.pvg--anchored::before { content:none; }
 `
 
 export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
@@ -174,10 +182,21 @@ export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
     let style: string
     if (rect === null || rect.width === 0) {
       style = `left:50%;top:50%;transform:translate(-50%,-50%);`
+    } else if (snapshot.screen === 'game' && anchor?.classList.contains('pvg--anchored')) {
+      style = `left:${clampLeft(rect.right - width)}px;top:${Math.min(rect.bottom + 8, viewportHeight - 120)}px;`
     } else if (snapshot.screen === 'game') {
       style = `left:${clampLeft(rect.left)}px;bottom:${Math.max(16, viewportHeight - rect.top + 10)}px;`
     } else {
       style = `left:${clampLeft(rect.right - width)}px;top:${Math.min(rect.bottom + 8, viewportHeight - 120)}px;`
+      // Етап 6: лентата е ниско на страницата (напр. чакалнята на „Свара“) и
+      // панелът не се побира отдолу → над лентата, в рамките на екрана.
+      // Когато се побира (досегашният случай в Белот) — без промяна.
+      const spaceBelow = viewportHeight - rect.bottom - 24
+      const spaceAbove = rect.top - 24
+      const panelHeight = panel.scrollHeight
+      if (panelHeight > spaceBelow && spaceAbove > spaceBelow) {
+        style = `left:${clampLeft(rect.right - width)}px;bottom:${Math.max(16, viewportHeight - rect.top + 8)}px;max-height:${Math.max(160, spaceAbove)}px;`
+      }
     }
     if (panel.dataset.position !== style) {
       panel.dataset.position = style
@@ -276,8 +295,10 @@ export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
       layer.setAttribute('data-voice-panel-layer', '1')
       layer.innerHTML = '<div class="pvl-backdrop" data-voice-action="close"></div><div class="pvl-panel"></div>'
       layer.addEventListener('click', onDelegatedClick)
-      doc.body.appendChild(layer)
     }
+    // Цял екран (напр. масата на „Свара“): слоят трябва да е вътре в него.
+    const layerParent = doc.fullscreenElement ?? doc.body
+    if (layer.parentElement !== layerParent) layerParent.appendChild(layer)
     panelOpen = true
     renderPanelInto(layer, snapshot, theme)
     syncGameButton(snapshot)
@@ -391,7 +412,11 @@ export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
       })
     }
     let placementClass = ''
-    if (desktop) {
+    const gameAnchor = doc.querySelector(GAME_ANCHOR_SELECTOR)
+    if (gameAnchor !== null) {
+      if (buttonElement.parentElement !== gameAnchor) gameAnchor.appendChild(buttonElement)
+      placementClass = ' pvg--anchored'
+    } else if (desktop) {
       // Веднага след ⚙️ в същия flex; без лентата — на същото място, самостоятелно.
       const settings = doc.querySelector(DESKTOP_SETTINGS_SELECTOR)
       if (settings !== null) {
@@ -404,7 +429,7 @@ export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
     } else if (buttonElement.parentElement !== doc.body) {
       doc.body.appendChild(buttonElement)
     }
-    const icon = gameButtonIcon(snapshot, desktop ? 24 : 20)
+    const icon = gameButtonIcon(snapshot, gameAnchor !== null ? 18 : desktop ? 24 : 20)
     const className = `pvg${placementClass}${icon.idle ? ' pvg--idle' : ''}${icon.mic === null ? '' : ` pvg--mic-${icon.mic}`}`
     if (buttonElement.className !== className) buttonElement.className = className
     if (buttonElement.dataset.iconKey !== icon.html) {

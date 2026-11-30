@@ -457,6 +457,7 @@ function topBarHtml(input: RenderSvaraActiveTableInput): string {
   return `<div data-svara-top-bar="1" style="flex:0 0 auto;height:${SVARA_TOP_BAR_HEIGHT_PX}px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;padding:0 4px;background:#000;">
     <button type="button" data-svara-top-icon="leave" data-svara-table-leave="1" title="Напусни масата" aria-label="Напусни масата" aria-haspopup="dialog" ${input.leavePending ? 'disabled' : ''} style="${TOP_ICON_BUTTON}${input.leavePending ? 'opacity:.5;cursor:wait;' : ''}">${EXIT_ICON}</button>
     <div style="display:flex;align-items:center;gap:2px;">
+      <span data-voice-game-anchor="1" style="display:flex;align-items:center;"></span>
       ${fullscreen}
       <button type="button" data-svara-top-icon="settings" data-svara-settings-toggle="1" title="Настройки" aria-label="Настройки" aria-haspopup="dialog" aria-expanded="${settingsOpen}" style="${TOP_ICON_BUTTON}">${GEAR_ICON}</button>
     </div>

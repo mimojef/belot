@@ -195,10 +195,11 @@ import { createLazyVoiceController } from './app/voice/voiceFacade'
 import { installVoiceDiagnosticsRequest } from './app/voice/voiceDiagnosticsRequest'
 import { createVoiceOwnVipStatusSource, type VoiceOwnVipLoadResult, type VoiceOwnVipStatusSource } from './app/voice/voiceOwnVipStatus'
 import { createVoiceSpeakPreviewTracker } from './app/voice/voiceSpeakPreview'
+import { createTableChatPanel, type TableChatPanel } from './app/tables/createTableChatPanel'
 import { createVoiceMobileUi, type VoiceMobileUi } from './app/voice/ui/createVoiceMobileUi'
 import { isInVoice, type VoiceUiSeat } from './app/voice/ui/voiceUiStatus'
 import { setVoiceSpeakingSlotsEnabled } from './app/voice/ui/voiceSpeakingIndicator'
-import type { RoomSnapshotMessage } from './app/network/createGameServerClient'
+import type { RoomSnapshotMessage, SvaraPublicTable } from './app/network/createGameServerClient'
 
 // Общият 3D стил на основните виолетови бутони в светлия мобилен дизайн —
 // веднъж, преди първия рендер (класът се слага само в светлите клонове).
@@ -557,6 +558,8 @@ let voiceMobileUi: VoiceMobileUi | null = null
 /** Собственият VIP статус за гласовия интерфейс — от /api/vip/status, НЕ от profile.isVip на сесията (там е винаги null). */
 let voiceOwnVipStatus: VoiceOwnVipStatusSource | null = null
 let isVoiceUiRefreshQueued = false
+/** Етап 6: текстовият чат на масата на „Свара“ (общият tableChatService) — създава се при първата маса. */
+let svaraTableChat: TableChatPanel | null = null
 /** Сървърното решение за говорене преди включване — от вече пристигналите WS съобщения (без заявки). */
 const voiceSpeakPreview = createVoiceSpeakPreviewTracker()
 /** Последният room_snapshot на активната маса — само voiceTableId и местата. */
@@ -7745,6 +7748,8 @@ lobby = createLobbyFlowController({
   onTableInviteStateRequest: (gameId) => { client.requestTableInviteState(gameId) },
   onSvaraTableStateRequest: (matchId) => { client.requestSvaraTableState(matchId) },
   onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command) },
+  // Етап 6: текстовият чат и гласът на „Свара“ — след всяко рендериране.
+  onSvaraCommunicationRendered: (input) => syncSvaraCommunication(input),
   onTournamentMatchesSubscribe: (tournamentId, token) => { client.subscribeTournamentMatches(tournamentId, token) },
   onTournamentMatchesUnsubscribe: (tournamentId) => { client.unsubscribeTournamentMatches(tournamentId) },
   onSupportMessagesLoad: () => loadSupportMessages(),
@@ -9559,6 +9564,8 @@ client = createGameServerClient({
       // Синхронно, преди activeRoom да рендерира: слотовете „говори“ само на гласова маса.
       setVoiceSpeakingSlotsEnabled((message.voiceTableId ?? null) !== null && message.yourSeat !== null)
     }
+    // Етап 6: чатът на масата на „Свара“ (table_chat_*) — само панелът.
+    if (svaraTableChat !== null && svaraTableChat.handleServerMessage(message)) return
     // Решението за говорене преди включване (voiceSpeak / voice_speak_access_updated /
     // voice_presence_result) — преди контролера, който поглъща гласовите съобщения.
     if (voiceSpeakPreview.applyServerMessage(message)) scheduleVoiceUiRefresh()
@@ -9595,6 +9602,8 @@ client = createGameServerClient({
       // Отправна точка за backend процеса / продължение на тихото възстановяване.
       // Етап 2: + удостоверителната сесия на този handshake (липсва при стар сървър).
       lobbySoftReconnect.noteConnected(message.serverInstanceId, readConnectedAuthIdentity(message))
+      // Етап 6: нова връзка → историята на чата на масата отново (пропуснатите съобщения).
+      svaraTableChat?.resync()
       return
     }
 
@@ -11401,6 +11410,19 @@ function resolveVoiceContext(): VoiceContext {
       seats: snapshot.seats.map((seat) => ({ profileId: seat.profileId, isBot: seat.isBot })),
     }
   }
+  // Етап 6: „Свара“ — същата гласова маса в чакалнята и в мача (един id).
+  // Сървърът праща voiceTableId само на активен/„Липсва“ участник: отпаднал,
+  // излязъл или зрител → без контекст (гласът се затваря).
+  const svaraTable = lobby.getSvaraMyTable()
+  if (svaraTable !== null && svaraTable.voiceTableId && (svaraTable.phase === 'lobby' || svaraTable.phase === 'in-progress')) {
+    return {
+      kind: 'table',
+      voiceTableId: svaraTable.voiceTableId,
+      screen: svaraTable.phase === 'lobby' ? 'waiting' : 'game',
+      selfProfileId,
+      seats: svaraTable.players.map((player) => ({ profileId: player.isBot ? null : player.playerId, isBot: player.isBot === true })),
+    }
+  }
   const privateRoom = lobby.getMyPrivateRoom()
   const voiceTableId = privateRoom?.voiceTableId ?? null
   if (privateRoom === null || voiceTableId === null) return { kind: 'none' }
@@ -11421,6 +11443,11 @@ function resolveVoiceUiSeats(): VoiceUiSeat[] {
     seats = voiceRoomSnapshot.seats
       .filter((seat) => seat.isOccupied)
       .map((seat) => ({ profileId: seat.isBot ? null : seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: seat.isBot, isSelf: !seat.isBot && seat.profileId !== null && seat.profileId === selfProfileId }))
+  } else if (lobby !== undefined && lobby.getSvaraMyTable()?.voiceTableId) {
+    // Етап 6: „Свара“ — участниците с право на глас (активни/„Липсва“), без ботовете.
+    seats = (lobby.getSvaraMyTable()?.players ?? [])
+      .filter((player) => !player.isBot && (player.status === 'active' || player.status === 'absent'))
+      .map((player) => ({ profileId: player.playerId, displayName: player.displayName ?? 'Играч', avatarUrl: player.avatarUrl ?? null, isBot: false, isSelf: player.playerId === selfProfileId }))
   } else if (lobby !== undefined) {
     const privateRoom = lobby.getMyPrivateRoom()
     seats = (privateRoom?.slots ?? []).flatMap((slot) => (slot.occupant === null ? [] : [{
@@ -11445,6 +11472,42 @@ async function loadVoiceCreateOption(): Promise<{ visible: boolean; canCreate: b
   } catch {
     return null
   }
+}
+
+/**
+ * Етап 6: текстовият чат и гласът на „Свара“ след всяко рендериране на
+ * контролера. Текстов чат — САМО в чакалнята (след старта остава само гласът;
+ * сървърът също отказва). Възелът е постоянен — само се премества.
+ */
+function syncSvaraCommunication(input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }): void {
+  try {
+    const selfProfileId = currentAuthSession?.profile.profileId ?? null
+    const table = input.table
+    const me = table !== null && selfProfileId !== null ? table.players.find((player) => player.playerId === selfProfileId) : undefined
+    const chatActive = table !== null && me !== undefined && me.status !== 'exited' && table.phase === 'lobby'
+    if (chatActive || svaraTableChat !== null) {
+      svaraTableChat ??= createTableChatPanel({
+        subscribe: (gameId, tableId) => client.subscribeTableChat(gameId, tableId),
+        unsubscribe: (gameId, tableId) => client.unsubscribeTableChat(gameId, tableId),
+        send: (gameId, tableId, body, requestId) => client.sendTableChatMessage(gameId, tableId, body, requestId),
+        getSelfProfileId: () => currentAuthSession?.profile.profileId ?? null,
+      })
+      svaraTableChat.setTarget(chatActive ? { gameId: 'svara', tableId: table.matchId } : null)
+      if (chatActive) svaraTableChat.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
+    }
+  } catch {
+    // Чатът никога не прекъсва играта.
+  }
+  // Гласът: лентата в чакалнята и бутонът в горния бар (общият voiceMobileUi).
+  try { voiceMobileUi?.syncWaitingStrip(input.root) } catch { /* гласът никога не прекъсва играта */ }
+  if (!isVoiceContextSyncQueued) {
+    isVoiceContextSyncQueued = true
+    queueMicrotask(syncVoiceContext)
+  }
+  // Само ако горният бар е прерисуван и бутонът още не е в него — иначе
+  // честите прерисувания на масата биха пресъздавали отворения панел.
+  const anchor = input.root.querySelector('[data-voice-game-anchor="1"]')
+  if (anchor !== null && anchor.querySelector('[data-voice-game-toggle="1"]') === null) scheduleVoiceUiRefresh()
 }
 
 function syncVoiceContext(): void {

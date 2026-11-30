@@ -14,8 +14,9 @@ export type SvaraLobbyClientMessage =
    * locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
    * waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
    * turnSeconds (Етап 3В) — време за действие при ход 15/20/30 s; липсва → 15 s (досегашното поведение).
+   * voiceEnabled (Етап 6) — VIP гласов чат (общият voiceChatService); липсва → без глас.
    */
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds }
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutes; turnSeconds?: TableTurnSeconds; voiceEnabled?: true }
   /** seat — избраното свободно място (0..capacity-1); без него — първото свободно. */
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
@@ -47,6 +48,8 @@ export type SvaraLobbyErrorCode =
   | 'seat_taken'
   // Етап 3А: заключена маса — нужна е приета покана.
   | 'table_locked'
+  // Етап 6: гласова маса не може да бъде резервирана (режим, VIP, лимит) — масата не е създадена.
+  | 'voice_unavailable'
   // Етап 3Б: времето за изчакване на масата изтече (масата е закрита).
   | 'table_expired'
 
@@ -68,7 +71,11 @@ export type SvaraLobbyServerMessage =
   | { type: 'svara_command_error'; code: SvaraLobbyErrorCode; message: string; commandId?: string }
   /** finished — раздел „Приключили“ (последните завършени мачове, само публични полета). */
   | { type: 'svara_tables_list'; tables: SvaraPublicTable[]; finished?: SvaraFinishedMatch[] }
-  | { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string }
+  /**
+   * voiceSpeak (Етап 6) — само към участник с право на глас на маса с глас:
+   * сървърното решение за говорене преди включване (както voiceSpeak в Белот).
+   */
+  | { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
   | { type: 'svara_table_left'; matchId: string; requestId?: string }
   | { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
   /**
@@ -141,10 +148,12 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     // Етап 3В: само 15/20/30; липса → 15 s (прилага се от сървъра); друга стойност → отказ.
     const turn = parseTableTurnSeconds(input.turnSeconds)
     if (turn === null) return null
+    // Етап 6: гласов чат — само boolean; правото (VIP/режим/лимит) решава voiceChatService.
+    if (input.voiceEnabled !== undefined && typeof input.voiceEnabled !== 'boolean') return null
     const entryPercent = SVARA_TEST_ENTRY_PERCENT
     return { type: input.type, requestId: input.requestId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode,
       ...(input.locked === true ? { locked: true as const } : {}), ...(wait.minutes !== undefined ? { waitMinutes: wait.minutes } : {}),
-      ...(turn.seconds !== undefined ? { turnSeconds: turn.seconds } : {}) }
+      ...(turn.seconds !== undefined ? { turnSeconds: turn.seconds } : {}), ...(input.voiceEnabled === true ? { voiceEnabled: true as const } : {}) }
   }
   if (input.type === 'join_svara_table') {
     if (!validId(input.matchId)) return null

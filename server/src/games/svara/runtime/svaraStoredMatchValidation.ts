@@ -79,6 +79,8 @@ function validateStructure(state: SvaraMatchState): void {
   require(text(s.config.creatorId) && integer(s.config.entryFee) && s.startingChips === svaraStartingChipsForEntry(s.config.entryFee))
   // Етап 3В: време за ход (незадължително — по-старите записи и масите с 15 s го нямат).
   require(s.config.turnSeconds === undefined || isTableTurnSeconds(s.config.turnSeconds))
+  // Етап 6: гласовата маса (незадължително — масите без глас и по-старите записи я нямат).
+  require(s.config.voiceTableId === undefined || (text(s.config.voiceTableId) && s.config.voiceTableId.length <= 128))
   // Етап 4Б: при динамично анте текущото анте следва записания процент; иначе — фиксираното.
   if (s.dynamicAnte === undefined) require(s.entryChips === Math.ceil(s.startingChips * s.config.entryPercent / 100))
   else {

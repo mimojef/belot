@@ -66,6 +66,12 @@ export function createVoiceSpeakPreviewTracker(): VoiceSpeakPreviewTracker {
         }
         case 'room_snapshot':
           return 'voiceSpeak' in m ? set(m.voiceTableId, m.voiceSpeak) : false
+        case 'svara_table_updated': {
+          // Етап 6: „Свара“ — полето идва само към участник с право на глас.
+          if (!('voiceSpeak' in m)) return false
+          const table = m.table as Record<string, unknown> | null | undefined
+          return set(table?.voiceTableId, m.voiceSpeak)
+        }
         case 'voice_speak_access_updated':
           return set(m.voiceTableId, m.speak)
         case 'voice_presence_result':

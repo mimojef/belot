@@ -47,6 +47,8 @@ export type TableCreateDraft = {
   locked: boolean
   waitMinutes: TableCreateWaitMinutes
   turnSeconds: TableCreateTurnSeconds
+  /** Етап 6: гласов чат (само игра с гласова маса — „Свара“); по подразбиране изключен. */
+  voiceEnabled: boolean
 }
 
 export function createDefaultTableCreateDraft(playerCount: number, entry: number | null = null): TableCreateDraft {
@@ -57,6 +59,7 @@ export function createDefaultTableCreateDraft(playerCount: number, entry: number
     locked: false,
     waitMinutes: TABLE_CREATE_DEFAULT_WAIT_MINUTES,
     turnSeconds: TABLE_CREATE_DEFAULT_TURN_SECONDS,
+    voiceEnabled: false,
   }
 }
 
@@ -68,11 +71,13 @@ export type TableCreateEntry = {
 }
 
 /**
- * Гласов чат. В Етап 4 сървърът на „Свара“ и „Човече“ още няма гласова маса
- * (гласовият адаптер е само на Белот) → редът е само информативен („Скоро“),
- * без поле във формата. Етапи 6/7 ще добавят състояние с истински избор.
+ * Гласов чат (общите правила на Белот — GET /api/voice/create-option):
+ * 'hidden' — режимът не го показва; 'coming-soon' — играта още няма гласова
+ * маса (Човече; само информация, без поле); 'available' — истински избор
+ * (Етап 6: „Свара“); 'vip-required' — заключен ред, който отваря VIP.
+ * Правото (VIP/режим/лимит) проверява сървърът при създаването.
  */
-export type TableCreateVoiceOption = 'hidden' | 'coming-soon'
+export type TableCreateVoiceOption = 'hidden' | 'coming-soon' | 'available' | 'vip-required'
 
 export type TableCreateFormConfig = {
   /** Атрибутът на <form> (data-* на играта — пазят се съществуващите куки). */
@@ -125,7 +130,17 @@ export function tableCreateEntryUnavailableReason(entry: TableCreateEntry, balan
 
 const VIP_BADGE = '<span style="display:inline-flex;align-items:center;height:18px;padding:0 7px;border-radius:999px;background:linear-gradient(180deg,#F8D978 0%,#D9A520 100%);color:#3B2600;font-size:10px;font-weight:900;letter-spacing:0.04em;">VIP</span>'
 
-function renderVoiceRow(voice: TableCreateVoiceOption): string {
+function renderVoiceRow(voice: TableCreateVoiceOption, checked: boolean): string {
+  if (voice === 'available') {
+    return renderMobileCreateToggleRow(`name="voiceEnabled" data-table-create-voice="available"${checked ? ' checked' : ''}`, MOBILE_CREATE_ICONS.mic, `Гласов чат ${VIP_BADGE}`, 'Разговор с микрофон между играчите на масата')
+  }
+  if (voice === 'vip-required') {
+    return `<button type="button" class="mcf-row" data-table-create-voice="vip-required">
+      <span class="mcf-row-icon">${MOBILE_CREATE_ICONS.mic}</span>
+      <span class="mcf-row-text"><span class="mcf-row-title">Гласов чат ${VIP_BADGE}</span><span class="mcf-row-hint">Създаването на гласова маса е VIP привилегия.</span></span>
+      <span class="mcf-row-lock">${MOBILE_CREATE_ICONS.lock}</span>
+    </button>`
+  }
   if (voice !== 'coming-soon') return ''
   // Само информация: без поле във формата и без действие — гласът за тази игра
   // ще бъде включен, когато сървърът може да го обслужи (Етапи 6/7).
@@ -149,7 +164,7 @@ export function renderTableCreateForm(config: TableCreateFormConfig): { formHtml
       ${config.infoHtml ?? ''}
       ${TABLE_CREATE_LOCKED_OPTION_ENABLED ? renderMobileCreateToggleRow(`name="locked" data-table-create-locked="1"${d.locked ? ' checked' : ''}`, MOBILE_CREATE_ICONS.lock, 'Заключена маса', 'Сядат само поканени приятели') : ''}
       ${renderMobileCreateSegmented('Старт', 'startMode', [{ value: 'auto', label: 'При запълване', checked: !d.manualStart }, { value: 'manual', label: 'Ръчен старт', checked: d.manualStart }])}
-      ${renderVoiceRow(config.voice)}
+      ${renderVoiceRow(config.voice, d.voiceEnabled)}
       ${renderMobileCreateSelect('Време за изчакване на играчи', MOBILE_CREATE_ICONS.clock, 'name="waitMinutes" data-table-create-wait="1"', TABLE_CREATE_WAIT_MINUTES.map((minutes) => option(minutes, `${minutes} минути`, minutes === d.waitMinutes)).join(''))}
       ${renderMobileCreateSelect('Време за реакция', MOBILE_CREATE_ICONS.bolt, 'name="turnSeconds" data-table-create-turn="1"', TABLE_CREATE_TURN_SECONDS.map((seconds) => option(seconds, `${seconds} секунди`, seconds === d.turnSeconds)).join(''))}
       ${config.errorText ? `<p class="mcf-message" role="alert" data-table-create-error="1" style="color:${config.theme === 'dark' ? '#FCA5A5' : '#B42318'};font-weight:700;">${escapeText(config.errorText)}</p>` : ''}
@@ -181,6 +196,8 @@ export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCre
     locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
     waitMinutes: waitMinutes as TableCreateWaitMinutes,
     turnSeconds: turnSeconds as TableCreateTurnSeconds,
+    // Етап 6: само ако формата има истинското поле (ред 'available').
+    voiceEnabled: data.get('voiceEnabled') !== null,
   }
 }
 
@@ -198,6 +215,7 @@ export function readTableCreateDraft(form: HTMLFormElement, fieldNames: TableCre
     locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
     waitMinutes: (TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) ? waitMinutes as TableCreateWaitMinutes : previous.waitMinutes,
     turnSeconds: (TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds) ? turnSeconds as TableCreateTurnSeconds : previous.turnSeconds,
+    voiceEnabled: data.get('voiceEnabled') !== null,
   }
 }
 

@@ -1259,6 +1259,14 @@ const voiceChatService = createVoiceChatService({
       },
       listRestoredTables: () => listRestoredBelotVoiceTables(),
     },
+    // Етап 6: „Свара“ — същата обща услуга, същият общ админ лимит. Мястото
+    // идва от авторитетната маса (активни/„Липсва“ — играчи; отпаднали/излезли —
+    // окончателно напуснали); чакалнята и мачът са с един и същ id.
+    {
+      gameId: 'svara',
+      resolveSeat: (profileId, table) => svaraLobby.resolveVoiceSeat(profileId, table),
+      listRestoredTables: () => svaraLobby.listVoiceRestoredTables(),
+    },
   ],
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
   sendToConnection: (connectionId, message) => safeSendToConnection(connectionId, message),
@@ -5534,6 +5542,23 @@ const svaraService = await createPersistentSvaraLobby({
   onPrivateTableCreated: ({ matchId, creatorProfileId }) => notifyPrivateTableCreated('svara', matchId, creatorProfileId),
   // Етап 3А: масата започна/закри се → висящите покани за нея се отменят.
   onTableLeftLobby: (matchId) => tableInvites.clearTable('svara', matchId),
+  // Етап 6: VIP гласов чат — само общата услуга (без нов регистър/лимит).
+  voice: {
+    reserve: (profileId) => {
+      const result = voiceChatService.reserveVoiceTable({ gameId: 'svara', profileId, isFullAdmin: authStore.getAccountRoleForProfile(profileId) === 'admin' })
+      return result.ok ? { ok: true, voiceTableId: result.voiceTableId } : { ok: false, message: result.message }
+    },
+    abortReservation: (voiceTableId) => voiceChatService.abortReservation(voiceTableId),
+    attachWaitingTable: (voiceTableId, matchId, creatorProfileId) => voiceChatService.attachWaitingTable(voiceTableId, matchId, creatorProfileId),
+    memberSeated: (voiceTableId, profileId) => voiceChatService.onMemberSeated(voiceTableId, profileId),
+    memberRemoved: (voiceTableId, profileId, reason) => voiceChatService.onMemberRemoved(voiceTableId, profileId, reason),
+    waitingEnded: (voiceTableId, reason) => voiceChatService.onWaitingRoomEnded(voiceTableId, reason),
+    matchStarted: (voiceTableId, matchId) => voiceChatService.onMatchStarted(voiceTableId, matchId),
+    matchRemoved: (voiceTableId) => voiceChatService.onMatchRemoved(voiceTableId),
+    describeSpeak: (voiceTableId, profileId) => voiceChatService.describeSpeakPreview(voiceTableId, profileId),
+  },
+  // Етап 6: историята на текстовия чат на масата приключва.
+  onTableChatEnded: (matchId) => tableChat.clearTable('svara', matchId),
   // Достъпът на всички човешки участници се проверява при старт на нов мач.
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
   // Турнир блокира само след старта; записване в предстоящ ('open') — не
@@ -6616,7 +6641,14 @@ const belotGameTableAdapter: GameTableAdapter = {
     }
   },
 }
-const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter])
+// Етап 6: „Свара“ — участието и получателите идват от авторитетната маса
+// (createSvaraLobby.findChatMembership), разпращане с общите table_chat_*.
+const svaraGameTableAdapter: GameTableAdapter = {
+  gameId: 'svara',
+  chatDelivery: 'table',
+  findMembership: (connectionId) => svaraLobby.findChatMembership(connectionId),
+}
+const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter])
 const tableChat = createTableChatService({
   registry: gameTableRegistry,
   store: privateRoomChatStore,

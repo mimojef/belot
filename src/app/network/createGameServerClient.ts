@@ -1112,7 +1112,7 @@ export type ClientMessage =
   // SVARA_TEST_ENABLED + тестовите роли (виж svaraAccess.ts); сървърът е
   // единственият авторитет за маси/карти/банки — тук само транспортни типове.
   | { type: 'request_svara_tables_list' }
-  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption }
+  | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption; voiceEnabled?: true }
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table'; matchId: string; requestId: string }
   | { type: 'start_svara_table'; matchId: string; requestId: string }
@@ -1172,6 +1172,9 @@ export type ClientMessage =
       body: string
       requestId?: string
     }
+  // Етап 6: общият чат на масата (Свара).
+  | { type: 'subscribe_table_chat' | 'unsubscribe_table_chat'; gameId: string; tableId: string }
+  | { type: 'send_table_chat_message'; gameId: string; tableId: string; body: string; requestId?: string }
   | {
       type: 'subscribe_lobby_chat'
     }
@@ -1309,7 +1312,8 @@ export type LudoRoomSnapshot = {
 /** Етап 3Б/3В/4: стойностите от общата форма „Нова маса“ (Свара и Човече). */
 export type TableWaitMinutesOption = 5 | 10 | 15 | 30
 export type TableTurnSecondsOption = 15 | 20 | 30
-export type TableCreateSettings = { locked: boolean; waitMinutes: TableWaitMinutesOption; turnSeconds: TableTurnSecondsOption }
+/** voiceEnabled (Етап 6) — само „Свара“ (Човече: „Скоро“); липсва/false → без глас. */
+export type TableCreateSettings = { locked: boolean; waitMinutes: TableWaitMinutesOption; turnSeconds: TableTurnSecondsOption; voiceEnabled?: boolean }
 
 // ─── Свара (Етап 2Б.3.7.2) ──────────────────────────────────────────────────
 // Клиентски типове, mirror 1:1 на сървърния протокол (НЕ отделен модел на
@@ -1356,6 +1360,10 @@ export type SvaraPublicTable = {
   /** Етап 4: срокът за изчакване на чакащата маса — само при избран срок; абсолютен сървърен момент (ms). */
   waitMinutes?: number
   waitExpiresAt?: number
+  /** Етап 6: масата е с гласов чат. */
+  voiceChat?: true
+  /** Етап 6: гласовата маса — сървърът я праща само на участник с право на глас (активен/„Липсва“). */
+  voiceTableId?: string
 }
 
 export type SvaraBettingAction =
@@ -1570,6 +1578,8 @@ export type SvaraLobbyErrorCode =
   | 'stale_action' | 'invalid_action' | 'not_your_turn' | 'insufficient_chips' | 'look_required'
   | 'player_absent' | 'dealing_in_progress' | 'insufficient_coins' | 'paid_unavailable'
   | 'insufficient_entry_balance' | 'seat_released_insufficient_balance' | 'table_closed_insufficient_balance'
+  // Етап 6: гласова маса не може да бъде резервирана — масата не е създадена.
+  | 'voice_unavailable'
 
 export type PrivateRoomSnapshot = {
   id: string
@@ -2459,7 +2469,8 @@ export type SvaraFinishedMatch = {
   players: Array<{ playerId: string; displayName?: string | null; avatarUrl?: string | null; isBot?: boolean }>
 }
 export type SvaraTablesListMessage = { type: 'svara_tables_list'; tables: SvaraPublicTable[]; finished?: SvaraFinishedMatch[] }
-export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string }
+/** voiceSpeak (Етап 6) — решението за говорене преди включване; само към участник с право на глас. */
+export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
@@ -2933,6 +2944,33 @@ export type PrivateRoomChatErrorMessage = {
   message: string
   requestId?: string
   /** Само при code === 'muted' — server-authoritative срок/причина на единния мют. */
+  mutedUntil?: string
+  reason?: string
+}
+
+// Етап 6: общият чат на масите (server/src/tables/tableChatService.ts) — същото
+// съдържание като private_room_chat_*, с gameId + tableId (сега — „Свара“).
+export type TableChatHistoryMessage = {
+  type: 'table_chat_history'
+  gameId: string
+  tableId: string
+  messages: PrivateRoomChatMessageSnapshot[]
+}
+
+export type TableChatMessageEventMessage = PrivateRoomChatMessageSnapshot & {
+  type: 'table_chat_message'
+  gameId: string
+  tableId: string
+  requestId?: string
+}
+
+export type TableChatErrorMessage = {
+  type: 'table_chat_error'
+  gameId: string
+  tableId: string
+  code: PrivateRoomChatErrorCode
+  message: string
+  requestId?: string
   mutedUntil?: string
   reason?: string
 }
@@ -3757,6 +3795,9 @@ export type ServerMessage =
   | PrivateRoomChatHistoryMessage
   | PrivateRoomChatMessageEventMessage
   | PrivateRoomChatErrorMessage
+  | TableChatHistoryMessage
+  | TableChatMessageEventMessage
+  | TableChatErrorMessage
   | MuteEndNoticesMessage
   | MuteEndNoticesClearedMessage
   | ProfileLikedMessage
@@ -4020,6 +4061,10 @@ export type GameServerClient = {
   subscribePrivateRoomChat: (privateRoomId: string) => void
   unsubscribePrivateRoomChat: (privateRoomId: string) => void
   sendPrivateRoomChatMessage: (privateRoomId: string, body: string, requestId?: string) => void
+  /** Етап 6: общият чат на масата (Свара) — членството проверява сървърът. */
+  subscribeTableChat: (gameId: string, tableId: string) => void
+  unsubscribeTableChat: (gameId: string, tableId: string) => void
+  sendTableChatMessage: (gameId: string, tableId: string, body: string, requestId?: string) => void
   subscribeLobbyChat: () => void
   unsubscribeLobbyChat: () => void
   sendLobbyChatMessage: (body: string, requestId?: string) => void
@@ -4470,7 +4515,9 @@ export function createGameServerClient(
   function requestSvaraTablesList(): void { send({ type: 'request_svara_tables_list' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
     const requestId = crypto.randomUUID()
-    send({ type: 'create_svara_table', requestId, capacity, entryFee, entryPercent, startMode, ...tableCreateSettingsFields(settings) })
+    send({ type: 'create_svara_table', requestId, capacity, entryFee, entryPercent, startMode, ...tableCreateSettingsFields(settings),
+      // Етап 6: гласов чат — само при изричен избор (правото решава сървърът).
+      ...(settings?.voiceEnabled === true ? { voiceEnabled: true } : {}) })
     return requestId
   }
   function joinSvaraTable(matchId: string, seat?: number): void {
@@ -4565,6 +4612,18 @@ export function createGameServerClient(
 
   function sendPrivateRoomChatMessage(privateRoomId: string, body: string, requestId?: string): void {
     send({ type: 'send_private_room_chat_message', privateRoomId, body, requestId })
+  }
+
+  function subscribeTableChat(gameId: string, tableId: string): void {
+    send({ type: 'subscribe_table_chat', gameId, tableId })
+  }
+
+  function unsubscribeTableChat(gameId: string, tableId: string): void {
+    send({ type: 'unsubscribe_table_chat', gameId, tableId })
+  }
+
+  function sendTableChatMessage(gameId: string, tableId: string, body: string, requestId?: string): void {
+    send({ type: 'send_table_chat_message', gameId, tableId, body, ...(requestId ? { requestId } : {}) })
   }
 
   function subscribeLobbyChat(): void {
@@ -4724,6 +4783,9 @@ export function createGameServerClient(
     subscribePrivateRoomChat,
     unsubscribePrivateRoomChat,
     sendPrivateRoomChatMessage,
+    subscribeTableChat,
+    unsubscribeTableChat,
+    sendTableChatMessage,
     subscribeLobbyChat,
     unsubscribeLobbyChat,
     sendLobbyChatMessage,

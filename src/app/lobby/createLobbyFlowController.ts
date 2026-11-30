@@ -1128,6 +1128,8 @@ export type CreateLobbyFlowControllerOptions = {
   onTableInviteStateRequest?: (gameId: 'svara' | 'ludo') => void
   onSvaraTableStateRequest?: (matchId: string) => void
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
+  /** Етап 6: след всяко рендериране на „Свара“ — текстовият чат и гласът се закачат (main.ts). */
+  onSvaraCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
   /** "Турнирни срещи" (Виж игрите) — live абонамент за резултатите на срещите в турнир. */
   onTournamentMatchesSubscribe?: (tournamentId: string, token: string) => void
   onTournamentMatchesUnsubscribe?: (tournamentId: string) => void
@@ -1775,6 +1777,8 @@ export type LobbyFlowController = {
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
   hasSvaraTableView: () => boolean
+  /** Етап 6: собствената маса на „Свара“ (само на екрана „Свара“) — за гласовия контекст. */
+  getSvaraMyTable: () => SvaraPublicTable | null
   /**
    * Реалното съществуване на активния Ludo gameplay controller-a (mirror на
    * getPwaUpdateSafetySnapshot's hasActiveLudoMatch поле, вече изложен и
@@ -4365,6 +4369,12 @@ export function createLobbyFlowController(
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
         tableInvites: tableInvitesFor('svara'),
+        // Етап 6: „Гласов чат“ без VIP → VIP прозорецът; чатът и гласът след всяко рендериране.
+        onGetVip: () => {
+          state.shopActiveTab = 'vip'
+          void showShopPanel()
+        },
+        onCommunicationRendered: (input) => options.onSvaraCommunicationRendered?.(input),
       })
       // Веднага replay-ваме последния познат snapshot/timing — без да чакаме
       // новия round-trip, който onRefresh()/setTables() auto-detect ще
@@ -26069,6 +26079,7 @@ export function createLobbyFlowController(
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
+    getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
     getPwaUpdateSafetySnapshot: () => ({
       isSearching: state.isSearching,
       hasPrivateRoomInvite: state.privateRoomInvite !== null,

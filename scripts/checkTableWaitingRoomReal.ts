@@ -180,7 +180,9 @@ try {
     assert.equal(await a.page.locator('[data-table-waiting-free]').count(), 1)
     assert.equal(await a.page.locator('[data-table-waiting-start]').count(), 0, 'auto start: no start button')
     assert.equal(await a.page.locator('[data-table-waiting-invite-open]').count(), 0, 'unlocked table: no invite button')
-    assert.equal(await a.page.locator('[data-table-waiting-communication] *').count(), 0, 'no chat/voice controls yet')
+    // Етап 6: текстовият чат е в слота; маса без глас → без лента на гласа.
+    assert.equal(await a.page.locator('[data-table-waiting-communication] [data-table-chat-panel]').count(), 1, 'table chat in the waiting room')
+    assert.equal(await a.page.locator('[data-table-waiting-communication] [data-voice-waiting-strip]').count(), 0, 'no voice strip without voice')
     const overflow = await waiting.evaluate((element) => element.scrollWidth > element.clientWidth + 1)
     assert.equal(overflow, false)
   })

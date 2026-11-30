@@ -63,6 +63,12 @@ export type SvaraMatchConfig = {
    * маси по подразбиране). Не се сменя след създаването на масата.
    */
   turnSeconds?: TableTurnSeconds
+  /**
+   * Етап 6: гласовата маса (общият voiceChatService), резервирана при
+   * създаването — само при избран „Гласов чат“. Не участва в играта; същата
+   * за чакалнята и мача (същият id), оцелява рестарт. Липсва → без глас.
+   */
+  voiceTableId?: string
 }
 
 export type SvaraMatchAccount = 'buy-in' | 'removed' | `stack:${string}` | `round:${string}` | `locked:${string}` | `carried:${string}`
@@ -502,7 +508,10 @@ function applyDueAnteChanges(ctx: Ctx): void {
   }
 }
 
-export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent?: SvaraEntryPercent; startMode: SvaraStartMode; creatorId: string; anteIncreaseIntervalMs?: number; turnSeconds?: TableTurnSeconds }): SvaraMatchState {
+export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent?: SvaraEntryPercent; startMode: SvaraStartMode; creatorId: string; anteIncreaseIntervalMs?: number; turnSeconds?: TableTurnSeconds; voiceTableId?: string }): SvaraMatchState {
+  if (input.voiceTableId !== undefined && (!isNonEmptyString(input.voiceTableId) || input.voiceTableId.length > 128)) {
+    throw new SvaraInvalidInputError('voiceTableId must be a non-empty string of at most 128 characters')
+  }
   if (input.turnSeconds !== undefined && !isTableTurnSeconds(input.turnSeconds)) {
     throw new SvaraInvalidInputError(`turnSeconds must be 15, 20 or 30, got ${String(input.turnSeconds)}`)
   }
@@ -519,7 +528,8 @@ export function createSvaraMatch(input: { tableId: string; capacity: 2 | 3 | 4; 
   const entryChips = computeSvaraEntryChips(startingChips, entryPercent)
   return {
     config: { tableId: input.tableId, capacity: input.capacity, entryFee: input.entryFee, entryPercent, startMode: input.startMode, creatorId: input.creatorId,
-      ...(input.turnSeconds !== undefined && input.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? { turnSeconds: input.turnSeconds } : {}) },
+      ...(input.turnSeconds !== undefined && input.turnSeconds !== DEFAULT_TABLE_TURN_SECONDS ? { turnSeconds: input.turnSeconds } : {}),
+      ...(input.voiceTableId !== undefined ? { voiceTableId: input.voiceTableId } : {}) },
     startingChips,
     entryChips,
     phase: 'lobby',

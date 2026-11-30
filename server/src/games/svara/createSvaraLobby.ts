@@ -25,6 +25,31 @@ type Transport = {
   send: (message: SvaraLobbyServerMessage | string) => void
 }
 export type SvaraRecoveryState = 'initialization' | 'ready' | 'failed' | 'disabled'
+
+/**
+ * Етап 6: VIP гласов чат на „Свара“ — тънка обвивка на ОБЩИЯ voiceChatService
+ * (index.ts: reserveVoiceTable/attachWaitingTable/onMemberSeated/...). Lobby-то
+ * само съобщава авторитетните промени на масата; правата, лимитът и LiveKit са
+ * изцяло в общата услуга. Всяко извикване е защитено — грешка в гласа никога
+ * не спира играта, уреждането или изплащането.
+ */
+export type SvaraVoiceHooks = {
+  reserve: (profileId: string) => { ok: true; voiceTableId: string } | { ok: false; message: string }
+  abortReservation: (voiceTableId: string) => void
+  attachWaitingTable: (voiceTableId: string, matchId: string, creatorProfileId: string) => void
+  memberSeated: (voiceTableId: string, profileId: string) => void
+  memberRemoved: (voiceTableId: string, profileId: string, reason: 'left_waiting_room' | 'permanently_left') => void
+  waitingEnded: (voiceTableId: string, reason: 'waiting_room_closed' | 'waiting_room_expired') => void
+  matchStarted: (voiceTableId: string, matchId: string) => void
+  matchRemoved: (voiceTableId: string) => void
+  /** Само четене: решението за говорене преди включване (за svara_table_updated към самия участник). */
+  describeSpeak?: (voiceTableId: string, profileId: string) => { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null
+}
+
+/** Етап 6: мястото на профила спрямо гласовата маса (форма на VoiceSeatLookup от voiceChatService). */
+export type SvaraVoiceSeat =
+  | { relation: 'player'; permanentlyLeft: boolean; seatConnectionId: string | null }
+  | { relation: 'none' }
 /** Най-дълго време за преглед на резултата на приключил мач в RAM (после само SQLite историята). */
 export const SVARA_FINISHED_REVIEW_RETENTION_MS = 10 * 60_000
 
@@ -83,6 +108,13 @@ export function createSvaraLobby(deps: {
    * публикувана промяна извън лоби фазата; трябва да е идемпотентна.
    */
   onTableLeftLobby?: (matchId: string) => void
+  /** Етап 6: общият гласов чат. Липсва → масите са без глас (voiceEnabled се отказва). */
+  voice?: SvaraVoiceHooks
+  /**
+   * Етап 6: историята на текстовия чат на масата приключва — закрита чакаща
+   * маса или освободен от паметта приключил мач (tableChat.clearTable).
+   */
+  onTableChatEnded?: (matchId: string) => void
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
@@ -235,6 +267,7 @@ export function createSvaraLobby(deps: {
     runtime.releaseMatch(matchId)
     finishedDismissals.delete(matchId)
     progressionDone.delete(matchId)
+    endTableChat(matchId)
   }
   function scheduleFinishedRelease(matchId: string): void {
     if (stopped || !deps.persistence || finishedReleases.has(matchId) || !runtime.hasMatch(matchId)) return
@@ -282,6 +315,8 @@ export function createSvaraLobby(deps: {
     if (!deadline || table.phase !== 'lobby' || clock.now() < deadline.expiresAt) return false
     cancelWaitingExpiry(matchId)
     const seated = table.players.map((p) => p.playerId)
+    const comm = communication.get(matchId)
+    if (comm) comm.expired = true // Етап 6: гласът се освобождава с причина „изтекло чакане“
     runtime.executeParticipantCommand(matchId, { playerId: table.creatorId }, `waiting-expired:${randomUUID()}`, { type: 'leave-seat' })
     lifecycle.refresh(matchId)
     for (const transport of connections.values()) {
@@ -422,10 +457,11 @@ export function createSvaraLobby(deps: {
     } catch (cause) { deps.onError?.(cause); return undefined }
   }
 
-  function tableWithProfiles(table: SvaraPublicTable, fillViewerId: string | null = null): SvaraPublicTable {
+  function tableWithProfiles(table: SvaraPublicTable, fillViewerId: string | null = null, viewerId: string | null = null): SvaraPublicTable {
     const canFill = fillViewerId !== null && fillViewerId === table.creatorId && table.phase === 'lobby' && table.players.length < table.capacity
     const payout = tablePayout(table)
-    return { ...table, ...(canFill ? { testBotFill: true } : {}), ...(payout ? { payout } : {}), prizeAmount: tablePrize(table), paid: paidMode, players: table.players.map(({ playerId, status, seat }) => ({ playerId, status, seat, ...presentPlayer(playerId) })) }
+    const voiceTableId = viewerVoiceTableId(table, viewerId)
+    return { ...table, ...(canFill ? { testBotFill: true } : {}), ...(payout ? { payout } : {}), ...(voiceTableId ? { voiceTableId } : {}), prizeAmount: tablePrize(table), paid: paidMode, players: table.players.map(({ playerId, status, seat }) => ({ playerId, status, seat, ...presentPlayer(playerId) })) }
   }
 
   /** Раздел „Приключили“: завършените мачове от последните часове (от записаните snapshot-и). */
@@ -440,10 +476,13 @@ export function createSvaraLobby(deps: {
 
   function deliver(transport: Transport, payload: SvaraLobbyServerMessage | string) {
     try {
-      if (typeof payload !== 'string' && payload.type === 'svara_table_updated') payload = { ...payload, table: tableWithProfiles(payload.table, testBotFillViewer(transport)) }
-      else if (typeof payload !== 'string' && payload.type === 'svara_tables_list') {
+      if (typeof payload !== 'string' && payload.type === 'svara_table_updated') {
+        const table = tableWithProfiles(payload.table, testBotFillViewer(transport), transport.profileId)
+        // Етап 6: решението за говорене преди включване — само с гласовата маса.
+        payload = { ...payload, table, ...(table.voiceTableId && transport.profileId ? { voiceSpeak: describeVoiceSpeak(table.voiceTableId, transport.profileId) } : {}) }
+      } else if (typeof payload !== 'string' && payload.type === 'svara_tables_list') {
         const fillViewerId = testBotFillViewer(transport)
-        payload = { ...payload, tables: payload.tables.map((table) => tableWithProfiles(table, fillViewerId)),
+        payload = { ...payload, tables: payload.tables.map((table) => tableWithProfiles(table, fillViewerId, transport.profileId)),
           ...(payload.finished ? { finished: payload.finished.map((match) => ({ ...match, players: match.players.map(({ playerId }) => {
             const { displayName, avatarUrl, isBot } = presentPlayer(playerId)
             return { playerId, displayName, avatarUrl, ...(isBot ? { isBot } : {}) }
@@ -491,6 +530,7 @@ export function createSvaraLobby(deps: {
       seat_taken: 'Мястото вече е заето. Избери друго свободно място.',
       table_locked: 'Масата е заключена — нужна е покана.',
       table_expired: 'Времето за изчакване на масата изтече.',
+      voice_unavailable: 'Гласовият чат не е достъпен. Можете да създадете масата без гласов чат.',
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
     else deliver(transport, { type: 'svara_lobby_error', code, message: messages[code], ...(requestId ? { requestId } : {}) })
@@ -561,6 +601,8 @@ export function createSvaraLobby(deps: {
     // профила (/api/auth/me) точно при тази фаза.
     recordProgressionIfFinished(matchId)
     if (recoveryState !== 'ready') return
+    // Етап 6: гласът/чатът — никога не спират доставката (уреждането е по-горе).
+    try { syncCommunication(matchId) } catch (cause) { deps.onError?.(cause) }
     const table = runtime.getPublicTable(matchId)
     if (table.phase !== 'lobby') {
       cancelWaitingExpiry(matchId) // Етап 3Б: започнал/закрит — срокът отпада
@@ -589,6 +631,115 @@ export function createSvaraLobby(deps: {
     }
     testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
     if (table.phase === 'finished') scheduleFinishedRelease(matchId)
+  }
+
+  // ── Етап 6: текстов и гласов чат (общите tableChatService / voiceChatService) ──
+  // Lobby-то само съобщава авторитетните промени: седнал/станал в чакалнята,
+  // старт, отпаднал/излязъл в мача, край. Гласът е за активните и „Липсва“;
+  // отпадналите и излезлите го губят (сървърът прекратява сесията им);
+  // зрители/външни нямат. Без глас на масата → само чатът.
+  type CommunicationState = { voiceTableId: string | null; phase: 'waiting' | 'in_game'; members: Set<string>; expired: boolean }
+  const communication = new Map<string, CommunicationState>()
+  function voiceCall(action: (voice: SvaraVoiceHooks) => void): void {
+    if (!deps.voice) return
+    try { action(deps.voice) } catch (cause) { deps.onError?.(cause) }
+  }
+  function endTableChat(matchId: string): void {
+    try { deps.onTableChatEnded?.(matchId) } catch (cause) { deps.onError?.(cause) }
+  }
+  /** Участниците с право на глас: активни и „Липсва“ (без тестовите ботове). */
+  function voiceMembers(table: SvaraPublicTable): Set<string> {
+    return new Set(table.players.filter((p) => (p.status === 'active' || p.status === 'absent') && !testBots?.isBot(p.playerId)).map((p) => p.playerId))
+  }
+  function voiceTableIdOf(matchId: string): string | null {
+    try { return runtime.getVoiceTableId(matchId) } catch (cause) { deps.onError?.(cause); return null }
+  }
+  /** Начално състояние без събития (нова маса или възстановяване след рестарт). */
+  function seedCommunication(matchId: string): void {
+    if (!runtime.hasMatch(matchId) || communication.has(matchId)) return
+    const table = runtime.getPublicTable(matchId)
+    if (table.phase !== 'lobby' && table.phase !== 'in-progress') return
+    communication.set(matchId, { voiceTableId: voiceTableIdOf(matchId), phase: table.phase === 'lobby' ? 'waiting' : 'in_game', members: voiceMembers(table), expired: false })
+  }
+  function syncCommunication(matchId: string): void {
+    const state = communication.get(matchId)
+    if (!state) return
+    if (!runtime.hasMatch(matchId)) {
+      communication.delete(matchId)
+      const voiceTableId = state.voiceTableId
+      if (voiceTableId) voiceCall((voice) => state.phase === 'waiting' ? voice.waitingEnded(voiceTableId, 'waiting_room_closed') : voice.matchRemoved(voiceTableId))
+      endTableChat(matchId)
+      return
+    }
+    const table = runtime.getPublicTable(matchId)
+    const voiceTableId = state.voiceTableId
+    if (table.phase === 'lobby' || table.phase === 'in-progress') {
+      const next = voiceMembers(table)
+      // Сядане/ставане в чакалнята (вкл. последното сядане, което стартира мача).
+      if (voiceTableId && state.phase === 'waiting') {
+        for (const id of next) if (!state.members.has(id)) voiceCall((voice) => voice.memberSeated(voiceTableId, id))
+      }
+      if (table.phase === 'in-progress' && state.phase === 'waiting') {
+        state.phase = 'in_game'
+        // Същата гласова маса продължава в мача (без второ резервиране).
+        if (voiceTableId) voiceCall((voice) => voice.matchStarted(voiceTableId, matchId))
+        // Текстовият чат е само в чакалнята — историята приключва със старта.
+        endTableChat(matchId)
+      }
+      // Ставане в чакалнята; отпадане/изход в мача → правото на глас се губи.
+      if (voiceTableId) {
+        for (const id of state.members) {
+          if (!next.has(id)) voiceCall((voice) => voice.memberRemoved(voiceTableId, id, state.phase === 'waiting' ? 'left_waiting_room' : 'permanently_left'))
+        }
+      }
+      state.members = next
+      return
+    }
+    // Край: закрита чакаща маса или приключил/прекратен мач.
+    communication.delete(matchId)
+    if (voiceTableId) {
+      voiceCall((voice) => state.phase === 'waiting'
+        ? voice.waitingEnded(voiceTableId, state.expired ? 'waiting_room_expired' : 'waiting_room_closed')
+        : voice.matchRemoved(voiceTableId))
+    }
+    // Закрита чакаща маса → край на чата (започналият мач го е приключил при старта).
+    if (state.phase === 'waiting') endTableChat(matchId)
+  }
+  /** Гласовата маса за ТОЗИ зрител — само участник с право на глас (активен/„Липсва“). */
+  function viewerVoiceTableId(table: SvaraPublicTable, viewerId: string | null): string | null {
+    if (!table.voiceChat || viewerId === null || (table.phase !== 'lobby' && table.phase !== 'in-progress')) return null
+    const player = table.players.find((p) => p.playerId === viewerId)
+    if (!player || (player.status !== 'active' && player.status !== 'absent')) return null
+    return voiceTableIdOf(table.matchId)
+  }
+  function describeVoiceSpeak(voiceTableId: string, profileId: string) {
+    if (!deps.voice?.describeSpeak) return null
+    try { return deps.voice.describeSpeak(voiceTableId, profileId) } catch (cause) { deps.onError?.(cause); return null }
+  }
+  /** Живата връзка на профила (една на профил — displaceProfileConnections затваря по-старите). */
+  function liveConnectionIdOf(profileId: string): string | null {
+    let found: string | null = null
+    for (const [connectionId, transport] of connections) {
+      if (transport.profileId !== profileId) continue
+      try { if (transport.getSession()?.profile.profileId === profileId) found = connectionId } catch (cause) { deps.onError?.(cause) }
+    }
+    return found
+  }
+  /**
+   * Текстовият чат е САМО в чакалнята: чакащата маса, на която профилът седи.
+   * След старта (и в приключил мач) няма текстов чат — остава само гласът;
+   * сървърът отказва (not_member), без да разчита на клиента.
+   */
+  function chatTableOf(profileId: string): string | null {
+    return publicTables().find((table) => table.phase === 'lobby' && table.players.some((p) => p.playerId === profileId && p.status !== 'exited'))?.matchId ?? null
+  }
+  function chatTableForConnection(connectionId: string): { matchId: string; profileId: string } | null {
+    const transport = connections.get(connectionId)
+    if (!transport?.profileId || stopped || recoveryState !== 'ready') return null
+    const session = transport.getSession()
+    if (session?.profile.profileId !== transport.profileId) return null
+    const matchId = chatTableOf(transport.profileId)
+    return matchId ? { matchId, profileId: transport.profileId } : null
   }
 
   /** Етап 3А: изгледът на масата за общите покани — само от авторитетното състояние. */
@@ -663,6 +814,9 @@ export function createSvaraLobby(deps: {
         for (const matchId of runtime.listMatchIds()) testBots?.onMatchChanged(matchId)
         // Мач, приключил още при възстановяването (напр. изтекло чакане → all-absent).
         for (const matchId of runtime.listMatchIds()) scheduleFinishedRelease(matchId)
+        // Етап 6: гласът/чатът на възстановените маси — без събития (общата
+        // услуга ги сверява при своя boot чрез listVoiceRestoredTables).
+        for (const matchId of runtime.listMatchIds()) seedCommunication(matchId)
       } catch (cause) {
         lifecycle.shutdown()
         const safe = cause instanceof SvaraPersistenceError ? cause : new SvaraPersistenceError('recovery-failed')
@@ -711,6 +865,47 @@ export function createSvaraLobby(deps: {
     },
     findCommitment,
     isContinuingParticipant,
+    // ── Етап 6: адаптерите на общия текстов и гласов чат (index.ts) ──
+    /** Текстовият чат: масата на връзката и получателите (живите връзки на участниците в същата маса). */
+    findChatMembership(connectionId: string): { tableId: string; member: { profileId: string; displayName: string }; recipientConnectionIds: string[] } | null {
+      try {
+        const own = chatTableForConnection(connectionId)
+        if (!own) return null
+        // Само връзките на участниците в тази маса (не всички връзки на сървъра).
+        const seated = new Set(runtime.getPublicTable(own.matchId).players.filter((p) => p.status !== 'exited').map((p) => p.playerId))
+        const recipientConnectionIds: string[] = []
+        for (const [id, transport] of connections) {
+          if (transport.profileId !== null && seated.has(transport.profileId) && chatTableForConnection(id)?.matchId === own.matchId) recipientConnectionIds.push(id)
+        }
+        const displayName = presentPlayer(own.profileId).displayName ?? 'Играч'
+        return { tableId: own.matchId, member: { profileId: own.profileId, displayName }, recipientConnectionIds }
+      } catch (cause) { deps.onError?.(cause); return null }
+    },
+    /** Гласът: мястото на профила спрямо гласовата маса (чакалнята и мачът са със същия id). */
+    resolveVoiceSeat(profileId: string, table: { voiceTableId: string; phase: string; privateRoomId: string | null; serverRoomId: string | null }): SvaraVoiceSeat {
+      try {
+        if (stopped || recoveryState !== 'ready') return { relation: 'none' }
+        const matchId = table.phase === 'waiting' ? table.privateRoomId : table.serverRoomId
+        if (!matchId || !runtime.hasMatch(matchId) || runtime.getVoiceTableId(matchId) !== table.voiceTableId) return { relation: 'none' }
+        const current = runtime.getPublicTable(matchId)
+        if (current.phase !== 'lobby' && current.phase !== 'in-progress') return { relation: 'none' }
+        const player = current.players.find((p) => p.playerId === profileId)
+        if (!player || testBots?.isBot(profileId)) return { relation: 'none' }
+        if (player.status !== 'active' && player.status !== 'absent') return { relation: 'player', permanentlyLeft: true, seatConnectionId: null }
+        return { relation: 'player', permanentlyLeft: false, seatConnectionId: liveConnectionIdOf(profileId) }
+      } catch (cause) { deps.onError?.(cause); return { relation: 'none' } }
+    },
+    /** Гласът след рестарт: чакащите и текущите маси с глас и активните им участници. */
+    listVoiceRestoredTables(): Array<{ phase: 'waiting' | 'in_game'; roomId: string; voiceTableId: string; activeProfileIds: string[] }> {
+      if (stopped || recoveryState !== 'ready') return []
+      return runtime.listMatchIds().flatMap((matchId) => {
+        const voiceTableId = voiceTableIdOf(matchId)
+        if (!voiceTableId) return []
+        const table = runtime.getPublicTable(matchId)
+        if (table.phase !== 'lobby' && table.phase !== 'in-progress') return []
+        return [{ phase: table.phase === 'lobby' ? 'waiting' as const : 'in_game' as const, roomId: matchId, voiceTableId, activeProfileIds: [...voiceMembers(table)] }]
+      })
+    },
     // ── Етап 3А: заключени маси и покани (адаптерът на tableInviteService в index.ts) ──
     /** Чакащата/текущата маса по id за поканите; null — няма такава (или Свара не е готова). */
     getInviteTable: inviteTableView,
@@ -844,16 +1039,47 @@ export function createSvaraLobby(deps: {
           if (!creationEntryFees().includes(message.entryFee)) { error(transport, deps.svaraConfig === 'unavailable' ? 'server_unavailable' : 'invalid_input', requestId); return }
           const balanceRefusal = entryBalanceRefusal(playerId, message.entryFee)
           if (balanceRefusal) { error(transport, balanceRefusal, requestId); return }
+          // Етап 6: гласовата маса се резервира АТОМАРНО преди масата (общият
+          // лимит и правата — в voiceChatService). Не може → масата НЕ се създава;
+          // клиентът може да я създаде без глас (както в Белот).
+          let voiceTableId: string | undefined
+          if (message.voiceEnabled === true) {
+            let reservation: ReturnType<SvaraVoiceHooks['reserve']>
+            try {
+              reservation = deps.voice ? deps.voice.reserve(playerId) : { ok: false, message: 'Гласовият чат не е достъпен за тази игра.' }
+            } catch (cause) {
+              deps.onError?.(cause)
+              reservation = { ok: false, message: 'Гласовият чат временно не е наличен. Можете да създадете масата без гласов чат.' }
+            }
+            if (!reservation.ok) {
+              deliver(transport, { type: 'svara_lobby_error', code: 'voice_unavailable', message: reservation.message, ...(requestId ? { requestId } : {}) })
+              return
+            }
+            voiceTableId = reservation.voiceTableId
+          }
           const matchId = randomUUID()
           let anteIncreaseIntervalMs: number | undefined
           try { anteIncreaseIntervalMs = deps.getAnteIncreaseIntervalMs?.() } catch (cause) { deps.onError?.(cause) }
-          runtime.registerMatch({ matchId, creator: { playerId }, capacity: message.capacity, entryFee: message.entryFee, entryPercent: message.entryPercent, startMode: message.startMode,
-            ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}),
-            // Етап 3Б: само изрично избран срок (без него — без срок, както досега);
-            // тече от създаването; абсолютен — в записа на масата.
-            ...(message.waitMinutes !== undefined ? { waitingDeadline: { minutes: message.waitMinutes, expiresAt: clock.now() + tableWaitMs(message.waitMinutes) } } : {}),
-            // Етап 3В: изборът влиза в config на мача (постоянен до края); без него — 15 s.
-            ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}) })
+          try {
+            runtime.registerMatch({ matchId, creator: { playerId }, capacity: message.capacity, entryFee: message.entryFee, entryPercent: message.entryPercent, startMode: message.startMode,
+              ...(anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs } : {}), ...(message.locked ? { locked: true } : {}),
+              // Етап 3Б: само изрично избран срок (без него — без срок, както досега);
+              // тече от създаването; абсолютен — в записа на масата.
+              ...(message.waitMinutes !== undefined ? { waitingDeadline: { minutes: message.waitMinutes, expiresAt: clock.now() + tableWaitMs(message.waitMinutes) } } : {}),
+              // Етап 3В: изборът влиза в config на мача (постоянен до края); без него — 15 s.
+              ...(message.turnSeconds !== undefined ? { turnSeconds: message.turnSeconds } : {}),
+              ...(voiceTableId !== undefined ? { voiceTableId } : {}) })
+          } catch (cause) {
+            // Неуспешно създаване → резервираният гласов слот не остава зает.
+            const reserved = voiceTableId
+            if (reserved !== undefined) voiceCall((voice) => voice.abortReservation(reserved))
+            throw cause
+          }
+          if (voiceTableId !== undefined) {
+            const reserved = voiceTableId
+            voiceCall((voice) => voice.attachWaitingTable(reserved, matchId, playerId))
+          }
+          seedCommunication(matchId)
           scheduleWaitingExpiry(matchId)
           deps.onAdmission?.(playerId)
           currentViews.set(transport, matchId)

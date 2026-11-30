@@ -196,6 +196,8 @@ export type SvaraRegisterMatchInput = {
   waitingDeadline?: SvaraWaitingDeadline
   /** Етап 3В: време за действие при ход (15/20/30 s) — в config на мача. Липсва → 15 s. */
   turnSeconds?: SvaraMatchConfig['turnSeconds']
+  /** Етап 6: резервираната гласова маса (само при избран глас) — в config на мача. */
+  voiceTableId?: string
 }
 
 export type SvaraMatchRuntime = {
@@ -233,6 +235,8 @@ export type SvaraMatchRuntime = {
   authorizeTablePlayer(matchId: string, playerId: string): boolean
   /** Етап 3Б: крайният срок за изчакване (копие); null — без срок (вкл. стари записи). */
   getWaitingDeadline(matchId: string): SvaraWaitingDeadline | null
+  /** Етап 6: гласовата маса на мача (config); null — масата е без глас. */
+  getVoiceTableId(matchId: string): string | null
 }
 
 /** Методите, които бъдещ клиентски (WS) слой има право да вика. */
@@ -422,7 +426,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       try {
         state = createSvaraMatch({ tableId: matchId, capacity: input.capacity, entryFee: input.entryFee, entryPercent: input.entryPercent, startMode: input.startMode, creatorId,
           ...(input.anteIncreaseIntervalMs !== undefined ? { anteIncreaseIntervalMs: input.anteIncreaseIntervalMs } : {}),
-          ...(input.turnSeconds !== undefined ? { turnSeconds: input.turnSeconds } : {}) })
+          ...(input.turnSeconds !== undefined ? { turnSeconds: input.turnSeconds } : {}),
+          ...(input.voiceTableId !== undefined ? { voiceTableId: input.voiceTableId } : {}) })
       } catch (error) {
         if (error instanceof SvaraInvalidInputError) fail('invalid-input', error.message)
         throw error
@@ -497,6 +502,10 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     getWaitingDeadline(matchId) {
       const deadline = entryOf(matchId).waitingDeadline
       return deadline ? { ...deadline } : null
+    },
+
+    getVoiceTableId(matchId) {
+      return entryOf(matchId).state.config.voiceTableId ?? null
     },
 
     getTableAccess(matchId) {
