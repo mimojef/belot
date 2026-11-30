@@ -182,6 +182,11 @@ export function createVoiceMobileUi(deps: VoiceMobileUiDeps): VoiceMobileUi {
     let style: string
     if (rect === null || rect.width === 0) {
       style = `left:50%;top:50%;transform:translate(-50%,-50%);`
+    } else if (snapshot.screen === 'game' && anchor?.classList.contains('pvg--anchored') && rect.top > viewportHeight / 2) {
+      // Вграден бутон в ДОЛНАТА част на екрана (напр. долната лента на „Човече“):
+      // панелът се отваря НАД бутона, височината — до свободното място над него
+      // (съдържанието се скролира — .pvl-panel е overflow-y:auto). Изцяло в екрана.
+      style = `left:${clampLeft(rect.right - width)}px;bottom:${Math.max(16, viewportHeight - rect.top + 8)}px;max-height:${Math.max(160, rect.top - 24)}px;`
     } else if (snapshot.screen === 'game' && anchor?.classList.contains('pvg--anchored')) {
       style = `left:${clampLeft(rect.right - width)}px;top:${Math.min(rect.bottom + 8, viewportHeight - 120)}px;`
     } else if (snapshot.screen === 'game') {
