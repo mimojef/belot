@@ -714,6 +714,14 @@ export function createSvaraLobby(deps: {
     // ── Етап 3А: заключени маси и покани (адаптерът на tableInviteService в index.ts) ──
     /** Чакащата/текущата маса по id за поканите; null — няма такава (или Свара не е готова). */
     getInviteTable: inviteTableView,
+    /** Етап 5: всички маси (изгледи за поканите) — за правата за сядане на питащия профил. */
+    listInviteTables() {
+      if (stopped || recoveryState !== 'ready') return []
+      return runtime.listMatchIds().flatMap((matchId) => {
+        const view = inviteTableView(matchId)
+        return view === null ? [] : [view]
+      })
+    },
     /** Масата, на която профилът седи през тази връзка (с достъп до Свара), за поканилия. */
     getInviteTableForMember(connectionId: string, profileId: string) {
       const transport = connections.get(connectionId)
@@ -851,7 +859,10 @@ export function createSvaraLobby(deps: {
           currentViews.set(transport, matchId)
           deliver(transport, { type: 'svara_table_updated', table: runtime.getPublicTable(matchId), requestId })
           publish(matchId, [])
-          try { deps.onPrivateTableCreated?.({ matchId, creatorProfileId: playerId }) } catch (cause) { deps.onError?.(cause) }
+          // Заключена маса — само персоналните покани (Етап 3А), без общото известие.
+          if (!message.locked) {
+            try { deps.onPrivateTableCreated?.({ matchId, creatorProfileId: playerId }) } catch (cause) { deps.onError?.(cause) }
+          }
           return
         }
         if (!runtime.hasMatch(message.matchId)) {

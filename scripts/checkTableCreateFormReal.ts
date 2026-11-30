@@ -178,8 +178,10 @@ try {
 
   await check('[S2] Свара: навигация → чакащата маса (формата е затворена; отключена, ход 30 s, срок за изчакване от сървъра)', async () => {
     await wait('create dialog closed', async () => await a.page.locator('[data-svara-create-form]').count() === 0, 5_000)
-    const meta = await a.page.locator('[data-svara-waiting-capacity]').first().textContent()
-    assert(!meta?.includes('Заключена') && meta?.includes('Ход 30 s') && meta.includes('Чака до'), `meta: ${meta}`)
+    // Етап 5: общата чакалня — времето за ход и срокът са в своите полета.
+    assert.equal(await a.page.locator('[data-table-waiting-locked]').count(), 0)
+    assert.equal((await a.page.locator('[data-table-waiting-turn] .twr-chip-value').textContent())?.trim(), '30 секунди')
+    assert.match((await a.page.locator('[data-table-waiting-countdown]').textContent()) ?? '', /^Остават (10|09):\d\d$/)
     assert.equal(a.errors.length, 0, a.errors.join('; '))
   })
 
@@ -221,8 +223,10 @@ try {
     await wait('legacy table created', async () => (await received(e, 'svara_table_updated')).length > 0, 10_000)
     const table = (await received<{ table: { matchId: string; waitExpiresAt?: number; turnSeconds?: number } }>(e, 'svara_table_updated'))[0]!.table
     assert.equal(table.waitExpiresAt, undefined); assert.equal(table.turnSeconds, 15)
-    const meta = await e.page.locator('[data-svara-waiting-capacity]').first().textContent()
-    assert(!meta?.includes('Чака до') && !meta?.includes('Ход '), `meta: ${meta}`)
+    // Етап 5: стара маса без срок — „Без срок“ в общата чакалня, ход 15 s.
+    assert.equal(await e.page.locator('[data-table-waiting-no-deadline]').count(), 1)
+    assert.equal(await e.page.locator('[data-table-waiting-countdown]').count(), 0)
+    assert.equal((await e.page.locator('[data-table-waiting-turn] .twr-chip-value').textContent())?.trim(), '15 секунди')
     await ev(f, `__sendLive(${JSON.stringify({ type: 'join_svara_table', matchId: table.matchId, requestId: randomUUID() })})`)
     await wait('turn ring with 15 s', async () => (await ev<string>(e, 'document.body.innerHTML')).includes('belot-active-room-cutting-countdown 15000ms'), 20_000)
     await e.context.close(); await f.context.close()
@@ -304,9 +308,9 @@ try {
     assert(typeof room.expiresAt === 'number')
     assert.equal(ludoLedgerCount(), ledgerBefore, 'no debit at creation'); assert.equal(balanceOf(h.id), balanceBefore)
     await wait('create form closed', async () => await h.page.locator(form).count() === 0, 5_000)
-    const metaText = await h.page.locator('[data-ludo-room-wait-until]').first().textContent()
-    assert(metaText?.startsWith('Чака до'), `wait meta: ${metaText}`)
-    assert(((await h.page.locator('[data-ludo-lobby="1"]').textContent()) ?? '').includes('Ход 20 s'))
+    // Етап 5: общата чакалня — времето за ход и срокът са в своите полета.
+    assert.match((await h.page.locator('[data-table-waiting-countdown]').textContent()) ?? '', /^Остават 0[45]:\d\d$/)
+    assert.equal((await h.page.locator('[data-table-waiting-turn] .twr-chip-value').textContent())?.trim(), '20 секунди')
     assert.equal(h.errors.length, 0, h.errors.join('; '))
     await h.context.close()
   })

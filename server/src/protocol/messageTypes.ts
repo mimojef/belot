@@ -464,6 +464,12 @@ export type ClientMessage =
       inviteId: string
       accept: boolean
     }
+  // Етап 5: възстановяване след refresh — само собствените висящи покани на
+  // масата, на която профилът седи, и собствените права за сядане (само четене).
+  | {
+      type: 'request_table_invite_state'
+      gameId: string
+    }
   | {
       type: 'subscribe_lobby_chat'
     }
@@ -2091,7 +2097,22 @@ export type TableInviteAcceptConfirmedMessage = {
   tableId: string
 }
 
+/**
+ * Етап 5: отговор на request_table_invite_state — само за питащия профил.
+ * outgoing: още валидните покани, изпратени ОТ него, за масата, на която седи
+ * (tableId; null — не седи на чакаща маса). authorizedTableIds: чакащите
+ * заключени маси на играта, за които ТОЙ има право за сядане и още не седи.
+ */
+export type TableInviteStateMessage = {
+  type: 'table_invite_state'
+  gameId: string
+  tableId: string | null
+  outgoing: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
+  authorizedTableIds: string[]
+}
+
 export type TableInviteOutgoingMessage =
+  | TableInviteStateMessage
   | TableInviteResultMessage
   | TableInviteErrorMessage
   | TableInviteReceivedMessage

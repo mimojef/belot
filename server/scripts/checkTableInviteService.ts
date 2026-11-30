@@ -14,6 +14,9 @@
  *  [S8] чужда покана, друга игра, повторно приемане → invite_not_found
  *  [S9] повторна проверка на достъпа при приемане пази поканата
  *  [S10] clearTable (старт/закриване) и shutdown
+ *  [S11] Етап 5: table_invite_state (refresh) — само собствените още валидни
+ *        покани и собствените права; без чужди; обновяване след
+ *        приемане/отказ/изтичане/отмяна; без промяна на състоянието
  *
  * Пускане (от server/): npx tsx scripts/checkTableInviteService.ts
  */
@@ -65,6 +68,7 @@ function makeHarness(options: { noAccess?: Set<string> } = {}) {
       return true
     },
     ...(withAccess ? { canAccessGame: (profileId: string) => !noAccess.has(profileId) } : {}),
+    listTables: () => [...games.get(gameId)!].map(([tableId, table]) => view(tableId, table)),
   })
 
   const service = createTableInviteService({
@@ -320,6 +324,57 @@ console.log('\n[S10] clearTable и shutdown')
   try { createTableInviteService({ adapters: [{ gameId: 'svara', findSeatedTable: () => null, getTable: () => null, authorize: () => false }, { gameId: 'svara', findSeatedTable: () => null, getTable: () => null, authorize: () => false }],
     areFriends: () => true, isBlockedEitherWay: () => false, getPublicProfile: () => null, sendToProfile: () => {}, sendToConnection: () => {} }) } catch { threw = true }
   check('двойна регистрация на игра → грешка при създаване', threw)
+}
+
+console.log('\n[S11] Състояние на поканите след refresh (table_invite_state)')
+{
+  const noAccess = new Set<string>()
+  const h = makeHarness({ noAccess })
+  const t = h.table('svara', 'T', { seated: [['cHost', 'host'], ['cMate', 'mate']] })
+  h.table('svara', 'OPEN', { locked: false, seated: [['cOpen', 'opener']] })
+  for (const id of ['f1', 'f2', 'f3', 'f4']) h.befriend('host', id)
+  h.befriend('mate', 'm1')
+  h.service.invite('cHost', 'host', { gameId: 'svara', tableId: 'T', toProfileIds: ['f1', 'f2', 'f3', 'f4'] })
+  h.service.invite('cMate', 'mate', { gameId: 'svara', tableId: 'T', toProfileIds: ['m1'] })
+  const ids = Object.fromEntries(h.service.listPendingForTable('svara', 'T').map((i) => [i.toProfileId, i.inviteId]))
+  const state = (connectionId: string, profileId: string | null, gameId = 'svara') => {
+    h.service.state(connectionId, profileId, { gameId })
+    return h.lastTo(connectionId)
+  }
+  // „refresh“ на създателя: нова връзка, същият профил, същата маса
+  t.seatOf.set('cHost2', 'host')
+  const s1 = state('cHost2', 'host')
+  check('създателят след refresh: само СОБСТВЕНИТЕ 4 покани (без тази на съотборника), с id и срок',
+    s1?.type === 'table_invite_state' && s1.tableId === 'T' && s1.outgoing.length === 4
+      && s1.outgoing.every((o: any) => ids[o.toProfileId] === o.inviteId && o.expiresAt === 1_000_000 + TABLE_INVITE_TTL_MS)
+      && !s1.outgoing.some((o: any) => o.toProfileId === 'm1'), s1)
+  check('съотборникът вижда само своята покана', state('cMate', 'mate')?.outgoing.map((o: any) => o.toProfileId).join() === 'm1')
+  check('без промяна: висящите покани и таймерите са същите (без дубликати)', h.service.listPendingForTable('svara', 'T').length === 5 && h.pendingTimers() === 5)
+  const outsider = state('cOut', 'outsider')
+  check('външен профил: tableId null, без покани, без права', outsider?.tableId === null && outsider.outgoing.length === 0 && outsider.authorizedTableIds.length === 0, outsider)
+  check('поканен, още неприел: без право (поканата не е право)', state('cF1', 'f1')?.authorizedTableIds.length === 0)
+  h.service.respond('cF1', 'f1', { gameId: 'svara', inviteId: ids.f1, accept: true })
+  h.service.respond('cF2', 'f2', { gameId: 'svara', inviteId: ids.f2, accept: false })
+  h.service.cancel('cHost', 'host', { gameId: 'svara', inviteId: ids.f3 })
+  const s2 = state('cHost2', 'host')
+  check('след приемане/отказ/отмяна остава само f4', s2?.outgoing.map((o: any) => o.toProfileId).join() === 'f4', s2)
+  check('приелият вижда правото си само за T (не и за отключената маса)', JSON.stringify(state('cF1', 'f1')?.authorizedTableIds) === JSON.stringify(['T']))
+  check('отказалият — без право', state('cF2', 'f2')?.authorizedTableIds.length === 0)
+  check('друга игра със същия профил — без права и покани', (() => { const s = state('cF1', 'f1', 'ludo'); return s?.authorizedTableIds.length === 0 && s.outgoing.length === 0 && s.tableId === null })())
+  noAccess.add('f1')
+  check('без достъп до играта → без права в отговора', state('cF1', 'f1')?.authorizedTableIds.length === 0)
+  noAccess.delete('f1')
+  t.seated.push('f1'); t.seatOf.set('cF1', 'f1')
+  check('седналият вече не се води „право за сядане“', state('cF1', 'f1')?.authorizedTableIds.length === 0)
+  h.advance(TABLE_INVITE_TTL_MS)
+  check('след изтичане (60 s) — без висящи покани', state('cHost2', 'host')?.outgoing.length === 0 && h.service.listPendingForTable('svara', 'T').length === 0)
+  t.waiting = false
+  const started = state('cHost2', 'host')
+  check('започнала маса — без покани (и без права)', started?.outgoing.length === 0 && started.authorizedTableIds.length === 0)
+  h.service.state('cX', null, { gameId: 'svara' })
+  check('без профил → unauthenticated', h.lastTo('cX')?.code === 'unauthenticated')
+  h.service.state('cX', 'host', { gameId: 'belot' })
+  check('непозната игра (вкл. Белот) → unsupported_game', h.lastTo('cX')?.code === 'unsupported_game')
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

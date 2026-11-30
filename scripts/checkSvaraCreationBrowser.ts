@@ -202,15 +202,17 @@ try {
         if (viewport) await page.setViewportSize(viewport)
         const waiting = page.locator('[data-svara-waiting="1"]')
         await waiting.waitFor()
-        assert.equal((await waiting.locator('[data-svara-waiting-entry]').innerText()).replace(/\n/g, ' '), `Вход: ${grouped(fee)} жълтици`)
-        assert.equal((await waiting.locator('[data-svara-waiting-prize]').innerText()).replace(/\n/g, ' '), `Награда: ${grouped(fee * capacity * 4 / 5)} жълтици`)
+        // Етап 5: общата чакалня — етикет и стойност в отделни редове на полето.
+        assert.equal((await waiting.locator('[data-svara-waiting-entry]').innerText()).split('\n').map((part) => part.trim()).filter(Boolean).join(' '), `Вход ${grouped(fee)}`)
+        assert.equal((await waiting.locator('[data-svara-waiting-prize]').innerText()).split('\n').map((part) => part.trim()).filter(Boolean).join(' '), `Награда ${grouped(fee * capacity * 4 / 5)}`)
         await waitForHarnessCondition('live participant rendering', async () => await waiting.locator('[data-svara-waiting-seat]').count() === participants.length, 5000)
         for (const user of participants) {
           const seat = waiting.locator(`[data-svara-waiting-seat="${user.id}"]`)
           assert.equal(await seat.locator('[data-svara-player-name]').textContent(), user.displayName)
           assert.equal(await seat.locator('[data-svara-player-name]').evaluate((element) => element.scrollWidth > element.clientWidth + 1), false, 'A short profile name was unnecessarily truncated')
           assert.equal(await seat.locator('[data-svara-creator]').count(), user.id === users[0]!.id ? 1 : 0)
-          assert.equal(await seat.locator('[data-svara-player-status]').textContent(), 'активен')
+          // Етап 5: в чакалнята състоянието се показва само ако не е „активен“.
+          assert.equal(await seat.locator('[data-svara-player-status]').count(), 0)
           if (user.avatarUrl) {
             const avatar = seat.locator('[data-svara-player-avatar]')
             assert.equal(await avatar.getAttribute('src'), user.avatarUrl)

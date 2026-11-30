@@ -193,6 +193,8 @@ import type {
 import type { NicknameHighlightRole } from './roleNicknameColor'
 import { setProfileCustomizationExpiryHandler, type ProfileCustomizationDisplay } from '../profileCustomization/customizationDisplay'
 import { isLudoFeatureEnabled } from '../games/ludo/ludoFeatureFlag'
+import { createTableInviteController, type TableInviteController } from '../tables/createTableInviteController'
+import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
@@ -1118,6 +1120,12 @@ export type CreateLobbyFlowControllerOptions = {
   onSvaraTableJoin?: (matchId: string, seat?: number) => void
   onSvaraTableLeave?: (matchId: string) => void
   onSvaraTableStart?: (matchId: string) => void
+  /** Етап 5: общите покани за заключени маси на Свара/Човече (Етап 3А; сървърът проверява всичко). */
+  onTableInvite?: (gameId: 'svara' | 'ludo', tableId: string, toProfileIds: string[]) => void
+  onTableInviteCancel?: (gameId: 'svara' | 'ludo', inviteId: string) => void
+  onTableInviteRespond?: (gameId: 'svara' | 'ludo', inviteId: string, accept: boolean) => void
+  /** Етап 5: собствените висящи покани и права за сядане от сървъра (след refresh/повторно отваряне). */
+  onTableInviteStateRequest?: (gameId: 'svara' | 'ludo') => void
   onSvaraTableStateRequest?: (matchId: string) => void
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   /** "Турнирни срещи" (Виж игрите) — live абонамент за резултатите на срещите в турнир. */
@@ -3987,6 +3995,8 @@ export function createLobbyFlowController(
     ) => void
     showMessage: (message: string, kind?: 'info' | 'warning' | 'error') => void
     requestExit: () => void
+    refreshInvites: () => void
+    focusInvitedRoom: (roomId: string) => void
   } | null = null
   // TOCTOU guard за openLudoLobbyOverlay() (виж task-а "Ludo games-list
   // lifecycle fix" — доказан от одита race): guard-ът "if (_ludoLobbyController)
@@ -4016,8 +4026,87 @@ export function createLobbyFlowController(
     onCommandError: (message: string, commandId?: string) => void
     onPlayerLooked: (event: SvaraPlayerLookedMessage) => void
     requestExit: () => void
+    refreshInvites: () => void
+    focusInvitedTable: (matchId: string) => void
   } | null = null
   let _isOpeningSvaraLobbyOverlay = false
+  // Етап 5: общите покани от чакалните на Свара/Човече (src/app/tables/createTableInviteController.ts).
+  // Само изглед върху сървърния протокол от Етап 3А — без собствено състояние на масите.
+  let _tableInvites: TableInviteController | null = null
+  // Приета покана, докато екранът на играта се зарежда — прилага се след mount.
+  let _pendingInvitedTable: { gameId: 'svara' | 'ludo'; tableId: string } | null = null
+  function getTableInvites(): TableInviteController | null {
+    if (!options.onTableInvite || !options.onTableInviteCancel || !options.onTableInviteRespond) return null
+    if (_tableInvites) return _tableInvites
+    const sendInvite = options.onTableInvite
+    const cancelInvite = options.onTableInviteCancel
+    const respond = options.onTableInviteRespond
+    _tableInvites = createTableInviteController({
+      loadFriends: async () => {
+        if (!options.onFriendshipsLoad) return null
+        const result = await options.onFriendshipsLoad()
+        if (!result.ok) return null
+        return result.friendships.friends
+          .filter((friend) => friend.profile.profileId !== null)
+          .map((friend) => ({
+            profileId: friend.profile.profileId as string,
+            displayName: friend.profile.displayName,
+            avatarUrl: friend.profile.avatarUrl,
+            isOnline: friend.isOnline === true,
+            isInGame: friend.isInGame === true,
+          }))
+      },
+      sendInvite,
+      cancelInvite,
+      respond,
+      onAccepted: (gameId, tableId) => openInvitedTable(gameId, tableId),
+      // Значката в чакалнята — извън текущия render (без вложено прерисуване).
+      onPendingChange: (gameId) => queueMicrotask(() => {
+        if (gameId === 'svara') _svaraLobbyController?.refreshInvites()
+        else _ludoLobbyController?.refreshInvites()
+      }),
+      getServerNow: () => sharedServerClock.getServerNow(),
+      isLightTheme: () => document.querySelector('[data-lobby-member-mobile-light="1"]') !== null,
+    })
+    return _tableInvites
+  }
+  function tableInvitesFor(gameId: 'svara' | 'ludo') {
+    const invites = getTableInvites()
+    if (invites === null) return undefined
+    return {
+      pendingCount: (tableId: string) => invites.pendingCount(gameId, tableId),
+      isAuthorized: (tableId: string) => invites.isAuthorized(gameId, tableId),
+      open: (table: { tableId: string; seatedProfileIds: string[]; freeSeats: number }) => invites.openPicker({ gameId, ...table }),
+      sync: (table: { tableId: string; seatedProfileIds: string[]; freeSeats: number; available: boolean } | null) => invites.syncTable(gameId, table),
+    }
+  }
+  /** Приета покана → екранът на играта, масата е отбелязана; мястото избира получателят. */
+  function openInvitedTable(gameId: 'svara' | 'ludo', tableId: string): void {
+    _pendingInvitedTable = { gameId, tableId }
+    if (gameId === 'svara') {
+      if (state.currentScreen === 'svara' && _svaraLobbyController) applyPendingInvitedTable()
+      else showSvaraPage()
+      return
+    }
+    if (!isLudoFeatureEnabled()) { _pendingInvitedTable = null; return }
+    if (state.currentScreen === 'ludo-lobby' && _ludoLobbyController) applyPendingInvitedTable()
+    else showLudoLobbyPage()
+  }
+  /**
+   * Етап 5: състоянието на поканите от сървъра — след mount на екрана на играта
+   * (refresh/повторно отваряне). При Човече идва след request_ludo_rooms_list от
+   * mount-а (същия socket, по ред), който свързва чакащата стая с новата връзка.
+   */
+  function requestTableInviteState(gameId: 'svara' | 'ludo'): void {
+    if (getTableInvites() === null) return
+    options.onTableInviteStateRequest?.(gameId)
+  }
+  function applyPendingInvitedTable(): void {
+    const pending = _pendingInvitedTable
+    if (pending === null) return
+    if (pending.gameId === 'svara' && _svaraLobbyController) { _pendingInvitedTable = null; _svaraLobbyController.focusInvitedTable(pending.tableId) }
+    else if (pending.gameId === 'ludo' && _ludoLobbyController) { _pendingInvitedTable = null; _ludoLobbyController.focusInvitedRoom(pending.tableId) }
+  }
   let _svaraLobbyModule: typeof import('../games/svara/createSvaraLobbyController') | null = null
   // A parent UI refresh may remount the view while the user edits this form.
   const svaraCreateDialogState: SvaraCreateDialogState = { open: false, draft: createDefaultTableCreateDraft(2, 5000), options: null }
@@ -4227,7 +4316,10 @@ export function createLobbyFlowController(
         onKick: (targetProfileId) => options.onLudoRoomKick?.(targetProfileId),
         onStart: () => options.onLudoRoomStart?.(),
         onWatch: (matchId) => { void openLudoSpectatorOverlay(matchId) },
+        tableInvites: tableInvitesFor('ludo'),
       })
+      requestTableInviteState('ludo')
+      applyPendingInvitedTable()
     } finally {
       _isOpeningLudoLobbyOverlay = false
     }
@@ -4272,6 +4364,7 @@ export function createLobbyFlowController(
         onStart: (matchId) => options.onSvaraTableStart?.(matchId),
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
+        tableInvites: tableInvitesFor('svara'),
       })
       // Веднага replay-ваме последния познат snapshot/timing — без да чакаме
       // новия round-trip, който onRefresh()/setTables() auto-detect ще
@@ -4286,6 +4379,8 @@ export function createLobbyFlowController(
         _svaraLobbyController.setSnapshot(_svaraLastSnapshot)
       }
       if (_svaraLastTiming) _svaraLobbyController.setTiming(_svaraLastTiming)
+      requestTableInviteState('svara')
+      applyPendingInvitedTable()
     } finally {
       _isOpeningSvaraLobbyOverlay = false
     }
@@ -22668,6 +22763,16 @@ export function createLobbyFlowController(
       _svaraWalletPhase = null
       options.onSvaraWalletRefresh?.()
       if (state.currentScreen === 'svara') options.onSvaraTablesOpen?.()
+      return true
+    }
+    if (message.type.startsWith('table_invite_')) {
+      // Етап 5: общите покани (Свара/Човече) — само изглед; сървърът е авторитетът.
+      const invites = getTableInvites()
+      // Играч в започнал мач (Свара/Човече) не се прекъсва с прозорец над масата —
+      // поканата просто изтича на сървъра (60 s), както при неотговорена.
+      const busyInMatch = _ludoController !== null || _svaraLobbyController?.isInActiveMatch() === true
+      if (message.type === 'table_invite_received' && busyInMatch) return true
+      if (invites && invites.isTableInviteMessage(message)) invites.handleServerMessage(message)
       return true
     }
     if (message.type === 'svara_table_expired') {

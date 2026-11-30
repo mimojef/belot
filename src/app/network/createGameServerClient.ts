@@ -1116,6 +1116,11 @@ export type ClientMessage =
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table'; matchId: string; requestId: string }
   | { type: 'start_svara_table'; matchId: string; requestId: string }
+  // Етап 5: общите покани за заключени маси (Етап 3А, сървърът — tableInviteService.ts).
+  | { type: 'invite_to_table'; gameId: TableInviteGameId; tableId: string; toProfileIds: string[] }
+  | { type: 'cancel_table_invite'; gameId: TableInviteGameId; inviteId: string }
+  | { type: 'respond_table_invite'; gameId: TableInviteGameId; inviteId: string; accept: boolean }
+  | { type: 'request_table_invite_state'; gameId: TableInviteGameId }
   // ВРЕМЕННО — тестови ботове за Свара (docs/svara-test-bots-local.md); сървърът проверява правото.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
   | { type: 'request_svara_table_state'; matchId: string }
@@ -2460,6 +2465,48 @@ export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLob
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
 
+// ─── Етап 5: общите покани за заключени маси (mirror на server TableInvite*Message) ───
+export type TableInviteGameId = 'svara' | 'ludo'
+export type TableInviteRejectionCode = 'invalid_target' | 'not_friend' | 'blocked' | 'no_game_access' | 'already_seated' | 'already_invited' | 'table_full' | 'invite_limit'
+export type TableInviteErrorCode = 'unauthenticated' | 'unsupported_game' | 'not_seated' | 'table_not_locked' | 'table_not_waiting' | 'table_full' | 'table_unavailable' | 'invite_not_found' | 'invite_expired' | 'no_game_access'
+export type TableInviteResultMessage = {
+  type: 'table_invite_result'
+  gameId: TableInviteGameId
+  tableId: string
+  sent: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
+  rejected: Array<{ toProfileId: string; code: TableInviteRejectionCode }>
+}
+export type TableInviteErrorMessage = { type: 'table_invite_error'; gameId: TableInviteGameId; code: TableInviteErrorCode; message: string; inviteId?: string }
+export type TableInviteReceivedMessage = {
+  type: 'table_invite_received'
+  inviteId: string
+  gameId: TableInviteGameId
+  tableId: string
+  fromProfileId: string
+  fromDisplayName: string
+  fromAvatarUrl: string | null
+  expiresAt: number
+}
+export type TableInviteClosedMessage = { type: 'table_invite_cancelled' | 'table_invite_expired'; inviteId: string; gameId: TableInviteGameId; tableId: string }
+export type TableInviteAnsweredMessage = { type: 'table_invite_accepted' | 'table_invite_declined'; inviteId: string; gameId: TableInviteGameId; tableId: string; toDisplayName: string }
+export type TableInviteAcceptConfirmedMessage = { type: 'table_invite_accept_confirmed'; inviteId: string; gameId: TableInviteGameId; tableId: string }
+/** Етап 5: само за питащия — собствените висящи покани и собствените права за сядане. */
+export type TableInviteStateMessage = {
+  type: 'table_invite_state'
+  gameId: TableInviteGameId
+  tableId: string | null
+  outgoing: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
+  authorizedTableIds: string[]
+}
+export type TableInviteServerMessage =
+  | TableInviteStateMessage
+  | TableInviteResultMessage
+  | TableInviteErrorMessage
+  | TableInviteReceivedMessage
+  | TableInviteClosedMessage
+  | TableInviteAnsweredMessage
+  | TableInviteAcceptConfirmedMessage
+
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
 export type LudoRoomUpdatedMessage = { type: 'ludo_room_updated'; room: LudoRoomSnapshot }
 export type LudoRoomLeftMessage = { type: 'ludo_room_left'; ludoRoomId: string }
@@ -3664,6 +3711,7 @@ export type ServerMessage =
   | SvaraTableLeftMessage
   | SvaraLobbyErrorMessage
   | SvaraTableExpiredMessage
+  | TableInviteServerMessage
   | SvaraMatchSnapshotMessage
   | LudoRoomsListMessage
   | LudoRoomUpdatedMessage
@@ -3942,6 +3990,10 @@ export type GameServerClient = {
   joinSvaraTable: (matchId: string, seat?: number) => void
   leaveSvaraTable: (matchId: string) => void
   startSvaraTable: (matchId: string) => void
+  inviteToTable: (gameId: TableInviteGameId, tableId: string, toProfileIds: string[]) => void
+  cancelTableInvite: (gameId: TableInviteGameId, inviteId: string) => void
+  respondTableInvite: (gameId: TableInviteGameId, inviteId: string, accept: boolean) => void
+  requestTableInviteState: (gameId: TableInviteGameId) => void
   /** ВРЕМЕННО — тестови ботове за Свара. */
   fillSvaraTableWithBots: (matchId: string) => void
   requestSvaraTableState: (matchId: string) => void
@@ -4424,6 +4476,10 @@ export function createGameServerClient(
   }
   function leaveSvaraTable(matchId: string): void { send({ type: 'leave_svara_table', matchId, requestId: crypto.randomUUID() }) }
   function startSvaraTable(matchId: string): void { send({ type: 'start_svara_table', matchId, requestId: crypto.randomUUID() }) }
+  function inviteToTable(gameId: TableInviteGameId, tableId: string, toProfileIds: string[]): void { send({ type: 'invite_to_table', gameId, tableId, toProfileIds }) }
+  function cancelTableInvite(gameId: TableInviteGameId, inviteId: string): void { send({ type: 'cancel_table_invite', gameId, inviteId }) }
+  function respondTableInvite(gameId: TableInviteGameId, inviteId: string, accept: boolean): void { send({ type: 'respond_table_invite', gameId, inviteId, accept }) }
+  function requestTableInviteState(gameId: TableInviteGameId): void { send({ type: 'request_table_invite_state', gameId }) }
   // ВРЕМЕННО — тестови ботове за Свара.
   function fillSvaraTableWithBots(matchId: string): void { send({ type: 'fill_svara_table_with_bots', matchId, requestId: crypto.randomUUID() }) }
   function requestSvaraTableState(matchId: string): void { send({ type: 'request_svara_table_state', matchId }) }
@@ -4639,6 +4695,10 @@ export function createGameServerClient(
     joinSvaraTable,
     leaveSvaraTable,
     startSvaraTable,
+    inviteToTable,
+    cancelTableInvite,
+    respondTableInvite,
+    requestTableInviteState,
     fillSvaraTableWithBots, // ВРЕМЕННО — тестови ботове
     requestSvaraTableState,
     submitSvaraCommand,

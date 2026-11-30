@@ -7,6 +7,7 @@
  *  [B] Истинското лоби на „Свара“: известие само след успешно създаване, не
  *      при отказано, не при reconnect/повторна заявка; достъп по роля.
  *  [C] Интеграционни точки в index.ts (Белот/Човече/Свара — само при успех).
+ *      Етап 5: заключена маса (Свара/Човече) — без общото известие (само покани).
  *  [D] Истинският попъп в Chromium: име и цвят за всяка игра, „Виж“ → навигацията
  *      от регистъра (без присъединяване), „✕“ затваря, без дублиране,
  *      непозната/изключена игра не се показва, бъдеща игра — само нов запис.
@@ -105,6 +106,7 @@ console.log('\n[B] Лобито на „Свара“: събитие само �
   attach('a', 'admin-1', 'admin')
   attach('u', 'user-1', 'user')
   attach('b', 'busy', 'admin')
+  attach('l', 'admin-locked', 'admin')
   check('достъп: админ (тестова роля) — да; обикновен потребител — не', lobby.canConnectionAccess('a') && !lobby.canConnectionAccess('u'))
   check('непозната връзка — не', !lobby.canConnectionAccess('nobody'))
   const create = (id: string, entryFee = 5_000) => lobby.handle(id, { type: 'create_svara_table', requestId: randomUUID(), capacity: 2, entryFee, entryPercent: 1, startMode: 'auto' } as never)
@@ -121,6 +123,9 @@ console.log('\n[B] Лобито на „Свара“: събитие само �
   lobby.handle('a', { type: 'request_svara_table_state', matchId: table.matchId } as never)
   lobby.handle('a', { type: 'request_svara_tables_list' } as never)
   check('reconnect / refresh / повторна заявка → без ново събитие', created.length === 1)
+  lobby.handle('l', { type: 'create_svara_table', requestId: randomUUID(), capacity: 2, entryFee: 5_000, entryPercent: 1, startMode: 'auto', locked: true } as never)
+  const lockedTable = frames.get('l')!.find((f) => f.type === 'svara_table_updated')?.table
+  check('Етап 5: заключена маса — създадена, но без общото известие (само покани)', lockedTable?.locked === true && created.length === 1, JSON.stringify(created))
   lobby.shutdown()
 }
 
@@ -133,7 +138,7 @@ console.log('\n[C] Интеграционни точки (index.ts)')
   check('Белот: известие след успешното създаване, един път', belot.indexOf("notifyPrivateTableCreated('belot', createResult.room.id") > belot.indexOf('if (!createResult.ok) {')
     && (src.match(/notifyPrivateTableCreated\('belot'/g) ?? []).length === 1)
   const ludo = block(`if (message.type === 'create_ludo_room') {`, `if (message.type === 'join_ludo_room') {`)
-  check('Човече: известие само в клона за успех, един път', /else \{\s*safeSendToConnection\(connection\.id, \{ type: 'ludo_room_updated'[^\n]*\n\s*notifyPrivateTableCreated\('ludo', result\.room\.id/.test(ludo)
+  check('Човече: известие само в клона за успех, един път, само за отключена стая', /else \{\s*safeSendToConnection\(connection\.id, \{ type: 'ludo_room_updated'[^\n]*\n(\s*\/\/[^\n]*\n)?\s*if \(result\.room\.locked !== true\) notifyPrivateTableCreated\('ludo', result\.room\.id/.test(ludo)
     && (src.match(/notifyPrivateTableCreated\('ludo'/g) ?? []).length === 1)
   check('Свара: през onPrivateTableCreated на лобито; достъпът — svaraLobby.canConnectionAccess', src.includes("onPrivateTableCreated: ({ matchId, creatorProfileId }) => notifyPrivateTableCreated('svara', matchId, creatorProfileId)")
     && src.includes('svara: { canReceive: (recipient) => svaraLobby.canConnectionAccess(recipient.connectionId) }'))

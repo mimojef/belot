@@ -1115,6 +1115,8 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'ad_campaign_click':
     case 'ack_mute_end_notice':
     case 'request_campaign_match_credit':
+    // Етап 5: само четене на висящите покани/правата (без промяна на състояние).
+    case 'request_table_invite_state':
     // Гласов чат — само in-memory presence/lease; при shutdown няма какво да пази.
     case 'voice_presence':
       return false
@@ -7480,6 +7482,7 @@ const tableInvites = createTableInviteService({
       findSeatedTable: (connectionId, profileId) => svaraLobby.getInviteTableForMember(connectionId, profileId),
       getTable: (tableId) => svaraLobby.getInviteTable(tableId),
       authorize: (tableId, profileId) => svaraLobby.authorizeTableInvitee(tableId, profileId),
+      listTables: () => svaraLobby.listInviteTables(),
       // Поканата не заобикаля ограничения достъп до „Свара“ (ролята на профила).
       canAccessGame: (profileId) => svaraLobby.canProfileAccess(profileId),
     },
@@ -7495,6 +7498,7 @@ const tableInvites = createTableInviteService({
         return room === null ? null : buildLudoInviteTableView(room)
       },
       authorize: (tableId, profileId) => ludoRoomsStore.authorizeProfile(tableId, profileId),
+      listTables: () => ludoRoomsStore.listRooms().map(buildLudoInviteTableView),
     },
   ],
   areFriends: (profileId, otherProfileId) =>
@@ -29836,7 +29840,8 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         else {
           safeSendToConnection(connection.id, { type: 'ludo_room_updated', room: buildLudoRoomSnapshot(result.room) })
-          notifyPrivateTableCreated('ludo', result.room.id, latestConnection.profileId)
+          // Заключена стая — само персоналните покани (Етап 3А), без общото известие.
+          if (result.room.locked !== true) notifyPrivateTableCreated('ludo', result.room.id, latestConnection.profileId)
         }
         return
       }
@@ -30889,6 +30894,11 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           gameId: message.gameId,
           inviteId: message.inviteId,
         })
+        return
+      }
+
+      if (message.type === 'request_table_invite_state') {
+        tableInvites.state(connection.id, getConnectionById(serverState, connection.id)?.profileId, { gameId: message.gameId })
         return
       }
 

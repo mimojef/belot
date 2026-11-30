@@ -62,6 +62,8 @@ export type TableInviteGameAdapter = {
   authorize: (tableId: string, profileId: string) => boolean
   /** Достъп на профила до играта (Свара — ролята). Липсва → всички имат достъп. */
   canAccessGame?: (profileId: string) => boolean
+  /** Етап 5: всички маси на играта — за собствените права за сядане (request_table_invite_state). */
+  listTables?: () => readonly TableInviteTableView[]
 }
 
 export type TableInvite = {
@@ -317,6 +319,34 @@ export function createTableInviteService(deps: TableInviteServiceDeps) {
     })
   }
 
+  /**
+   * Етап 5: възстановяване след refresh. Само за питащия профил: още валидните
+   * покани, изпратени ОТ НЕГО, за чакащата заключена маса, на която седи през
+   * тази връзка (същото условие като за поканата/отмяната), и чакащите заключени
+   * маси, за които ТОЙ има право за сядане и още не седи. Чужди покани (и на
+   * съотборници в същата маса) не се разкриват. Само четене — без промяна.
+   */
+  function state(connectionId: string, profileId: string | null | undefined, input: { gameId: string }): void {
+    const adapter = adapters.get(input.gameId) ?? null
+    if (adapter === null) { error(connectionId, input.gameId, 'unsupported_game'); return }
+    if (!profileId) { error(connectionId, input.gameId, 'unauthenticated'); return }
+    const table = safe(() => adapter.findSeatedTable(connectionId, profileId), null)
+    const ownTable = table !== null && table.waiting && table.locked ? table : null
+    const at = now()
+    const outgoing = ownTable === null
+      ? []
+      : pendingFor(input.gameId, ownTable.tableId)
+        .filter((item) => item.fromProfileId === profileId && item.expiresAt > at)
+        .map((item) => ({ inviteId: item.inviteId, toProfileId: item.toProfileId, expiresAt: item.expiresAt }))
+    const hasAccess = adapter.canAccessGame === undefined || safe(() => adapter.canAccessGame!(profileId), false)
+    const authorizedTableIds = !hasAccess || adapter.listTables === undefined
+      ? []
+      : safe(() => adapter.listTables!(), [] as readonly TableInviteTableView[])
+        .filter((view) => view.waiting && view.locked && view.authorizedProfileIds.includes(profileId) && !view.seatedProfileIds.includes(profileId))
+        .map((view) => view.tableId)
+    deps.sendToConnection(connectionId, { type: 'table_invite_state', gameId: input.gameId, tableId: table?.tableId ?? null, outgoing, authorizedTableIds })
+  }
+
   /** Масата стартира/закрива/изчезва → висящите ѝ покани се отменят (поканените получават известие). */
   function clearTable(gameId: string, tableId: string): void {
     const ids = byTable.get(tableKey(gameId, tableId))
@@ -337,6 +367,7 @@ export function createTableInviteService(deps: TableInviteServiceDeps) {
     invite,
     cancel,
     respond,
+    state,
     clearTable,
     shutdown,
     /** Висящите покани на масата (копия) — за тестове и бъдещи snapshot-и. */

@@ -877,6 +877,12 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
       return { type: 'respond_table_invite', gameId, inviteId, accept: parsed.accept }
     }
 
+    if (parsed.type === 'request_table_invite_state') {
+      const gameId = isGameTableGameId(parsed.gameId) ? parsed.gameId : null
+      if (gameId === null) return null
+      return { type: 'request_table_invite_state', gameId }
+    }
+
     if (parsed.type === 'subscribe_lobby_chat') {
       return { type: 'subscribe_lobby_chat' }
     }

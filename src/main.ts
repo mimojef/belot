@@ -7738,6 +7738,11 @@ lobby = createLobbyFlowController({
   onSvaraTableJoin: (matchId, seat) => { client.joinSvaraTable(matchId, seat) },
   onSvaraTableLeave: (matchId) => { client.leaveSvaraTable(matchId) },
   onSvaraTableStart: (matchId) => { client.startSvaraTable(matchId) },
+  // Етап 5: общите покани от чакалните на Свара/Човече (сървърът — tableInviteService.ts).
+  onTableInvite: (gameId, tableId, toProfileIds) => { client.inviteToTable(gameId, tableId, toProfileIds) },
+  onTableInviteCancel: (gameId, inviteId) => { client.cancelTableInvite(gameId, inviteId) },
+  onTableInviteRespond: (gameId, inviteId, accept) => { client.respondTableInvite(gameId, inviteId, accept) },
+  onTableInviteStateRequest: (gameId) => { client.requestTableInviteState(gameId) },
   onSvaraTableStateRequest: (matchId) => { client.requestSvaraTableState(matchId) },
   onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command) },
   onTournamentMatchesSubscribe: (tournamentId, token) => { client.subscribeTournamentMatches(tournamentId, token) },
