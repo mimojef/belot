@@ -28,6 +28,8 @@ type BaseSnapshot = {
   maxTables: number
   maxTablesUpperBound: number
   activeVoiceTables: number
+  /** Етап 9: заетите слотове по игра (липсва при по-стар сървър). */
+  activeVoiceTablesByGame?: Record<string, number>
   pendingRoomDeletions: number
   liveKit: { configured: boolean; missing: string[] }
   vpsMetrics?: { configured: boolean; missing: string[] }
@@ -38,6 +40,8 @@ type Counts = { participants: number | null; microphoneOn: number | null; listen
 
 type LiveTable = {
   voiceTableId: string
+  /** Етап 9: играта на масата (липсва при по-стар сървър). */
+  gameId?: string
   phase: 'waiting' | 'in_game'
   createdAt: string
   inGameAt: string | null
@@ -178,6 +182,9 @@ const MUTED = 'color:rgba(226,232,240,0.6);'
 const H3 = 'margin:0 0 8px;font-size:14px;font-weight:900;color:#f4c95b;letter-spacing:0.02em;'
 
 const MODE_LABELS: Record<VoiceMode, string> = { off: 'Изключено', admin_only: 'Само админ', public: 'Включено' }
+/** Етап 9: игрите с гласови маси (общ лимит за всички). */
+const GAME_LABELS: Record<string, string> = { belot: 'Белот', svara: 'Свара', ludo: 'Човече' }
+const gameLabel = (gameId: string | undefined): string => (gameId === undefined ? '' : GAME_LABELS[gameId] ?? gameId)
 const MODE_HINTS: Record<VoiceMode, string> = {
   off: 'Гласът не е достъпен. Всички текущи разговори се прекратяват, игрите продължават.',
   admin_only: 'Нови гласови маси създава само пълен администратор с активен VIP. Съществуващите маси продължават.',
@@ -673,7 +680,7 @@ export function showAdminVoiceChatPanel(deps: AdminVoiceChatPanelDeps): { close:
             <button type="button" data-avc-close="1" aria-label="Затвори" style="${BTN_SECONDARY}">Затвори</button>
           </div>
         </div>
-        <p style="margin:0 0 12px;font-size:13px;line-height:1.5;${MUTED}">Гласов чат в частните маси на Белот. Само технически показатели — без слушане, без записи и без имена на участниците.</p>
+        <p style="margin:0 0 12px;font-size:13px;line-height:1.5;${MUTED}">Гласов чат в частните маси на Белот, Свара и „Не се сърди човече“ — общ лимит за всички игри. Само технически показатели — без слушане, без записи и без имена на участниците.</p>
         <div data-avc-banners="1"></div>
         <div data-avc-tabs="1" data-avc-scroll="tabs" role="tablist" style="display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;margin-bottom:12px;padding-bottom:2px;"></div>
         <div data-avc-notice="1" role="status" aria-live="polite" style="display:none;margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:13px;line-height:1.45;"></div>
@@ -760,6 +767,9 @@ export function showAdminVoiceChatPanel(deps: AdminVoiceChatPanelDeps): { close:
       </div>`
     const effective = data.effectiveMode !== data.mode ? ` (ефективно: ${MODE_LABELS[data.effectiveMode]})` : ''
     const occupancy = `${data.activeVoiceTables} / ${data.maxTables}`
+    // Етап 9: разбивка по игра (общият лимит е един за Белот, Свара и Човече).
+    const byGame = data.activeVoiceTablesByGame === undefined ? '' : ['belot', 'svara', 'ludo', ...Object.keys(data.activeVoiceTablesByGame).filter((id) => !(id in GAME_LABELS))]
+      .map((id) => `${gameLabel(id)} ${data.activeVoiceTablesByGame?.[id] ?? 0}`).join(' · ')
     const overLimit = data.activeVoiceTables > data.maxTables
     const emergency = emergencyConfirmOpen ? `
       <div data-avc-emergency-confirm="1" style="margin-top:10px;padding:12px;border-radius:8px;border:1px solid rgba(248,113,113,0.6);background:rgba(127,29,29,0.25);">
@@ -799,7 +809,7 @@ export function showAdminVoiceChatPanel(deps: AdminVoiceChatPanelDeps): { close:
             </label>
             <button type="button" data-avc-limit-save="1" ${busy ? 'disabled' : ''} style="${BTN_PRIMARY}">Запази</button>
           </div>
-          <div style="margin-top:10px;font-size:13px;">Заети слотове: <b>${escapeHtml(occupancy)}</b>${overLimit ? ` ${statusPill('warn', 'над лимита — нови маси не се създават')}` : ''}</div>
+          <div style="margin-top:10px;font-size:13px;">Заети слотове: <b>${escapeHtml(occupancy)}</b>${byGame ? ` <span data-avc-occupancy-by-game="1" style="${MUTED}">(${escapeHtml(byGame)})</span>` : ''}${overLimit ? ` ${statusPill('warn', 'над лимита — нови маси не се създават')}` : ''}</div>
           <div style="margin-top:4px;font-size:12px;line-height:1.45;${MUTED}">При намаляване съществуващите маси продължават; нови не се създават, докато броят не падне под лимита.</div>
         </div>
         <div style="${CARD_STYLE}">
@@ -844,7 +854,8 @@ export function showAdminVoiceChatPanel(deps: AdminVoiceChatPanelDeps): { close:
     const nowMs = Date.now()
     const t = live.totals
     const describe = (table: LiveTable) => {
-      const phase = table.phase === 'waiting' ? 'Чакалня' : 'Игра'
+      const game = gameLabel(table.gameId)
+      const phase = `${game ? `${escapeHtml(game)} · ` : ''}${table.phase === 'waiting' ? 'Чакалня' : 'Игра'}`
       let state: string
       if (table.blocked === 'rotation_pending') state = statusPill('warn', 'Смяна на стаята')
       else if (table.blocked === 'releasing') state = statusPill('warn', 'Прекратява се')
@@ -903,7 +914,7 @@ export function showAdminVoiceChatPanel(deps: AdminVoiceChatPanelDeps): { close:
       <div style="${CARD_STYLE}">
         <h3 style="${H3}">Текущи гласови маси</h3>
         <div data-avc-wide-only="1" data-avc-scroll="live-tables" style="overflow-x:auto;"><table>
-          <thead><tr><th>Маса</th><th>Фаза</th><th>Отворена от</th><th>Генерация</th><th>Седнали</th><th>В гласа</th><th>Микр. / слуша</th><th>Състояние</th></tr></thead>
+          <thead><tr><th>Маса</th><th>Игра · фаза</th><th>Отворена от</th><th>Генерация</th><th>Седнали</th><th>В гласа</th><th>Микр. / слуша</th><th>Състояние</th></tr></thead>
           <tbody>${rows}</tbody>
         </table></div>
         <div data-avc-narrow-only="1">${cards}</div>

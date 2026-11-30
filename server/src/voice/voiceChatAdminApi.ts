@@ -68,6 +68,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+/** Само броят активни гласови маси по игра (без идентификатори и лични данни). */
+function countActiveVoiceTablesByGame(store: VoiceChatStore): Record<string, number> {
+  const counts: Record<string, number> = {}
+  for (const table of store.listActiveVoiceTables()) counts[table.gameId] = (counts[table.gameId] ?? 0) + 1
+  return counts
+}
+
 export function buildVoiceChatAdminSnapshot(deps: VoiceChatAdminApiDeps): Record<string, unknown> {
   const env = deps.env ?? process.env
   const settings = deps.store.getSettings()
@@ -85,6 +92,8 @@ export function buildVoiceChatAdminSnapshot(deps: VoiceChatAdminApiDeps): Record
     maxTablesChangedAt: settings.maxTablesChangedAt,
     maxTablesChangedByDisplayName: resolveName(settings.maxTablesChangedByProfileId),
     activeVoiceTables: deps.store.countActiveVoiceTables(),
+    // Разбивка по игра на заетите слотове (общият лимит е един за всички игри).
+    activeVoiceTablesByGame: countActiveVoiceTablesByGame(deps.store),
     pendingRoomDeletions: deps.store.countPendingRoomDeletions(),
     liveKit: getVoiceChatLiveKitConfigStatus(env),
     vpsMetrics: getVoiceVpsMetricsConfigStatus(env),

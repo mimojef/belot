@@ -284,6 +284,8 @@ export type VoiceRuntimeStats = {
 /** Етап 6 — ред за админ мониторинга: без профили, имена или токени. */
 export type VoiceAdminTableRow = {
   voiceTableId: VoiceTableId
+  /** Играта на масата (belot | svara | ludo) — общият лимит е за всички игри. */
+  gameId: string
   phase: VoiceTableRecord['phase']
   createdAt: string
   inGameAt: string | null
@@ -1557,6 +1559,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
         const live = store.getLiveGeneration(table.voiceTableId)
         return {
           voiceTableId: table.voiceTableId,
+          gameId: table.gameId,
           phase: table.phase,
           createdAt: table.createdAt,
           inGameAt: table.inGameAt,

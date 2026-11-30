@@ -24,6 +24,7 @@
  *   [V10] изтекла / опразнена чакаща стая → освобождаване (+ край на чата)
  *   [V11] рестарт: започнал мач с глас се пази (boot); чакащата стая (не се възстановява) —
  *        гласът ѝ се освобождава
+ *   [A1] админ (Етап 9): общият брой и разбивката по игра; играта на всяка маса; освобождаване
  *   [V12] Белот: резервацията остава с game_id 'belot'
  *
  * Пускане: cd server && npx tsx scripts/checkLudoCommunicationStage7.ts
@@ -40,6 +41,7 @@ import { createLudoMatchRuntime, type LudoMatchSnapshot } from '../src/game/ludo
 import { createLudoTableCommunication, type LudoTableCommunication } from '../src/game/ludoTableCommunication.js'
 import { createGameTableRegistry } from '../src/tables/gameTableRegistry.js'
 import { createTableChatService } from '../src/tables/tableChatService.js'
+import { buildVoiceChatAdminSnapshot } from '../src/voice/voiceChatAdminApi.js'
 import { createVoiceChatService, type VoiceChatService } from '../src/voice/voiceChatService.js'
 import { createVoiceChatStore } from '../src/voice/voiceChatStore.js'
 import { createVoiceLiveKitApi } from '../src/voice/voiceLiveKitApi.js'
@@ -121,6 +123,8 @@ function makeHarness(db: Db, options: { vip?: Set<string>; withVoice?: boolean }
     dispatcher: createVoiceLiveKitDispatcher({ retryBaseDelayMs: 5, retryMaxDelayMs: 10, maxAttempts: 1, hardTimeoutMs: 500, breakerFailureThreshold: 50 }),
     games: [
       { gameId: 'belot', resolveSeat: () => ({ relation: 'none' }), listRestoredTables: () => [] },
+      // Само за броенето по игра в [A1] (Свара има свой тест — checkSvaraCommunicationStage6).
+      { gameId: 'svara', resolveSeat: () => ({ relation: 'none' }), listRestoredTables: () => [] },
       // Точно както в index.ts.
       { gameId: 'ludo', resolveSeat: (profileId, table) => comm!.resolveVoiceSeat(profileId, table), listRestoredTables: () => comm!.listVoiceRestoredTables() },
     ],
@@ -458,6 +462,31 @@ try {
     t2.runtime.leave(startedMatchId, B)
     assert(t2.activeLudoTables() === 0, 'краят след рестарта освобождава масата')
     t2.runtime.destroy()
+  })
+
+  await check('[A1] админ (Етап 9): общият брой и разбивката по игра; играта на всяка маса; освобождаването връща слота', () => {
+    const t = makeHarness(db, { vip: new Set([A, C, E]) })
+    t.voice.boot()
+    const before = buildVoiceChatAdminSnapshot({ store: db.voiceStore, getFullAdminProfileId: () => null, isAllowedOrigin: () => true, readJsonBody: async () => null, env: {} })
+    const belot = t.voice.reserveVoiceTableForPrivateRoom({ profileId: E, isFullAdmin: false })
+    const svara = t.voice.reserveVoiceTable({ gameId: 'svara', profileId: C, isFullAdmin: false })
+    t.attach('l', A)
+    const ludo = t.create('l', 2, { voiceEnabled: true })
+    assert(belot.ok && svara.ok && ludo.ok, 'по една маса за всяка игра')
+    const snapshot = buildVoiceChatAdminSnapshot({ store: db.voiceStore, getFullAdminProfileId: () => null, isAllowedOrigin: () => true, readJsonBody: async () => null, env: {} }) as { activeVoiceTables: number; maxTables: number; activeVoiceTablesByGame: Record<string, number> }
+    const prev = (before as { activeVoiceTablesByGame: Record<string, number> }).activeVoiceTablesByGame
+    for (const game of ['belot', 'svara', 'ludo']) assert(snapshot.activeVoiceTablesByGame[game] === (prev[game] ?? 0) + 1, `${game}: ${JSON.stringify(snapshot.activeVoiceTablesByGame)}`)
+    const total = Object.values(snapshot.activeVoiceTablesByGame).reduce((sum, n) => sum + n, 0)
+    assert(total === snapshot.activeVoiceTables, `разбивката = общия брой (${total} / ${snapshot.activeVoiceTables})`)
+    const rows = t.voice.adminTables()
+    assert(belot.ok && rows.find((r) => r.voiceTableId === belot.voiceTableId)?.gameId === 'belot', 'маса на Белот')
+    assert(svara.ok && rows.find((r) => r.voiceTableId === svara.voiceTableId)?.gameId === 'svara', 'маса на Свара')
+    assert(ludo.ok && rows.find((r) => r.voiceTableId === ludo.room.voiceTableId)?.gameId === 'ludo', 'маса на Човече')
+    if (belot.ok) t.voice.abortReservation(belot.voiceTableId)
+    if (svara.ok) t.voice.abortReservation(svara.voiceTableId)
+    t.rooms.leaveRoom('l')
+    const after = buildVoiceChatAdminSnapshot({ store: db.voiceStore, getFullAdminProfileId: () => null, isAllowedOrigin: () => true, readJsonBody: async () => null, env: {} }) as { activeVoiceTables: number }
+    assert(after.activeVoiceTables === (before as { activeVoiceTables: number }).activeVoiceTables, 'освобождаването връща слотовете')
   })
 
   await check('[V12] Белот: резервацията остава с game_id belot', () => {
