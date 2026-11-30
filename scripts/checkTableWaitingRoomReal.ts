@@ -125,7 +125,8 @@ const received = <T>(p: Peer, type: string) => ev<T[]>(p, `__w.received.filter((
 const digits = (text: string | null) => Number((text ?? '').replace(/\D/g, ''))
 const chipValue = (p: Peer, name: string) => p.page.locator(`[data-table-waiting] [data-table-waiting-${name}] .twr-chip-value`).textContent()
 const ludoLedgerCount = () => db((d) => (d.prepare('SELECT COUNT(*) AS n FROM ludo_match_economy_ledger').get() as { n: number }).n)
-const svaraLedgerCount = (matchId: string) => db((d) => (d.prepare('SELECT COUNT(*) AS n FROM svara_match_economy_ledger WHERE match_id = ?').get(matchId) as { n: number }).n)
+// match_id в журнала на Свара е обхватът на опита: `<matchId>:a<опит>` (svaraEconomyStore ledgerScope).
+const svaraLedgerCount = (matchId: string) => db((d) => (d.prepare('SELECT COUNT(*) AS n FROM svara_match_economy_ledger WHERE match_id = ? OR match_id LIKE ?').get(matchId, `${matchId}:%`) as { n: number }).n)
 
 async function befriend(a: Peer, b: Peer) {
   const request = await fetch(`${api}/api/friends/request`, { method: 'POST', headers: { 'Content-Type': 'application/json', cookie: a.cookie, origin }, body: JSON.stringify({ profileId: b.id }) })

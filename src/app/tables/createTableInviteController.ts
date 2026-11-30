@@ -387,6 +387,23 @@ export function createTableInviteController(deps: TableInviteControllerDeps) {
           }
         }
         authorized[message.gameId] = new Set(message.authorizedTableIds)
+        // Получените покани (след refresh): сървърът е авторитетен за играта —
+        // махат се изтеклите/отговорените, добавят се липсващите (без дубли).
+        if (message.incoming !== undefined) {
+          const live = new Set(message.incoming.map((item) => item.inviteId))
+          for (let i = incoming.length - 1; i >= 0; i -= 1) {
+            const item = incoming[i]!
+            if (item.gameId === message.gameId && !live.has(item.inviteId) && item.inviteId !== incomingResponding) {
+              incoming.splice(i, 1)
+              if (i === 0) incomingError = null
+            }
+          }
+          for (const item of message.incoming) {
+            if (!incoming.some((existing) => existing.inviteId === item.inviteId)) {
+              incoming.push({ inviteId: item.inviteId, gameId: message.gameId, tableId: item.tableId, fromDisplayName: item.fromDisplayName, fromAvatarUrl: item.fromAvatarUrl, expiresAt: item.expiresAt })
+            }
+          }
+        }
         deps.onPendingChange(message.gameId)
         render()
         return

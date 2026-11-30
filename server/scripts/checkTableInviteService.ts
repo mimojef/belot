@@ -16,7 +16,8 @@
  *  [S10] clearTable (старт/закриване) и shutdown
  *  [S11] Етап 5: table_invite_state (refresh) — само собствените още валидни
  *        покани и собствените права; без чужди; обновяване след
- *        приемане/отказ/изтичане/отмяна; без промяна на състоянието
+ *        приемане/отказ/изтичане/отмяна; без промяна на състоянието;
+ *        получателят вижда своите още неотговорени покани (incoming)
  *
  * Пускане (от server/): npx tsx scripts/checkTableInviteService.ts
  */
@@ -353,7 +354,17 @@ console.log('\n[S11] Състояние на поканите след refresh (
   const outsider = state('cOut', 'outsider')
   check('външен профил: tableId null, без покани, без права', outsider?.tableId === null && outsider.outgoing.length === 0 && outsider.authorizedTableIds.length === 0, outsider)
   check('поканен, още неприел: без право (поканата не е право)', state('cF1', 'f1')?.authorizedTableIds.length === 0)
+  // Получателят след refresh: неотговорената покана към него се възстановява (само неговата, само тази игра).
+  const r1 = state('cF1b', 'f1')
+  check('получателят след refresh: само СВОЯТА неотговорена покана (id, маса, подател, срок)',
+    r1?.incoming?.length === 1 && r1.incoming[0].inviteId === ids.f1 && r1.incoming[0].tableId === 'T' && r1.incoming[0].fromProfileId === 'host'
+      && r1.incoming[0].expiresAt === 1_000_000 + TABLE_INVITE_TTL_MS, r1)
+  check('външен профил / друга игра — без получени покани', state('cOut', 'outsider')?.incoming?.length === 0 && state('cF1b', 'f1', 'ludo')?.incoming?.length === 0)
+  noAccess.add('f1')
+  check('получател без достъп до играта — без получени покани', state('cF1b', 'f1')?.incoming?.length === 0)
+  noAccess.delete('f1')
   h.service.respond('cF1', 'f1', { gameId: 'svara', inviteId: ids.f1, accept: true })
+  check('приетата покана вече не е „получена“', state('cF1b', 'f1')?.incoming?.length === 0)
   h.service.respond('cF2', 'f2', { gameId: 'svara', inviteId: ids.f2, accept: false })
   h.service.cancel('cHost', 'host', { gameId: 'svara', inviteId: ids.f3 })
   const s2 = state('cHost2', 'host')

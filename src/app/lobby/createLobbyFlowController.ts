@@ -22590,6 +22590,12 @@ export function createLobbyFlowController(
         state.errorText = MATCHMAKING_INTERRUPTED_TEXT
       }
       if (_svaraReconnect) options.onSvaraTablesOpen?.()
+      // Етап 5: висящите покани (изпратени и получени) — от сървъра при всяка
+      // нова връзка (refresh/reconnect), на която и да е страница.
+      if (options.getAuthSession?.()?.profile?.profileId) {
+        requestTableInviteState('svara')
+        requestTableInviteState('ludo')
+      }
       // Нова връзка — сървърът е забравил абонамента за svara_tables_list.
       _svaraConnectionClientId = message.clientId || 'connected'
       _svaraTablesSubscribedClientId = null

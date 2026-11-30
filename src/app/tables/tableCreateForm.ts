@@ -34,12 +34,11 @@ export type TableCreateTurnSeconds = (typeof TABLE_CREATE_TURN_SECONDS)[number]
 export const TABLE_CREATE_DEFAULT_TURN_SECONDS: TableCreateTurnSeconds = 15
 
 /**
- * „Заключена маса“ във формата — временно изключено до Етап 5 (интерфейсът за
- * покани в „Свара“ и „Човече“). Сървърната поддръжка (Етап 3А) остава: протоколът
- * приема `locked`, а формата засега създава само отключени маси. След Етап 5 —
- * true, и превключвателят се показва и чете отново (без други промени).
+ * „Заключена маса“ във формата — включено с Етап 5 (общите чакални и поканите
+ * в „Свара“ и „Човече“). По подразбиране масата е отключена; заключена — само
+ * при изричен избор. Сървърът (Етап 3А) проверява правото за сядане.
  */
-export const TABLE_CREATE_LOCKED_OPTION_ENABLED: boolean = false
+export const TABLE_CREATE_LOCKED_OPTION_ENABLED: boolean = true
 
 export type TableCreateDraft = {
   playerCount: number

@@ -133,7 +133,9 @@ try {
     assert.deepEqual(await optionValues(a, `${form} [name="turnSeconds"] option`), [15, 20, 30])
     assert.equal(await selectedValue(a, `${form} [name="turnSeconds"]`), '15')
     assert.equal(await a.page.locator(`${form} [name="startMode"]:checked`).inputValue(), 'auto')
-    assert.equal(await a.page.locator(`${form} [name="locked"], ${form} [data-table-create-locked]`).count(), 0, 'locked option hidden until Stage 5')
+    // Етап 5: „Заключена маса“ се вижда; по подразбиране — изключена.
+    assert.equal(await a.page.locator(`${form} input[name="locked"][data-table-create-locked]`).count(), 1, 'locked option visible (Stage 5)')
+    assert.equal(await a.page.locator(`${form} input[name="locked"]`).isChecked(), false, 'unlocked by default')
     assert.equal(await a.page.locator(`${form} [name="voiceEnabled"]`).count(), 0, 'voice must not be a form field in Stage 4')
     assert.equal(await a.page.locator('[data-svara-create-panel][data-create-theme="dark"]').count(), 1)
     assert.equal(await a.page.locator(`${form} [data-invite-partner], ${form} [name="invitePartner"]`).count(), 0, 'no partner invite in Svara')
@@ -164,7 +166,7 @@ try {
     await wait('table created', async () => (await received<{ table: { matchId: string } }>(a, 'svara_table_updated')).length > 0, 10_000)
     assert.equal(await sentOfType(a, 'create_svara_table'), 1, 'double submit must send one request')
     const sent = await ev<Record<string, unknown>>(a, `__w.sent.find((m) => m.type === 'create_svara_table')`)
-    assert.equal(sent.waitMinutes, 10); assert.equal(sent.turnSeconds, 30); assert.equal('locked' in sent, false, 'form must create an unlocked table'); assert.equal(sent.startMode, 'manual'); assert.equal(sent.capacity, 3)
+    assert.equal(sent.waitMinutes, 10); assert.equal(sent.turnSeconds, 30); assert.notEqual(sent.locked, true, 'by default the form creates an unlocked table'); assert.equal(sent.startMode, 'manual'); assert.equal(sent.capacity, 3)
     createdMatchId = (await received<{ table: { matchId: string } }>(a, 'svara_table_updated'))[0]!.table.matchId
     const stored = svaraStored(createdMatchId)
     assert.equal(stored.state.config.capacity, 3); assert.equal(stored.state.config.entryFee, fee); assert.equal(stored.state.config.startMode, 'manual')
@@ -294,7 +296,9 @@ try {
     assert.equal(await h.page.locator('[data-ludo-create-card][data-create-theme="dark"]').count(), 0, 'mobile form must be light')
     await h.page.locator(`${form} [name="playerCount"]`).selectOption('4')
     await h.page.locator(`${form} [name="stake"]`).selectOption(String(level1Stakes[0]))
-    assert.equal(await h.page.locator(`${form} [name="locked"], ${form} [data-table-create-locked]`).count(), 0, 'locked option hidden until Stage 5')
+    // Етап 5: „Заключена маса“ се вижда; по подразбиране — изключена.
+    assert.equal(await h.page.locator(`${form} input[name="locked"][data-table-create-locked]`).count(), 1, 'locked option visible (Stage 5)')
+    assert.equal(await h.page.locator(`${form} input[name="locked"]`).isChecked(), false, 'unlocked by default')
     await h.page.locator(`${form} [name="startMode"][value="manual"]`).check({ force: true })
     await h.page.locator(`${form} [name="waitMinutes"]`).selectOption('5')
     await h.page.locator(`${form} [name="turnSeconds"]`).selectOption('20')
@@ -302,7 +306,7 @@ try {
     await h.page.locator(form).evaluate((f: HTMLFormElement) => { f.requestSubmit(); f.requestSubmit() })
     await wait('room created', async () => (await received(h, 'ludo_room_updated')).length > 0, 10_000)
     assert.equal(await sentOfType(h, 'create_ludo_room'), 1, 'double submit must send one request')
-    assert.equal('locked' in await ev<Record<string, unknown>>(h, `__w.sent.find((m) => m.type === 'create_ludo_room')`), false, 'form must not send locked')
+    assert.notEqual((await ev<Record<string, unknown>>(h, `__w.sent.find((m) => m.type === 'create_ludo_room')`)).locked, true, 'by default the form creates an unlocked room')
     const room = (await received<{ room: { playerCount: number; manualStart: boolean; locked?: true; turnSeconds: number; waitMinutes?: number; expiresAt?: number } }>(h, 'ludo_room_updated'))[0]!.room
     assert.equal(room.playerCount, 4); assert.equal(room.manualStart, true); assert.equal(room.locked, undefined, 'form must create an unlocked room'); assert.equal(room.turnSeconds, 20); assert.equal(room.waitMinutes, 5)
     assert(typeof room.expiresAt === 'number')

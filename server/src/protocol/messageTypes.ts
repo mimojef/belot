@@ -2102,6 +2102,7 @@ export type TableInviteAcceptConfirmedMessage = {
  * outgoing: още валидните покани, изпратени ОТ него, за масата, на която седи
  * (tableId; null — не седи на чакаща маса). authorizedTableIds: чакащите
  * заключени маси на играта, за които ТОЙ има право за сядане и още не седи.
+ * incoming: още неотговорените покани КЪМ него (възстановяване след refresh).
  */
 export type TableInviteStateMessage = {
   type: 'table_invite_state'
@@ -2109,6 +2110,7 @@ export type TableInviteStateMessage = {
   tableId: string | null
   outgoing: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
   authorizedTableIds: string[]
+  incoming: Array<{ inviteId: string; tableId: string; fromProfileId: string; fromDisplayName: string; fromAvatarUrl: string | null; expiresAt: number }>
 }
 
 export type TableInviteOutgoingMessage =

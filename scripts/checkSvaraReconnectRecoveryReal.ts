@@ -78,8 +78,11 @@ const isolated = await createIsolatedSvaraRoot(root)
 // Само в изолираното копие: 10 мин за ход (виж заглавния коментар).
 const deadlinesJs = join(isolated.serverDir, 'dist/games/svara/runtime/svaraDeadlines.js')
 const deadlinesSource = await readFile(deadlinesJs, 'utf8')
-assert(/SVARA_TURN_MS = 15_?000;/.test(deadlinesSource), 'turn constant not found in isolated copy')
-await writeFile(deadlinesJs, deadlinesSource.replace(/SVARA_TURN_MS = 15_?000;/, 'SVARA_TURN_MS = 600_000;'))
+// Етап 3В: срокът за ход идва от svaraTurnMs(state) (изборът на масата
+// 15/20/30 s), не от константата — подменя се тялото на функцията.
+const TURN_FN = /(export function svaraTurnMs\(state\) \{\s*)return [^;]+;/
+assert(TURN_FN.test(deadlinesSource), 'svaraTurnMs not found in isolated copy')
+await writeFile(deadlinesJs, deadlinesSource.replace(TURN_FN, '$1return 600_000;'))
 
 const backend = await startIsolatedSvaraBackend(isolated)
 const gateway = await startSvaraGateway(join(root, 'dist'), () => backend.port)
@@ -134,10 +137,21 @@ async function command(p: Peer, matchId: string, cmd: Record<string, unknown>): 
   await ev(p, `__sendLive(${JSON.stringify({ type: 'submit_svara_command', matchId, commandId: randomUUID(), expectedRevision: before, command: cmd })})`)
   try { await wait('server applied command', () => stored(matchId).revision > before, 1500); return true } catch { return false }
 }
-/** Сървърен трафик (нова ревизия): поглеждане от A/B или пас/сгъване от играча на ход. */
+/** Раздаване със залагане (не раздаване на картите/показване/изплащане), в което някой е на ход. */
+const bettingTurn = (matchId: string) => db((d) => {
+  const row = d.prepare('SELECT snapshot_json FROM svara_match_snapshots WHERE match_id = ?').get(matchId) as { snapshot_json: string }
+  const round = JSON.parse(row.snapshot_json).state.round as { kind?: string; dealing?: boolean; betting?: { toAct?: string | null } } | null
+  return (round?.kind === 'ordinary' || round?.kind === 'svara') && !round.dealing && typeof round.betting?.toAct === 'string'
+})
+/**
+ * Сървърен трафик (нова ревизия): поглеждане от A/B или пас/сгъване от играча
+ * на ход. Първо изчаква раздаване със залагане — по време на раздаването,
+ * показването или изплащането никоя команда не минава (иначе — фалшив срив).
+ */
 async function bump(matchId: string, peers: Peer[]) {
+  await wait('a betting turn is open', () => bettingTurn(matchId), 20_000)
   for (const p of peers) if (await command(p, matchId, { type: 'look' })) return
-  for (const p of peers) for (const kind of ['no-bet', 'call', 'fold']) if (await command(p, matchId, { type: 'act', action: { kind } })) return
+  for (const p of peers) for (const kind of ['no-bet', 'call', 'stay-blind', 'fold']) if (await command(p, matchId, { type: 'act', action: { kind } })) return
   throw new Error('could not produce server traffic')
 }
 

@@ -344,7 +344,20 @@ export function createTableInviteService(deps: TableInviteServiceDeps) {
       : safe(() => adapter.listTables!(), [] as readonly TableInviteTableView[])
         .filter((view) => view.waiting && view.locked && view.authorizedProfileIds.includes(profileId) && !view.seatedProfileIds.includes(profileId))
         .map((view) => view.tableId)
-    deps.sendToConnection(connectionId, { type: 'table_invite_state', gameId: input.gameId, tableId: table?.tableId ?? null, outgoing, authorizedTableIds })
+    // Още неотговорените покани КЪМ питащия — същото съдържание като
+    // table_invite_received (възстановяване след refresh; само при достъп до играта).
+    const incoming = !hasAccess ? [] : [...entries.values()]
+      .map((entry) => entry.invite)
+      .filter((item) => item.gameId === input.gameId && item.toProfileId === profileId && item.expiresAt > at)
+      .map((item) => ({
+        inviteId: item.inviteId,
+        tableId: item.tableId,
+        fromProfileId: item.fromProfileId,
+        fromDisplayName: item.fromDisplayName,
+        fromAvatarUrl: safe(() => deps.getPublicProfile(item.fromProfileId)?.avatarUrl ?? null, null),
+        expiresAt: item.expiresAt,
+      }))
+    deps.sendToConnection(connectionId, { type: 'table_invite_state', gameId: input.gameId, tableId: table?.tableId ?? null, outgoing, authorizedTableIds, incoming })
   }
 
   /** Масата стартира/закрива/изчезва → висящите ѝ покани се отменят (поканените получават известие). */

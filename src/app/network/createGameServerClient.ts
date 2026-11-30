@@ -2497,6 +2497,8 @@ export type TableInviteStateMessage = {
   tableId: string | null
   outgoing: Array<{ inviteId: string; toProfileId: string; expiresAt: number }>
   authorizedTableIds: string[]
+  /** Още неотговорените покани КЪМ този профил (възстановяване след refresh); липсва при по-стар сървър. */
+  incoming?: Array<{ inviteId: string; tableId: string; fromProfileId: string; fromDisplayName: string; fromAvatarUrl: string | null; expiresAt: number }>
 }
 export type TableInviteServerMessage =
   | TableInviteStateMessage
