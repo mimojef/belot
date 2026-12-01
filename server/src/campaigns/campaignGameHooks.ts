@@ -1529,10 +1529,14 @@ export async function reconcileMissingSvaraCampaignCredits(
               AND cul.source_id = s.match_id
               AND cul.profile_id = je.value
           )`
+    // INDEXED BY + CROSS JOIN: тръгва се ЗАДЪЛЖИТЕЛНО от частичния покриващ
+    // индекс (finished_at, match_id). Без тях планировчикът тръгва от всички
+    // платени мачове и чете snapshot-ите по PK — а finished_at е след тежкия
+    // snapshot_json (обхождане на целия JSON за всеки ред).
     const SVARA_FROM_SQL = `
-      FROM svara_match_snapshots s
-      JOIN svara_match_finance f ON f.match_id = s.match_id
-      JOIN json_each(f.participants_json) je
+      FROM svara_match_snapshots s INDEXED BY idx_svara_match_snapshots_finished_at
+      CROSS JOIN svara_match_finance f ON f.match_id = s.match_id
+      CROSS JOIN json_each(f.participants_json) je
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
         AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL`
     const SVARA_COLUMNS_SQL = `s.match_id AS match_id, je.value AS participant_profile_id, f.participants_json AS participants_json,

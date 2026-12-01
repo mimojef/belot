@@ -496,6 +496,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
   // Версиите на правилата (campaign_rule_versions) — същият четец, който
   // ползва начисляването (campaignCreditStore.ts).
   const ruleSetReader = createCampaignRuleSetReader(database)
+  const deleteRuleVersionsStatement = database.prepare(`DELETE FROM campaign_rule_versions WHERE campaign_id = ?;`)
 
   const insertPackageEarnRuleStatement = database.prepare(`
     INSERT INTO campaign_package_earn_rules (campaign_id, package_key, units_per_purchase)
@@ -1253,7 +1254,9 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       // версии → ТЕКУЩИТЕ (досегашни) правила стават базова версия ('' — от
       // началото) ПРЕДИ промяната: вече изиграните мачове продължават да се
       // оценяват по правилата, важали за тях, и при повторна обработка.
-      if (existing !== null && !ruleSetReader.hasVersions(campaignId)) {
+      // Само при АКТИВНА кампания: преди активиране няма начисления, затова
+      // записът по-долу замества правилата за целия период.
+      if (isActiveEdit && !ruleSetReader.hasVersions(campaignId)) {
         appendCampaignRuleVersion(database, campaignId, ruleSetReader.loadLive(campaignId), '')
       }
 
@@ -1318,7 +1321,10 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       writeRuleSettings(campaignId, defaultRule, tableKinds)
       // Новата версия важи за мачове, приключили от този момент нататък (нова
       // кампания — от началото). Непроменен набор → без нова версия.
-      appendCampaignRuleVersion(database, campaignId, ruleSetReader.loadLive(campaignId), existing === null ? '' : new Date().toISOString())
+      // Чернова/планирана: единствена версия за целия период — иначе при минало
+      // начало мачовете преди редакцията биха се оценявали по отхвърлена чернова.
+      if (!isActiveEdit) deleteRuleVersionsStatement.run(campaignId)
+      appendCampaignRuleVersion(database, campaignId, ruleSetReader.loadLive(campaignId), isActiveEdit ? new Date().toISOString() : '')
 
       insertEvent(campaignId, existing === null ? 'campaign_admin_created' : 'campaign_admin_config_updated', actor, {
         earnRules: next.earnRules.length,

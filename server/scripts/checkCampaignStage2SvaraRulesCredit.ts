@@ -404,6 +404,21 @@ try {
     } finally { env.close() }
   })
 
+  await check('[B4] редакция ПРЕДИ активиране (чернова с минало начало) замества правилата — по нея се оценява целият период', async () => {
+    const env = await makeEnv()
+    try {
+      const startMs = NOW - 2 * DAY
+      const campaignId = createCampaign(env, { startMs, endMs: NOW + 5 * DAY, activate: false })
+      const edited = env.admin.saveCampaignConfiguration(saveInput({ startMs, endMs: NOW + 5 * DAY, tableKinds: { private: true, random: true },
+        defaultRule: { enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 8, creditMode: 'winner_only' } }, campaignId), actor)
+      assert(edited.ok, `редакция: ${JSON.stringify(edited)}`)
+      eq(versionCount(env, campaignId), 1, 'една версия преди активиране')
+      assert(env.campaigns.activateCampaign(campaignId, new Date(), actor).ok, 'активиране')
+      const p = profile(env, 'b4-p')
+      eq(unitsOf(game(env, { profileId: p, eventMs: NOW - HOUR, stake: S1, didWin: true, tableKind: 'random' })), 8, 'мач в периода преди редакцията — активираните правила')
+    } finally { env.close() }
+  })
+
   // ═══════════════════════════════ [C] „Свара“ ═══════════════════════════════
   await check('[C1] уреден 3-играчен мач: само победителят (общо правило); source_id = matchId; event_at = finished_at; показване', async () => {
     const env = await makeEnv()
@@ -519,6 +534,34 @@ try {
       const archived = env.archive.archiveCampaign(campaignId, actor, null)
       assert(archived.ok, `архив: ${JSON.stringify(archived)}`)
       eq([archived.detail.summary.unitsFromSvara, archived.detail.summary.totalUnits], [1, 1], 'обобщение')
+      // Задържан мач, уреден СЛЕД архивирането → без ново начисление (незабавно и повторно).
+      const held = (env.raw.prepare("SELECT match_id FROM svara_match_finance WHERE status = 'held'").get() as { match_id: string }).match_id
+      env.raw.prepare("UPDATE svara_match_finance SET status = 'paid', winner_profile_id = ?, held_reason = NULL WHERE match_id = ?").run(w!, held)
+      recordSvaraMatchForCampaign({ campaignCreditStore: env.credit, matchId: held })
+      await reconcileMissingSvaraCampaignCredits(env.path, env.credit, { useDurableCursor: true })
+      eq(ledgerRows(env, 'svara_win', held), [], 'след архивиране — нищо')
+    } finally { env.close() }
+  })
+
+  await check('[C9] план: заявките за Свара тръгват от покриващия индекс по finished_at (без четене на snapshot_json, без пълно сортиране)', async () => {
+    const { readFileSync } = await import('node:fs')
+    const env = await makeEnv()
+    try {
+      const hooks = readFileSync(join(import.meta.dirname, '../src/campaigns/campaignGameHooks.ts'), 'utf8')
+      const archive = readFileSync(join(import.meta.dirname, '../src/campaigns/campaignArchiveStore.ts'), 'utf8')
+      const between = (source: string, start: string) => { const i = source.indexOf(start); assert(i >= 0, start); return source.slice(i + start.length, source.indexOf(String.fromCharCode(96), i + start.length)) }
+      const from = between(hooks, "const SVARA_FROM_SQL = `")
+      const columns = between(hooks, "const SVARA_COLUMNS_SQL = `")
+      const archiveSql = between(archive, "selectPendingSvaraWinCandidatesStatement ??= database.prepare(`")
+      const plan = (sql: string, params: number) => (env.raw.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...Array.from({ length: params }, () => 'x')) as Array<{ detail: string }>).map((row) => row.detail)
+      for (const [label, steps] of [
+        ['страница след cursor', plan(`SELECT ${columns} ${from} AND s.finished_at >= ? AND s.finished_at < ? AND (s.finished_at, s.match_id, je.value) > (?, ?, ?) ORDER BY s.finished_at ASC, s.match_id ASC, je.value ASC LIMIT ?`, 6)],
+        ['страница без cursor', plan(`SELECT ${columns} ${from} AND s.finished_at >= ? AND s.finished_at < ? ORDER BY s.finished_at ASC, s.match_id ASC, je.value ASC LIMIT ?`, 3)],
+        ['архив', plan(archiveSql, 4)],
+      ] as const) {
+        assert(/SEARCH s USING COVERING INDEX idx_svara_match_snapshots_finished_at/.test(steps[0]!), `${label}: ${steps.join(' | ')}`)
+        assert(!steps.some((step) => step === 'USE TEMP B-TREE FOR ORDER BY'), `${label} пълно сортиране: ${steps.join(' | ')}`)
+      }
     } finally { env.close() }
   })
 

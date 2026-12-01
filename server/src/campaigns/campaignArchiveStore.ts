@@ -366,9 +366,9 @@ export async function createCampaignArchiveStore(
     selectPendingSvaraWinCandidatesStatement ??= database.prepare(`
       SELECT s.match_id AS match_id, f.participants_json AS participants_json, f.winner_profile_id AS winner_profile_id,
              json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at, je.value AS profile_id
-      FROM svara_match_snapshots s
-      JOIN svara_match_finance f ON f.match_id = s.match_id
-      JOIN json_each(f.participants_json) je
+      FROM svara_match_snapshots s INDEXED BY idx_svara_match_snapshots_finished_at
+      CROSS JOIN svara_match_finance f ON f.match_id = s.match_id
+      CROSS JOIN json_each(f.participants_json) je
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
         AND s.finished_at >= ? AND s.finished_at <= ?
         AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
