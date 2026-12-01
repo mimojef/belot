@@ -1718,6 +1718,7 @@ export function createSvaraLobbyController(options: Options) {
     // коментар) — true само докато масата реално играе, не само докато
     // потребителят разглежда списъка/чакащата стая.
     isInActiveMatch(): boolean { return myTable !== null && myTable.phase !== 'lobby' },
+    isSpectating(): boolean { return spectatorTable !== null },
     requestExit,
     destroy() {
       // Наблюдение („Гледай“): напускане на екрана → край на абонамента.

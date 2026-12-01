@@ -1137,6 +1137,8 @@ export type CreateLobbyFlowControllerOptions = {
   onLudoCommunicationRendered?: (input: { root: HTMLElement; room: import('../network/createGameServerClient').LudoRoomSnapshot | null; light: boolean }) => void
   /** Етап 7: след всяко прерисуване на играта на „Човече“ (участник) — гласовият бутон в долната лента. */
   onLudoGameRendered?: () => void
+  /** Играта на „Човече“ (участник или зрител) се отвори/затвори — известията за маси по време на игра (main.ts). */
+  onActiveGameViewChanged?: () => void
   /** "Турнирни срещи" (Виж игрите) — live абонамент за резултатите на срещите в турнир. */
   onTournamentMatchesSubscribe?: (tournamentId: string, token: string) => void
   onTournamentMatchesUnsubscribe?: (tournamentId: string) => void
@@ -1797,6 +1799,8 @@ export type LobbyFlowController = {
    * _ludoController обявлението).
    */
   hasActiveLudoMatch: () => boolean
+  /** „Свара“: собствен започнал мач или наблюдение на започнал мач (известията за маси по време на игра). */
+  hasActiveSvaraGameView: () => boolean
   /**
    * "Подари и ти" от live push received popup-а (main.ts). Валидира подателя
    * по стабилния profile_id и отваря съществуващия gift item picker с
@@ -4039,6 +4043,7 @@ export function createLobbyFlowController(
     getMyTableId: () => string | null
     getMyTable: () => SvaraPublicTable | null
     isInActiveMatch: () => boolean
+    isSpectating: () => boolean
     onCommandResult: (commandId: string) => void
     onCommandError: (message: string, commandId?: string) => void
     onPlayerLooked: (event: SvaraPlayerLookedMessage) => void
@@ -4588,6 +4593,7 @@ export function createLobbyFlowController(
         maybeShowNextCampaignRewardCongratulations()
       },
     })
+    options.onActiveGameViewChanged?.()
     pruneRecentLudoPhraseReactions()
     for (const entry of _recentLudoPhraseReactions) {
       _ludoController.applyPhraseReaction(entry.matchId, entry.color, entry.phraseId, entry.receivedAt)
@@ -4598,6 +4604,7 @@ export function createLobbyFlowController(
     _pendingLudoGameOverlayOpen = null
     _ludoController?.destroy()
     _ludoController = null
+    options.onActiveGameViewChanged?.()
     document.querySelector('[data-ludo-overlay-root="1"]')?.remove()
     // Виж _ludoGameplayActionResponsesPending doc коментара — "ludo_match_
     // not_turn lifecycle UX bug": _ludoLobbyController остава mounted (само
@@ -4735,6 +4742,7 @@ export function createLobbyFlowController(
         ensureLudoLobbyControllerAndRefreshGames()
       },
     })
+    options.onActiveGameViewChanged?.()
   }
 
   function shouldSuppressLobbyRender(): boolean {
@@ -26231,6 +26239,11 @@ export function createLobbyFlowController(
           && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))),
     }),
     hasActiveLudoMatch: () => _ludoController !== null,
+    hasActiveSvaraGameView: () => state.currentScreen === 'svara' && (
+      (_svaraLobbyController?.isInActiveMatch() ?? false)
+      || (_svaraLobbyController?.isSpectating() ?? false)
+      || (_svaraLastSnapshot !== null && _svaraLastSnapshot.phase !== 'lobby' && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))
+    ),
     openGiftBackFromSender: (senderProfileId, displayNameHint) => openGiftBackFromSender(senderProfileId, displayNameHint),
     showGiftRecipientBlockedPopup: (profileId, code) => showGiftRecipientBlockedPopup(profileId, code),
     setAdminMonitoringSnapshot: (snapshot) => {

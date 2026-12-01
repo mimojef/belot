@@ -369,7 +369,8 @@ await check('[21] AUTO_DISMISS_MS === 8_000 (8 секунди видимост)'
 
 await check('[22] × бутонът затваря веднага (без потвърждение), безусловно присъства', () => {
   const closeBtnCount = (notifSrc.match(/id="private-room-created-close-btn"/g) ?? []).length
-  assertEqual(closeBtnCount, 1, 'точно 1 дефиниция на close бутона')
+  // Две представяния: лоби (голямата карта) и компактната лента по време на игра — по един бутон във всяко.
+  assertEqual(closeBtnCount, 2, 'по 1 дефиниция на close бутона за всяко представяне')
   assert(notifSrc.includes(`querySelector('#private-room-created-close-btn')?.addEventListener('click', dismiss)`), '× бутонът трябва директно да вика dismiss()')
 })
 
@@ -414,7 +415,7 @@ await check('[27] playSound() се вика само от presentAndSchedule (р
 
 await check('[27b] В игра и изключена настройка: няма popup и няма звук', () => {
   const handleIncomingFn = extractFunctionBody(notifSrc, 'function handleIncoming(notice: PrivateRoomCreatedNotice): void {', 'handleIncoming')
-  assert(handleIncomingFn.includes('recipientInActiveGame: options.isInActiveGame()'), 'client must use live activeRoom state, not stale DOM/server display state')
+  assert(handleIncomingFn.includes('recipientInActiveGame: options.getActiveGame() !== null'), 'client must use live activeRoom state, not stale DOM/server display state')
   assert(handleIncomingFn.includes('normalizedNotice.recipientInActiveGame && !options.areInGameNotificationsEnabled()'), 'in-game disabled setting must skip notification before show/sound')
   const skipIdx = handleIncomingFn.indexOf('return')
   const queueIdx = handleIncomingFn.indexOf('queue.handleIncoming')
@@ -530,11 +531,13 @@ await check('[35] Sound toggle-ът не пипа in-game notifications preferen
 
 // ─── E) Унифицирана "по време на игра" проверка (Belot + Ludo) ─────────────
 
-await check('[36] main.ts: isInActiveGame() комбинира Belot (activeRoom.hasActiveRoom()) И Ludo (lobby?.hasActiveLudoMatch()) чрез OR', () => {
+await check('[36] main.ts: getActiveGame() — Belot (activeRoom.hasActiveRoom()), Ludo (lobby?.hasActiveLudoMatch()) и „Свара“ (lobby?.hasActiveSvaraGameView())', () => {
   const wiring = extractBlock(mainSrc, 'const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({', 'privateRoomCreatedNotification wiring', '\n})')
   assert(
-    wiring.includes('isInActiveGame: () => activeRoom.hasActiveRoom() || (lobby?.hasActiveLudoMatch() ?? false)'),
-    'isInActiveGame трябва да е ИЛИ на Belot и Ludo active state-а, не само Belot',
+    wiring.includes("if (activeRoom.hasActiveRoom()) return 'belot'")
+      && wiring.includes("if (lobby?.hasActiveLudoMatch()) return 'ludo'")
+      && wiring.includes("if (lobby?.hasActiveSvaraGameView()) return 'svara'"),
+    'getActiveGame трябва да покрива трите игри',
   )
 })
 

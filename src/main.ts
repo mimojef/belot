@@ -392,10 +392,18 @@ const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({
   // getPwaUpdateSafetySnapshot semantics) — една унифицирана проверка,
   // не отделна/дублирана Ludo-специфична логика тук. lobby е `let`,
   // присвоен по-долу в модула — optional chaining покрива closure-а,
-  // ако isInActiveGame() бъде извикан преди assignment-а (established
+  // ако getActiveGame() бъде извикан преди assignment-а (established
   // pattern, mirror на onEnterPrivateRooms по-долу).
   // + активен мач на „Свара“: „Виж“ (навигация) не се предлага по време на игра.
-  isInActiveGame: () => activeRoom.hasActiveRoom() || (lobby?.hasActiveLudoMatch() ?? false) || (lobby?.getPwaUpdateSafetySnapshot().hasActiveSvaraMatch ?? false),
+  // Еднакво за трите игри: започнал мач ИЛИ наблюдение на започнал мач
+  // (Белот — activeRoom, вкл. зрител; „Човече“ — играта/наблюдението;
+  // „Свара“ — собствен мач или наблюдение). Чакащите маси не се броят.
+  getActiveGame: () => {
+    if (activeRoom.hasActiveRoom()) return 'belot'
+    if (lobby?.hasActiveLudoMatch()) return 'ludo'
+    if (lobby?.hasActiveSvaraGameView()) return 'svara'
+    return null
+  },
   areInGameNotificationsEnabled: () => privateRoomInGameNotificationsEnabled,
   isSoundEnabled: () => privateRoomCreatedSoundEnabled,
   onDisableInGameNotifications: () => {
@@ -7774,6 +7782,11 @@ lobby = createLobbyFlowController({
   // Етап 7: текстовият чат и гласът на „Човече“ — чакалнята и долната лента на играта.
   onLudoCommunicationRendered: (input) => syncLudoCommunication(input),
   onLudoGameRendered: () => syncLudoGameVoiceButton(),
+  // Играта на „Човече“ се отваря асинхронно (lazy модули) — известието за маси
+  // следва отварянето/затварянето ѝ веднага, без да чака следващо съобщение.
+  onActiveGameViewChanged: () => {
+    try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ }
+  },
   onTournamentMatchesSubscribe: (tournamentId, token) => { client.subscribeTournamentMatches(tournamentId, token) },
   onTournamentMatchesUnsubscribe: (tournamentId) => { client.unsubscribeTournamentMatches(tournamentId) },
   onSupportMessagesLoad: () => loadSupportMessages(),
@@ -11663,6 +11676,9 @@ function trackLudoVoice(message: { type: string }): void {
 
 function syncVoiceContext(): void {
   isVoiceContextSyncQueued = false
+  // Същите моменти (след всяко сървърно съобщение и рендериране на лоби/игра):
+  // известието „създаде маса“ следва влизането в игра/излизането от нея.
+  try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ }
   if (voiceController === null) return
   try {
     const context = resolveVoiceContext()

@@ -16,7 +16,7 @@ const controller = createPrivateRoomCreatedNotification({
   // не е свързано с team/slot rewrite-а; поправено тук само за да не
   // гърми целият Playwright процес на notification сценария и да могат
   // останалите viewport-и/сценарии да се верифицират.
-  isInActiveGame: () => false,
+  getActiveGame: () => null,
   areInGameNotificationsEnabled: () => true,
   onDisableInGameNotifications: () => {},
   onEnterPrivateRooms: () => {

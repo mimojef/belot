@@ -182,7 +182,7 @@ try {
       const lobby = { navigateToPrivateRooms: () => calls.push('belot-list'), navigateToSvaraTables: () => calls.push('svara-list'), navigateToLudoLobby: () => calls.push('ludo-list') }
       const opened: string[] = []
       const widget = createPrivateRoomCreatedNotification({
-        container: host, isInActiveGame: () => false, areInGameNotificationsEnabled: () => true, isSoundEnabled: () => false,
+        container: host, getActiveGame: () => null, areInGameNotificationsEnabled: () => true, isSoundEnabled: () => false,
         onDisableInGameNotifications: () => {},
         // Същото като main.ts: навигация само от регистъра за gameId.
         onOpenTables: (notice: any) => { opened.push(notice.game.id); findPrivateTableNoticeGame(notice.game.id)?.openTables(lobby) },
