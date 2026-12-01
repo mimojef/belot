@@ -19,8 +19,9 @@
  *   [V4]  active VIP (vipStore.grantVip) -> successful watch (started +
  *         spectator snapshot)
  *   [V5]  изтекъл VIP (active_until в миналото) -> vip_required
- *   [V6]  VIP изтича ДОКАТО вече гледа -> registry membership НЕ се
- *         прекъсва автоматично; snapshot-и продължават да идват
+ *   [V6]  VIP изтича ДОКАТО вече гледа -> периодичната сървърна проверка
+ *         прекратява наблюдението (belot_spectate_ended vip_required);
+ *         без snapshot-и след това (обединено VIP наблюдение, 30.11.2026)
  *   [V7]  reconnect/re-watch след expiration -> vip_required
  *   [V8]  admin без VIP -> vip_required (без role bypass)
  *   [V9]  subadmin без VIP -> vip_required (без role bypass)
@@ -425,15 +426,16 @@ try {
     assert(denied.code === 'vip_required', `code=${denied.code}`)
   })
 
-  // ── [V6] VIP expires WHILE already spectating -> no auto-kick ─────────
-  await check('[V6] VIP expiring mid-spectate does not end the existing subscription', async () => {
-    const before = vipHolderClient.frames.filter((f) => f.type === 'belot_spectator_snapshot').length
+  // ── [V6] VIP expires WHILE already spectating -> server ends it ───────
+  await check('[V6] VIP expiring mid-spectate ends the subscription (vip_required)', async () => {
     expireVipDirectly(dbFile, vipHolder.profileId)
-    // no unwatch/re-watch happens here — only time (simulated) passing.
-    await waitForCondition('spectator keeps receiving snapshots after VIP expiry', () => {
-      return vipHolderClient.frames.filter((f) => f.type === 'belot_spectator_snapshot').length > before
-    }, 30_000)
-    assert(!vipHolderClient.frames.some((f) => f.type === 'belot_spectate_ended'), 'no forced end event from VIP expiry alone')
+    // no unwatch/re-watch happens here — only the periodic server check.
+    await waitForCondition('spectator ended after VIP expiry', () => vipHolderClient.frames.some((f) => f.type === 'belot_spectate_ended'), 30_000)
+    const ended = vipHolderClient.frames.find((f) => f.type === 'belot_spectate_ended')
+    assert(ended.reason === 'vip_required', JSON.stringify(ended))
+    const count = vipHolderClient.frames.filter((f) => f.type === 'belot_spectator_snapshot').length
+    await sleep(2_000)
+    assert(vipHolderClient.frames.filter((f) => f.type === 'belot_spectator_snapshot').length === count, 'no snapshots after the VIP end')
   })
 
   // ── [V7] reconnect/re-watch after expiration -> vip_required ──────────
@@ -480,7 +482,15 @@ try {
     const client = await connectClient(port, deniedUser, 'denied-invariants')
     openClients.push(client)
 
-    const beforeFingerprint = gameStateFingerprint(latestRoomSnapshot(host, roomId))
+    // Изчаква стабилно състояние (напр. ред на човешкия играч) — иначе
+    // естественият ход на раздаването (таймери) се бърка с мутация от отказа.
+    let beforeFingerprint = gameStateFingerprint(latestRoomSnapshot(host, roomId))
+    for (let attempt = 0; attempt < 30; attempt++) {
+      await sleep(1_500)
+      const next = gameStateFingerprint(latestRoomSnapshot(host, roomId))
+      if (next === beforeFingerprint) break
+      beforeFingerprint = next
+    }
     send(client, { type: 'watch_belot_room', roomId })
     const denied = await waitForFrame(client, (f) => f.type === 'belot_spectate_denied', 5_000, 'denied')
     assert(denied.code === 'vip_required', `code=${denied.code}`)

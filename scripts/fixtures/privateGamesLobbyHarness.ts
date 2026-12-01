@@ -147,6 +147,9 @@ function q<T extends Element>(selector: string): T | null {
   clickBelotSpectatorVipPopupClose: () => {
     q<HTMLButtonElement>('[data-belot-spectator-vip-popup-close="1"]')?.click()
   },
+  clickBelotSpectatorVipPopupDismiss: () => {
+    q<HTMLButtonElement>('[data-belot-spectator-vip-popup-dismiss="1"]')?.click()
+  },
   pushBelotSpectateStarted: (roomId: string) => {
     controller.handleServerMessage({ type: 'belot_spectate_started', roomId } as any)
   },

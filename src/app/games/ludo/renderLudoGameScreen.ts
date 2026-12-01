@@ -302,6 +302,9 @@ export interface LudoGameScreenState {
   // server/src/index.ts buildLudoMatchSpectatorsMessage) — тук е чисто
   // presentation, никаква допълнителна dedup логика.
   spectatorViewers: Array<{ profileId: string; displayName: string }>
+  // Гласов чат: цвят → профил за зеленото микрофонче „говори“ (общият индикатор
+  // на Белот). Само участник на гласова маса; зрителят и обикновената маса — {}.
+  voiceSpeakingProfileIds?: Partial<Record<LudoColor, string>>
 }
 
 function renderPlayerPanelSlot(
@@ -441,6 +444,7 @@ function renderPlayerPanelSlot(
     emojiPresentation,
     giftIcon,
     isAvatarClickable,
+    state.voiceSpeakingProfileIds?.[color] ?? null,
   )
 }
 

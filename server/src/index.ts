@@ -5572,6 +5572,8 @@ const svaraService = await createPersistentSvaraLobby({
   },
   // Етап 6: историята на текстовия чат на масата приключва.
   onTableChatEnded: (matchId) => tableChat.clearTable('svara', matchId),
+  // Наблюдение („Гледай“) е VIP функция — същият сървърен vipStore като в Белот и „Човече“.
+  isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
   // Достъпът на всички човешки участници се проверява при старт на нов мач.
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
   // Турнир блокира само след старта; записване в предстоящ ('open') — не
@@ -6857,6 +6859,21 @@ function ludoRoomMatchRecordToSnapshot(record: LudoRoomMatchRecord): LudoRoomMat
     winnerProfileId: record.winnerProfileId,
     startedAt: Date.parse(dbDateToUtc(record.startedAt)),
     finishedAt: record.finishedAt !== null ? Date.parse(dbDateToUtc(record.finishedAt)) : null,
+    ...(record.status === 'playing' && isLudoMatchVoiceTable(record.matchId) ? { voiceChat: true as const } : {}),
+  }
+}
+
+/**
+ * Гласова маса на играещ мач на „Човече“ — от авторитетния мач в runtime-а
+ * (voiceTableId от стаята, възстановен и след рестарт). Само boolean към
+ * списъка — id-то на гласовата маса НЕ се изпраща.
+ */
+function isLudoMatchVoiceTable(matchId: string): boolean {
+  try {
+    return ludoMatchRuntime.getMatch(matchId)?.voiceTableId !== undefined
+  } catch {
+    // runtime-ът още не е инициализиран (ранно извикване) → без знак.
+    return false
   }
 }
 
@@ -30217,6 +30234,11 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_watch_locked', message: 'Масата е заключена — гледат само поканените.' })
           return
         }
+        // Наблюдението е VIP функция (както в Белот и „Свара“) — само сървърният vipStore.
+        if (!vipStore.getStatus(latestConnection.profileId).isActive) {
+          safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_watch_vip_required', message: 'Наблюдението е VIP функция.' })
+          return
+        }
         // Belot/Ludo spectator взаимно изключване: Ludo watch приключва
         // всяко Belot spectating на профила (виж watch_belot_room — обратната
         // посока се отказва с ludo_spectating).
@@ -33514,6 +33536,40 @@ console.log(`[svara-recovery] status=${startupTimeline.measure('svaraLobby.initi
 // участията на активните играчи) и живите им стаи се ротират; LiveKit
 // почистването е асинхронно.
 voiceChatService.boot()
+
+// Наблюдението („Гледай“) е VIP функция в трите игри: VIP, изтекъл или отнет
+// по време на гледане, прекратява наблюдението (сървърна проверка, не само
+// клиентска). Белот и „Човече“ — тук; „Свара“ — в своето lobby (проверява и
+// при всяка доставка). Само чете vipStore; масите и мачовете не се променят.
+const SPECTATOR_VIP_REVALIDATE_INTERVAL_MS = 15_000
+function revalidateSpectatorVipAccess(): void {
+  if (isServerShuttingDown) return
+  const vipByProfile = new Map<string, boolean>()
+  const hasVip = (profileId: string | null | undefined): boolean => {
+    if (!profileId) return false
+    let active = vipByProfile.get(profileId)
+    if (active === undefined) {
+      try { active = vipStore.getStatus(profileId).isActive } catch { active = false }
+      vipByProfile.set(profileId, active)
+    }
+    return active
+  }
+  for (const connectionId of belotSpectatorRegistry.listAllSpectatorConnectionIds()) {
+    if (!hasVip(getConnectionById(serverState, connectionId)?.profileId)) endBelotSpectatingForConnection(connectionId, 'vip_required', true)
+  }
+  for (const [connectionId, matchId] of [...ludoSpectatorMatchIdByConnectionId]) {
+    if (hasVip(getConnectionById(serverState, connectionId)?.profileId)) continue
+    unsubscribeLudoSpectator(connectionId)
+    broadcastLudoMatchSpectatorsToParticipants(matchId)
+    safeSendToConnection(connectionId, { type: 'ludo_spectator_ended', matchId, reason: 'vip_required' })
+  }
+  svaraLobby.revalidateSpectators()
+}
+setInterval(() => {
+  try { revalidateSpectatorVipAccess() } catch (error) {
+    console.error('[spectator-vip] revalidate failed', error instanceof Error ? error.message : String(error))
+  }
+}, SPECTATOR_VIP_REVALIDATE_INTERVAL_MS).unref()
 // "Визия на Белот" — изчиства неизползвани файлове ПРЕДИ първата заявка
 // (никакъв паралелен upload не може да е започнал).
 try {

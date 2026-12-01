@@ -942,6 +942,8 @@ export type BelotSpectateEndedReason =
   | 'game_commitment'
   | 'ludo_spectating'
   | 'replaced'
+  // Наблюдението е VIP функция: VIP е изтекъл или отнет по време на гледане.
+  | 'vip_required'
 
 export type BelotSpectateEndedMessage = {
   type: 'belot_spectate_ended'
@@ -1650,6 +1652,9 @@ export type LudoSpectatorGameStateMessage = {
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
 }
 
+/** Наблюдението на мач на „Човече“ е прекратено от сървъра (напр. VIP е изтекъл или отнет). */
+export type LudoSpectatorEndedMessage = { type: 'ludo_spectator_ended'; matchId: string; reason: 'vip_required' }
+
 // Viewer-indicator ("наднича във вашата игра", Ludo Spectator Mode —
 // viewer icon) — изпраща се ЕДИНСТВЕНО до participants (виж
 // broadcastLudoMatchSpectatorsToParticipants в index.ts), НИКОГА до самите
@@ -1777,6 +1782,8 @@ export type LudoRoomMatchSnapshot = {
   winnerProfileId: string | null
   startedAt: number
   finishedAt: number | null
+  /** Гласова маса (VIP гласов чат на стаята) — само за играещ мач; без id на гласовата маса. */
+  voiceChat?: true
 }
 
 export type LudoGamesListMessage = {
@@ -2240,6 +2247,7 @@ export type ServerMessage =
   | LudoGameStartedMessage
   | LudoGameStateMessage
   | LudoSpectatorGameStateMessage
+  | LudoSpectatorEndedMessage
   | LudoMatchSpectatorsMessage
   | BelotSpectatorSnapshotMessage
   | BelotSpectateStartedMessage

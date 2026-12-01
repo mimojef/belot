@@ -21,7 +21,7 @@ export type SvaraLobbyClientMessage =
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
   | { type: 'request_svara_table_state'; matchId: string }
-  /** Административно наблюдение (само роля admin, проверка в lobby-то): начало/край на абонамента за започнал мач. */
+  /** Наблюдение („Гледай“): достъп до „Свара“; заключена маса — само с право за сядане (проверка в lobby-то). Начало/край на абонамента за започнал мач. */
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   // ВРЕМЕННО — тестови ботове (docs/svara-test-bots-local.md). Сървърът проверява флаг, роля admin и създател.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
@@ -54,6 +54,8 @@ export type SvaraLobbyErrorCode =
   | 'voice_unavailable'
   // Етап 3Б: времето за изчакване на масата изтече (масата е закрита).
   | 'table_expired'
+  // Наблюдение („Гледай“) — VIP функция: без активен VIP наблюдението се отказва.
+  | 'vip_required'
 
 /** Приключил мач за раздела „Приключили“ — без карти и вътрешно състояние. */
 export type SvaraFinishedMatch = {
@@ -101,12 +103,12 @@ export type SvaraLobbyServerMessage =
   | { type: 'svara_table_expired'; matchId: string }
   | SvaraMatchSnapshotMessage
   /**
-   * Административно наблюдение: публичната маса (имена/аватари като в списъка,
+   * Наблюдение („Гледай“): публичната маса (имена/аватари като в списъка,
    * без гласова маса) + отделният spectator snapshot (без `you`).
    */
   | { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshotMessage }
   /** Край на наблюдението: мачът приключи/липсва, правото отпадна или зрителят излезе. */
-  | { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'left'; requestId?: string }
+  | { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left'; requestId?: string }
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_svara_tables_list', 'create_svara_table', 'join_svara_table',

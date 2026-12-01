@@ -44,6 +44,7 @@
  *   [W15] unwatch: ended 'unwatched' веднъж, повторен unwatch no-op, никакви
  *         snapshot-и след това; currentRoomId никога не е бил сетнат
  *   [W16] след unwatch нормалните gift пътища работят (guard-ът е единственият блокер)
+ *   [W16v] отнет/изтекъл VIP по време на наблюдение -> ended vip_required; нов watch -> denied vip_required
  *   [W17] disconnect cleanup — затворен spectator socket вече не блокира gifts
  *   [W18] source review: room removal / disconnect / broadcast hook wiring
  */
@@ -724,6 +725,24 @@ try {
 
     const checkout = await httpJson(port, 'POST', '/api/shop/checkout', spectatorUser.cookie, { packageId: 'any-package', recipientProfileId: hostUser.profileId })
     assert(checkout.body?.code !== 'spectator_action_forbidden', `checkout no longer spectator-blocked: ${JSON.stringify(checkout.body)}`)
+  })
+
+  await check('[W16v] VIP revoked/expired while watching -> periodic server check ends it with vip_required', async () => {
+    const from = spectator.frames.length
+    send(spectator, { type: 'watch_belot_room', roomId })
+    await waitForFrame(spectator, (f) => f.type === 'belot_spectate_started', 5_000, 're-watch before revoke', from)
+    const db = new DatabaseSync(dbFile, { open: true, timeout: 10_000 })
+    try { db.prepare('DELETE FROM vip_status WHERE profile_id = ?').run(spectatorUser.profileId) } finally { db.close() }
+    const ended = await waitForFrame(spectator, (f) => f.type === 'belot_spectate_ended', 25_000, 'ended on VIP loss', from)
+    assert(ended.reason === 'vip_required', JSON.stringify(ended))
+    const endedAt = Date.now()
+    const deniedFrom = spectator.frames.length
+    send(spectator, { type: 'watch_belot_room', roomId })
+    const denied = await waitForFrame(spectator, (f) => f.type === 'belot_spectate_denied', 5_000, 'denied without VIP', deniedFrom)
+    assert(denied.code === 'vip_required', JSON.stringify(denied))
+    await sleep(300)
+    assert(!spectator.frames.some((f) => f.type === 'belot_spectator_snapshot' && f.__receivedAt > endedAt + 50), 'no snapshots after the VIP end')
+    await grantVip(dbFile, spectatorUser.profileId)
   })
 
   await check('[W17] disconnect cleanup: a closed spectator socket no longer blocks gifts', async () => {

@@ -99,6 +99,7 @@ type H = {
   clickBelotSpectatorVipPopupClaim: () => void
   clickBelotSpectatorVipPopupGoToShop: () => void
   clickBelotSpectatorVipPopupClose: () => void
+  clickBelotSpectatorVipPopupDismiss: () => void
   pushBelotSpectateStarted: (roomId: string) => void
   pushBelotSpectateDenied: (roomId: string, code: string, message: string) => void
   pushBelotSpectateEnded: (roomId: string, reason: string) => void
@@ -199,11 +200,10 @@ try {
   }
 
   // ── B. VIP UX ──────────────────────────────────────────────────────────
-  // VIP gate-ът (state.topicsVipGate) е lazy-load-once cache (виж
-  // ensureTopicsVipGateLoaded) — веднъж resolved в рамките на една page
-  // session, следващи click-ове НЕ го refetch-ват автоматично (точно както
-  // в production). Затова всеки РАЗЛИЧЕН начален VIP сценарий ползва fresh
-  // page/session, а не mutate-ва mock response-а след първия load.
+  // VIP gate-ът (state.topicsVipGate) е кеш: „активен“ се ползва наготово,
+  // а неактивен/неизвестен се опреснява при всяко „Гледай“ (виж
+  // resolveSpectatorVipActive и [F1–F3]). Всеки РАЗЛИЧЕН начален VIP
+  // сценарий ползва fresh page/session.
 
   await check('[B1] active VIP click -> watch_belot_room immediately, no popup', async () => {
     const page = await newPage()
@@ -229,13 +229,16 @@ try {
     await call(page, (h: H) => h.clickLifecycleTab('playing'))
     await call(page, (h: H) => h.setVipGateStatusResponse({ ok: true, isActive: false, hasClaimedLaunchGift: false, launchGiftDays: 14 }))
 
-    await check('[B2] no VIP + launch gift unclaimed -> free-VIP gift popup', async () => {
+    await check('[B2] no VIP (gift unclaimed) -> uniform spectator VIP popup (no gift claim)', async () => {
       await call(page, (h: H) => h.clickWatchBelotRoom('room-vip-2'))
       await page.waitForTimeout(80)
       const popupOpen = await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen())
       assert(popupOpen, 'popup must open for a non-VIP click')
       const text = await call(page, (h: H) => h.getBelotSpectatorVipPopupCardText())
-      assert(text !== null && /14 дни безплатно/.test(text), `expected free-gift wording, got: ${text}`)
+      assert(text !== null && /Наблюдението е VIP функция/.test(text), `expected uniform title, got: ${text}`)
+      assert(/За да наблюдавате игрите на другите играчи, е необходим активен VIP статус\./.test(text!), `expected uniform text, got: ${text}`)
+      assert(/Затвори/.test(text!) && /Вземи VIP/.test(text!), `expected "Затвори" + "Вземи VIP", got: ${text}`)
+      assert(!/безплатно/.test(text!), `spectator popup must not offer the gift, got: ${text}`)
     })
 
     await check('[B3] opening the popup itself does NOT claim the free VIP', async () => {
@@ -255,17 +258,20 @@ try {
       assertEqual(popupOpen, false, 'popup must be closed')
     })
 
-    await check('[B4] successful claim -> automatic watch to the SAME pending room, popup closes', async () => {
+    await check('[B4] "Затвори" closes the popup, no navigation, no watch, no claim', async () => {
       await call(page, (h: H) => h.clickWatchBelotRoom('room-vip-2'))
       await page.waitForTimeout(80)
-      await call(page, (h: H) => h.setClaimLaunchGiftResponse({ ok: true, isActive: true, activeUntil: '2027-01-01T00:00:00.000Z' }))
+      assert(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), 'popup reopened')
+      const screenBefore = await call(page, (h: H) => h.getCurrentScreen())
       await call(page, (h: H) => h.clearCalls())
-      await call(page, (h: H) => h.clickBelotSpectatorVipPopupClaim())
-      await page.waitForTimeout(80)
-      const popupOpen = await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen())
-      assertEqual(popupOpen, false, 'popup must close after a successful claim')
+      await call(page, (h: H) => h.clickBelotSpectatorVipPopupDismiss())
+      await page.waitForTimeout(50)
+      assertEqual(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), false, 'popup must close on "Затвори"')
+      assertEqual(await call(page, (h: H) => h.getCurrentScreen()), screenBefore, '"Затвори" must not navigate')
       const calls = await call(page, (h: H) => h.getCalls())
-      assert(calls.some((c) => c.name === 'onWatchBelotRoom' && c.args[0] === 'room-vip-2'), 'successful claim must auto-retry watch for the originally selected room')
+      assert(!calls.some((c) => c.name === 'onWatchBelotRoom'), '"Затвори" must not send a watch')
+      assert(!calls.some((c) => c.name === 'onClaimTopicsLaunchGift'), '"Затвори" must not claim')
+      assertEqual(await call(page, (h: H) => h.getPendingBelotSpectatorRoomId()), null, 'pending cleared')
     })
 
     await page.close()
@@ -283,7 +289,7 @@ try {
       await call(page, (h: H) => h.clickWatchBelotRoom('room-vip-3'))
       await page.waitForTimeout(80)
       const text = await call(page, (h: H) => h.getBelotSpectatorVipPopupCardText())
-      assert(text !== null && /Вземи VIP/.test(text) && /вече е използван/.test(text), `expected already-claimed "Вземи VIP" wording, got: ${text}`)
+      assert(text !== null && /Наблюдението е VIP функция/.test(text) && /Вземи VIP/.test(text) && /Затвори/.test(text), `expected uniform spectator popup, got: ${text}`)
     })
 
     await check('[B7] "Вземи VIP" -> Shop opens on the VIP tab', async () => {
@@ -449,7 +455,7 @@ try {
     await page.waitForTimeout(350)
     assert(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), 'free-VIP popup after load')
     const text = await call(page, (h: H) => h.getBelotSpectatorVipPopupCardText())
-    assert(text !== null && /30 дни безплатно/.test(text), `expected free-gift wording, got: ${text}`)
+    assert(text !== null && /Наблюдението е VIP функция/.test(text) && !/безплатно/.test(text), `expected uniform spectator popup, got: ${text}`)
     const calls = await call(page, (h: H) => h.getCalls())
     assert(!calls.some((c) => c.name === 'onClaimTopicsLaunchGift'), 'the click itself must not claim')
     assert(!calls.some((c) => c.name === 'onWatchBelotRoom'), 'no watch before VIP')
@@ -466,7 +472,7 @@ try {
     await call(page, (h: H) => h.clickWatchBelotRoom('room-e3'))
     await page.waitForTimeout(400)
     const text = await call(page, (h: H) => h.getBelotSpectatorVipPopupCardText())
-    assert(text !== null && /Вземи VIP/.test(text), `expected "Вземи VIP" variant, got: ${text}`)
+    assert(text !== null && /Наблюдението е VIP функция/.test(text) && /Вземи VIP/.test(text), `expected uniform spectator popup, got: ${text}`)
     await page.close()
   })
 
@@ -486,6 +492,56 @@ try {
     assert(calls.some((c) => c.name === 'onWatchBelotRoom' && c.args[0] === 'room-e4'), 'watch must still be attempted')
     await page.close()
   })
+
+  // ── F. VIP, даден/отнет ПО ВРЕМЕ на сесията (остарял клиентски кеш) ────
+  {
+    const page = await newPage()
+    await call(page, (h: H) => h.navigateToPrivateRooms())
+    await call(page, (h: H, games: unknown) => h.pushGamesList(games as any[], [], true), [makePlayingGame('room-f')])
+    await call(page, (h: H) => h.clickLifecycleTab('playing'))
+    await call(page, (h: H) => h.setVipGateStatusResponse({ ok: true, isActive: false, hasClaimedLaunchGift: true, launchGiftDays: 30 }))
+
+    await check('[F1] без VIP -> popup; кешът е „неактивен“', async () => {
+      await call(page, (h: H) => h.clickWatchBelotRoom('room-f'))
+      await page.waitForTimeout(80)
+      assert(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), 'popup for non-VIP')
+      await call(page, (h: H) => h.clickBelotSpectatorVipPopupDismiss())
+      await page.waitForTimeout(30)
+    })
+
+    await check('[F2] VIP даден по време на сесията (администратор) -> „Гледай“ -> watch, без popup, един пресен статус', async () => {
+      await call(page, (h: H) => h.setVipGateStatusResponse({ ok: true, isActive: true, hasClaimedLaunchGift: true, launchGiftDays: 30 }))
+      await installPopupInsertionCounter(page)
+      await call(page, (h: H) => h.clearCalls())
+      await call(page, (h: H) => h.clickWatchBelotRoom('room-f'))
+      await page.waitForTimeout(120)
+      const calls = await call(page, (h: H) => h.getCalls())
+      assertEqual(calls.filter((c) => c.name === 'onGetTopicsVipGateStatus').length, 1, 'fresh VIP status request')
+      assertEqual(calls.filter((c) => c.name === 'onWatchBelotRoom' && c.args[0] === 'room-f').length, 1, 'watch sent')
+      assertEqual(await popupInsertions(page), 0, 'no popup for the now-active VIP')
+    })
+
+    await check('[F3] отнет VIP (кешът още е „активен“) -> watch към сървъра; vip_required -> същият popup', async () => {
+      // F2 изпрати watch с кеш „активен“; междувременно VIP е отнет — сървърът отказва.
+      await call(page, (h: H) => h.setVipGateStatusResponse({ ok: true, isActive: false, hasClaimedLaunchGift: true, launchGiftDays: 30 }))
+      await call(page, (h: H) => h.clearCalls())
+      await call(page, (h: H, roomId: string) => h.pushBelotSpectateDenied(roomId, 'vip_required', 'Гледането на тази маса изисква активен VIP.'), 'room-f')
+      await page.waitForTimeout(80)
+      assert(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), 'server denial -> VIP popup')
+      const text = await call(page, (h: H) => h.getBelotSpectatorVipPopupCardText())
+      assert(text !== null && /Наблюдението е VIP функция/.test(text) && /Затвори/.test(text) && /Вземи VIP/.test(text), `uniform popup, got: ${text}`)
+      await call(page, (h: H) => h.clickBelotSpectatorVipPopupDismiss())
+      await page.waitForTimeout(50)
+      await call(page, (h: H) => h.clearCalls())
+      await call(page, (h: H) => h.clickWatchBelotRoom('room-f'))
+      await page.waitForTimeout(80)
+      const calls = await call(page, (h: H) => h.getCalls())
+      assert(!calls.some((c) => c.name === 'onWatchBelotRoom'), 'after refresh: no watch without VIP')
+      assert(await call(page, (h: H) => h.isBelotSpectatorVipPopupOpen()), 'popup again')
+    })
+
+    await page.close()
+  }
 
   {
     const page = await newPage()

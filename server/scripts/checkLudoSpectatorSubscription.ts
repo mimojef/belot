@@ -313,6 +313,17 @@ function setWalletBalance(profileId: string, amount: number): void {
   }
 }
 
+/** Наблюдението („Гледай“) е VIP функция — зрителите в този тест са VIP. */
+function grantVip(profileId: string): void {
+  const db = new DatabaseSync(dbFile, { open: true, timeout: 5_000 })
+  try {
+    const until = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 19).replace('T', ' ')
+    db.prepare('INSERT INTO vip_status (profile_id, active_until, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) ON CONFLICT(profile_id) DO UPDATE SET active_until = excluded.active_until').run(profileId, until)
+  } finally {
+    db.close()
+  }
+}
+
 let server: RunningServer | null = null
 
 async function create2pMatch(port: number, tag: string): Promise<{ p1: TestClient; p2: TestClient; matchId: string }> {
@@ -338,6 +349,7 @@ try {
   console.log('Server ready.\n')
 
   const { cookie: specCookie, profileId: specProfileId } = await registerAndLogin(port, 'spec', runId)
+  grantVip(specProfileId)
   const spectator = await connectWs(port, specCookie, specProfileId)
 
   // ═══════════════════════════════════════════════════════════════════════

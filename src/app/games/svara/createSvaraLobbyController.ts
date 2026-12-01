@@ -19,6 +19,7 @@ import type {
   SvaraStartMode,
   TableCreateSettings,
 } from '../../network/createGameServerClient'
+import { renderTableListVoiceBadge } from '../../tables/tableListVoiceBadge'
 import { sharedServerClock } from '../../network/serverClock'
 import { resolveSvaraMatchEndOutcome, SVARA_MATCH_END_ANIMATION_MS } from './table/svaraMatchEndPopup'
 import { detectSvaraAnteChange, formatSvaraAnteCountdown, SVARA_ANTE_FLASH_MS, type SvaraAnteSeen } from './table/svaraAnteIndicator'
@@ -108,11 +109,14 @@ type Options = {
    */
   tableInvites?: SvaraTableInvites
   /**
-   * Административно наблюдение: бутон „Наблюдавай“ в „Играещи“ само за роля
-   * admin (сървърът проверява правото отново). Липсва → без бутон.
+   * Наблюдение („Гледай“) в „Играещи“ — за влязъл профил (екранът на „Свара“ е
+   * само за профили с достъп). Сървърът проверява правото отново (вкл.
+   * заключените маси). Липсва → без бутон.
    */
-  isAdmin?: () => boolean
-  onWatch?: (matchId: string) => void
+  canWatch?: () => boolean
+  /** false (или Promise<false>) — заявката НЕ е изпратена (напр. прозорецът за VIP) → бутонът се освобождава. */
+  onWatch?: (matchId: string) => void | boolean | Promise<boolean>
+
   onUnwatch?: (matchId: string) => void
 }
 
@@ -180,7 +184,7 @@ export function createSvaraLobbyController(options: Options) {
   let myTable: SvaraPublicTable | null = null
   let snapshot: SvaraMatchSnapshotMessage | null = null
   let timing: SvaraMatchTimingMessage | null = null
-  // Административно наблюдение: наблюдаваната маса (само когато няма собствена).
+  // Наблюдение („Гледай“): наблюдаваната маса (само когато няма собствена).
   // Рисува се със същия рендер на масата; snapshot е изгледът на зрителя —
   // без собствено място, карти и опции (виж spectatorViewSnapshot).
   let spectatorTable: SvaraPublicTable | null = null
@@ -463,16 +467,23 @@ export function createSvaraLobbyController(options: Options) {
     </article>`
   }
 
+  /** Гласова маса (сървърната настройка) — същият знак като в Белот; обикновена → нищо. */
+  function voiceBadgeHtml(table: SvaraPublicTable): string {
+    return table.voiceChat === true ? renderTableListVoiceBadge(light, 'data-svara-voice-badge') : ''
+  }
+
   function playingCardHtml(table: SvaraPublicTable): string {
     const slots = table.players.map((player) => playerChipHtml(player, `<span style="font-size:11px;${light ? 'color:#667085;font-weight:600;' : 'color:rgba(255,255,255,.65);'}flex-shrink:0;">${STATUS_LABEL[player.status]}</span>`)).join('')
-    // Административно наблюдение: само за роля admin (сървърът проверява правото отново).
-    const canWatch = table.phase === 'in-progress' && options.isAdmin?.() === true && !!options.onWatch && myTable === null
+    // Наблюдение („Гледай“): влязъл профил; заключена маса — само с право за
+    // сядане (по последните данни за поканите). Сървърът проверява правото отново.
+    const canWatch = table.phase === 'in-progress' && options.canWatch?.() === true && !!options.onWatch && myTable === null
       && !table.players.some((player) => player.playerId === options.localProfileId)
+      && (!table.locked || options.tableInvites?.isAuthorized(table.matchId) === true)
     const pending = watchPendingMatchId === table.matchId
     const watch = canWatch
-      ? `<div style="margin-top:10px;display:flex;justify-content:flex-end;"><button type="button" data-svara-watch-match="${esc(table.matchId)}" ${pending ? 'disabled aria-busy="true"' : ''} style="${light ? `${LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;` : 'height:36px;padding:0 14px;border-radius:8px;border:1px solid rgba(212,165,32,.55);background:#0b0b0b;color:#f4c95b;font:800 13px Arial,sans-serif;cursor:pointer;'}">${pending ? 'Отваряне…' : '👁 Наблюдавай'}</button></div>`
+      ? `<div style="margin-top:10px;display:flex;justify-content:flex-end;"><button type="button" data-svara-watch-match="${esc(table.matchId)}" ${pending ? 'disabled aria-busy="true"' : ''} style="${light ? `${LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;` : 'height:36px;padding:0 14px;border-radius:8px;border:1px solid rgba(212,165,32,.55);background:#0b0b0b;color:#f4c95b;font:800 13px Arial,sans-serif;cursor:pointer;'}">${pending ? 'Отваряне…' : '👁 Гледай'}</button></div>`
       : ''
-    return gameCardHtml(`<strong style="color:${light ? '#6941C6' : '#f4c95b'};">Играе се</strong>`, `${table.players.length} играчи · Вход ${formatAmount(table.entryFee)}`, slots, watch)
+    return gameCardHtml(`<strong style="color:${light ? '#6941C6' : '#f4c95b'};">Играе се</strong>`, `<span style="display:inline-flex;align-items:center;gap:6px;vertical-align:middle;"><span>${table.players.length} играчи · Вход ${formatAmount(table.entryFee)}</span>${voiceBadgeHtml(table)}</span>`, slots, watch)
   }
 
   function finishedCardHtml(match: SvaraFinishedMatch): string {
@@ -570,7 +581,10 @@ export function createSvaraLobbyController(options: Options) {
       return `<article style="${LIGHT_PANEL_STYLE}">
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
         <div style="flex:1;min-width:0;">
-          <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Маса ${esc(table.matchId.slice(0, 8))}</strong>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Маса ${esc(table.matchId.slice(0, 8))}</strong>
+            ${voiceBadgeHtml(table)}
+          </div>
           <div data-svara-list-meta="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
@@ -581,7 +595,7 @@ export function createSvaraLobbyController(options: Options) {
     return `<article style="${panel}">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
         <div>
-          <strong>Маса ${esc(table.matchId.slice(0, 8))}</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>Маса ${esc(table.matchId.slice(0, 8))}</strong>${voiceBadgeHtml(table)}</div>
           <div data-svara-list-meta="1" style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
@@ -612,8 +626,7 @@ export function createSvaraLobbyController(options: Options) {
     if (table.phase !== 'lobby') return ''
     const parts: string[] = []
     if (table.locked) parts.push('Заключена')
-    // Етап 6: масата е с VIP гласов чат.
-    if (table.voiceChat) parts.push('<span data-svara-voice-badge="1">Гласов чат</span>')
+    // Етап 6: VIP гласовият чат се обозначава с иконката до името (voiceBadgeHtml).
     if (table.turnSeconds !== undefined && table.turnSeconds !== 15) parts.push(`Ход ${table.turnSeconds} s`)
     if (table.waitExpiresAt !== undefined) parts.push(`<span data-svara-wait-until="1">${formatTableWaitUntil(table.waitExpiresAt)}</span>`)
     return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
@@ -694,6 +707,8 @@ export function createSvaraLobbyController(options: Options) {
       // право на глас) и текстовият чат (общият tableChatService). Възлите се
       // закачат след рендерирането (onCommunicationRendered) — не се дублират.
       communicationHtml: `${table.voiceTableId ? '<div data-voice-waiting-strip="1" style="margin-bottom:10px;"></div>' : ''}<div data-table-chat-host="1"></div>`,
+      // Зеленото микрофонче „говори“ — само на гласова маса (voiceTableId идва само към участник).
+      voiceSpeaking: Boolean(table.voiceTableId),
       compat: {
         name: 'data-svara-player-name="1"',
         avatar: 'data-svara-player-avatar="1"',
@@ -733,7 +748,7 @@ export function createSvaraLobbyController(options: Options) {
     if (table && showingResult()) { patchSvaraResultPresentation(options.root, activeTableInput(table)); syncTableMotion() }
   }
 
-  // ── Административно наблюдение ──
+  // ── Наблюдение („Гледай“) ──
   /**
    * Изгледът на зрителя във формата на участнически snapshot за общия рендер:
    * публичните полета са от сървъра; `you` е празен — без място на масата,
@@ -1418,7 +1433,7 @@ export function createSvaraLobbyController(options: Options) {
     // Активна маса: иконата за изход първо иска потвърждение; в чакалнята
     // („Напусни“) напускането е веднага, както досега.
     on(options.root.querySelector('[data-svara-table-leave]'), 'click', () => {
-      // Административно наблюдение: иконата за изход е „Назад“ (без потвърждение — зрителят не участва).
+      // Наблюдение („Гледай“): иконата за изход е „Назад“ (без потвърждение — зрителят не участва).
       if (myTable === null && spectatorTable !== null) { stopWatching(); return }
       if (myTable && myTable.phase !== 'lobby') { if (!leavePending) { settingsOpen = false; setExitConfirmOpen(true) } } else requestExit()
     })
@@ -1450,7 +1465,10 @@ export function createSvaraLobbyController(options: Options) {
       watchPendingMatchId = matchId
       message = ''
       render()
-      options.onWatch(matchId)
+      void Promise.resolve(options.onWatch(matchId)).then((sent) => {
+        // „Гледай“ без VIP: прозорецът е отворен, заявка няма — бутонът се освобождава.
+        if (sent === false && watchPendingMatchId === matchId && spectatorTable === null) { watchPendingMatchId = null; render() }
+      }).catch(() => { if (watchPendingMatchId === matchId && spectatorTable === null) { watchPendingMatchId = null; render() } })
     }))
     options.root.querySelectorAll<HTMLElement>('[data-svara-profile-id]').forEach((element) => on(element, 'click', () => {
       const player = viewTable()?.players.find((participant) => participant.playerId === element.dataset.svaraProfileId)
@@ -1612,7 +1630,7 @@ export function createSvaraLobbyController(options: Options) {
       flushAnteChange()
     },
     setTiming(next: SvaraMatchTimingMessage | null) { timing = next; render() },
-    // ── Административно наблюдение ──
+    // ── Наблюдение („Гледай“) ──
     /** Актуализация от сървъра за наблюдаваната маса (само без собствена маса). */
     setSpectatorUpdate(table: SvaraPublicTable, next: SvaraSpectatorSnapshot) {
       if (myTable !== null) { options.onUnwatch?.(table.matchId); return }
@@ -1632,14 +1650,15 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     /** Сървърът прекрати наблюдението (край на мача, липсващ мач, отпаднало право или „Назад“). */
-    endSpectating(matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'left') {
+    endSpectating(matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left') {
       if (spectatorTable?.matchId !== matchId && watchPendingMatchId !== matchId) return
       spectatorTable = null
       watchPendingMatchId = null
       if (myTable === null) { snapshot = null; timing = null }
       message = reason === 'finished' ? 'Мачът приключи.'
         : reason === 'unavailable' ? 'Масата вече не е налична за наблюдение.'
-          : reason === 'forbidden' ? 'Наблюдението не е разрешено.' : ''
+          : reason === 'forbidden' ? 'Наблюдението не е разрешено.'
+            : reason === 'vip_required' ? 'Наблюдението е прекратено — нужен е активен VIP.' : ''
       render()
     },
     getSpectatingMatchId(): string | null { return spectatorTable?.matchId ?? watchPendingMatchId },
@@ -1648,7 +1667,7 @@ export function createSvaraLobbyController(options: Options) {
     // което при приключил мач никога не идва.
     showMessage(next: string) {
       joinPendingMatchId = null
-      // Отказ на „Наблюдавай“ (напр. без право/мачът приключи) освобождава бутона.
+      // Отказ на „Гледай“ (напр. без право/мачът приключи) освобождава бутона.
       if (spectatorTable === null) watchPendingMatchId = null
       leavePending = false
       setStartPending(false)
@@ -1701,7 +1720,7 @@ export function createSvaraLobbyController(options: Options) {
     isInActiveMatch(): boolean { return myTable !== null && myTable.phase !== 'lobby' },
     requestExit,
     destroy() {
-      // Административно наблюдение: напускане на екрана → край на абонамента.
+      // Наблюдение („Гледай“): напускане на екрана → край на абонамента.
       const watched = spectatorTable?.matchId ?? watchPendingMatchId
       if (watched) { spectatorTable = null; watchPendingMatchId = null; options.onUnwatch?.(watched) }
       creationRequest++

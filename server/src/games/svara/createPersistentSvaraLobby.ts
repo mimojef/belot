@@ -32,6 +32,8 @@ export async function createPersistentSvaraLobby(deps: {
   voice?: SvaraVoiceHooks
   /** Етап 6: край на историята на текстовия чат на масата (tableChat.clearTable). */
   onTableChatEnded?: (matchId: string) => void
+  /** Наблюдение („Гледай“) е VIP функция — виж createSvaraLobby. */
+  isVipActive?: (profileId: string) => boolean
 }) {
   let persistence: SvaraMatchPersistence
   let close = () => {}

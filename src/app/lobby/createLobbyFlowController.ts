@@ -1127,7 +1127,7 @@ export type CreateLobbyFlowControllerOptions = {
   /** Етап 5: собствените висящи покани и права за сядане от сървъра (след refresh/повторно отваряне). */
   onTableInviteStateRequest?: (gameId: 'svara' | 'ludo') => void
   onSvaraTableStateRequest?: (matchId: string) => void
-  /** Административно наблюдение на започнал мач на „Свара“ (само admin; сървърът проверява). */
+  /** Наблюдение („Гледай“) на започнал мач на „Свара“ (сървърът проверява достъпа и заключените маси). */
   onSvaraWatch?: (matchId: string) => void
   onSvaraUnwatch?: (matchId: string) => void
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
@@ -3935,6 +3935,12 @@ export function createLobbyFlowController(
   // независимо от _ludoController/_ludoLobbyController lifecycle-а в момента
   // на закъснелия отговор.
   let _isExpectingLudoMatchRestore = false
+  /**
+   * Гласов чат в мача на „Човече“ (участник): сървърът праща voiceTableId в
+   * ludo_game_started/ludo_game_state САМО на участник с право на глас (никога
+   * на зрител). Само за слотовете на зеленото микрофонче върху аватарите.
+   */
+  let _ludoVoiceTableActive = false
   // Участнически Ludo екран, който се монтира в момента (между guard-а и
   // async import-ите в openLudoGameOverlay). Без него няколко бързи
   // ludo_game_state преди края на import-ите минаваха guard-а
@@ -4039,10 +4045,10 @@ export function createLobbyFlowController(
     requestExit: () => void
     refreshInvites: () => void
     focusInvitedTable: (matchId: string) => void
-    // Административно наблюдение (само admin).
+    // Наблюдение („Гледай“).
     setSpectatorUpdate: (table: SvaraPublicTable, snapshot: import('../network/createGameServerClient').SvaraSpectatorSnapshot) => void
     setSpectatorTiming: (timing: SvaraMatchTimingMessage) => void
-    endSpectating: (matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'left') => void
+    endSpectating: (matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left') => void
     getSpectatingMatchId: () => string | null
   } | null = null
   let _isOpeningSvaraLobbyOverlay = false
@@ -4337,7 +4343,8 @@ export function createLobbyFlowController(
         onLeave: () => options.onLudoRoomLeave?.(),
         onKick: (targetProfileId) => options.onLudoRoomKick?.(targetProfileId),
         onStart: () => options.onLudoRoomStart?.(),
-        onWatch: (matchId) => { void openLudoSpectatorOverlay(matchId) },
+        // „Гледай“ е VIP функция (както в Белот): без VIP → общият прозорец; сървърът проверява отново.
+        onWatch: (matchId) => { void gateSpectatorWatch(() => { void openLudoSpectatorOverlay(matchId) }) },
         tableInvites: tableInvitesFor('ludo'),
       })
       requestTableInviteState('ludo')
@@ -4387,9 +4394,10 @@ export function createLobbyFlowController(
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
         tableInvites: tableInvitesFor('svara'),
-        // Административно наблюдение: бутонът „Наблюдавай“ само за пълен администратор.
-        isAdmin: () => isFullAdminAuthSession(options.getAuthSession?.() ?? null),
-        onWatch: (matchId) => options.onSvaraWatch?.(matchId),
+        // Наблюдение („Гледай“): за влязъл профил (сървърът проверява достъпа и заключените маси).
+        canWatch: () => (options.getAuthSession?.()?.profile?.profileId ?? null) !== null,
+        // „Гледай“ е VIP функция (както в Белот): без VIP → общият прозорец; сървърът проверява отново.
+        onWatch: (matchId) => gateSpectatorWatch(() => options.onSvaraWatch?.(matchId)),
         onUnwatch: (matchId) => options.onSvaraUnwatch?.(matchId),
         // Етап 6: „Гласов чат“ без VIP → VIP прозорецът; чатът и гласът след всяко рендериране.
         onGetVip: () => {
@@ -4511,6 +4519,8 @@ export function createLobbyFlowController(
       localColor,
       // Етап 7: гласовият бутон се вгражда наново след всяко прерисуване (само участник).
       onRendered: () => options.onLudoGameRendered?.(),
+      // Зеленото микрофонче „говори“ — само на гласова маса (участник).
+      isVoiceTable: () => _ludoVoiceTableActive,
       authoritative: {
         initialSnapshot: snapshot,
         // Виж _ludoGameplayActionResponsesPending doc коментара при
@@ -12076,8 +12086,8 @@ export function createLobbyFlowController(
       state.topicsVipGateLoading = false
       // Stale-navigation guard — discard, ако потребителят е напуснал И двата
       // екрана, от които тази canonical VIP gate данни се ползват (Topics
-      // composer, Belot spectator "Гледай"), докато заявката е летяла.
-      if (state.currentScreen !== 'topics' && state.currentScreen !== 'private-rooms') {
+      // composer, „Гледай“ в Белот / „Свара“ / „Човече“), докато заявката е летяла.
+      if (state.currentScreen !== 'topics' && state.currentScreen !== 'private-rooms' && state.currentScreen !== 'svara' && state.currentScreen !== 'ludo-lobby') {
         return
       }
       if (result.ok) {
@@ -12175,32 +12185,46 @@ export function createLobbyFlowController(
     }
     state.pendingBelotSpectatorRoomId = roomId
     // Phase 3B.2 (D1): решението popup/watch се взема САМО върху известен
-    // canonical VIP статус. Докато статусът е unknown, НЕ се render-ва
-    // никакъв VIP popup — първо await-ваме съществуващото зареждане, иначе
-    // active VIP потребител вижда за 15–40 ms грешния "Вземи VIP" popup.
-    if (state.topicsVipGate === null) {
+    // canonical VIP статус. Докато статусът се изяснява, НЕ се render-ва
+    // никакъв VIP popup (иначе active VIP потребител вижда за миг грешния
+    // "Вземи VIP" popup). Неизвестен/неактивен кеш -> пресен статус от сървъра.
+    let vipActive: boolean | null = state.topicsVipGate?.isActive === true ? true : null
+    if (vipActive === null) {
       belotWatchDecisionPendingRoomId = roomId
       try {
-        await ensureTopicsVipGateLoaded()
+        vipActive = await resolveSpectatorVipActive()
       } finally {
         belotWatchDecisionPendingRoomId = null
       }
       // User intent-ът се е сменил междувременно (друг "Гледай" click,
       // cancel, напуснат екран) — този click вече не решава нищо.
       if (state.pendingBelotSpectatorRoomId !== roomId || !isStillOnOriginScreen()) return
-      if (state.topicsVipGate === null) {
-        // Статусът не можа да се зареди — без client-side guess; server-ът
-        // остава authority (vip_required -> съществуващия popup fallback).
-        options.onWatchBelotRoom?.(roomId)
-        return
-      }
     }
-    if (state.topicsVipGate.isActive) {
-      // CASE A — active VIP: директно watch, без popup (§3 брифа).
+    if (vipActive !== false) {
+      // CASE A — active VIP: директно watch, без popup (§3 брифа). null
+      // (статусът не можа да се зареди) — без client-side guess; server-ът
+      // остава authority (vip_required -> съществуващия popup fallback).
       options.onWatchBelotRoom?.(roomId)
       return
     }
     openBelotSpectatorVipPopup()
+  }
+
+  /**
+   * VIP статусът за „Гледай“ (Белот, „Свара“, „Човече“). Кешираният
+   * topicsVipGate стига само за „активен“ (сървърът пак проверява и при
+   * отнет VIP връща vip_required -> popup + опресняване). Неизвестен или
+   * НЕАКТИВЕН кеш може да е остарял (VIP, даден от администратор, подарък,
+   * покупка в друг таб) — затова отказът се решава само по пресен статус от
+   * съществуващия endpoint (същият gate). null — статусът не се зареди.
+   */
+  async function resolveSpectatorVipActive(): Promise<boolean | null> {
+    if (state.topicsVipGate?.isActive === true) return true
+    if (!options.onGetTopicsVipGateStatus) return state.topicsVipGate?.isActive ?? null
+    const result = await options.onGetTopicsVipGateStatus().catch(() => null)
+    if (result === null || !result.ok) return null
+    state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+    return result.isActive
   }
 
   function openBelotSpectatorVipPopup(): void {
@@ -12218,6 +12242,29 @@ export function createLobbyFlowController(
         if (roomId !== null) options.onWatchBelotRoom?.(roomId)
       }
     })
+  }
+
+  /**
+   * „Гледай“ в „Свара“ и „Не се сърди човече“ — същият VIP модел като в Белот:
+   * активен VIP → веднага; без VIP → общият прозорец „Наблюдението е VIP
+   * функция“; неизвестен статус → сървърът решава (той проверява VIP винаги).
+   * true — заявката за наблюдение е изпратена.
+   */
+  async function gateSpectatorWatch(proceed: () => void): Promise<boolean> {
+    if (await resolveSpectatorVipActive() === false) {
+      openSpectatorVipPopup()
+      return false
+    }
+    proceed()
+    return true
+  }
+
+  /** Общият прозорец за наблюдение без VIP (Белот, „Свара“, „Човече“) — без отложено наблюдение. */
+  function openSpectatorVipPopup(): void {
+    state.pendingBelotSpectatorRoomId = null
+    state.belotSpectatorVipPopupOpen = true
+    state.belotSpectatorVipClaimErrorText = null
+    render()
   }
 
   /** Close variant, който НЕ чисти pendingBelotSpectatorRoomId — вътрешна употреба (auto-proceed), не user cancel. */
@@ -22632,7 +22679,7 @@ export function createLobbyFlowController(
         state.errorText = MATCHMAKING_INTERRUPTED_TEXT
       }
       if (_svaraReconnect) options.onSvaraTablesOpen?.()
-      // Административно наблюдение: сървърът забравя абонамента при прекъсване — заявява се наново.
+      // Наблюдение („Гледай“): сървърът забравя абонамента при прекъсване — заявява се наново.
       const svaraWatched = _svaraLobbyController?.getSpectatingMatchId() ?? null
       if (svaraWatched) options.onSvaraWatch?.(svaraWatched)
       // Етап 7: отворена чакалня/лоби на „Човече“ — сървърът привързва
@@ -22736,6 +22783,7 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'ludo_game_started') {
+      _ludoVoiceTableActive = typeof message.voiceTableId === 'string' && message.voiceTableId !== ''
       closeLudoLobbyOverlay()
       void openLudoGameOverlay(message.snapshot, message.activeLudoGifts ?? [])
       return true
@@ -22836,8 +22884,14 @@ export function createLobbyFlowController(
       _svaraLobbyController?.showMessage('Времето за изчакване изтече — масата беше закрита. Входът не е удържан.')
       return true
     }
+    if (message.type === 'svara_lobby_error' && message.code === 'vip_required') {
+      // „Гледай“ без активен VIP (сървърът е authority) — общият прозорец, бутонът се освобождава.
+      _svaraLobbyController?.showMessage('')
+      openSpectatorVipPopup()
+      return true
+    }
     if (message.type === 'svara_lobby_error') {
-      if (_svaraReconnect && ['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
+      if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
         clearSvaraView()
         finishSvaraReconnect()
@@ -22891,8 +22945,8 @@ export function createLobbyFlowController(
       _svaraLobbyController?.onPlayerLooked(message)
       return true
     }
-    // Административно наблюдение: само към mount-натия контролер (без кеширане —
-    // при нов mount наблюдението се отваря наново с „Наблюдавай“).
+    // Наблюдение („Гледай“): само към mount-натия контролер (без кеширане —
+    // при нов mount наблюдението се отваря наново с „Гледай“).
     if (message.type === 'svara_spectator_update') {
       _svaraLobbyController?.setSpectatorUpdate(message.table, message.snapshot)
       return true
@@ -22952,6 +23006,7 @@ export function createLobbyFlowController(
 
     if (message.type === 'ludo_game_state') {
       _isExpectingLudoMatchRestore = false
+      _ludoVoiceTableActive = typeof message.voiceTableId === 'string' && message.voiceTableId !== ''
       if (_ludoGameplayActionResponsesPending > 0) _ludoGameplayActionResponsesPending -= 1
       if (_acknowledgedLudoMatchIds.has(message.snapshot.matchId)) return true
       if (_ludoController) {
@@ -22965,6 +23020,17 @@ export function createLobbyFlowController(
         closeLudoLobbyOverlay()
         void openLudoGameOverlay(message.snapshot, message.activeLudoGifts ?? [])
       }
+      return true
+    }
+    // Сървърът прекрати наблюдението (VIP е изтекъл или отнет) — изгледът се
+    // затваря (абонаментът вече е премахнат на сървъра) и се връща списъкът.
+    if (message.type === 'ludo_spectator_ended') {
+      if (_ludoSpectatorMatchId !== message.matchId) return true
+      _ludoSpectatorMatchId = null
+      closeLudoGameOverlay()
+      if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+      options.onLudoRoomsOpen?.()
+      _ludoLobbyController?.showMessage('Наблюдението е прекратено — нужен е активен VIP.', 'info')
       return true
     }
     if (message.type === 'ludo_spectator_game_state') {
@@ -23529,6 +23595,12 @@ export function createLobbyFlowController(
       // resync проба, или закъснял отговор ПОСЛЕД end-game OK вече е
       // затворил match-а) е silent no-op — независимо от _ludoController/
       // _ludoLobbyController lifecycle-а в момента на отговора.
+      // „Гледай“ в „Човече“ без активен VIP (сървърът е authority) — общият прозорец.
+      if (message.code === 'ludo_match_watch_vip_required') {
+        if (_ludoSpectatorMatchId !== null && !_ludoController) _ludoSpectatorMatchId = null
+        openSpectatorVipPopup()
+        return true
+      }
       if (message.code === 'ludo_match_not_found') {
         // Spectator watch attempt (Ludo Spectator Mode Phase 2) — relevant
         // lifecycle case: изпратихме watch_ludo_match и все още чакаме
@@ -24708,6 +24780,8 @@ export function createLobbyFlowController(
       state.pendingBelotSpectatorRoomId = null
       state.belotSpectatorSnapshot = null
       navigateAfterBelotSpectateEnded()
+      // VIP е изтекъл или отнет по време на гледане (сървърна проверка).
+      if (message.reason === 'vip_required') state.privateRoomInfoText = 'Наблюдението е прекратено — нужен е активен VIP.'
       render()
       return true
     }

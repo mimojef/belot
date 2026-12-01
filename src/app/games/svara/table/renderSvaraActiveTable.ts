@@ -83,7 +83,7 @@ export type RenderSvaraActiveTableInput = {
   /** Общата настройка „Звуци в играта“ (gameSoundSettings.ts). */
   gameSoundsEnabled?: boolean
   /**
-   * Административно наблюдение: „Наблюдение“ + „Назад“ в горния бар; лентата
+   * Наблюдение („Гледай“): „Наблюдение“ + „Назад“ в горния бар; лентата
    * за действия е невидима (зрителят не участва). Липсва/false → без промяна.
    */
   spectator?: boolean
@@ -128,6 +128,12 @@ export type SvaraSceneSeatHud = {
   dim: 'eliminated' | 'absent' | null
   /** Общият бюджет за отсъствие: сървърният момент на изчерпване (MM:SS върху карето), само докато тече. */
   absenceDeadlineAt: number | null
+  /**
+   * Гласов чат: профилът за зеленото микрофонче „говори“ (общият индикатор на Белот).
+   * Само на гласова маса за участник с право на глас (сървърът праща voiceTableId само
+   * на него; на зрителя — никога), за хора (не ботове). null → без индикатор.
+   */
+  voiceSpeakingProfileId: string | null
 }
 
 /**
@@ -177,6 +183,7 @@ export function renderSvaraSceneSeatHuds(rawInput: RenderSvaraActiveTableInput):
   const round = snapshot.round
   const turnDeadline = input.timing?.deadlines.find((d) => d.kind === 'turn')
   const visual = input.resultVisual!
+  const voiceTable = !input.spectator && typeof input.table.voiceTableId === 'string' && input.table.voiceTableId !== ''
   return snapshot.seats.map((seat) => {
     const isLocal = seat.playerId === input.localProfileId
     // ВРЕМЕННО — тестови ботове: сървърно обозначение от публичната маса (само представяне).
@@ -227,6 +234,7 @@ export function renderSvaraSceneSeatHuds(rawInput: RenderSvaraActiveTableInput):
       // при All-in в текущото раздаване остават 'active'.
       dim: seat.status === 'eliminated' || seat.status === 'exited' ? 'eliminated' : seat.status === 'absent' && !snapshot.result.finished ? 'absent' : null,
       absenceDeadlineAt: seat.status === 'absent' && !snapshot.result.finished ? seat.absenceDeadlineAt ?? null : null,
+      voiceSpeakingProfileId: voiceTable && !isBot ? seat.playerId : null,
     }
   })
 }
@@ -460,7 +468,7 @@ function topBarHtml(input: RenderSvaraActiveTableInput): string {
     ? `<button type="button" data-svara-top-icon="fullscreen" data-svara-fullscreen-toggle="1" title="${input.isFullscreen ? 'Изход от цял екран' : 'Цял екран'}" aria-label="${input.isFullscreen ? 'Изход от цял екран' : 'Цял екран'}" style="${TOP_ICON_BUTTON}">${input.isFullscreen ? FULLSCREEN_OFF_ICON : FULLSCREEN_ON_ICON}</button>`
     : ''
   const leaveLabel = input.spectator ? 'Назад' : 'Напусни масата'
-  // Административно наблюдение: в средата на горния бар (видимо и на цял екран).
+  // Наблюдение („Гледай“): в средата на горния бар (видимо и на цял екран).
   const spectatorBar = input.spectator
     ? `<div data-svara-spectator-bar="1" role="status" style="flex:0 1 auto;min-width:0;display:flex;align-items:center;gap:8px;padding:0 4px 0 10px;height:30px;box-sizing:border-box;border-radius:999px;border:1px solid rgba(212,165,32,.7);background:#0b0b0b;color:#f4c95b;font:800 12.5px/1 Arial,sans-serif;white-space:nowrap;overflow:hidden;">
       <span aria-hidden="true">👁</span><span>Наблюдение</span>

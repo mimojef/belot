@@ -8,6 +8,8 @@
  *      друга игра; приемане → сядане; повторно приемане; reconnect не заобикаля;
  *      Белот не е в общите покани; напускане на домакина → поканите се отменят;
  *      „Гледай“ на мач от заключена стая — само за поканените; отключена — както досега.
+ *      Наблюдението е VIP функция: без VIP → ludo_match_watch_vip_required; VIP не отключва
+ *      заключена стая; отнет VIP по време на наблюдение → ludo_spectator_ended (vip_required).
  *
  * Пускане: cd server && npx tsx scripts/checkLudoLockedRoomsWebSocket.ts
  */
@@ -263,6 +265,15 @@ function setWalletBalance(profileId: string, amount: number): void {
     if (Number(res.changes) === 0) db.prepare('INSERT INTO profile_wallets (profile_id, yellow_coins_balance) VALUES (?, ?)').run(profileId, amount)
   })
 }
+/** Наблюдението („Гледай“) е VIP функция — сървърът чете vip_status при всяка проверка. */
+function grantVip(profileId: string): void {
+  const until = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 19).replace('T', ' ')
+  withDb((db) => db.prepare(`INSERT INTO vip_status (profile_id, active_until, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(profile_id) DO UPDATE SET active_until = excluded.active_until, updated_at = CURRENT_TIMESTAMP`).run(profileId, until))
+}
+function revokeVip(profileId: string): void {
+  withDb((db) => db.prepare('DELETE FROM vip_status WHERE profile_id = ?').run(profileId))
+}
 function befriend(a: string, b: string): void {
   const [lower, higher] = [a, b].sort()
   withDb((db) => db.prepare(`INSERT INTO profile_friendships (friendship_id, requester_profile_id, addressee_profile_id, lower_profile_id, higher_profile_id, status, kind)
@@ -458,7 +469,8 @@ try {
     assert(typeof lockedMatchId === 'string', 'matchId')
   })
 
-  await check('[W11] „Гледай“ мач от заключена стая: външен → ludo_match_watch_locked, без абонамент', async () => {
+  await check('[W11] „Гледай“ мач от заключена стая: външен VIP → ludo_match_watch_locked, без абонамент', async () => {
+    grantVip(outsider.profileId)
     const f = await request(outsider, { type: 'watch_ludo_match', matchId: lockedMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch locked')
     assert(f.type === 'error' && f.code === 'ludo_match_watch_locked', JSON.stringify(f))
     await sleep(300)
@@ -466,7 +478,15 @@ try {
     assert(!host.frames.some((x) => x.type === 'ludo_match_spectators' && x.spectators?.some?.((s: any) => s.profileId === outsider.profileId)), 'not listed as spectator')
   })
 
-  await check('[W11b] правоимащ зрител (приел покана, не седнал) → гледа; roomAccess не стига до клиента', async () => {
+  await check('[W11v] правоимащ зрител БЕЗ VIP → ludo_match_watch_vip_required, без абонамент', async () => {
+    const f = await request(friend2, { type: 'watch_ludo_match', matchId: lockedMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch authorized no vip')
+    assert(f.type === 'error' && f.code === 'ludo_match_watch_vip_required', JSON.stringify(f))
+    await sleep(300)
+    assert(!friend2.frames.some((x) => x.type === 'ludo_spectator_game_state'), 'no spectator snapshot without VIP')
+  })
+
+  await check('[W11b] правоимащ VIP зрител (приел покана, не седнал) → гледа; roomAccess не стига до клиента', async () => {
+    grantVip(friend2.profileId)
     const f = await request(friend2, { type: 'watch_ludo_match', matchId: lockedMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch authorized')
     assert(f.type === 'ludo_spectator_game_state', JSON.stringify(f))
     assert(!('roomAccess' in f.snapshot), 'spectator snapshot leak')
@@ -488,8 +508,21 @@ try {
     openMatchId = state.snapshot.matchId
   })
 
-  await check('[W13] „Гледай“ мач от отключена стая — както досега', async () => {
+  await check('[W13] „Гледай“ мач от отключена стая (VIP) — както досега', async () => {
     await request(outsider, { type: 'watch_ludo_match', matchId: openMatchId }, (x) => x.type === 'ludo_spectator_game_state', 'watch open')
+  })
+
+  await check('[W13v] отнет VIP по време на наблюдение → ludo_spectator_ended vip_required (периодичната проверка)', async () => {
+    revokeVip(outsider.profileId)
+    const ended = await waitForFrame(outsider, (x) => x.type === 'ludo_spectator_ended' && x.matchId === openMatchId, 'spectator ended on VIP loss', 25_000)
+    assert(ended.reason === 'vip_required', JSON.stringify(ended))
+    await waitForFrame(openA, (x) => x.type === 'ludo_match_spectators' && !(x.spectators ?? []).some((s: any) => s.profileId === outsider.profileId), 'participants see spectator removed', 8_000)
+  })
+
+  await check('[W13w] без VIP директно watch_ludo_match → ludo_match_watch_vip_required', async () => {
+    const f = await request(outsider, { type: 'watch_ludo_match', matchId: openMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch open no vip')
+    assert(f.type === 'error' && f.code === 'ludo_match_watch_vip_required', JSON.stringify(f))
+    grantVip(outsider.profileId) // за проверките след рестарта
   })
 
   await check('[W14] покана към отключена стая → table_not_locked', async () => {
@@ -574,6 +607,7 @@ try {
   })
 
   await check('[R6] след рестарт: повреден запис НЕ отваря мача — външен и неупълномощен → отказ; участник → гледа', async () => {
+    grantVip(c1.profileId) // наблюдението е VIP функция — тук се проверява само повреденият запис
     const out = await request(outsider, { type: 'watch_ludo_match', matchId: corruptedMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch corrupted outsider')
     assert(out.type === 'error' && out.code === 'ludo_match_watch_locked', JSON.stringify(out))
     const f2 = await request(friend2Restarted!, { type: 'watch_ludo_match', matchId: corruptedMatchId }, (x) => x.type === 'error' || x.type === 'ludo_spectator_game_state', 'watch corrupted friend2')

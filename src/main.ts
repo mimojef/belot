@@ -7765,7 +7765,7 @@ lobby = createLobbyFlowController({
   onTableInviteRespond: (gameId, inviteId, accept) => { client.respondTableInvite(gameId, inviteId, accept) },
   onTableInviteStateRequest: (gameId) => { client.requestTableInviteState(gameId) },
   onSvaraTableStateRequest: (matchId) => { client.requestSvaraTableState(matchId) },
-  // Административно наблюдение на „Свара“ (само admin; сървърът проверява).
+  // Наблюдение („Гледай“) на „Свара“ (сървърът проверява достъпа).
   onSvaraWatch: (matchId) => { client.watchSvaraTable(matchId) },
   onSvaraUnwatch: (matchId) => { client.unwatchSvaraTable(matchId) },
   onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command) },

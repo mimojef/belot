@@ -1,4 +1,5 @@
 import { getCampaignPackageUnits, renderCampaignPackageUnitsBadge } from './campaignShopBonus'
+import { renderTableListVoiceBadge } from '../tables/tableListVoiceBadge'
 import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, MOBILE_CREATE_ICONS, renderMobileCreateHeader, renderMobileCreateSelect, renderMobileCreateSubmit, renderMobileCreateToggleRow } from './mobileCreateForm'
 import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, renderMobileEntryPickerField, renderMobileEntryPickerScreen, type MobileEntryPickerConfig } from './mobileEntryPicker'
 import { bindAdminSvaraHeldSection, renderAdminSvaraHeldSection, type AdminSvaraHeldCallbacks, type AdminSvaraHeldState } from './adminSvaraHeldPayouts'
@@ -270,6 +271,25 @@ const MISSION_TYPE_LABELS: Record<string, string> = {
  * 'game-guest-svara' / 'game-guest-ludo' — гост натисна картата на игра в
  * „Игри“: прозорец „нужен е профил“ с „Влез“ / „Регистрирай се“ (играта не се отваря).
  */
+/**
+ * „Гледай“ без активен VIP — ЕДИН и същ прозорец в Белот, „Свара“ и „Не се
+ * сърди човече“ (общият renderVipRequiredPopup, вариант 'spectator'; същото
+ * състояние и същите действия: „Затвори“ / „Вземи VIP“ → Магазин → VIP).
+ */
+export function renderSpectatorVipPopup(state: LobbyScreenState, light: boolean): string {
+  return renderVipRequiredPopup({
+    open: state.belotSpectatorVipPopupOpen,
+    namespace: 'belot-spectator',
+    featureLabel: 'Гледането на игри',
+    hasClaimedLaunchGift: state.belotSpectatorVipHasClaimedLaunchGift,
+    launchGiftDays: state.belotSpectatorVipLaunchGiftDays,
+    claimSubmitting: state.belotSpectatorVipClaimSubmitting,
+    claimErrorText: state.belotSpectatorVipClaimErrorText,
+    light,
+    variant: 'spectator',
+  })
+}
+
 export type LobbyAuthModalMode = 'closed' | 'cta' | 'login' | 'register' | 'forgot-password' | 'lobby-chat-guest' | 'game-guest-svara' | 'game-guest-ludo'
 
 export function isGuestGameAuthModalMode(mode: LobbyAuthModalMode): mode is 'game-guest-svara' | 'game-guest-ludo' {
@@ -9869,9 +9889,9 @@ function renderMobileLobbyScreenContent(
           : state.view === 'more-games'
             ? renderMoreGamesScreen(true, isLudoFeatureEnabled(), state.canShowSvaraEntry, isLightInfoView, state.profile.profileId !== null)
           : state.view === 'ludo-lobby'
-            ? '<div data-ludo-lobby-mount="1"></div>'
+            ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
           : state.view === 'svara'
-            ? renderSvaraPage(state.svaraPageStatus, true, state.profile.profileId !== null && state.svaraActiveGame !== true)
+            ? `${renderSvaraPage(state.svaraPageStatus, true, state.profile.profileId !== null && state.svaraActiveGame !== true)}${renderSpectatorVipPopup(state, true)}`
           : state.view === 'rules'
             ? renderRulesPage(true, isLightInfoView)
           : state.view === 'strategy'
@@ -15289,7 +15309,7 @@ function renderPrivateRoomsPage(state: LobbyScreenState, light = false): string 
   // брифа) — всеки ред в "Играещи" вече structurally е watchable (виж
   // belotSpectatingEnabled полето в renderLobbyScreen.ts state коментара).
   const watchBelotRoomButtonHtml = (roomId: string): string => light ? `
-    <button type="button" data-watch-belot-room="${escapeHtml(roomId)}" style="${PRIVATE_ROOMS_LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;flex-shrink:0;">Гледай</button>
+    <button type="button" data-watch-belot-room="${escapeHtml(roomId)}" style="${PRIVATE_ROOMS_LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;flex-shrink:0;">👁 Гледай</button>
   ` : `
     <button
       type="button"
@@ -15298,7 +15318,7 @@ function renderPrivateRoomsPage(state: LobbyScreenState, light = false): string 
         padding:7px 14px;background:rgba(167,139,250,0.18);border:1px solid rgba(167,139,250,0.55);
         border-radius:9px;color:#a78bfa;font-size:13px;font-weight:700;cursor:pointer;white-space:nowrap;flex-shrink:0;
       "
-    >Гледай</button>
+    >👁 Гледай</button>
   `
 
   const matchCardStyle = light
@@ -15409,16 +15429,7 @@ function renderPrivateRoomsPage(state: LobbyScreenState, light = false): string 
     ${renderPrivateRoomJoinConfirmPopup(state.privateRoomJoinSlotPopup, light)}
     ${renderPrivateRoomBlockedPopup(state.privateRoomBlockedPopupText)}
     ${renderPrivateRoomCreatorBlockedPopup(state.privateRoomCreatorBlockedPopupOpen, light)}
-    ${renderVipRequiredPopup({
-      open: state.belotSpectatorVipPopupOpen,
-      namespace: 'belot-spectator',
-      featureLabel: 'Гледането на игри',
-      hasClaimedLaunchGift: state.belotSpectatorVipHasClaimedLaunchGift,
-      launchGiftDays: state.belotSpectatorVipLaunchGiftDays,
-      claimSubmitting: state.belotSpectatorVipClaimSubmitting,
-      claimErrorText: state.belotSpectatorVipClaimErrorText,
-      light,
-    })}
+    ${renderSpectatorVipPopup(state, light)}
   `
 
   // Светъл мобилен вариант — същите данни, data-* атрибути и попъпи; попъпите
@@ -15498,12 +15509,7 @@ const PRIVATE_ROOM_VOICE_LOCK_ICON = '<svg width="16" height="16" viewBox="0 0 2
  * ясен индикатор, а не декорация. Само за маси, създадени с гласов чат.
  */
 function renderPrivateRoomListVoiceBadge(light: boolean): string {
-  const icon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false" style="display:block;"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>'
-  // Височината = тази на „Ръчен старт“ във всеки вариант (редът не се разтяга).
-  const surface = light
-    ? 'width:30px;height:20px;border-radius:999px;background:#7950E8;border:1px solid #6941C6;color:#FFFFFF;box-shadow:0 1px 2px rgba(105,65,198,0.25);'
-    : 'width:30px;height:19px;border-radius:5px;background:#8B5CF6;border:1px solid #A78BFA;color:#FFFFFF;box-shadow:0 0 0 1px rgba(0,0,0,0.25);'
-  return `<span data-private-room-voice-badge="1" role="img" aria-label="Гласов чат" title="Гласов чат" style="flex:0 0 auto;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;${surface}">${icon}</span>`
+  return renderTableListVoiceBadge(light)
 }
 
 /**
@@ -18184,9 +18190,9 @@ export function renderLobbyScreen(
               : state.view === 'more-games'
                 ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null)
               : state.view === 'ludo-lobby'
-                ? '<div data-ludo-lobby-mount="1"></div>'
+                ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
               : state.view === 'svara'
-                ? renderSvaraPage(state.svaraPageStatus, false)
+                ? `${renderSvaraPage(state.svaraPageStatus, false)}${renderSpectatorVipPopup(state, false)}`
               : state.view === 'rules'
                 ? renderRulesPage()
               : state.view === 'strategy'
@@ -19181,6 +19187,10 @@ export function renderLobbyScreen(
       if (event.target === event.currentTarget) options.onBelotSpectatorVipPopupClose()
     })
     root.querySelector<HTMLButtonElement>('[data-belot-spectator-vip-popup-close="1"]')?.addEventListener('click', () => {
+      options.onBelotSpectatorVipPopupClose()
+    })
+    // „Затвори“ (прозорецът за наблюдение — трите игри): само затваря, без навигация.
+    root.querySelector<HTMLButtonElement>('[data-belot-spectator-vip-popup-dismiss="1"]')?.addEventListener('click', () => {
       options.onBelotSpectatorVipPopupClose()
     })
     root.querySelector<HTMLButtonElement>('[data-belot-spectator-vip-popup-claim="1"]')?.addEventListener('click', () => {

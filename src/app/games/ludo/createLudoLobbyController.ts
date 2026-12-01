@@ -1,5 +1,6 @@
 import type { LudoRoomMatchSnapshot, LudoRoomSnapshot, MatchStake, TableCreateSettings } from '../../network/createGameServerClient'
 import { VIOLET_3D_BUTTON_CLASS } from '../../../ui/layout/violet3dButton'
+import { renderTableListVoiceBadge } from '../../tables/tableListVoiceBadge'
 import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
 import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
 import { bindTableWaitingCountdown, ensureTableWaitingRoomStyles, renderTableWaitingRoom, type TableWaitingSeat } from '../../tables/tableWaitingRoom'
@@ -186,6 +187,8 @@ export function createLudoLobbyController(options: Options) {
   let finishedGames: LudoRoomMatchSnapshot[] = []
   let lifecycleTab: LifecycleTab = 'waiting'
   let createOpen = false
+  /** Ключът на последно рендерирания прозорец „Нова маса“ (commitPage); null — няма рендериран. */
+  let createModalKey: string | null = null
   // Изборът във формата „Създай игра“ — пази се при прерисуване, докато е отворена.
   let createDraft: TableCreateDraft = createDefaultTableCreateDraft(2)
   // Етап 4: заключване до отговора на сървъра и отказът във формата.
@@ -291,7 +294,7 @@ export function createLudoLobbyController(options: Options) {
     light = options.root.closest('[data-lobby-member-mobile-light="1"]') !== null
     const body = myRoom ? renderWaiting(myRoom) : renderTabbedList()
     if (light) {
-      options.root.innerHTML = `<section data-ludo-lobby="1" data-ludo-light="1" class="ludo-lobby-page" style="background:transparent;color:#111827;font-family:inherit;box-sizing:border-box;overflow-x:hidden;">
+      commitPage(`<section data-ludo-lobby="1" data-ludo-light="1" class="ludo-lobby-page" style="background:transparent;color:#111827;font-family:inherit;box-sizing:border-box;overflow-x:hidden;">
       <style>
         .ludo-action-row { flex-wrap:nowrap; gap:8px; }
         ${SLOT_CSS}
@@ -308,13 +311,12 @@ export function createLudoLobbyController(options: Options) {
         ${message ? `<div data-ludo-lobby-message="${messageKind}" role="${messageKind === 'error' ? 'alert' : 'status'}" style="${LIGHT_MESSAGE_STYLE[messageKind]}margin-bottom:12px;padding:10px 12px;border-radius:10px;font-size:13.5px;font-weight:700;line-height:1.4;overflow-wrap:anywhere;">${esc(message)}</div>` : ''}
         ${body}
       </div>
-      ${createOpen ? renderCreateModal() : ''}
-    </section>`
+    </section>`)
       wire()
       notifyCommunication(chatFocus)
       return
     }
-    options.root.innerHTML = `<section data-ludo-lobby="1" class="ludo-lobby-page" style="background:#030303;color:#fff;font-family:Arial,sans-serif;box-sizing:border-box;overflow-x:hidden;">
+    commitPage(`<section data-ludo-lobby="1" class="ludo-lobby-page" style="background:#030303;color:#fff;font-family:Arial,sans-serif;box-sizing:border-box;overflow-x:hidden;">
       <style>
         [data-ludo-lobby-back]:hover { border-color:rgba(212,165,32,.55); color:#f4c95b; background:rgba(212,165,32,.08); }
         [data-ludo-lifecycle-tab]:hover { filter:brightness(1.1); }
@@ -348,10 +350,49 @@ export function createLudoLobbyController(options: Options) {
         ${message ? `<div style="margin-bottom:14px;color:#f4c95b;">${esc(message)}</div>` : ''}
         ${body}
       </div>
-      ${createOpen ? renderCreateModal() : ''}
-    </section>`
+    </section>`)
     wire()
     notifyCommunication(chatFocus)
+  }
+
+  /**
+   * Прозорецът „Нова маса“ живее в отделен възел до страницата. Обновяванията на
+   * списъците (setRooms/setGames — чести в production) пререндерират САМО страницата:
+   * иначе прозорецът се създаваше наново при всяко обновяване — скролът му се
+   * връщаше в началото, а touch жестът на телефона прекъсваше (елементът под пръста
+   * изчезваше). Прозорецът се пререндерира само при промяна на собственото му
+   * състояние (createModalStateKey) и тогава позицията на скрола се запазва.
+   * Полетата (черновата, изборът на вход) живеят в самия DOM на формата.
+   */
+  function commitPage(pageHtml: string): void {
+    const page = options.root.querySelector<HTMLElement>(':scope > [data-ludo-lobby]')
+    let host = options.root.querySelector<HTMLElement>(':scope > [data-ludo-create-host]')
+    if (page && host) {
+      page.outerHTML = pageHtml
+    } else {
+      options.root.innerHTML = `${pageHtml}<div data-ludo-create-host="1"></div>`
+      host = options.root.querySelector<HTMLElement>(':scope > [data-ludo-create-host]')!
+      createModalKey = null
+    }
+    if (!createOpen) {
+      if (host.childElementCount > 0) host.innerHTML = ''
+      createModalKey = null
+      return
+    }
+    const key = createModalStateKey()
+    if (key === createModalKey && host.childElementCount > 0) return
+    const previousScrollTop = host.querySelector<HTMLElement>('[data-ludo-create-card]')?.scrollTop ?? 0
+    host.innerHTML = renderCreateModal()
+    createModalKey = key
+    const card = host.querySelector<HTMLElement>('[data-ludo-create-card]')
+    if (card && previousScrollTop > 0) card.scrollTop = previousScrollTop
+    wireCreateModal(host)
+  }
+
+  /** Всичко, от което зависи прозорецът, ОСВЕН черновата и избора на вход (те са в DOM-а). */
+  function createModalStateKey(): string {
+    return JSON.stringify([light, createPending, createError, voiceVisible, voiceCanCreate, options.getBalance?.() ?? null, options.getLevel?.() ?? null,
+      options.stakes, options.prizesByStake ?? null, options.minLevelByStake ?? null])
   }
 
   function renderActionRow(rightContent: string): string {
@@ -431,7 +472,10 @@ export function createLudoLobbyController(options: Options) {
       return `<article style="${LIGHT_PANEL_STYLE}">
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:12px;">
         <div style="flex:1;min-width:0;">
-          <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(host?.displayName ?? 'Играч')}</strong>
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+            <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(host?.displayName ?? 'Играч')}</strong>
+            ${voiceBadgeHtml(room.voiceChat === true)}
+          </div>
           <div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
         ${roomJoinButtonHtml(room, `${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;width:44px;height:44px;padding:0;font-size:24px;line-height:1;`)}
@@ -442,13 +486,18 @@ export function createLudoLobbyController(options: Options) {
     return `<article style="${panel}">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;margin-bottom:12px;">
         <div>
-          <strong>${esc(host?.displayName ?? 'Играч')}</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>${esc(host?.displayName ?? 'Играч')}</strong>${voiceBadgeHtml(room.voiceChat === true)}</div>
           <div style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
         ${roomJoinButtonHtml(room, `${button}width:46px;padding:0;font-size:25px;`)}
       </div>
       <div class="ludo-slots">${slotsHtml}</div>
     </article>`
+  }
+
+  /** Гласова маса (сървърната настройка) — същият знак като в Белот; обикновена → нищо. */
+  function voiceBadgeHtml(voiceChat: boolean): string {
+    return voiceChat ? renderTableListVoiceBadge(light, 'data-ludo-voice-badge') : ''
   }
 
   function gameCardHtml(game: LudoRoomMatchSnapshot, kind: 'playing' | 'finished'): string {
@@ -478,7 +527,7 @@ export function createLudoLobbyController(options: Options) {
     // Phase 1" audit-а — matchId вече е наличен в LudoRoomMatchSnapshot,
     // нулева backend промяна нужна тук).
     const watchButtonHtml = kind === 'playing'
-      ? `<button type="button" data-ludo-watch-match="${esc(game.matchId)}" style="${light ? `${LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;` : `${button}min-height:34px;padding:0 14px;font-size:12px;`}">Гледай</button>`
+      ? `<button type="button" data-ludo-watch-match="${esc(game.matchId)}" style="${light ? `${LIGHT_SECONDARY_BUTTON_STYLE}height:36px;padding:0 14px;font-size:13px;` : `${button}min-height:34px;padding:0 14px;font-size:12px;`}">👁 Гледай</button>`
       : ''
     const statusColor = light
       ? (kind === 'playing' ? '#6941C6' : '#475467')
@@ -487,7 +536,7 @@ export function createLudoLobbyController(options: Options) {
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
         <strong style="color:${statusColor};">${statusLabel}</strong>
         <div style="display:flex;align-items:center;gap:10px;">
-          <div style="${light ? LIGHT_META_STYLE : 'color:rgba(255,255,255,.62);font-size:13px;'}">Вход ${game.stake}</div>
+          <div style="${light ? LIGHT_META_STYLE : 'color:rgba(255,255,255,.62);font-size:13px;'}display:flex;align-items:center;gap:6px;"><span>Вход ${game.stake}</span>${kind === 'playing' ? voiceBadgeHtml(game.voiceChat === true) : ''}</div>
           ${watchButtonHtml}
         </div>
       </div>
@@ -564,8 +613,7 @@ export function createLudoLobbyController(options: Options) {
   function waitingMetaSuffix(room: LudoRoomSnapshot): string {
     const parts: string[] = []
     if (room.locked) parts.push(hasRoomInvite(room.id) || myRoom?.id === room.id ? 'Заключена' : '<span data-ludo-room-invite-required="1">Заключена · Необходима е покана</span>')
-    // Етап 7: стаята е с VIP гласов чат.
-    if (room.voiceChat) parts.push('<span data-ludo-voice-badge="1">Гласов чат</span>')
+    // Етап 7: VIP гласовият чат се обозначава с иконката до името (voiceBadgeHtml).
     if (room.turnSeconds !== undefined && room.turnSeconds !== 15) parts.push(`Ход ${room.turnSeconds} s`)
     if (room.expiresAt !== undefined) parts.push(`<span data-ludo-room-wait-until="1">${formatTableWaitUntil(room.expiresAt)}</span>`)
     return parts.length === 0 ? '' : ` · ${parts.join(' · ')}`
@@ -626,6 +674,8 @@ export function createLudoLobbyController(options: Options) {
       // седнал участник) и текстовият чат (общият tableChatService). Възлите се
       // закачат след рендерирането (onCommunicationRendered) — не се дублират.
       communicationHtml: `${room.voiceTableId ? '<div data-voice-waiting-strip="1" style="margin-bottom:10px;"></div>' : ''}<div data-table-chat-host="1"></div>`,
+      // Зеленото микрофонче „говори“ — само на гласова маса (voiceTableId идва само към участник).
+      voiceSpeaking: Boolean(room.voiceTableId),
     })
   }
 
@@ -659,11 +709,12 @@ export function createLudoLobbyController(options: Options) {
       submitLabel: 'Създай маса',
       submitClass: dark ? '' : `lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}`,
     }
-    // Мобилен: z-index 9500 — над общия хедър (120), менюто (140) и долната
-    // навигация (110) в същия stacking context на лобито. Десктоп: досегашният
-    // слой (z-index 2) и отстъп.
+    // z-index 9500 (общите стилове) и на двата варианта — над общия хедър (120),
+    // менюто (140), долната навигация (110) и горната десктоп навигация (100) в
+    // същия stacking context на лобито. Досегашният десктоп z-index 2 оставяше
+    // горната част на прозореца под навигационната лента (като „Нова маса“ на Белот).
     // Прозорецът — същите размери и отстъпи като „Нова маса“ на Белот (renderLobbyScreen.ts).
-    const backdropStyle = dark ? `${DESKTOP_CREATE_BACKDROP_STYLE}z-index:2;` : MOBILE_CREATE_BACKDROP_STYLE
+    const backdropStyle = dark ? DESKTOP_CREATE_BACKDROP_STYLE : MOBILE_CREATE_BACKDROP_STYLE
     const cardStyle = dark ? `${DESKTOP_CREATE_CARD_STYLE}min-width:0;` : `${MOBILE_CREATE_CARD_STYLE}width:400px;min-width:0;`
     if (entries.length === 0) {
       return `<div data-ludo-create-backdrop="1" style="${backdropStyle}"><div ${dark ? `${DESKTOP_CREATE_THEME_ATTRIBUTE} ` : ''}role="dialog" aria-modal="true" aria-label="Нова маса" style="${cardStyle}">
@@ -706,14 +757,6 @@ export function createLudoLobbyController(options: Options) {
       render()
       void loadVoiceVisibility()
     })
-    options.root.querySelector('[data-ludo-create-close]')?.addEventListener('click', () => { closeCreate(); render() })
-    const createForm = options.root.querySelector<HTMLFormElement>('[data-ludo-create-form]')
-    if (createForm) {
-      createForm.addEventListener('change', () => {
-        createDraft = readTableCreateDraft(createForm, LUDO_CREATE_FIELDS, createDraft)
-      })
-      bindMobileEntryPicker(options.root.querySelector<HTMLElement>('[data-ludo-create-card][data-entry-picker-card]'), { onStateChange: (next) => { entryPicker = next } })
-    }
     options.root.querySelectorAll<HTMLElement>('[data-ludo-room-join]').forEach((el) => el.addEventListener('click', () => options.onJoin(el.dataset.ludoRoomJoin!)))
     options.root.querySelector('[data-ludo-room-leave]')?.addEventListener('click', () => {
       requestExit()
@@ -727,7 +770,19 @@ export function createLudoLobbyController(options: Options) {
       options.onStart()
     })
     options.root.querySelectorAll<HTMLElement>('[data-ludo-watch-match]').forEach((el) => el.addEventListener('click', () => options.onWatch(el.dataset.ludoWatchMatch!)))
-    options.root.querySelector<HTMLFormElement>('[data-ludo-create-form]')?.addEventListener('submit', (event) => {
+  }
+
+  /** Слушателите на прозореца „Нова маса“ — само при нов рендер на прозореца (commitPage), никога двойно. */
+  function wireCreateModal(host: HTMLElement): void {
+    host.querySelector('[data-ludo-create-close]')?.addEventListener('click', () => { closeCreate(); render() })
+    const createForm = host.querySelector<HTMLFormElement>('[data-ludo-create-form]')
+    if (createForm) {
+      createForm.addEventListener('change', () => {
+        createDraft = readTableCreateDraft(createForm, LUDO_CREATE_FIELDS, createDraft)
+      })
+      bindMobileEntryPicker(host.querySelector<HTMLElement>('[data-ludo-create-card][data-entry-picker-card]'), { onStateChange: (next) => { entryPicker = next } })
+    }
+    createForm?.addEventListener('submit', (event) => {
       event.preventDefault()
       // Етап 4: една заявка до отговора на сървъра (бързо двойно натискане не създава втора).
       if (createPending) return
@@ -741,7 +796,7 @@ export function createLudoLobbyController(options: Options) {
       render()
     })
     // Етап 7: „Гласов чат“ без VIP → VIP прозорецът (формата се затваря).
-    options.root.querySelector('[data-ludo-create-form] [data-table-create-voice="vip-required"]')?.addEventListener('click', () => {
+    host.querySelector('[data-ludo-create-form] [data-table-create-voice="vip-required"]')?.addEventListener('click', () => {
       closeCreate()
       render()
       options.onGetVip?.()
@@ -834,6 +889,7 @@ export function createLudoLobbyController(options: Options) {
       if (startPendingTimer !== null) { clearTimeout(startPendingTimer); startPendingTimer = null }
       disposeWaitingCountdown()
       options.root.innerHTML = ''
+      createModalKey = null
     },
   }
 }

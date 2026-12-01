@@ -115,6 +115,8 @@ export function createSvaraLobby(deps: {
    * маса или освободен от паметта приключил мач (tableChat.clearTable).
    */
   onTableChatEnded?: (matchId: string) => void
+  /** Наблюдение („Гледай“) е VIP функция: активният VIP на профила (сървърният vipStore). Липсва → без VIP (fail closed). */
+  isVipActive?: (profileId: string) => boolean
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
@@ -531,6 +533,7 @@ export function createSvaraLobby(deps: {
       seat_taken: 'Мястото вече е заето. Избери друго свободно място.',
       table_locked: 'Масата е заключена — нужна е покана.',
       table_expired: 'Времето за изчакване на масата изтече.',
+      vip_required: 'Наблюдението е VIP функция.',
       voice_unavailable: 'Гласовият чат не е достъпен. Можете да създадете масата без гласов чат.',
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
@@ -630,25 +633,36 @@ export function createSvaraLobby(deps: {
       }
       if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished })
     }
-    // Административно наблюдение — СЛЕД участниците; никога не спира доставката към тях.
+    // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
     publishSpectators(matchId, event)
     testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
     if (table.phase === 'finished') scheduleFinishedRelease(matchId)
   }
 
-  // ── Административно наблюдение (зрител; САМО роля admin) ──
-  // Зрителят не заема място и не е участник: командите за игра се отказват
-  // (not_a_participant), няма глас (не е играч) и текстов чат (не е седнал).
-  // Получава само отделния spectator snapshot (публичните полета, без `you`),
-  // публичните таймери и публичните събития. Абонаментът приключва при
-  // излизане, прекъсната връзка, отпаднало право или приключил/липсващ мач.
+  // ── Наблюдение („Гледай“) — по модела на „Не се сърди човече“ ──
+  // Право: всеки влязъл профил с достъп до „Свара“ (същата сървърна проверка
+  // като за играта — без роля, без изключения; гостите нямат профил). Мач от
+  // ЗАКЛЮЧЕНА маса — само профилите с право за сядане (създателят и приелите
+  // покана), без изключение по роля. Зрителят не заема място и не е участник:
+  // командите за игра се отказват (not_a_participant), няма глас (не е играч —
+  // гласовата маса отказва токен/presence) и няма текстов чат. Получава само
+  // отделния spectator snapshot (публичните полета, без `you`), публичните
+  // таймери и събития. Правото се проверява и при всяка доставка; абонаментът
+  // приключва при излизане, прекъсната връзка, отпаднало право или край на мача.
   const spectatorsByMatch = new Map<string, Set<string>>()
   const spectatingByConnection = new Map<string, string>()
-  function isAdminTransport(transport: Transport): boolean {
+  function spectatorAccess(transport: Transport, matchId: string): 'ok' | 'forbidden' | 'locked' | 'vip' {
     try {
       const session = transport.getSession()
-      return !!session && session.account.role === 'admin' && !!session.profile.profileId && session.profile.profileId === transport.profileId
-    } catch (cause) { deps.onError?.(cause); return false }
+      if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) return 'forbidden'
+      if (!evaluateSvaraAccess(session).allowed) return 'forbidden'
+      const access = runtime.getTableAccess(matchId)
+      // VIP не дава право за чужда заключена маса — проверката е преди VIP.
+      if (access?.locked && !access.authorizedProfileIds.includes(session.profile.profileId)) return 'locked'
+      // Наблюдението е VIP функция (както в Белот и „Човече“) — сървърният vipStore; без зависимост → без VIP.
+      if (deps.isVipActive?.(session.profile.profileId) !== true) return 'vip'
+      return 'ok'
+    } catch (cause) { deps.onError?.(cause); return 'forbidden' }
   }
   function stopSpectating(connectionId: string): void {
     const matchId = spectatingByConnection.get(connectionId)
@@ -658,7 +672,7 @@ export function createSvaraLobby(deps: {
     watchers?.delete(connectionId)
     if (watchers && watchers.size === 0) spectatorsByMatch.delete(matchId)
   }
-  function endSpectator(connectionId: string, matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'left', requestId?: string): void {
+  function endSpectator(connectionId: string, matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left', requestId?: string): void {
     stopSpectating(connectionId)
     const transport = connections.get(connectionId)
     if (transport) deliver(transport, { type: 'svara_spectator_ended', matchId, reason, ...(requestId ? { requestId } : {}) })
@@ -669,8 +683,9 @@ export function createSvaraLobby(deps: {
   function deliverSpectator(connectionId: string, matchId: string, event?: SvaraLobbyServerMessage): void {
     const transport = connections.get(connectionId)
     if (!transport) { stopSpectating(connectionId); return }
-    if (!isAdminTransport(transport)) { endSpectator(connectionId, matchId, 'forbidden'); return }
     if (!runtime.hasMatch(matchId)) { endSpectator(connectionId, matchId, 'unavailable'); return }
+    const access = spectatorAccess(transport, matchId)
+    if (access !== 'ok') { endSpectator(connectionId, matchId, access === 'vip' ? 'vip_required' : 'forbidden'); return }
     const table = runtime.getPublicTable(matchId)
     if (table.phase !== 'in-progress') { endSpectator(connectionId, matchId, table.phase === 'finished' ? 'finished' : 'unavailable'); return }
     // Участник никога не наблюдава собствения си мач като зрител.
@@ -904,6 +919,21 @@ export function createSvaraLobby(deps: {
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
     disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId); stopSpectating(connectionId) },
+    /**
+     * Периодична проверка (index.ts): изтекъл/отнет VIP или отпаднал достъп →
+     * край на наблюдението и без промяна на масата (сигурно и при мач без ходове).
+     */
+    revalidateSpectators() {
+      for (const [connectionId, matchId] of [...spectatingByConnection]) {
+        try {
+          const transport = connections.get(connectionId)
+          if (!transport) { stopSpectating(connectionId); continue }
+          if (!runtime.hasMatch(matchId)) { endSpectator(connectionId, matchId, 'unavailable'); continue }
+          const access = spectatorAccess(transport, matchId)
+          if (access !== 'ok') endSpectator(connectionId, matchId, access === 'vip' ? 'vip_required' : 'forbidden')
+        } catch (cause) { deps.onError?.(cause); stopSpectating(connectionId) }
+      }
+    },
     shutdown() {
       stopped = true
       spectatorsByMatch.clear()
@@ -1026,15 +1056,19 @@ export function createSvaraLobby(deps: {
             error(transport, 'table_expired', requestId); return
           }
         }
-        // Административно наблюдение: само роля admin (сървърна проверка), само
-        // започнал мач, в който профилът НЕ е участник. Нищо в мача не се променя.
+        // Наблюдение: достъп до „Свара“ (сървърна проверка), заключена маса —
+        // само с право за сядане; само започнал мач, в който профилът НЕ е
+        // участник. Нищо в мача не се променя.
         if (message.type === 'unwatch_svara_table') {
           endSpectator(connectionId, message.matchId, 'left', requestId)
           return
         }
         if (message.type === 'watch_svara_table') {
-          if (!isAdminTransport(transport)) { reject('forbidden_role'); return }
           if (!runtime.hasMatch(message.matchId)) { reject('match_not_found'); return }
+          const access = spectatorAccess(transport, message.matchId)
+          if (access === 'locked') { reject('table_locked'); return }
+          if (access === 'vip') { reject('vip_required'); return }
+          if (access !== 'ok') { reject('forbidden_role'); return }
           const watched = runtime.getPublicTable(message.matchId)
           if (watched.phase !== 'in-progress') { reject('wrong_phase'); return }
           if (watched.players.some((p) => p.playerId === playerId)) { reject('not_allowed'); return }

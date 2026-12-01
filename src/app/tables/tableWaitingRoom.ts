@@ -11,6 +11,7 @@
 // този модул.
 
 import { VIOLET_3D_BUTTON_CLASS } from '../../ui/layout/violet3dButton'
+import { renderVoiceSpeakingSlot } from '../voice/ui/voiceSpeakingIndicator'
 
 export type TableWaitingTheme = 'light' | 'dark'
 
@@ -74,6 +75,11 @@ export type TableWaitingRoomConfig = {
   serverNow: number
   /** Място за текстов/гласов чат и индикатори (Етапи 6/7); липсва — нищо не се показва. */
   communicationHtml?: string
+  /**
+   * Гласов чат: празни слотове за зеленото микрофонче „говори“ върху аватарите
+   * (общият индикатор на Белот). Само на гласова маса, за участник с право на глас.
+   */
+  voiceSpeaking?: boolean
   /** Досегашните data-* куки на играта по елементи (тестове и обработчици). */
   compat?: TableWaitingCompatAttributes
 }
@@ -232,7 +238,7 @@ function statusText(config: TableWaitingRoomConfig, occupied: number): string {
   return config.viewerIsCreator ? 'Масата е пълна — можеш да стартираш' : 'Масата е пълна — чакаме създателя да стартира'
 }
 
-function seatHtml(seat: TableWaitingSeat, theme: TableWaitingTheme, compat: TableWaitingCompatAttributes): string {
+function seatHtml(seat: TableWaitingSeat, theme: TableWaitingTheme, compat: TableWaitingCompatAttributes, voiceSpeaking = false): string {
   const label = `Място ${seat.index + 1}`
   const occupant = seat.occupant
   if (!occupant) {
@@ -252,7 +258,7 @@ function seatHtml(seat: TableWaitingSeat, theme: TableWaitingTheme, compat: Tabl
   const status = occupant.statusText ? `<span class="twr-role" data-table-waiting-status="1" ${compat.status ?? ''}>${esc(occupant.statusText)}</span>` : ''
   return `<div class="twr-seat twr-seat-taken${occupant.isSelf ? ' twr-seat-self' : ''}${occupant.isCreator ? ' twr-creator' : ''}" data-table-waiting-seat="${seat.index}" data-table-waiting-occupant="${esc(occupant.profileId)}" ${occupant.attributes ?? ''}>
       <button type="button" class="twr-person" ${occupant.profileAttributes ?? ''} aria-label="${esc(`${label}: ${name}${occupant.isCreator ? ' (създател)' : ''}`)}">
-        <span class="twr-avatar"><span class="twr-avatar-inner">${avatar}</span>${occupant.isCreator ? `<span class="twr-crown" aria-hidden="true">${theme === 'dark' ? '♛' : '★'}</span>` : ''}</span>
+        <span class="twr-avatar"><span class="twr-avatar-inner">${avatar}</span>${voiceSpeaking ? renderVoiceSpeakingSlot(occupant.profileId, { sizePx: 18, insetPx: -6, corner: 'top-left', zIndex: 3, force: true }) : ''}${occupant.isCreator ? `<span class="twr-crown" aria-hidden="true">${theme === 'dark' ? '♛' : '★'}</span>` : ''}</span>
         <span class="twr-person-text"><span class="twr-name" title="${esc(name)}" data-table-waiting-name="1" ${compat.name ?? ''}>${esc(name)}</span>${occupant.badgeHtml ?? ''}${role}${status}</span>
       </button>
       ${occupant.actionHtml ?? ''}
@@ -297,7 +303,7 @@ export function renderTableWaitingRoom(config: TableWaitingRoomConfig): string {
       </div>
     </div>
     <div class="twr-chips">${chips}</div>
-    <div class="twr-seats" data-table-waiting-seats="${config.capacity}">${config.seats.map((seat) => seatHtml(seat, config.theme, config.compat ?? {})).join('')}</div>
+    <div class="twr-seats" data-table-waiting-seats="${config.capacity}">${config.seats.map((seat) => seatHtml(seat, config.theme, config.compat ?? {}, config.voiceSpeaking === true)).join('')}</div>
     <div class="twr-comm" data-table-waiting-communication="1">${config.communicationHtml ?? ''}</div>
     <div class="twr-actions">${startButton}${inviteButton}${leaveButton}</div>
     ${hint}

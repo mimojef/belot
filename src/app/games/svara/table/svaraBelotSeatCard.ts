@@ -12,6 +12,7 @@
 // Дизайнът на Белот не се променя.
 
 import type { RoomSeatSnapshot, Seat } from '../../../network/createGameServerClient'
+import { renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
 import { createCuttingSeatPanelHtml, renderBidBubble } from '../../../activeRoom/cutting/renderCuttingSeatPanels'
 import {
   ACTIVE_ROOM_MAX_STAGE_SCALE,
@@ -66,6 +67,12 @@ export type SvaraBelotSeatCardInput = {
   turn: { remainingMs: number; totalMs: number; key: string } | null
   /** Мащаб в CSS px на сцената (svaraBelotCardScale). */
   scale: number
+  /**
+   * Гласов чат: профилът за зеленото микрофонче „говори“ (общият индикатор на
+   * Белот, voiceSpeakingIndicator.ts) — само на гласова маса, за участник (не бот,
+   * не в режим на зрител). null/липсва → без slot.
+   */
+  voiceSpeakingProfileId?: string | null
 }
 
 /** Позицията на котвата на Белот, центрирана в мястото на сцената (видимото каре е в центъра). */
@@ -179,6 +186,27 @@ export function renderSvaraBelotSeatCardHtml(input: SvaraBelotSeatCardInput): st
       if (!attr.name.startsWith('data-') || attr.name.startsWith('data-svara-')) continue
       el.removeAttribute(attr.name)
       el.setAttribute(attr.name.replace('data-', 'data-svara-belot-'), attr.value)
+    }
+  }
+  // Зеленото микрофонче „говори“ — СЛЕД преименуването (общият CSS търси
+  // data-voice-speaking-profile). Като в Белот (renderSeatVoiceSpeakingSlot):
+  // в аватара, горе вдясно, ~19px на екрана (компенсиран мащаб на сцената ×
+  // вътрешния мащаб на карето), отстъп 3px долу / 6px отстрани, z-index 7.
+  if (input.voiceSpeakingProfileId) {
+    const avatar = anchor.querySelector<HTMLElement>('[data-svara-belot-profile-seat-btn]')
+    const k = input.scale > 0 ? input.scale * size.innerScale : size.innerScale
+    const sizePx = Math.round((19 / k) * 10) / 10
+    const insetPx = Math.round(((input.slot === 'bottom' ? 3 : 6) / k) * 10) / 10
+    avatar?.insertAdjacentHTML('beforeend', renderVoiceSpeakingSlot(input.voiceSpeakingProfileId, { sizePx, insetPx, corner: 'top-right', zIndex: 7, force: true }))
+    // На десктоп масата е под zoom:var(--lobby-scale) на лобито (на телефона няма
+    // zoom и променливата не е зададена → 1) — размерът се дели и на него, за да
+    // е ~19px на екрана като в Белот.
+    const slotEl = avatar?.querySelector<HTMLElement>('.pika-voice-speaking')
+    if (slotEl) {
+      const viaZoom = (px: number) => `calc(${px}px / var(--lobby-scale, 1))`
+      Object.assign(slotEl.style, { width: viaZoom(sizePx), height: viaZoom(sizePx), top: viaZoom(insetPx), right: viaZoom(insetPx) })
+      const icon = slotEl.querySelector<SVGElement>('svg')
+      if (icon) { icon.style.width = '62%'; icon.style.height = '62%' }
     }
   }
   return `${COUNTDOWN_KEYFRAMES}${anchor.outerHTML}`

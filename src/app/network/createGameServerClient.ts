@@ -1124,7 +1124,7 @@ export type ClientMessage =
   // ВРЕМЕННО — тестови ботове за Свара (docs/svara-test-bots-local.md); сървърът проверява правото.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
   | { type: 'request_svara_table_state'; matchId: string }
-  /** Административно наблюдение (само роля admin — сървърът проверява). */
+  /** Наблюдение („Гледай“) — сървърът проверява достъпа. */
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   | { type: 'submit_svara_command'; matchId: string; commandId: string; expectedRevision: number; command: SvaraParticipantCommand }
   | {
@@ -1586,6 +1586,8 @@ export type SvaraLobbyErrorCode =
   | 'insufficient_entry_balance' | 'seat_released_insufficient_balance' | 'table_closed_insufficient_balance'
   // Етап 6: гласова маса не може да бъде резервирана — масата не е създадена.
   | 'voice_unavailable'
+  // Наблюдение („Гледай“) — VIP функция: без активен VIP сървърът отказва.
+  | 'vip_required'
 
 export type PrivateRoomSnapshot = {
   id: string
@@ -1923,6 +1925,9 @@ export type ErrorMessage = {
     | 'ludo_match_stale_action'
     | 'ludo_match_action_rejected'
     | 'ludo_match_finished'
+    // „Гледай“: заключена маса / наблюдението е VIP функция (сървърни откази).
+    | 'ludo_match_watch_locked'
+    | 'ludo_match_watch_vip_required'
     | PrivateRoomActionErrorCode
 }
 
@@ -2479,12 +2484,12 @@ export type SvaraTablesListMessage = { type: 'svara_tables_list'; tables: SvaraP
 export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
 /**
- * Административно наблюдение: отделният публичен snapshot на зрителя — същите
+ * Наблюдение („Гледай“): отделният публичен snapshot на зрителя — същите
  * публични полета като участническия, но БЕЗ `you` (без карти/опции/място).
  */
 export type SvaraSpectatorSnapshot = Omit<SvaraMatchSnapshotMessage, 'type' | 'you'> & { type: 'svara_spectator_snapshot' }
 export type SvaraSpectatorUpdateMessage = { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshot }
-export type SvaraSpectatorEndedMessage = { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'left'; requestId?: string }
+export type SvaraSpectatorEndedMessage = { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left'; requestId?: string }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
@@ -2603,6 +2608,8 @@ export type LudoSpectatorGameStateMessage = {
   snapshot: LudoGameStateSnapshot
   activeLudoGifts?: ActiveLudoGiftSnapshot[]
 }
+/** Наблюдението на мач на „Човече“ е прекратено от сървъра (VIP е изтекъл или отнет). */
+export type LudoSpectatorEndedMessage = { type: 'ludo_spectator_ended'; matchId: string; reason: 'vip_required' }
 
 // Viewer-indicator ("наднича във вашата игра") — изпраща се ЕДИНСТВЕНО до
 // participants (виж server/src/index.ts broadcastLudoMatchSpectatorsToParticipants),
@@ -2707,6 +2714,8 @@ export type LudoRoomMatchSnapshot = {
   winnerProfileId: string | null
   startedAt: number
   finishedAt: number | null
+  /** Гласова маса (VIP гласов чат на стаята) — само за играещ мач; без id на гласовата маса. */
+  voiceChat?: true
 }
 
 export type LudoGamesListMessage = {
@@ -2899,6 +2908,8 @@ export type BelotSpectateEndedReason =
   | 'game_commitment'
   | 'ludo_spectating'
   | 'replaced'
+  // Наблюдението е VIP функция: VIP е изтекъл или отнет по време на гледане.
+  | 'vip_required'
 
 export type BelotSpectateEndedMessage = {
   type: 'belot_spectate_ended'
@@ -3785,6 +3796,7 @@ export type ServerMessage =
   | LudoGameStartedMessage
   | LudoGameStateMessage
   | LudoSpectatorGameStateMessage
+  | LudoSpectatorEndedMessage
   | LudoMatchSpectatorsMessage
   | LudoMatchLeftMessage
   | LudoEmojiReactionMessage
@@ -4063,7 +4075,7 @@ export type GameServerClient = {
   /** ВРЕМЕННО — тестови ботове за Свара. */
   fillSvaraTableWithBots: (matchId: string) => void
   requestSvaraTableState: (matchId: string) => void
-  /** Административно наблюдение на започнал мач (само admin; сървърът проверява). */
+  /** Наблюдение („Гледай“) на започнал мач (сървърът проверява достъпа). */
   watchSvaraTable: (matchId: string) => void
   unwatchSvaraTable: (matchId: string) => void
   submitSvaraCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void

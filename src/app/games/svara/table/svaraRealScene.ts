@@ -981,13 +981,14 @@ export function createSvaraRealScene(options: { onOpenProfile?: (playerId: strin
       if (hud.isToAct) node.node.dataset.svaraToAct = '1'; else delete node.node.dataset.svaraToAct
       // Профилното каре от Белот (същият компонент, мащаб и таймер в полето с името).
       const slot = layout.seats[sceneSeat]!.slot
-      const cardKey = JSON.stringify([slot, hud.name, hud.avatarSrc, hud.isBot, hud.isLocal, hud.isDealer, hud.isToAct, hud.turnTimer?.deadlineAt ?? null, cardScale])
+      const cardKey = JSON.stringify([slot, hud.name, hud.avatarSrc, hud.isBot, hud.isLocal, hud.isDealer, hud.isToAct, hud.turnTimer?.deadlineAt ?? null, cardScale, hud.voiceSpeakingProfileId])
       if (node.card && cardCache.get(sceneSeat) !== cardKey) {
         cardCache.set(sceneSeat, cardKey)
         node.card.innerHTML = renderSvaraBelotSeatCardHtml({
           slot, name: hud.name, avatarSrc: hud.avatarSrc, isBot: hud.isBot, isLocal: hud.isLocal, isDealer: hud.isDealer,
           turn: hud.turnTimer ? { remainingMs: hud.turnTimer.fraction * hud.turnTimer.totalMs, totalMs: hud.turnTimer.totalMs, key: String(hud.turnTimer.deadlineAt) } : null,
           scale: cardScale,
+          voiceSpeakingProfileId: hud.voiceSpeakingProfileId,
         })
       }
       // Отпаднал/отсъстващ: затъмнено каре вместо надпис.

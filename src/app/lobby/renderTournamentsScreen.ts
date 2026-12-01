@@ -1821,6 +1821,8 @@ export function renderTournamentDetailScreen(state: LobbyScreenState, light = fa
         claimSubmitting: state.belotSpectatorVipClaimSubmitting,
         claimErrorText: state.belotSpectatorVipClaimErrorText,
         light,
+        // Същият прозорец за наблюдение като в трите игри („Затвори“ / „Вземи VIP“).
+        variant: 'spectator',
       })}
     `
   }

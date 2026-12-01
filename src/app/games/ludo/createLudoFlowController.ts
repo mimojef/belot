@@ -184,6 +184,13 @@ export interface LudoFlowControllerOptions {
   // това какво прави frontend-ът, виж server/src/game/ludoMatchRuntime.ts
   // validate()).
   viewMode?: 'player' | 'spectator'
+  /**
+   * Гласов чат: true само на гласова маса за участник (лоби контролерът го
+   * чете от voiceTableId в участническите съобщения). Зрителят — никога.
+   * Включва празните слотове за зеленото микрофонче „говори“ върху аватарите
+   * (общият индикатор на Белот, voiceSpeakingIndicator.ts).
+   */
+  isVoiceTable?: () => boolean
 }
 
 // Viewer-indicator ("наднича във вашата игра") появяване-звук — mirror на
@@ -1113,7 +1120,17 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
       // broadcastLudoMatchSpectatorsToParticipants, но local defense-in-depth
       // гейт тук е евтин и explicit).
       spectatorViewers: isSpectator ? [] : spectatorViewers,
+      voiceSpeakingProfileIds: voiceSpeakingProfileIds(),
     }
+  }
+
+  /** Цвят → профил за зеленото микрофонче: само участник на гласова маса, само реални, неизлезли играчи. */
+  function voiceSpeakingProfileIds(): Partial<Record<LudoColor, string>> {
+    if (isSpectator || !authoritativeSnapshot || options.isVoiceTable?.() !== true) return {}
+    const left = new Set<string>(engineState.leftColors)
+    const out: Partial<Record<LudoColor, string>> = {}
+    for (const player of authoritativeSnapshot.players) if (!left.has(player.color)) out[player.color] = player.profileId
+    return out
   }
 
   function render(): void {

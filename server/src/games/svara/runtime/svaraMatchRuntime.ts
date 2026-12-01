@@ -220,7 +220,7 @@ export type SvaraMatchRuntime = {
   getPlayerView(matchId: string, actor: SvaraTrustedActor): SvaraRuntimePlayerView
   /** Защитен индивидуален snapshot за клиента (2Б.3.2) — само за самия доверен участник. */
   getPlayerSnapshot(matchId: string, actor: SvaraTrustedActor): SvaraMatchSnapshotMessage
-  /** Административно наблюдение: само публичните полета (без собствени карти/опции); правото (admin) проверява lobby-то. */
+  /** Наблюдение: само публичните полета (без собствени карти/опции); правото проверява lobby-то. */
   getSpectatorSnapshot(matchId: string): SvaraSpectatorSnapshotMessage
   /** САМО сървърно: дълбоко копие на пълното състояние (за бъдеща persistence). Никога към клиент. */
   exportInternalStateForServer(matchId: string): SvaraMatchState

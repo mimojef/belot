@@ -1233,6 +1233,36 @@ export function createLiveKitVoiceAdapter(sink: VoiceAudioSink): VoiceAdapter {
         }
       }
 
+      /**
+       * Говорещите = room.activeSpeakers, но само участници, които са В СТАЯТА в
+       * момента (същият обект; при повторно влизане идва нов обект/identity) и
+       * имат публикуван, незаглушен микрофон.
+       * Защо: livekit-client 2.23.0 не маха излязъл участник от activeSpeakers
+       * (handleParticipantDisconnected), а handleSpeakersChanged пренася старите
+       * говорещи, когато remoteParticipants.get(identity) е празно, и пропуска
+       * закъснялото „неактивен“ за вече премахнатия sid. Така всяко следващо
+       * частично обновяване връщаше излезлия като говорещ — завинаги, понеже
+       * identity-то при повторно влизане е ново.
+       */
+      function speakingParticipants(): Participant[] {
+        return room.activeSpeakers.filter((speaker) => {
+          const present = speaker === room.localParticipant || room.remoteParticipants.get(speaker.identity) === speaker
+          if (!present) return false
+          const microphone = speaker.getTrackPublication(Track.Source.Microphone)
+          return microphone !== undefined && !microphone.isMuted
+        })
+      }
+
+      function emitActiveSpeakers(): void {
+        const speakers = speakingParticipants()
+        // H1 (допълнителен сигнал): от кога всеки отдалечен участник говори без прекъсване.
+        const at = monotonic()
+        const speakingNow = new Set(speakers.map((speaker) => speaker.identity))
+        for (const identity of [...speakingSince.keys()]) if (!speakingNow.has(identity)) speakingSince.delete(identity)
+        for (const identity of speakingNow) if (!speakingSince.has(identity)) speakingSince.set(identity, at)
+        events.onActiveSpeakersChanged([...speakingNow])
+      }
+
       room
         .on(RoomEvent.Disconnected, (reason?: DisconnectReason) => {
           sdkReconnectSignalled = false
@@ -1291,14 +1321,7 @@ export function createLiveKitVoiceAdapter(sink: VoiceAudioSink): VoiceAdapter {
           ensureMonitor()
           requestOutputCheck('attach_check', 1_000)
         })
-        .on(RoomEvent.ActiveSpeakersChanged, (speakers: Participant[]) => {
-          // H1 (допълнителен сигнал): от кога всеки отдалечен участник говори без прекъсване.
-          const at = monotonic()
-          const speakingNow = new Set(speakers.map((speaker) => speaker.identity))
-          for (const identity of [...speakingSince.keys()]) if (!speakingNow.has(identity)) speakingSince.delete(identity)
-          for (const identity of speakingNow) if (!speakingSince.has(identity)) speakingSince.set(identity, at)
-          events.onActiveSpeakersChanged(speakers.map((speaker) => speaker.identity))
-        })
+        .on(RoomEvent.ActiveSpeakersChanged, () => emitActiveSpeakers())
         .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _publication: RemoteTrackPublication, participant: RemoteParticipant) => {
           attachAudio(track, participant)
           events.onParticipantsChanged()
@@ -1308,10 +1331,21 @@ export function createLiveKitVoiceAdapter(sink: VoiceAudioSink): VoiceAdapter {
           events.onParticipantsChanged()
         })
         .on(RoomEvent.ParticipantConnected, () => events.onParticipantsChanged())
-        .on(RoomEvent.ParticipantDisconnected, () => events.onParticipantsChanged())
+        .on(RoomEvent.ParticipantDisconnected, () => {
+          // Излязъл участник не остава „говорещ“ (виж speakingParticipants);
+          // задържането ~400 ms е в контролера.
+          emitActiveSpeakers()
+          events.onParticipantsChanged()
+        })
         .on(RoomEvent.TrackPublished, () => events.onParticipantsChanged())
-        .on(RoomEvent.TrackUnpublished, () => events.onParticipantsChanged())
-        .on(RoomEvent.TrackMuted, () => events.onParticipantsChanged())
+        .on(RoomEvent.TrackUnpublished, () => {
+          emitActiveSpeakers()
+          events.onParticipantsChanged()
+        })
+        .on(RoomEvent.TrackMuted, () => {
+          emitActiveSpeakers()
+          events.onParticipantsChanged()
+        })
         .on(RoomEvent.TrackUnmuted, () => events.onParticipantsChanged())
         .on(RoomEvent.AudioPlaybackStatusChanged, () => events.onPlaybackStatusChanged(canPlayback()))
         .on(RoomEvent.MediaDevicesChanged, () => {
@@ -1322,6 +1356,7 @@ export function createLiveKitVoiceAdapter(sink: VoiceAudioSink): VoiceAdapter {
         })
         .on(RoomEvent.LocalTrackUnpublished, (publication) => {
           if (publication.source !== Track.Source.Microphone) return
+          emitActiveSpeakers()
           events.onParticipantsChanged()
           // Нашите unpublish/detach първо нулират micCapture -> тук не стигат.
           // Сървърно премахване при свързана стая. При ИЗТРИВАНЕ на стаята

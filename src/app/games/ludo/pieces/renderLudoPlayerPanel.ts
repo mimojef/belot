@@ -32,6 +32,17 @@ import type { LudoColor, LudoPiece, LudoPlayer } from '../ludoTypes'
 import { renderLudoDiceControl } from '../dice/renderLudoDiceControl'
 import { getAnimatedEmojiUrl } from '../../../animatedEmoji/animatedEmojiAssets'
 import { LUDO_EMOJI_REACTION_Z_INDEX } from '../ludoLayerHierarchy'
+import { renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
+
+/**
+ * Зеленото микрофонче „говори“ — като в Белот (renderSeatVoiceSpeakingSlot): горе
+ * вдясно в аватара, 19px, отстъп 3px (телефон) / 6px (десктоп), z-index 7.
+ * Аватарът е с overflow:hidden (и зарът го замества на хода) — затова е отделен
+ * слой точно върху кутията на аватара, без да реже ъглите на индикатора.
+ */
+function renderLudoVoiceSpeakingAnchor(color: LudoColor, profileId: string, insetPx: number, avatarSize: number, compact: boolean): string {
+  return `<div data-ludo-voice-speaking-anchor="${color}" aria-hidden="true" style="position:absolute;top:${insetPx}px;left:${insetPx}px;width:${avatarSize}px;height:${avatarSize}px;pointer-events:none;z-index:7;">${renderVoiceSpeakingSlot(profileId, { sizePx: 19, insetPx: compact ? 3 : 6, corner: 'top-right', zIndex: 7, force: true })}</div>`
+}
 
 // Countdown продължителността вече е PARAMETRIZED (turnCountdownMs, виж
 // renderLudoPlayerPanel сигнатурата) вместо fixed 20s — orchestrator-ът
@@ -377,6 +388,9 @@ export function renderLudoPlayerPanel(
   // data-ludo-avatar-clickable атрибута по-долу) — тук само presentation
   // (cursor + click target атрибут).
   isAvatarClickable = false,
+  // Гласов чат: профилът за зеленото микрофонче „говори“ (общият индикатор на
+  // Белот, voiceSpeakingIndicator.ts) — само участник на гласова маса; null → нищо.
+  voiceSpeakingProfileId: string | null = null,
 ): string {
   void pieces
   const hex = LUDO_COLOR_HEX[player.color]
@@ -529,6 +543,8 @@ export function renderLudoPlayerPanel(
       `}
 
       ${renderLudoGiftOverlaySlot(player.color, insetPx, avatarSize, avatarRadius)}
+
+      ${voiceSpeakingProfileId ? renderLudoVoiceSpeakingAnchor(player.color, voiceSpeakingProfileId, insetPx, avatarSize, useCompactLayout) : ''}
 
       ${isActive && useCompactLayout ? (() => {
         const ringSize = avatarSize + insetPx * 2 // топ area над footer-а (58+6*2=70)
