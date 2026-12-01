@@ -21,7 +21,7 @@ function record(name: string) {
 
 function emptyReferenceData(): AdminCampaignReferenceData {
   return {
-    allowedStakes: { belot: [], ludo: [] },
+    allowedStakes: { belot: [], ludo: [], svara: [] },
     purchasePackages: [],
     giftItems: [],
     marketingProfiles: [],
@@ -40,9 +40,11 @@ function baseDraft(overrides: Partial<AdminCampaignEditorDraft> = {}): AdminCamp
     unitNameSingular: 'жетон',
     unitNamePlural: 'жетони',
     giftSenderProfileId: null,
-    earnRules: [],
+    earnRuleGroups: [],
     packageEarnRules: [],
     rewardTiers: [],
+    defaultRule: { enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only' },
+    tableKinds: { private: true, random: false },
     ...overrides,
   }
 }

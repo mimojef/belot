@@ -7,6 +7,7 @@
 // карти, дилър, countdown пръстен, fullscreen) е в table/renderSvaraActiveTable.ts.
 
 import type {
+  CampaignMatchCreditSnapshot,
   PlayerGender,
   SvaraMatchSnapshotMessage,
   SvaraMatchTimingMessage,
@@ -118,6 +119,12 @@ type Options = {
   onWatch?: (matchId: string) => void | boolean | Promise<boolean>
 
   onUnwatch?: (matchId: string) => void
+  /**
+   * Кампании: заявка за спечелените единици в края на платен мач (както в
+   * Белот и „Не се сърди човече“) — за всеки участник, след изплащането.
+   * Отговорът идва през applyCampaignMatchCreditResult. Липсва → без ред.
+   */
+  onCampaignMatchCreditRequest?: (matchId: string) => void
 }
 
 export type SvaraTableInvites = {
@@ -936,13 +943,47 @@ export function createSvaraLobbyController(options: Options) {
     try { sessionStorage.setItem(MATCH_END_STORAGE_KEY, JSON.stringify(matchEndSeen)) } catch { /* без памет — пак работи */ }
     return at
   }
-  function matchEndHints(table: SvaraPublicTable): { eliminatedEarlier: boolean; animate: boolean } {
+  function matchEndHints(table: SvaraPublicTable): { eliminatedEarlier: boolean; animate: boolean; campaignCredit: CampaignMatchCreditSnapshot | null } {
     const eliminatedEarlier = typeof matchEndSeen[`${table.matchId}:eliminated`] === 'number'
     const outcome = resolveSvaraMatchEndOutcome({ snapshot, table, localProfileId: options.localProfileId, eliminatedEarlier })
-    if (!outcome) return { eliminatedEarlier, animate: false }
+    if (!outcome) return { eliminatedEarlier, animate: false, campaignCredit: null }
     const now = Date.now()
     const first = rememberMatchEnd(`${table.matchId}:${outcome.kind}`, now)
-    return { eliminatedEarlier, animate: now - first < SVARA_MATCH_END_ANIMATION_MS }
+    // Кампании: приключил и изплатен мач → еднократна заявка от ВСЕКИ участник
+    // (победител, загубил, отпаднал). Дали има единици решава само сървърът за
+    // този профил — при правило без „Само при победа“ ги има и губещият.
+    const finished = snapshot?.matchId === table.matchId && snapshot.result.finished
+    if (finished && table.payout?.status === 'paid' && myTable?.matchId === table.matchId) requestCampaignMatchCredit(table.matchId)
+    const campaignCredit = finished && campaignCreditState?.matchId === table.matchId ? campaignCreditState.credit : null
+    return { eliminatedEarlier, animate: now - first < SVARA_MATCH_END_ANIMATION_MS, campaignCredit }
+  }
+
+  // ── Кампании: спечелените единици в края на мача (mirror на „Не се сърди човече“) ──
+  // Ограничени повторни опити (начислението може да е минало през повторната
+  // обработка); без безкрайно питане. null отговор не изтрива получен вече.
+  const CAMPAIGN_MATCH_CREDIT_RETRY_DELAYS_MS = [1500, 3000, 6000]
+  let campaignCreditState: { matchId: string; credit: CampaignMatchCreditSnapshot | null; retries: number; timer: ReturnType<typeof setTimeout> | null } | null = null
+  function clearCampaignCreditTimer(): void {
+    if (campaignCreditState?.timer) { clearTimeout(campaignCreditState.timer); campaignCreditState.timer = null }
+  }
+  function requestCampaignMatchCredit(matchId: string): void {
+    if (!options.onCampaignMatchCreditRequest || campaignCreditState?.matchId === matchId) return
+    clearCampaignCreditTimer()
+    campaignCreditState = { matchId, credit: null, retries: 0, timer: null }
+    options.onCampaignMatchCreditRequest(matchId)
+    scheduleCampaignCreditRetry()
+  }
+  function scheduleCampaignCreditRetry(): void {
+    const state = campaignCreditState
+    if (!state || state.credit !== null || state.retries >= CAMPAIGN_MATCH_CREDIT_RETRY_DELAYS_MS.length) return
+    const delay = CAMPAIGN_MATCH_CREDIT_RETRY_DELAYS_MS[state.retries]!
+    state.retries += 1
+    state.timer = setTimeout(() => {
+      state.timer = null
+      if (campaignCreditState !== state || state.credit !== null) return
+      options.onCampaignMatchCreditRequest?.(state.matchId)
+      scheduleCampaignCreditRetry()
+    }, delay)
   }
 
   function activeTableInput(table: SvaraPublicTable): RenderSvaraActiveTableInput {
@@ -1719,8 +1760,16 @@ export function createSvaraLobbyController(options: Options) {
     // потребителят разглежда списъка/чакащата стая.
     isInActiveMatch(): boolean { return myTable !== null && myTable.phase !== 'lobby' },
     isSpectating(): boolean { return spectatorTable !== null },
+    /** Кампании — отговорът на request_campaign_match_credit (gameKind 'svara'); чужд/стар мач се игнорира. */
+    applyCampaignMatchCreditResult(matchId: string, credit: CampaignMatchCreditSnapshot | null) {
+      if (!campaignCreditState || campaignCreditState.matchId !== matchId || credit === null) return
+      campaignCreditState.credit = credit
+      clearCampaignCreditTimer()
+      render()
+    },
     requestExit,
     destroy() {
+      clearCampaignCreditTimer()
       // Наблюдение („Гледай“): напускане на екрана → край на абонамента.
       const watched = spectatorTable?.matchId ?? watchPendingMatchId
       if (watched) { spectatorTable = null; watchPendingMatchId = null; options.onUnwatch?.(watched) }

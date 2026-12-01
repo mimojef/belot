@@ -40,6 +40,7 @@ import type { PlayerAccountRole, ActiveProfileBanSnapshot } from './ui/overlays/
 import type { MonitoringSnapshot, MonitoringHistoryResult, HistoryWindow, WsConnectionsResult, CpuIncidentSummary, CpuIncidentDetail } from './app/adminServer/adminServerTypes'
 import { isValidHistoryWindow } from './app/adminServer/adminServerTypes'
 import type { AdminTournamentDetailRow, AdminTournamentFilters, AdminTournamentSummaryRow } from './app/adminTournaments/adminTournamentTypes'
+import { expandEarnRuleGroups } from './app/adminCampaigns/adminCampaignEarnRuleGroups'
 import type { AdminCampaignEditorDraft, AdminCampaignLiveTop10Entry, AdminCampaignReferenceData, AdminCampaignRow, AdminCampaignThemeAssetKind, AdminCampaignArchiveListRow, AdminCampaignArchiveDetailResponse } from './app/adminCampaigns/adminCampaignTypes'
 import type { AdminCampaignAction } from './app/adminCampaigns/renderAdminCampaignsPanel'
 import type { AdminBelotVisualAssetKind, AdminBelotVisualResult } from './app/adminBelotVisual/renderAdminBelotVisualSection'
@@ -2906,9 +2907,12 @@ async function saveAdminCampaign(draft: AdminCampaignEditorDraft): Promise<Admin
       unitNameSingular: draft.unitNameSingular,
       unitNamePlural: draft.unitNamePlural,
       giftSenderProfileId: draft.giftSenderProfileId,
-      earnRules: draft.earnRules,
+      // Редовете „вход + игри“ се записват като отделни правила (игра, вход).
+      earnRules: expandEarnRuleGroups(draft.earnRuleGroups),
       packageEarnRules: draft.packageEarnRules,
       rewardTiers: draft.rewardTiers,
+      defaultRule: draft.defaultRule,
+      tableKinds: draft.tableKinds,
     })
     const response = draft.campaignId
       ? await fetch(`${getApiBaseUrl()}/api/admin/campaigns/${encodeURIComponent(draft.campaignId)}`, {
@@ -7743,6 +7747,8 @@ lobby = createLobbyFlowController({
   onLudoEmojiReactionSend: (matchId, emojiId) => { client.sendLudoEmojiReaction(matchId, emojiId) },
   onLudoPhraseReactionSend: (matchId, phraseId) => { client.sendLudoPhraseReaction(matchId, phraseId) },
   onLudoCampaignMatchCreditRequest: (matchId) => { client.requestCampaignMatchCredit('ludo', matchId) },
+  // Кампании — спечелените единици в края на платен мач в „Свара“ (roomId = matchId).
+  onSvaraCampaignMatchCreditRequest: (matchId) => { client.requestCampaignMatchCredit('svara', matchId) },
   onSendLudoGift: (matchId, recipientProfileId, giftItemId, requestId) => {
     client.sendLudoGift(matchId, recipientProfileId, giftItemId, requestId)
   },

@@ -20,6 +20,7 @@ import type { TournamentEconomyNoticeReason } from '../../ui/notifications/tourn
 import type { AdminPaymentPeriod, AdminPaymentListRow, AdminPaymentDetailRow } from '../adminPayments/adminPaymentsTypes.js'
 import { isAdminPaymentPeriod } from '../adminPayments/adminPaymentsTypes.js'
 import type { AdminTournamentDetailRow, AdminTournamentFilters, AdminTournamentSummaryRow } from '../adminTournaments/adminTournamentTypes.js'
+import { groupEarnRules, NEW_CAMPAIGN_DEFAULT_RULE, NEW_CAMPAIGN_TABLE_KINDS } from '../adminCampaigns/adminCampaignEarnRuleGroups.js'
 import type { AdminCampaignEditorDraft, AdminCampaignLiveTop10Entry, AdminCampaignReferenceData, AdminCampaignRow, AdminCampaignThemeAssetKind, AdminCampaignArchiveListRow, AdminCampaignArchiveDetailResponse } from '../adminCampaigns/adminCampaignTypes.js'
 import type { AdminCampaignAction, AdminCampaignFilter } from '../adminCampaigns/renderAdminCampaignsPanel.js'
 import type { GiftLimitErrorPayload, PikaTeamDailyGiftLimitErrorPayload, MarketingDailyGiftLimitErrorPayload } from './formatGiftLimitError'
@@ -1088,6 +1089,8 @@ export type CreateLobbyFlowControllerOptions = {
   // wiring. matchId тук е snapshot.matchId (виж server/src/protocol/
   // messageTypes.ts::request_campaign_match_credit gameKind:'ludo' клона).
   onLudoCampaignMatchCreditRequest?: (matchId: string) => void
+  /** Кампании — спечелените единици в края на платен мач в „Свара“ (gameKind:'svara', roomId = matchId). */
+  onSvaraCampaignMatchCreditRequest?: (matchId: string) => void
   // In-game gift (виж createLudoFlowController.ts authoritative.onGiftSend
   // doc коментара) — mirror на onGiftItemSubmit/sendTableGift wiring-а в
   // createActiveRoomFlowController.ts, matchId вместо roomId.
@@ -4055,6 +4058,8 @@ export function createLobbyFlowController(
     setSpectatorTiming: (timing: SvaraMatchTimingMessage) => void
     endSpectating: (matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left') => void
     getSpectatingMatchId: () => string | null
+    /** Кампании — спечелените единици в края на мача (виж createSvaraLobbyController). */
+    applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
   } | null = null
   let _isOpeningSvaraLobbyOverlay = false
   // Етап 5: общите покани от чакалните на Свара/Човече (src/app/tables/createTableInviteController.ts).
@@ -4410,6 +4415,7 @@ export function createLobbyFlowController(
           void showShopPanel()
         },
         onCommunicationRendered: (input) => options.onSvaraCommunicationRendered?.(input),
+        onCampaignMatchCreditRequest: (matchId) => options.onSvaraCampaignMatchCreditRequest?.(matchId),
       })
       // Веднага replay-ваме последния познат snapshot/timing — без да чакаме
       // новия round-trip, който onRefresh()/setTables() auto-detect ще
@@ -15128,9 +15134,13 @@ export function createLobbyFlowController(
       unitNameSingular: '',
       unitNamePlural: '',
       giftSenderProfileId: null,
-      earnRules: [],
+      earnRuleGroups: [],
       packageEarnRules: [],
       rewardTiers: [],
+      // Нова кампания: общото правило (трите игри, 1 единица, само при победа);
+      // единици само от частни маси (случайните остават достъпни — само без единици).
+      defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE },
+      tableKinds: { ...NEW_CAMPAIGN_TABLE_KINDS },
     }
   }
 
@@ -15334,9 +15344,11 @@ export function createLobbyFlowController(
       unitNameSingular: row.unitNameSingular,
       unitNamePlural: row.unitNamePlural,
       giftSenderProfileId: row.giftSenderProfileId,
-      earnRules: row.earnRules,
+      earnRuleGroups: groupEarnRules(row.earnRules),
       packageEarnRules: row.packageEarnRules,
       rewardTiers: row.rewardTiers,
+      defaultRule: { ...row.defaultRule },
+      tableKinds: row.tableKinds === null ? null : { ...row.tableKinds },
     }
     state.adminCampaignsErrorText = null
     state.adminCampaignsSuccessText = null
@@ -23092,6 +23104,8 @@ export function createLobbyFlowController(
       // съобщението (hasActiveRoom), тоя branch изобщо не се достига (виж
       // main.ts onMessage dispatch fallback-а).
       _ludoController?.applyCampaignMatchCreditResult(message.roomId, message.credit)
+      // „Свара“ — същият отговор; контролерът сверява matchId с текущата маса.
+      _svaraLobbyController?.applyCampaignMatchCreditResult(message.roomId, message.credit)
       return true
     }
 

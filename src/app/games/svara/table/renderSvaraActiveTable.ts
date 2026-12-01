@@ -13,6 +13,7 @@
 // изпратил (собствените след „Погледни“, сравняването, „Покажи“).
 
 import type {
+  CampaignMatchCreditSnapshot,
   SvaraMatchSnapshotMessage,
   SvaraMatchTimingMessage,
   SvaraPublicTable,
@@ -79,7 +80,8 @@ export type RenderSvaraActiveTableInput = {
    * eliminatedEarlier — вече е показано отпадането за този мач в сесията;
    * animate — първо показване (анимациите тръгват само тогава).
    */
-  matchEnd?: { eliminatedEarlier: boolean; animate: boolean }
+  /** campaignCredit — спечелените кампанийни единици на локалния профил за мача (виж svaraMatchEndPopup). */
+  matchEnd?: { eliminatedEarlier: boolean; animate: boolean; campaignCredit?: CampaignMatchCreditSnapshot | null }
   /** Общата настройка „Звуци в играта“ (gameSoundSettings.ts). */
   gameSoundsEnabled?: boolean
   /**
@@ -554,7 +556,7 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
   // сървърните данни (виж resolveSvaraMatchEndOutcome).
   const matchEndOutcome = resolveSvaraMatchEndOutcome({ snapshot, table, localProfileId: input.localProfileId, eliminatedEarlier: input.matchEnd?.eliminatedEarlier ?? false })
   const resultBanner = matchEndOutcome
-    ? renderSvaraMatchEndPopupHtml(matchEndOutcome, { animate: input.matchEnd?.animate ?? false, leavePending: input.leavePending })
+    ? renderSvaraMatchEndPopupHtml(matchEndOutcome, { animate: input.matchEnd?.animate ?? false, leavePending: input.leavePending, campaignCredit: input.matchEnd?.campaignCredit ?? null })
     : ''
 
   // Реалните разрешени действия ТОЧНО от you.betting; „Върни се“ е независим

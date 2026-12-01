@@ -13,7 +13,7 @@
 // единствено при изплатена ('paid') награда към този играч; задържана или
 // още неуредена — без сума като изплатена; неплатен мач — без награда.
 
-import type { SvaraMatchSnapshotMessage, SvaraPublicTable } from '../../../network/createGameServerClient'
+import type { CampaignMatchCreditSnapshot, SvaraMatchSnapshotMessage, SvaraPublicTable } from '../../../network/createGameServerClient'
 
 export type SvaraMatchEndPrize =
   | { status: 'paid'; amount: number }
@@ -145,6 +145,8 @@ const CSS = `
   .sme-prize-amount { display:inline-flex; align-items:center; gap:8px; font-size:30px; font-weight:900; color:#7CF15A; font-variant-numeric:tabular-nums; text-shadow:0 0 16px rgba(124,241,90,.35); white-space:nowrap; }
   .sme-prize-amount small { font-size:16px; font-weight:800; color:#BBF7D0; }
   .sme-coin { width:26px; height:26px; object-fit:contain; display:block; }
+  .sme-campaign { display:flex; align-items:center; justify-content:center; gap:6px; margin-top:12px; font-size:16px; font-weight:900; color:#FACC15; }
+  .sme-campaign img { width:22px; height:22px; object-fit:contain; display:block; }
   .sme-prize-status { margin-top:14px; font-size:14px; font-weight:700; line-height:1.4; color:#FDE68A; }
   .sme-confetti { position:absolute; inset:0; pointer-events:none; overflow:hidden; border-radius:inherit; }
   .sme-confetti i { position:absolute; top:-14px; display:block; opacity:0; }
@@ -188,6 +190,7 @@ const CSS = `
     .sme-prize-amount { color:#16A34A; font-size:28px; text-shadow:none; }
     .sme-prize-amount small { color:#15803D; }
     .sme-prize-status { color:#9A6406; }
+    .sme-campaign { color:#B7790A; }
     .sme-btn { height:50px; font-size:17px; color:#FFFFFF; border:1px solid rgba(214,170,56,.85);
       background:linear-gradient(180deg,#9473F2 0%,#7950E8 52%,#5B2BC4 100%); box-shadow:inset 0 1px 0 rgba(255,255,255,.38), 0 3px 0 #4F2BB8, 0 8px 16px rgba(79,43,184,.32); }
   }
@@ -215,8 +218,21 @@ function prizeHtml(prize: SvaraMatchEndPrize): string {
   return `<div class="sme-prize-status" data-svara-match-end-prize-status="${prize.status}">${esc(text)}</div>`
 }
 
+/**
+ * Кампании — спечелените тематични единици за този мач (само сървърният
+ * резултат за локалния профил — независимо от изхода: при правило без „Само
+ * при победа“ единици получава и загубилият). Без начисление/0 → нищо.
+ */
+export function renderSvaraCampaignUnitLineHtml(credit: CampaignMatchCreditSnapshot | null | undefined): string {
+  if (!credit || !Number.isSafeInteger(credit.unitsAmount) || credit.unitsAmount <= 0) return ''
+  const unitLabel = credit.unitsAmount === 1 ? credit.unitNameSingular : credit.unitNamePlural
+  const icon = credit.unitIconUrl ? `<img src="${esc(credit.unitIconUrl)}" alt="" aria-hidden="true" onerror="this.style.display='none'">` : ''
+  return `<div class="sme-campaign" data-svara-campaign-unit-line="${credit.unitsAmount}">${icon}<span>+${esc(amountFormatter.format(credit.unitsAmount))} ${esc(unitLabel)}</span></div>`
+}
+
 /** HTML на прозореца. Еднакъв при всяко прерисуване със същите данни (без случайност). */
-export function renderSvaraMatchEndPopupHtml(outcome: SvaraMatchEndOutcome, options: { animate: boolean; leavePending: boolean }): string {
+export function renderSvaraMatchEndPopupHtml(outcome: SvaraMatchEndOutcome, options: { animate: boolean; leavePending: boolean; campaignCredit?: CampaignMatchCreditSnapshot | null }): string {
+  const campaignLine = renderSvaraCampaignUnitLineHtml(options.campaignCredit)
   const button = `<button type="button" class="sme-btn" data-svara-result-exit="1" ${options.leavePending ? 'disabled' : ''}>${options.leavePending ? 'Излизане…' : 'Към лобито'}</button>`
   let card: string
   if (outcome.kind === 'eliminated') {
@@ -224,6 +240,7 @@ export function renderSvaraMatchEndPopupHtml(outcome: SvaraMatchEndOutcome, opti
         <div class="sme-icon">${ICON_ELIMINATED}</div>
         <h2 class="sme-title" id="sme-title">Играта приключи за вас!</h2>
         <p class="sme-text">Отпаднахте от играта. Останалите участници продължават.</p>
+        ${campaignLine}
         ${button}
       </div>`
   } else if (outcome.kind === 'loss') {
@@ -231,6 +248,7 @@ export function renderSvaraMatchEndPopupHtml(outcome: SvaraMatchEndOutcome, opti
         <div class="sme-icon">${ICON_LOSS}</div>
         <h2 class="sme-title" id="sme-title">Играта завърши!</h2>
         <p class="sme-text">${esc(outcome.body)}</p>
+        ${campaignLine}
         ${outcome.note ? `<p class="sme-note">${esc(outcome.note)}</p>` : ''}
         ${button}
       </div>`
@@ -241,6 +259,7 @@ export function renderSvaraMatchEndPopupHtml(outcome: SvaraMatchEndOutcome, opti
         <h2 class="sme-title" id="sme-title">Играта завърши!</h2>
         <p class="sme-winner-accent">Вие сте победител!</p>
         ${prizeHtml(outcome.prize)}
+        ${campaignLine}
         ${outcome.note ? `<p class="sme-note">${esc(outcome.note)}</p>` : ''}
         ${button}
       </div>`

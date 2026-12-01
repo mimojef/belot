@@ -1,5 +1,14 @@
 export type AdminCampaignStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type AdminCampaignGameKind = 'belot' | 'ludo'
+export type AdminCampaignGameKind = 'belot' | 'ludo' | 'svara'
+
+export const ADMIN_CAMPAIGN_GAME_KINDS: readonly AdminCampaignGameKind[] = ['belot', 'ludo', 'svara']
+
+/** Видимите имена на игрите в админ панела. */
+export const ADMIN_CAMPAIGN_GAME_LABELS: Record<AdminCampaignGameKind, string> = {
+  belot: 'Белот',
+  ludo: 'Не се сърди човече',
+  svara: 'Свара',
+}
 export type AdminCampaignRewardType = 'yellow_coins' | 'vip_days' | 'gift_item'
 export type AdminCampaignThemeAssetKind = 'unit_icon' | 'table_bg_desktop' | 'table_bg_mobile' | 'card_back'
 
@@ -22,6 +31,7 @@ export type AdminCampaignArchivalReadiness = {
   pendingBelotWin: number
   pendingBelotLegacy: number
   pendingLudoWin: number
+  pendingSvaraWin: number
   pendingPurchaseCoin: number
   pendingPurchaseBundle: number
   pendingPurchaseVip: number
@@ -35,6 +45,7 @@ export type AdminCampaignArchiveSummary = {
   totalUnits: number
   unitsFromBelot: number
   unitsFromLudo: number
+  unitsFromSvara: number
   unitsFromPurchases: number
   unitsFromAdminAdjustments: number
   rewardsGrantedCount: number
@@ -75,6 +86,37 @@ export type AdminCampaignEarnRule = {
   creditMode: AdminCampaignEarnRuleCreditMode
 }
 
+/**
+ * Общото правило (резервно): важи за всеки платен вход на избраните игри, за
+ * който няма индивидуално правило — включително входове, добавени по-късно.
+ */
+export type AdminCampaignDefaultRule = {
+  enabled: boolean
+  belot: boolean
+  ludo: boolean
+  svara: boolean
+  unitsPerWin: number
+  creditMode: AdminCampaignEarnRuleCreditMode
+}
+
+/**
+ * „Начисляване на кампанийни единици от:“ — САМО начисляването на единици;
+ * достъпът до масите и игрите не се променя. null — досегашна кампания без
+ * филтър (единици от всички маси).
+ */
+export type AdminCampaignTableKinds = { private: boolean; random: boolean } | null
+
+/**
+ * Индивидуален ред в админ панела: един вход + няколко игри. Само визуално
+ * групиране — записва се като отделни правила (игра, вход) в базата.
+ */
+export type AdminCampaignEarnRuleGroup = {
+  stakeAmount: number
+  games: Record<AdminCampaignGameKind, boolean>
+  unitsPerWin: number
+  creditMode: AdminCampaignEarnRuleCreditMode
+}
+
 export type AdminCampaignPackageEarnRule = {
   packageKey: string
   unitsPerPurchase: number
@@ -111,6 +153,8 @@ export type AdminCampaignRow = {
   earnRules: AdminCampaignEarnRule[]
   packageEarnRules: AdminCampaignPackageEarnRule[]
   rewardTiers: AdminCampaignRewardTier[]
+  defaultRule: AdminCampaignDefaultRule
+  tableKinds: AdminCampaignTableKinds
 }
 
 export type AdminCampaignMarketingProfile = {
@@ -139,6 +183,7 @@ export type AdminCampaignReferenceData = {
   allowedStakes: {
     belot: number[]
     ludo: number[]
+    svara: number[]
   }
   purchasePackages: AdminCampaignPurchasePackage[]
   giftItems: AdminCampaignGiftItem[]
@@ -153,9 +198,12 @@ export type AdminCampaignEditorDraft = {
   unitNameSingular: string
   unitNamePlural: string
   giftSenderProfileId: string | null
-  earnRules: AdminCampaignEarnRule[]
+  /** Индивидуалните правила, групирани за показване (виж adminCampaignEarnRuleGroups.ts). */
+  earnRuleGroups: AdminCampaignEarnRuleGroup[]
   packageEarnRules: AdminCampaignPackageEarnRule[]
   rewardTiers: AdminCampaignRewardTier[]
+  defaultRule: AdminCampaignDefaultRule
+  tableKinds: AdminCampaignTableKinds
 }
 
 export type AdminCampaignSnapshotResponse = {

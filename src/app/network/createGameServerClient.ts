@@ -1265,8 +1265,9 @@ export type ClientMessage =
       // snapshot.matchId) и за matchEndedAt anti-staleness
       // discriminator-а (само за gameKind:'belot' — Ludo matchId вече е
       // match-unique, никога не се нуждае от него).
+      // „Свара“ — като Ludo: roomId носи matchId, без matchEndedAt.
       type: 'request_campaign_match_credit'
-      gameKind: 'belot' | 'ludo'
+      gameKind: 'belot' | 'ludo' | 'svara'
       roomId: string
       matchEndedAt?: number
     }
@@ -4026,7 +4027,7 @@ export type GameServerClient = {
   submitSweepDecision: (roomId: string, decision: 'accept' | 'decline') => void
   resumeHumanControl: (roomId: string) => void
   submitPartnerRating: (roomId: string, ratingValue: number, requestId: string) => void
-  requestCampaignMatchCredit: (gameKind: 'belot' | 'ludo', roomId: string, matchEndedAt?: number) => void
+  requestCampaignMatchCredit: (gameKind: 'belot' | 'ludo' | 'svara', roomId: string, matchEndedAt?: number) => void
   sendReplayVote: (roomId: string) => void
   sendLeaveMatchVote: (roomId: string) => void
   sendEmojiReaction: (roomId: string, emojiId: string) => void
@@ -4463,7 +4464,7 @@ export function createGameServerClient(
     })
   }
 
-  function requestCampaignMatchCredit(gameKind: 'belot' | 'ludo', roomId: string, matchEndedAt?: number): void {
+  function requestCampaignMatchCredit(gameKind: 'belot' | 'ludo' | 'svara', roomId: string, matchEndedAt?: number): void {
     send({
       type: 'request_campaign_match_credit',
       gameKind,

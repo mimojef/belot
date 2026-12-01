@@ -1,3 +1,18 @@
+import {
+  ADMIN_CAMPAIGN_GAME_KINDS,
+  ADMIN_CAMPAIGN_GAME_LABELS,
+  type AdminCampaignEarnRuleGroup,
+  type AdminCampaignGameKind,
+} from './adminCampaignTypes'
+import {
+  addAllCatalogStakes,
+  allCatalogStakes,
+  findDuplicateEarnRuleKeys,
+  isStakeSupported,
+  NEW_CAMPAIGN_TABLE_KINDS,
+  newEarnRuleGroup,
+  nextFreeStake,
+} from './adminCampaignEarnRuleGroups'
 import type {
   AdminCampaignEditorDraft,
   AdminCampaignLiveTop10Entry,
@@ -49,6 +64,11 @@ function esc(value: unknown): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
 }
+
+const CONTROL_STYLE = 'height:36px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 8px;font-size:12px;font-weight:800;'
+const CHECK_LABEL_STYLE = 'display:flex;align-items:center;gap:6px;color:rgba(255,255,255,0.78);font-size:12px;font-weight:800;'
+const SECTION_BOX_STYLE = 'display:flex;flex-direction:column;gap:8px;border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:10px 12px;background:rgba(255,255,255,0.03);'
+const NOTE_STYLE = 'color:rgba(255,255,255,0.48);font-size:11px;font-weight:700;line-height:1.5;'
 
 function formatNumber(value: number): string {
   return value.toLocaleString('bg-BG')
@@ -103,10 +123,6 @@ function renderMarketingOptions(referenceData: AdminCampaignReferenceData, selec
       `<option value="${esc(profile.profileId)}" ${profile.profileId === selectedId ? 'selected' : ''}>${esc(profile.displayName)}</option>`,
     ),
   ].join('')
-}
-
-function renderStakeOptions(stakes: number[], selected: number): string {
-  return stakes.map((stake) => `<option value="${stake}" ${stake === selected ? 'selected' : ''}>${formatNumber(stake)}</option>`).join('')
 }
 
 function renderGiftOptions(referenceData: AdminCampaignReferenceData, selectedId: string): string {
@@ -178,8 +194,6 @@ function renderEditor(
   isLocked: boolean,
   themeRow: AdminCampaignRow | null,
 ): string {
-  const allowedBelotStakes = referenceData.allowedStakes.belot
-  const allowedLudoStakes = referenceData.allowedStakes.ludo
   const selectedCampaignId = draft.campaignId ?? ''
   // Активна кампания вече е частично редактируема (isLocked=false за нея,
   // виж editorLocked по-долу) — но начална дата и наградни прагове остават
@@ -189,25 +203,91 @@ function renderEditor(
   // FOREIGN KEY constraint failed, ако праг вече е claim-нат от играч).
   const tiersAndStartLocked = isLocked || themeRow?.status === 'active'
 
-  const earnRows = draft.earnRules.map((rule, index) => {
-    const stakes = rule.gameKind === 'belot' ? allowedBelotStakes : allowedLudoStakes
-    const isWinnerOnly = rule.creditMode !== 'all_participants'
+  const isActiveCampaign = themeRow?.status === 'active'
+  // „Само при победа“ (общо и индивидуални правила) и видовете маси са
+  // заключени след активиране (сървърът ги пази — виж campaignAdminStore.ts).
+  const creditModeLocked = tiersAndStartLocked
+  const tableKindsLocked = isLocked || isActiveCampaign
+  const catalogStakes = allCatalogStakes(referenceData)
+
+  const earnRows = draft.earnRuleGroups.map((group, index) => {
+    const stakeOptions = [...new Set([...catalogStakes, group.stakeAmount])].sort((a, b) => a - b)
+    const isWinnerOnly = group.creditMode !== 'all_participants'
+    const hasGame = ADMIN_CAMPAIGN_GAME_KINDS.some((gameKind) => group.games[gameKind])
+    const gameBoxes = ADMIN_CAMPAIGN_GAME_KINDS.map((gameKind) => {
+      const supported = isStakeSupported(referenceData, gameKind, group.stakeAmount)
+      const checked = group.games[gameKind]
+      // Неподдържан вход — отметката е изключена (освен вече записано правило, за да може да се махне).
+      const disabled = isLocked || (!supported && !checked)
+      const title = supported ? '' : `${ADMIN_CAMPAIGN_GAME_LABELS[gameKind]} не поддържа този вход.`
+      return `<label style="${CHECK_LABEL_STYLE}${disabled && !isLocked ? 'opacity:0.45;' : ''}" title="${esc(title)}"><input data-admin-campaign-earn-game="${gameKind}" type="checkbox" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>${ADMIN_CAMPAIGN_GAME_LABELS[gameKind]}</label>`
+    }).join('')
+    // Активна кампания: сървърът пази режима на записаните правила, а новите
+    // комбинации записва „Само при победа“ — показва се, ако редът казва друго.
+    const serverMode = (gameKind: AdminCampaignGameKind) => themeRow?.earnRules.find((rule) => rule.gameKind === gameKind && rule.stakeAmount === group.stakeAmount)?.creditMode ?? 'winner_only'
+    const modeMismatch = isActiveCampaign ? ADMIN_CAMPAIGN_GAME_KINDS.filter((gameKind) => group.games[gameKind] && serverMode(gameKind) !== group.creditMode) : []
+    const hints = [
+      ...modeMismatch.map((gameKind) => `${ADMIN_CAMPAIGN_GAME_LABELS[gameKind]}: ще се запише ${serverMode(gameKind) === 'winner_only' ? '„Само при победа“' : 'за всички участници'} (режимът е заключен след активиране).`),
+      hasGame ? '' : 'Без избрана игра — редът няма да бъде записан.',
+      hasGame && group.unitsPerWin === 0 ? '0 единици: избраните игри за този вход не носят единици (общото правило не се прилага).' : '',
+    ].filter(Boolean)
     return `
-      <div data-admin-campaign-earn-rule="1" style="display:grid;grid-template-columns:minmax(90px,0.8fr) minmax(110px,1fr) minmax(110px,1fr) minmax(140px,1fr) auto;gap:8px;align-items:center;">
-        <select data-admin-campaign-earn-game="1" ${isLocked ? 'disabled' : ''} style="height:36px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 8px;font-size:12px;font-weight:800;">
-          <option value="belot" ${rule.gameKind === 'belot' ? 'selected' : ''}>Belot</option>
-          <option value="ludo" ${rule.gameKind === 'ludo' ? 'selected' : ''}>Ludo</option>
-        </select>
-        <select data-admin-campaign-earn-stake="1" ${isLocked ? 'disabled' : ''} style="height:36px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 8px;font-size:12px;font-weight:800;">${renderStakeOptions(stakes, rule.stakeAmount)}</select>
-        <input data-admin-campaign-earn-units="1" type="number" min="1" value="${rule.unitsPerWin}" ${isLocked ? 'disabled' : ''} style="height:36px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 8px;font-size:12px;font-weight:800;">
-        <label style="display:flex;align-items:center;gap:6px;color:rgba(255,255,255,0.72);font-size:11px;font-weight:800;" title="${tiersAndStartLocked ? 'Режимът на начисляване се заключва след активиране на кампанията.' : ''}">
-          <input data-admin-campaign-earn-winner-only="1" type="checkbox" ${isWinnerOnly ? 'checked' : ''} ${tiersAndStartLocked ? 'disabled' : ''}>
-          Само при победа
-        </label>
-        ${isLocked ? '' : `<button type="button" data-admin-campaign-remove-earn="${index}" style="height:36px;border:1px solid rgba(248,113,113,0.35);border-radius:6px;background:rgba(127,29,29,0.32);color:#fecaca;font-size:11px;font-weight:900;cursor:pointer;">Премахни</button>`}
+      <div data-admin-campaign-earn-group="1" data-index="${index}" style="display:flex;flex-direction:column;gap:5px;border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:8px;background:rgba(255,255,255,0.03);">
+        <div style="display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;">
+          <select data-admin-campaign-earn-stake="1" ${isLocked ? 'disabled' : ''} style="${CONTROL_STYLE}flex:0 0 130px;">${stakeOptions.map((stake) => `<option value="${stake}" ${stake === group.stakeAmount ? 'selected' : ''}>${formatNumber(stake)}${catalogStakes.includes(stake) ? '' : ' (извън каталога)'}</option>`).join('')}</select>
+          <div style="display:flex;flex-wrap:wrap;gap:12px;flex:1 1 240px;">${gameBoxes}</div>
+          <input data-admin-campaign-earn-units="1" type="number" min="0" value="${group.unitsPerWin}" ${isLocked ? 'disabled' : ''} title="Единици (0 — изключване)" style="${CONTROL_STYLE}flex:0 0 90px;width:90px;box-sizing:border-box;">
+          <label style="${CHECK_LABEL_STYLE}" title="${creditModeLocked ? 'Заключено след активиране на кампанията.' : ''}">
+            <input data-admin-campaign-earn-winner-only="1" type="checkbox" ${isWinnerOnly ? 'checked' : ''} ${creditModeLocked ? 'disabled' : ''}>
+            Само при победа
+          </label>
+          ${isLocked ? '' : `<button type="button" data-admin-campaign-remove-earn="${index}" style="height:36px;border:1px solid rgba(248,113,113,0.35);border-radius:6px;background:rgba(127,29,29,0.32);color:#fecaca;font-size:11px;font-weight:900;cursor:pointer;">Премахни</button>`}
+        </div>
+        ${hints.map((hint) => `<div style="color:#fcd34d;font-size:11px;font-weight:800;">${esc(hint)}</div>`).join('')}
       </div>
     `
   }).join('')
+
+  const duplicateKeys = findDuplicateEarnRuleKeys(draft.earnRuleGroups)
+  const duplicatesHtml = duplicateKeys.length === 0 ? '' : `<div data-admin-campaign-earn-duplicates="1" style="border:1px solid rgba(248,113,113,0.35);border-radius:6px;background:rgba(127,29,29,0.3);color:#fecaca;padding:8px 10px;font-size:12px;font-weight:850;">Повторена комбинация игра + вход: ${duplicateKeys.map((key) => {
+    const [gameKind, stake] = key.split(':')
+    return `${esc(ADMIN_CAMPAIGN_GAME_LABELS[gameKind as AdminCampaignGameKind])} · ${formatNumber(Number(stake))}`
+  }).join(', ')}. Всяка комбинация може да е само в един ред.</div>`
+
+  const defaultRule = draft.defaultRule
+  const defaultRuleSection = `
+    <section data-admin-campaign-default-rule="1" style="${SECTION_BOX_STYLE}">
+      <div style="font-size:13px;font-weight:950;color:#fff;">Общо правило</div>
+      <div style="${NOTE_STYLE}">Важи за всички платени входове на избраните игри (включително входове, добавени по-късно), за които няма индивидуално правило.</div>
+      <div style="display:flex;flex-wrap:wrap;gap:14px;align-items:center;">
+        <label style="${CHECK_LABEL_STYLE}"><input data-admin-campaign-default-enabled="1" type="checkbox" ${defaultRule.enabled ? 'checked' : ''} ${isLocked ? 'disabled' : ''}>Включено</label>
+        ${ADMIN_CAMPAIGN_GAME_KINDS.map((gameKind) => `<label style="${CHECK_LABEL_STYLE}"><input data-admin-campaign-default-game="${gameKind}" type="checkbox" ${defaultRule[gameKind] ? 'checked' : ''} ${isLocked ? 'disabled' : ''}>${ADMIN_CAMPAIGN_GAME_LABELS[gameKind]}</label>`).join('')}
+        <label style="${CHECK_LABEL_STYLE}">Единици<input data-admin-campaign-default-units="1" type="number" min="1" value="${defaultRule.unitsPerWin}" ${isLocked ? 'disabled' : ''} style="${CONTROL_STYLE}width:90px;"></label>
+        <label style="${CHECK_LABEL_STYLE}" title="${creditModeLocked ? 'Заключено след активиране на кампанията.' : ''}"><input data-admin-campaign-default-winner-only="1" type="checkbox" ${defaultRule.creditMode !== 'all_participants' ? 'checked' : ''} ${creditModeLocked ? 'disabled' : ''}>Само при победа</label>
+      </div>
+    </section>
+  `
+
+  const tableKinds = draft.tableKinds
+  const tableKindsSection = `
+    <section data-admin-campaign-table-kinds="1" style="${SECTION_BOX_STYLE}">
+      <div style="font-size:13px;font-weight:950;color:#fff;">Начисляване на кампанийни единици от:</div>
+      ${tableKinds === null
+        ? `<div style="color:rgba(255,255,255,0.72);font-size:12px;font-weight:800;">Досегашна кампания — единици от всички маси (без разграничаване по вид маса).</div>
+           ${tableKindsLocked ? '' : `<div><button type="button" data-admin-campaign-set-table-kinds="1" style="height:32px;border:1px solid rgba(147,197,253,0.35);border-radius:6px;background:rgba(30,64,175,0.22);color:#bfdbfe;font-size:11px;font-weight:900;cursor:pointer;">Избери видове маси</button></div>`}`
+        : `<div style="display:flex;flex-wrap:wrap;gap:16px;">
+            <label style="${CHECK_LABEL_STYLE}"><input data-admin-campaign-table-private="1" type="checkbox" ${tableKinds.private ? 'checked' : ''} ${tableKindsLocked ? 'disabled' : ''}>Частни маси</label>
+            <label style="${CHECK_LABEL_STYLE}"><input data-admin-campaign-table-random="1" type="checkbox" ${tableKinds.random ? 'checked' : ''} ${tableKindsLocked ? 'disabled' : ''}>Случайни маси</label>
+          </div>`}
+      <div style="${NOTE_STYLE}">Настройката управлява единствено начисляването на кампанийни единици. Частните и случайните маси остават достъпни и работят както досега — входове, изплащания, опит и прогрес не се променят.${isActiveCampaign ? ' Заключено след активиране на кампанията.' : ''}</div>
+    </section>
+  `
+
+  const activeNotice = isActiveCampaign ? `
+    <div data-admin-campaign-active-notice="1" style="border:1px solid rgba(251,191,36,0.32);border-radius:8px;background:rgba(120,53,15,0.28);color:#fde68a;padding:10px 12px;font-size:12px;font-weight:800;line-height:1.5;">
+      Активна кампания: единиците, игрите, общото правило и индивидуалните правила могат да се променят — промяната важи за мачове, приключили след записа. Началото, наградните прагове, „Само при победа“ и видовете маси са заключени.
+    </div>
+  ` : ''
 
   const packageRows = draft.packageEarnRules.map((rule, index) => `
     <div data-admin-campaign-package-rule="1" style="display:grid;grid-template-columns:minmax(180px,1fr) minmax(120px,0.45fr) auto;gap:8px;align-items:center;">
@@ -252,9 +332,22 @@ function renderEditor(
         <label style="display:flex;flex-direction:column;gap:5px;font-size:11px;font-weight:900;color:rgba(255,255,255,0.56);">Единици<input data-admin-campaign-unit-plural="1" value="${esc(draft.unitNamePlural)}" ${isLocked ? 'disabled' : ''} style="height:38px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 10px;font-size:13px;font-weight:800;"></label>
         <label style="display:flex;flex-direction:column;gap:5px;font-size:11px;font-weight:900;color:rgba(255,255,255,0.56);">Marketing подател<select data-admin-campaign-sender="1" style="height:38px;border-radius:6px;border:1px solid rgba(255,255,255,0.18);background:#050505;color:#fff;padding:0 10px;font-size:13px;font-weight:800;">${renderMarketingOptions(referenceData, draft.giftSenderProfileId)}</select></label>
       </div>
-      <section style="display:flex;flex-direction:column;gap:8px;">
-        <div style="display:flex;align-items:center;justify-content:space-between;"><div style="font-size:13px;font-weight:950;color:#fff;">Правила за игри</div>${isLocked ? '' : `<button type="button" data-admin-campaign-add-earn="1" style="height:32px;border:1px solid rgba(52,211,153,0.35);border-radius:6px;background:rgba(6,78,59,0.28);color:#bbf7d0;font-size:11px;font-weight:900;cursor:pointer;">+ Правило</button>`}</div>
-        <div style="display:flex;flex-direction:column;gap:8px;">${earnRows || '<div style="color:rgba(255,255,255,0.45);font-size:12px;font-weight:800;">Няма правила за игри.</div>'}</div>
+      ${activeNotice}
+      ${tableKindsSection}
+      ${defaultRuleSection}
+      <section data-admin-campaign-individual-rules="1" style="display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:13px;font-weight:950;color:#fff;">Индивидуални правила (по избор)</div>
+            <div style="${NOTE_STYLE}">Заместват изцяло общото правило за избраните игри и вход (вкл. „Само при победа“). Не се сумират.</div>
+          </div>
+          ${isLocked ? '' : `<div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <button type="button" data-admin-campaign-add-all-stakes="1" style="height:32px;border:1px solid rgba(147,197,253,0.35);border-radius:6px;background:rgba(30,64,175,0.22);color:#bfdbfe;font-size:11px;font-weight:900;cursor:pointer;">Добави всички входове</button>
+            <button type="button" data-admin-campaign-add-earn="1" style="height:32px;border:1px solid rgba(52,211,153,0.35);border-radius:6px;background:rgba(6,78,59,0.28);color:#bbf7d0;font-size:11px;font-weight:900;cursor:pointer;">+ Правило</button>
+          </div>`}
+        </div>
+        ${duplicatesHtml}
+        <div style="display:flex;flex-direction:column;gap:8px;">${earnRows || '<div style="color:rgba(255,255,255,0.45);font-size:12px;font-weight:800;">Няма индивидуални правила — важи общото правило.</div>'}</div>
       </section>
       <section style="display:flex;flex-direction:column;gap:8px;">
         <div style="display:flex;align-items:center;justify-content:space-between;"><div style="font-size:13px;font-weight:950;color:#fff;">Правила за покупки</div>${isLocked ? '' : `<button type="button" data-admin-campaign-add-package="1" style="height:32px;border:1px solid rgba(52,211,153,0.35);border-radius:6px;background:rgba(6,78,59,0.28);color:#bbf7d0;font-size:11px;font-weight:900;cursor:pointer;">+ Пакет</button>`}</div>
@@ -355,7 +448,8 @@ export function renderAdminCampaignsPanel(state: AdminCampaignsPanelState, isMob
       ${state.adminCampaignEditorDraft && referenceData ? renderEditor(state.adminCampaignEditorDraft, referenceData, editorLocked, editorRow) : ''}
       ${referenceData && state.adminCampaignEditorDraft ? `
         <div style="display:flex;flex-wrap:wrap;gap:8px;color:rgba(255,255,255,0.44);font-size:11px;font-weight:800;">
-          <span>Залози: ${referenceData.allowedStakes.belot.map(formatNumber).join(', ') || 'няма'}</span>
+          <span>Входове: ${referenceData.allowedStakes.belot.map(formatNumber).join(', ') || 'няма'}</span>
+          <span>Свара: ${(referenceData.allowedStakes.svara ?? []).map(formatNumber).join(', ') || 'няма'}</span>
           <span>Пакети: ${referenceData.purchasePackages.length}</span>
           <span>Подаръци: ${referenceData.giftItems.filter((gift) => gift.isActive).length}</span>
           <span>Marketing профили: ${referenceData.marketingProfiles.length}</span>
@@ -374,15 +468,46 @@ function selectedNumber(root: ParentNode, selector: string, fallback = 0): numbe
   return Number.isFinite(value) ? value : fallback
 }
 
-function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEditorDraft): AdminCampaignEditorDraft {
-  const earnRules = [...form.querySelectorAll<HTMLElement>('[data-admin-campaign-earn-rule="1"]')].map((row) => ({
-    gameKind: selectedValue(row, '[data-admin-campaign-earn-game="1"]') === 'ludo' ? 'ludo' as const : 'belot' as const,
-    stakeAmount: selectedNumber(row, '[data-admin-campaign-earn-stake="1"]', 0),
-    unitsPerWin: selectedNumber(row, '[data-admin-campaign-earn-units="1"]', 1),
-    creditMode: (row.querySelector<HTMLInputElement>('[data-admin-campaign-earn-winner-only="1"]')?.checked ?? true)
-      ? 'winner_only' as const
-      : 'all_participants' as const,
-  }))
+function isChecked(root: ParentNode, selector: string, fallback: boolean): boolean {
+  return root.querySelector<HTMLInputElement>(selector)?.checked ?? fallback
+}
+
+function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEditorDraft, referenceData: AdminCampaignReferenceData): AdminCampaignEditorDraft {
+  const earnRuleGroups: AdminCampaignEarnRuleGroup[] = [...form.querySelectorAll<HTMLElement>('[data-admin-campaign-earn-group="1"]')].map((row) => {
+    const before = previous.earnRuleGroups[Number(row.dataset.index)]
+    const stakeAmount = selectedNumber(row, '[data-admin-campaign-earn-stake="1"]', before?.stakeAmount ?? 0)
+    const stakeChanged = before === undefined || before.stakeAmount !== stakeAmount
+    const games = { belot: false, ludo: false, svara: false } as Record<AdminCampaignGameKind, boolean>
+    for (const gameKind of ADMIN_CAMPAIGN_GAME_KINDS) {
+      const checked = isChecked(row, `[data-admin-campaign-earn-game="${gameKind}"]`, false)
+      // Сменен вход → остават само игрите, които го поддържат.
+      games[gameKind] = checked && (!stakeChanged || isStakeSupported(referenceData, gameKind, stakeAmount))
+    }
+    const units = selectedNumber(row, '[data-admin-campaign-earn-units="1"]', before?.unitsPerWin ?? 1)
+    return {
+      stakeAmount,
+      games,
+      unitsPerWin: Number.isInteger(units) && units >= 0 ? units : (before?.unitsPerWin ?? 1),
+      creditMode: isChecked(row, '[data-admin-campaign-earn-winner-only="1"]', true) ? 'winner_only' : 'all_participants',
+    }
+  })
+
+  const defaultUnits = selectedNumber(form, '[data-admin-campaign-default-units="1"]', previous.defaultRule.unitsPerWin)
+  const defaultRule = {
+    enabled: isChecked(form, '[data-admin-campaign-default-enabled="1"]', previous.defaultRule.enabled),
+    belot: isChecked(form, '[data-admin-campaign-default-game="belot"]', previous.defaultRule.belot),
+    ludo: isChecked(form, '[data-admin-campaign-default-game="ludo"]', previous.defaultRule.ludo),
+    svara: isChecked(form, '[data-admin-campaign-default-game="svara"]', previous.defaultRule.svara),
+    unitsPerWin: Number.isInteger(defaultUnits) && defaultUnits >= 1 ? defaultUnits : previous.defaultRule.unitsPerWin,
+    creditMode: isChecked(form, '[data-admin-campaign-default-winner-only="1"]', previous.defaultRule.creditMode !== 'all_participants') ? 'winner_only' as const : 'all_participants' as const,
+  }
+  // null (досегашна кампания без филтър) остава null, докато админът не избере видове маси.
+  const tableKinds = previous.tableKinds === null
+    ? null
+    : {
+        private: isChecked(form, '[data-admin-campaign-table-private="1"]', previous.tableKinds.private),
+        random: isChecked(form, '[data-admin-campaign-table-random="1"]', previous.tableKinds.random),
+      }
 
   const packageEarnRules = [...form.querySelectorAll<HTMLElement>('[data-admin-campaign-package-rule="1"]')].map((row) => ({
     packageKey: selectedValue(row, '[data-admin-campaign-package-key="1"]'),
@@ -420,7 +545,9 @@ function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEdit
     unitNameSingular: selectedValue(form, '[data-admin-campaign-unit-singular="1"]', previous.unitNameSingular),
     unitNamePlural: selectedValue(form, '[data-admin-campaign-unit-plural="1"]', previous.unitNamePlural),
     giftSenderProfileId: selectedValue(form, '[data-admin-campaign-sender="1"]') || null,
-    earnRules,
+    earnRuleGroups,
+    defaultRule,
+    tableKinds,
     packageEarnRules,
     rewardTiers,
   }
@@ -428,8 +555,8 @@ function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEdit
 
 function currentDraft(root: HTMLElement, state: AdminCampaignsPanelState): AdminCampaignEditorDraft | null {
   const form = root.querySelector<HTMLFormElement>('[data-admin-campaign-form="1"]')
-  if (!form || !state.adminCampaignEditorDraft) return state.adminCampaignEditorDraft
-  return collectDraftFromForm(form, state.adminCampaignEditorDraft)
+  if (!form || !state.adminCampaignEditorDraft || !state.adminCampaignsReferenceData) return state.adminCampaignEditorDraft
+  return collectDraftFromForm(form, state.adminCampaignEditorDraft, state.adminCampaignsReferenceData)
 }
 
 export function attachAdminCampaignsHandlers(
@@ -471,27 +598,39 @@ export function attachAdminCampaignsHandlers(
 
   const form = root.querySelector<HTMLFormElement>('[data-admin-campaign-form="1"]')
   if (!form || !state.adminCampaignEditorDraft || !state.adminCampaignsReferenceData) return
+  const referenceData = state.adminCampaignsReferenceData
 
   form.addEventListener('submit', (event) => {
     event.preventDefault()
-    handlers.onSave(collectDraftFromForm(form, state.adminCampaignEditorDraft!))
+    handlers.onSave(collectDraftFromForm(form, state.adminCampaignEditorDraft!, referenceData))
   })
 
   form.addEventListener('change', () => {
-    handlers.onDraftChange(collectDraftFromForm(form, state.adminCampaignEditorDraft!))
+    handlers.onDraftChange(collectDraftFromForm(form, state.adminCampaignEditorDraft!, referenceData))
   })
 
   root.querySelector<HTMLElement>('[data-admin-campaign-add-earn="1"]')?.addEventListener('click', () => {
     const draft = currentDraft(root, state)
-    const stake = state.adminCampaignsReferenceData?.allowedStakes.belot[0] ?? 1
-    if (draft) handlers.onDraftChange({ ...draft, earnRules: [...draft.earnRules, { gameKind: 'belot', stakeAmount: stake, unitsPerWin: 1, creditMode: 'winner_only' }] })
+    const stake = draft ? nextFreeStake(referenceData, draft.earnRuleGroups) : null
+    if (draft && stake !== null) handlers.onDraftChange({ ...draft, earnRuleGroups: [...draft.earnRuleGroups, newEarnRuleGroup(referenceData, stake)] })
+  })
+
+  // „Добави всички входове“ — само входовете без ред; съществуващите не се пипат.
+  root.querySelector<HTMLElement>('[data-admin-campaign-add-all-stakes="1"]')?.addEventListener('click', () => {
+    const draft = currentDraft(root, state)
+    if (draft) handlers.onDraftChange({ ...draft, earnRuleGroups: addAllCatalogStakes(referenceData, draft.earnRuleGroups) })
+  })
+
+  root.querySelector<HTMLElement>('[data-admin-campaign-set-table-kinds="1"]')?.addEventListener('click', () => {
+    const draft = currentDraft(root, state)
+    if (draft) handlers.onDraftChange({ ...draft, tableKinds: { ...NEW_CAMPAIGN_TABLE_KINDS } })
   })
 
   root.querySelectorAll<HTMLElement>('[data-admin-campaign-remove-earn]').forEach((button) => {
     button.addEventListener('click', () => {
       const draft = currentDraft(root, state)
       const index = Number(button.dataset.adminCampaignRemoveEarn)
-      if (draft && Number.isInteger(index)) handlers.onDraftChange({ ...draft, earnRules: draft.earnRules.filter((_, i) => i !== index) })
+      if (draft && Number.isInteger(index)) handlers.onDraftChange({ ...draft, earnRuleGroups: draft.earnRuleGroups.filter((_, i) => i !== index) })
     })
   })
 
