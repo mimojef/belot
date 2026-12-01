@@ -24,6 +24,8 @@ export async function createPersistentSvaraLobby(deps: {
   getAnteIncreaseIntervalMs?: () => number
   /** Нива и рангове при приключен мач (svaraProgression.ts). */
   progression?: SvaraProgression
+  /** Кампании: успешно уреден (изплатен) платен мач (виж createSvaraLobby). */
+  onPaidMatchSettled?: (matchId: string) => void
   /** Общото известие при създадена маса (виж createSvaraLobby). */
   onPrivateTableCreated?: (input: { matchId: string; creatorProfileId: string }) => void
   /** Етап 3А: масата излезе от лоби фазата → отмяна на висящите покани (виж createSvaraLobby). */

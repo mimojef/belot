@@ -38,10 +38,20 @@ import { randomUUID } from 'node:crypto'
 import { addCalendarInterval, type VipInterval } from '../db/vipStore.js'
 import { dbDateToUtc } from '../db/dbDate.js'
 import { escapeSqlLikePattern } from '../db/normalizeProfileIdentityText.js'
+import type { CampaignTableKind } from './campaignTableKind.js'
+import { isCampaignTableKindEligible } from './campaignTableKind.js'
+import {
+  campaignRuleTimelineSets,
+  createCampaignRuleSetReader,
+  decideCampaignGameCredit,
+  type CampaignGameKind,
+} from './campaignEarnRuleSet.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
-export type CampaignEventSourceType = 'belot_win' | 'ludo_win' | 'package_purchase' | 'admin_adjustment'
+export type CampaignEventSourceType = 'belot_win' | 'ludo_win' | 'svara_win' | 'package_purchase' | 'admin_adjustment'
+
+export type CampaignGameSourceType = 'belot_win' | 'ludo_win' | 'svara_win'
 
 export type CreditGameOrPurchaseEventInput =
   // didWin е ЗАДЪЛЖИТЕЛЕН за игрови събития — "Само при победа" checkbox
@@ -50,8 +60,60 @@ export type CreditGameOrPurchaseEventInput =
   // извикването — подава ВСЕКИ допустим реален участник, за да работи
   // 'all_participants' режимът; 'winner_only' си остава 0 единици за
   // губещите, точно както по-рано просто не бяха извиквани).
-  | { profileId: string; sourceType: 'belot_win' | 'ludo_win'; sourceId: string; eventAt: Date; stakeAmount: number; didWin: boolean }
+  // tableKind — действителният сървърен вид на масата (campaignTableKind.ts);
+  // null/липсва = неизвестен (допустим само за стара кампания без филтър).
+  | {
+      profileId: string
+      sourceType: CampaignGameSourceType
+      sourceId: string
+      eventAt: Date
+      stakeAmount: number
+      didWin: boolean
+      tableKind?: CampaignTableKind | null
+    }
   | { profileId: string; sourceType: 'package_purchase'; sourceId: string; eventAt: Date; packageKey: string }
+
+/** Един мач, всички участници — creditMatchParticipants (една транзакция на мач). */
+export type CreditMatchParticipantsInput = {
+  sourceType: CampaignGameSourceType
+  sourceId: string
+  eventAt: Date
+  stakeAmount: number
+  tableKind: CampaignTableKind | null
+  participants: ReadonlyArray<{ profileId: string; didWin: boolean }>
+}
+
+/**
+ * Уреден (изплатен) платен мач на „Свара“ — фактите за начисляването, еднакви
+ * за незабавната и повторната обработка: svara_match_finance (status='paid',
+ * участници, победител, фиксиран вход) + svara_match_snapshots.finished_at
+ * (действителният момент на приключване — по него се определя периодът).
+ */
+export type SvaraSettledMatchForCampaign = {
+  matchId: string
+  entryFee: number
+  participants: string[]
+  winnerProfileId: string
+  finishedAt: Date
+}
+
+/**
+ * Подсказка за повторната обработка: кои видове маси приема ПОНЕ ЕДНА
+ * кандидат-кампания (по всички нейни версии). Ред с вид, който никоя не
+ * приема, винаги завършва без запис (table_kind_excluded/no_eligible_campaign)
+ * — сканирането може да го прескочи. Надмножество по конструкция.
+ */
+export type CampaignCreditScanHints = {
+  acceptsPrivate: boolean
+  acceptsRandom: boolean
+  acceptsUnknown: boolean
+}
+
+export const PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS: CampaignCreditScanHints = {
+  acceptsPrivate: true,
+  acceptsRandom: true,
+  acceptsUnknown: true,
+}
 
 export type ManualAdjustmentInput = {
   campaignId: string
@@ -123,7 +185,15 @@ export type CreditCampaignUnitsResult =
   // ред, mirror на "липсваща конфигурация" прецедента). Третира се като
   // ОЧАКВАН, не грешка резултат навсякъде, където 'no_eligible_campaign'/
   // 'ineligible_profile' вече се третират така.
-  | { ok: false; reason: 'no_eligible_campaign' | 'campaign_already_archived' | 'negative_total_rejected' | 'ineligible_profile' | 'not_winner' }
+  // 'table_kind_excluded' — глобалният филтър на кампанията не допуска вида
+  // маса на мача (или видът е неизвестен при кампания с филтър). Също
+  // очакван изход без запис.
+  | { ok: false; reason: 'no_eligible_campaign' | 'campaign_already_archived' | 'negative_total_rejected' | 'ineligible_profile' | 'not_winner' | 'table_kind_excluded' }
+
+/** Очакван (не грешка) отказ — без запис и без лог за грешка. */
+export function isExpectedCampaignCreditSkip(reason: string): boolean {
+  return reason === 'no_eligible_campaign' || reason === 'ineligible_profile' || reason === 'not_winner' || reason === 'table_kind_excluded'
+}
 
 export type CampaignRewardNotificationSnapshot = {
   notificationId: string
@@ -246,6 +316,16 @@ export type CampaignCreditCandidateWindow = {
 export type CampaignCreditStore = {
   creditCampaignUnits: (input: CreditGameOrPurchaseEventInput) => CreditCampaignUnitsResult
   /**
+   * Всички участници на един мач в ЕДНА транзакция (само ако поне един има
+   * какво да запише — иначе без транзакция). Резултатите са в реда на
+   * participants; семантиката за всеки е като creditCampaignUnits.
+   */
+  creditMatchParticipants: (input: CreditMatchParticipantsInput) => Array<{ profileId: string; result: CreditCampaignUnitsResult }>
+  /** null — мачът не е уреден (status≠'paid'), няма победител или момент на приключване. */
+  readSvaraSettledMatch: (matchId: string) => SvaraSettledMatchForCampaign | null
+  /** Подсказка за сканирането (виж CampaignCreditScanHints). */
+  getCreditScanHints: () => CampaignCreditScanHints
+  /**
    * Евтина проверка само върху campaigns (без игрови ledger таблици): има ли
    * поне една кампания, която resolveCampaignForEvent() изобщо би могъл да
    * избере (CREDIT_CANDIDATE_CAMPAIGN_SQL). false означава, че ВСЯКО
@@ -308,7 +388,7 @@ export type CampaignCreditStore = {
    */
   getMatchCreditSnapshot: (
     profileId: string,
-    sourceType: 'belot_win' | 'ludo_win',
+    sourceType: CampaignGameSourceType,
     sourceId: string,
     expectedEventAtIso: string | null,
   ) => MatchCreditSnapshot | null
@@ -372,6 +452,37 @@ class NegativeTotalRejectedError extends Error {
 // (непроменено поведение). Единствен източник за selectCandidateCampaigns и
 // hasCreditCandidateCampaign — двете не бива да се разминават.
 const CREDIT_CANDIDATE_CAMPAIGN_SQL = `archived_at IS NULL AND status IN ('active', 'finished', 'stopped')`
+
+/**
+ * Общ парсер за реда на уреден мач на „Свара“ (незабавно начисляване и
+ * повторна обработка ползват ЕДНИ И СЪЩИ колони → еднакви факти). Невалиден
+ * ред → null (не се начислява; никога не се измислят стойности).
+ */
+export function parseSvaraSettledMatchRow(row: {
+  match_id: string
+  participants_json: string
+  winner_profile_id: string | null
+  entry_fee: unknown
+  finished_at: string | null
+}): SvaraSettledMatchForCampaign | null {
+  let participants: unknown
+  try {
+    participants = JSON.parse(row.participants_json)
+  } catch {
+    return null
+  }
+  if (!Array.isArray(participants) || participants.length < 2 || participants.length > 4) return null
+  if (participants.some((id) => typeof id !== 'string' || id.trim() === '')) return null
+  if (new Set(participants).size !== participants.length) return null
+  const winnerProfileId = row.winner_profile_id
+  if (winnerProfileId === null || !participants.includes(winnerProfileId)) return null
+  const entryFee = row.entry_fee
+  if (typeof entryFee !== 'number' || !Number.isSafeInteger(entryFee) || entryFee <= 0) return null
+  if (row.finished_at === null) return null
+  const finishedAt = new Date(dbDateToUtc(row.finished_at.includes('T') ? row.finished_at : row.finished_at.replace(' ', 'T')))
+  if (!Number.isFinite(finishedAt.getTime())) return null
+  return { matchId: row.match_id, entryFee, participants: participants as string[], winnerProfileId, finishedAt }
+}
 
 export async function createCampaignCreditStore(databaseFilePath: string): Promise<CampaignCreditStore> {
   const sqliteModule = await import('node:sqlite')
@@ -495,46 +606,61 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
   }
 
   // ─── Earn-rule lookup (§3 "Изчисляване на тематичните единици") ───
+  //
+  // Игри: campaignEarnRuleSet.ts — приоритет A (вид маса) → B (индивидуално
+  // правило, вкл. 0 единици) → C (общо правило) → D (нищо), по версията на
+  // правилата, действала в момента на приключване на мача.
 
-  const selectGameEarnRuleStatement = database.prepare(`
-    SELECT units_per_win, credit_mode FROM campaign_earn_rules WHERE campaign_id = ? AND game_kind = ? AND stake_amount = ? LIMIT 1;
-  `)
+  const ruleSetReader = createCampaignRuleSetReader(database)
 
   const selectPackageEarnRuleStatement = database.prepare(`
     SELECT units_per_purchase FROM campaign_package_earn_rules WHERE campaign_id = ? AND package_key = ? LIMIT 1;
   `)
 
-  // "Само при победа" (credit_mode='winner_only', default) — ако правило
-  // СЪЩЕСТВУВА за тая игра+залог и входът didWin=false, резултата е SKIP:
-  // НИКАКЪВ ledger/totals ред не се пише — точно както преди "Само при
-  // победа" checkbox-а (hook-овете просто НЕ викаха creditCampaignUnits за
-  // губещи участници, значи нямаше ред изобщо, не 0-единичен). Това е
-  // РАЗЛИЧНО от "липсваща конфигурация" прецедента (row === undefined по-
-  // долу), където ledger ред СЕ пише с units_amount=0 — там reconciliation
-  // идемпотентността изисква стабилен запис; тук губещ участник просто
-  // никога не е "в обхват" на тая кампания, mirror на no_eligible_campaign/
-  // ineligible_profile semantics (виж CreditCampaignUnitsResult.reason
-  // 'not_winner'). credit_mode='all_participants' -> никога SKIP, пълната
-  // units_per_win стойност, независимо от победа/загуба.
-  function resolveGameEarnRule(
-    campaignId: string, gameKind: 'belot' | 'ludo', stakeAmount: number,
-  ): { unitsPerWin: number; creditMode: string } | null {
-    const row = selectGameEarnRuleStatement.get(campaignId, gameKind, stakeAmount) as
-      | { units_per_win: number; credit_mode: string }
-      | undefined
-    return row === undefined ? null : { unitsPerWin: row.units_per_win, creditMode: row.credit_mode }
+  // "Само при победа" (credit_mode='winner_only', default) — ако приложимото
+  // правило (индивидуално или общо) е 'winner_only' и didWin=false,
+  // резултатът е SKIP ('not_winner'): НИКАКЪВ ledger/totals ред не се пише —
+  // точно както преди "Само при победа" checkbox-а. Това е РАЗЛИЧНО от
+  // "липсваща конфигурация" (D), където ledger ред СЕ пише с units_amount=0 —
+  // reconciliation идемпотентността изисква стабилен запис.
+  // 'table_kind_excluded' — също SKIP без запис.
+  type CreditDecision =
+    | { ok: false; reason: 'ineligible_profile' | 'no_eligible_campaign' | 'not_winner' | 'table_kind_excluded' }
+    | { ok: true; campaign: CampaignRow; unitsAmount: number }
+
+  function gameKindOfSource(sourceType: CampaignGameSourceType): CampaignGameKind {
+    return sourceType === 'belot_win' ? 'belot' : sourceType === 'ludo_win' ? 'ludo' : 'svara'
   }
 
-  function resolveUnitsAmountForEvent(campaignId: string, input: CreditGameOrPurchaseEventInput): number {
+  /**
+   * Пълното решение (само четене). Вика се ВЕДНЪЖ извън транзакцията
+   * (евтина предварителна проверка — без BEGIN IMMEDIATE, когато няма какво
+   * да се запише) и ОТНОВО вътре в нея (авторитетно). Кандидат-кампаниите са
+   * CREDIT_CANDIDATE_CAMPAIGN_SQL — активна И приключила/спряна, но още
+   * неархивирана: проверката никога не блокира дължимо закъсняло начисление.
+   */
+  function decideCredit(input: CreditGameOrPurchaseEventInput): CreditDecision {
+    // Фаза 5 — defense-in-depth и за package_purchase (виж
+    // isProfileEligibleForGameCredit doc коментара) — универсална за всеки
+    // автоматичен game/purchase credit път.
+    if (!isProfileEligibleForGameCredit(input.profileId)) return { ok: false, reason: 'ineligible_profile' }
+    const resolved = resolveCampaignForEvent(input.eventAt)
+    if (!resolved.ok) return { ok: false, reason: resolved.reason }
+    const campaignId = resolved.campaign.campaign_id
     if (input.sourceType === 'package_purchase') {
       const row = selectPackageEarnRuleStatement.get(campaignId, input.packageKey) as
         | { units_per_purchase: number }
         | undefined
-      return row?.units_per_purchase ?? 0
+      return { ok: true, campaign: resolved.campaign, unitsAmount: row?.units_per_purchase ?? 0 }
     }
-    const gameKind = input.sourceType === 'belot_win' ? 'belot' : 'ludo'
-    const rule = resolveGameEarnRule(campaignId, gameKind, input.stakeAmount)
-    return rule?.unitsPerWin ?? 0
+    const decision = decideCampaignGameCredit(ruleSetReader.ruleSetAt(campaignId, input.eventAt.toISOString()), {
+      gameKind: gameKindOfSource(input.sourceType),
+      stakeAmount: input.stakeAmount,
+      didWin: input.didWin,
+      tableKind: input.tableKind ?? null,
+    })
+    if (decision.kind !== 'units') return { ok: false, reason: decision.kind }
+    return { ok: true, campaign: resolved.campaign, unitsAmount: decision.units }
   }
 
   // ─── Ledger / totals ───
@@ -609,7 +735,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
 
   function getMatchCreditSnapshotInternal(
     profileId: string,
-    sourceType: 'belot_win' | 'ludo_win',
+    sourceType: CampaignGameSourceType,
     sourceId: string,
     expectedEventAtIso: string | null,
   ): MatchCreditSnapshot | null {
@@ -1023,37 +1149,109 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     }
   }
 
+  const selectExistingLedgerRowStatement = database.prepare(`
+    SELECT 1 AS found FROM campaign_unit_ledger
+    WHERE campaign_id = ? AND profile_id = ? AND source_type = ? AND source_id = ?
+    LIMIT 1;
+  `)
+
+  /**
+   * Предварителна проверка БЕЗ транзакция: null → има какво да се запише
+   * (следва BEGIN IMMEDIATE); иначе готовият резултат — идентичен с този,
+   * който транзакцията би върнала (отказ без запис или вече начислено).
+   */
+  function precheckCredit(input: CreditGameOrPurchaseEventInput): CreditCampaignUnitsResult | null {
+    const decision = decideCredit(input)
+    if (!decision.ok) return { ok: false, reason: decision.reason }
+    const campaignId = decision.campaign.campaign_id
+    if (selectExistingLedgerRowStatement.get(campaignId, input.profileId, input.sourceType, input.sourceId) !== undefined) {
+      return {
+        ok: true,
+        campaignId,
+        alreadyCredited: true,
+        unitsCredited: 0,
+        unitsTotal: getProfileCampaignTotalInternal(campaignId, input.profileId),
+        grantedRewards: [],
+        skippedRewards: [],
+        notification: null,
+      }
+    }
+    return null
+  }
+
+  /** Авторитетното решение + запис — САМО вътре в отворена транзакция. */
+  function creditInCurrentTransaction(input: CreditGameOrPurchaseEventInput): CreditCampaignUnitsResult {
+    const decision = decideCredit(input)
+    if (!decision.ok) return { ok: false, reason: decision.reason }
+    return creditCore(decision.campaign, input.profileId, input.sourceType, input.sourceId, decision.unitsAmount, input.eventAt.toISOString())
+  }
+
   function creditCampaignUnits(input: CreditGameOrPurchaseEventInput): CreditCampaignUnitsResult {
-    return runInTransaction(() => {
-      // Фаза 5 — defense-in-depth разширена и за package_purchase. На
-      // практика payer-ите на реални Stripe покупки минават през login,
-      // не biha стигнали дотук като bot/guest-trial, но проверката е
-      // универсална по дизайн (виж isProfileEligibleForGameCredit doc
-      // коментара) — безопасно е да покрива ВСЕКИ автоматичен game/purchase
-      // credit път, не само двата изрично тестваните досега.
-      if (
-        (input.sourceType === 'belot_win' || input.sourceType === 'ludo_win' || input.sourceType === 'package_purchase') &&
-        !isProfileEligibleForGameCredit(input.profileId)
-      ) {
-        return { ok: false, reason: 'ineligible_profile' }
-      }
-      const resolved = resolveCampaignForEvent(input.eventAt)
-      if (!resolved.ok) return { ok: false, reason: resolved.reason }
+    const precheck = precheckCredit(input)
+    if (precheck !== null) return precheck
+    return runInTransaction(() => creditInCurrentTransaction(input))
+  }
 
-      // "Само при победа" gate — ПРЕДИ creditCore, виж resolveGameEarnRule
-      // doc коментара по-горе за пълния "защо SKIP, не 0-единичен ред"
-      // rationale. package_purchase няма win/loss концепция — не засегнат.
-      if (input.sourceType === 'belot_win' || input.sourceType === 'ludo_win') {
-        const gameKind = input.sourceType === 'belot_win' ? 'belot' : 'ludo'
-        const rule = resolveGameEarnRule(resolved.campaign.campaign_id, gameKind, input.stakeAmount)
-        if (rule !== null && rule.creditMode === 'winner_only' && !input.didWin) {
-          return { ok: false, reason: 'not_winner' }
-        }
-      }
-
-      const unitsAmount = resolveUnitsAmountForEvent(resolved.campaign.campaign_id, input)
-      return creditCore(resolved.campaign, input.profileId, input.sourceType, input.sourceId, unitsAmount, input.eventAt.toISOString())
+  function creditMatchParticipants(input: CreditMatchParticipantsInput): Array<{ profileId: string; result: CreditCampaignUnitsResult }> {
+    const events = input.participants.map((participant) => ({
+      profileId: participant.profileId,
+      sourceType: input.sourceType,
+      sourceId: input.sourceId,
+      eventAt: input.eventAt,
+      stakeAmount: input.stakeAmount,
+      didWin: participant.didWin,
+      tableKind: input.tableKind,
+    }))
+    const results = new Map<number, CreditCampaignUnitsResult>()
+    const pending: number[] = []
+    events.forEach((event, index) => {
+      const precheck = precheckCredit(event)
+      if (precheck === null) pending.push(index)
+      else results.set(index, precheck)
     })
+    if (pending.length > 0) {
+      // Игровите начисления са >= 0 — NegativeTotalRejectedError не е възможен;
+      // всяка друга грешка връща ЦЕЛИЯ мач (повторната обработка го довършва).
+      runInSimpleTransaction(() => {
+        for (const index of pending) results.set(index, creditInCurrentTransaction(events[index]!))
+      })
+    }
+    return events.map((event, index) => ({ profileId: event.profileId, result: results.get(index)! }))
+  }
+
+  // ─── „Свара“: уреден платен мач (лениво — таблиците идват от по-нови миграции) ───
+
+  let selectSvaraSettledMatchStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+
+  function readSvaraSettledMatch(matchId: string): SvaraSettledMatchForCampaign | null {
+    selectSvaraSettledMatchStatement ??= database.prepare(`
+      SELECT f.match_id AS match_id, f.participants_json AS participants_json, f.winner_profile_id AS winner_profile_id,
+             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at
+      FROM svara_match_finance f
+      JOIN svara_match_snapshots s ON s.match_id = f.match_id
+      WHERE f.match_id = ? AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
+        AND s.match_status = 'finished' AND s.finished_at IS NOT NULL
+      LIMIT 1;
+    `)
+    const row = selectSvaraSettledMatchStatement.get(matchId) as
+      | { match_id: string; participants_json: string; winner_profile_id: string; entry_fee: unknown; finished_at: string }
+      | undefined
+    if (row === undefined) return null
+    return parseSvaraSettledMatchRow(row)
+  }
+
+  // ─── Подсказки за сканирането ───
+
+  function getCreditScanHints(): CampaignCreditScanHints {
+    const hints: CampaignCreditScanHints = { acceptsPrivate: false, acceptsRandom: false, acceptsUnknown: false }
+    for (const campaign of selectAllCreditCandidateCampaignsStatement.all() as CampaignRow[]) {
+      for (const rules of campaignRuleTimelineSets(ruleSetReader.loadTimeline(campaign.campaign_id))) {
+        if (isCampaignTableKindEligible(rules.tableKinds, 'private')) hints.acceptsPrivate = true
+        if (isCampaignTableKindEligible(rules.tableKinds, 'random')) hints.acceptsRandom = true
+        if (isCampaignTableKindEligible(rules.tableKinds, null)) hints.acceptsUnknown = true
+      }
+    }
+    return hints
   }
 
   const insertManualAdjustmentStatement = database.prepare(`
@@ -1422,6 +1620,9 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
 
   return {
     creditCampaignUnits,
+    creditMatchParticipants,
+    readSvaraSettledMatch,
+    getCreditScanHints,
     hasCreditCandidateCampaign,
     listCreditCandidateWindows,
     applyManualAdjustment,

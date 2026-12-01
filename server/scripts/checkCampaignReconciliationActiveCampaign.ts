@@ -554,7 +554,7 @@ await check('[W6] сканират се само редовете в интер�
   await runTicks(job, 1)
   assert.equal(calls.length, 7, `only in-window rows are credited/attempted (ludo = 2 участника), got ${calls.length}`)
   const rows = job.getHealth().lastTickRowsBySource!
-  assert.deepEqual({ ...rows }, { belotPrimary: 1, belotLegacy: 1, ludo: 2, coin: 1, bundle: 1, vip: 1 })
+  assert.deepEqual({ ...rows }, { belotPrimary: 1, belotLegacy: 1, ludo: 2, svara: 0, coin: 1, bundle: 1, vip: 1 })
 
   const before = cursorStates(env)
   const raceJob = makeJob(env, { store, extra: { getCreditCandidateWindows: () => [] } })
@@ -690,14 +690,14 @@ await check('[E4] source guard: row-value предикати, прозорец �
   assert.ok(hooks.includes('AND (bmcl.ended_at, bmcl.match_scope, bmcl.profile_id) > (?, ?, ?)'))
   assert.ok(hooks.includes('AND (bmcl.ended_at, bmcl.match_scope, bmcl.profile_id) <= (?, ?, ?)'))
   assert.ok(!hooks.includes('bmcl.ended_at > ?') && !hooks.includes('bmcl.ended_at < ?'), 'old Belot primary OR predicates still present')
-  for (const column of ['bmcl.ended_at', 'pmr.completed_at', 'lrm.finished_at']) {
+  for (const column of ['bmcl.ended_at', 'pmr.completed_at', 'lrm.finished_at', 's.finished_at']) {
     assert.ok(hooks.includes(`reconciliationEventWindowClause('${column}', bounds.eventWindow)`), column)
   }
   assert.ok(purchases.includes(`reconciliationEventWindowClause('t.credited_at', bounds.eventWindow)`))
   // всички 6 източника минават през общото сканиране с ограничен брой прегледани редове
-  assert.equal(hooks.split('await runBoundedReconciliationScan<').length - 1, 3, 'belot primary + legacy + ludo')
+  assert.equal(hooks.split('await runBoundedReconciliationScan<').length - 1, 4, 'belot primary + legacy + ludo + svara')
   assert.equal(purchases.split('await runBoundedReconciliationScan<').length - 1, 1, 'coin/bundle/vip (обща функция)')
-  for (const rowSource of ["'belotPrimary'", "'belotLegacy'", "'ludo'"]) assert.ok(hooks.includes(`rowSource: ${rowSource},`), rowSource)
+  for (const rowSource of ["'belotPrimary'", "'belotLegacy'", "'ludo'", "'svara'"]) assert.ok(hooks.includes(`rowSource: ${rowSource},`), rowSource)
   // "вече начислено" не е във WHERE на страниците (иначе LIMIT не ограничава прегледаните редове)
   assert.ok(hooks.includes('THEN 1 ELSE 0 END AS needs_credit') && purchases.includes('THEN 1 ELSE 0 END AS needs_credit'))
   // C1 legacy предикатите остават буквално
@@ -818,7 +818,7 @@ await check('[C1] контролер: бюджет по редове и по в�
   assert.equal(stats.busyMs, 52)
   assert.equal(stats.maxSqlMs, 7)
   assert.equal(stats.maxSqlLabel, 'x.select')
-  assert.deepEqual({ ...stats.rowsBySource }, { belotPrimary: 2, belotLegacy: 0, ludo: 1, coin: 2, bundle: 0, vip: 0 })
+  assert.deepEqual({ ...stats.rowsBySource }, { belotPrimary: 2, belotLegacy: 0, ludo: 1, svara: 0, coin: 2, bundle: 0, vip: 0 })
   // checkpoint без изчерпан бюджет не освобождава
   let c2 = 0
   let y2 = 0
@@ -865,8 +865,9 @@ await check('[C2] cursor-ът е записан при ВСЯКО освобож
   const health = job.getHealth()
   assert.equal(health.lastError, null)
   assert.ok(yields >= Math.floor((260 + 20 * ROWS_PER_SEED) / 50), `yields=${yields}`)
-  // порциите приключват и при всяко освобождаване, и при трите await import('node:sqlite')
-  assert.equal(health.lastTickSlices, yields + 3 + 1)
+  // порциите приключват и при всяко освобождаване, и при четирите await import('node:sqlite')
+  // (Белот, Ludo, „Свара“ — Етап 2 на кампаниите, покупки)
+  assert.equal(health.lastTickSlices, yields + 4 + 1)
   assert.equal(ledgerCount(env), 260 + 20 * EXPECTED_EXTRA_ROWS_PER_SEED)
 
   // default (setImmediate) — таймер/immediate на друг "клиент" се изпълнява ПО ВРЕМЕ на tick-а
@@ -1089,7 +1090,7 @@ await check('[M1] health: duration >= busy >= maxSlice, slices, SQL max+label, �
   assert.ok(Math.abs(sliceDurations.reduce((a, b) => a + b, 0) - h.lastTickBusyMs!) < 0.05)
   assert.ok(h.lastTickMaxSqlMs !== null && typeof h.lastTickMaxSqlLabel === 'string' && h.lastTickMaxSqlLabel.length > 0)
   assert.ok(h.lastTickSqlTotalMs !== null && h.lastTickSqlTotalMs <= h.lastTickBusyMs! + 0.05)
-  assert.deepEqual({ ...h.lastTickRowsBySource! }, { belotPrimary: 150, belotLegacy: 20, ludo: 40, coin: 20, bundle: 20, vip: 20 })
+  assert.deepEqual({ ...h.lastTickRowsBySource! }, { belotPrimary: 150, belotLegacy: 20, ludo: 40, svara: 0, coin: 20, bundle: 20, vip: 20 })
   for (const [source, processedRows] of Object.entries(h.lastTickRowsBySource!)) {
     assert.ok(h.lastTickExaminedBySource![source as keyof typeof h.lastTickExaminedBySource] >= processedRows, `examined < processed for ${source}`)
   }
@@ -1102,7 +1103,7 @@ await check('[M1] health: duration >= busy >= maxSlice, slices, SQL max+label, �
   assert.equal(s.lastSkipReason, 'no_credit_candidate_campaign')
   assert.equal(s.lastTickSlices, 1)
   assert.equal(s.lastTickEventWindow, null)
-  assert.deepEqual({ ...s.lastTickRowsBySource! }, { belotPrimary: 0, belotLegacy: 0, ludo: 0, coin: 0, bundle: 0, vip: 0 })
+  assert.deepEqual({ ...s.lastTickRowsBySource! }, { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, coin: 0, bundle: 0, vip: 0 })
 })
 
 // ════════════════════════ Производителност ════════════════════════

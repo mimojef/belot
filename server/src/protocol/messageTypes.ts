@@ -605,8 +605,10 @@ export type ClientMessage =
       // проверява само когато е нужно, виж index.ts handler-а и
       // campaignCreditStore.ts::getMatchCreditSnapshot (expectedEventAtIso
       // параметър вече nullable).
+      // „Свара“ (Етап 2 на кампаниите) — като Ludo: roomId носи matchId
+      // (уникален за мача, source_id на 'svara_win'), без matchEndedAt.
       type: 'request_campaign_match_credit'
-      gameKind: 'belot' | 'ludo'
+      gameKind: 'belot' | 'ludo' | 'svara'
       roomId: RoomId
       matchEndedAt?: number
     }

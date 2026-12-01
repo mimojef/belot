@@ -35,7 +35,13 @@ export type LudoRoomMatchStore = {
     playerCount: 2 | 4
     players: LudoRoomMatchOccupant[]
   }) => void
-  recordMatchFinished: (matchId: string, winnerProfileId: string | null) => void
+  /**
+   * finishedAt — трайният момент на действителното приключване ("YYYY-MM-DD
+   * HH:MM:SS" от active_ludo_match_snapshots.finished_at), за да имат
+   * кампаниите ЕДИН момент за незабавната и повторната обработка. Липсва →
+   * CURRENT_TIMESTAMP (досегашното). Вече записан момент никога не се сменя.
+   */
+  recordMatchFinished: (matchId: string, winnerProfileId: string | null, finishedAt?: string | null) => void
   listPlayingMatches: () => LudoRoomMatchRecord[]
   /** finished_at >= now - visibilityHours (SQLite native datetime('now', ...) сравнение — виж privateRoomMatchStore.ts за established конвенцията). */
   listFinishedMatches: (visibilityHours: number) => LudoRoomMatchRecord[]
@@ -92,7 +98,7 @@ export async function createLudoRoomMatchStore(
     UPDATE ludo_room_matches
     SET status = 'finished',
         winner_profile_id = ?,
-        finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP)
+        finished_at = COALESCE(finished_at, ?, CURRENT_TIMESTAMP)
     WHERE match_id = ?;
   `)
 
@@ -147,8 +153,9 @@ export async function createLudoRoomMatchStore(
     )
   }
 
-  function recordMatchFinished(matchId: string, winnerProfileId: string | null): void {
-    finishMatchStatement.run(winnerProfileId, matchId)
+  function recordMatchFinished(matchId: string, winnerProfileId: string | null, finishedAt: string | null = null): void {
+    const durableFinishedAt = typeof finishedAt === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(finishedAt) ? finishedAt : null
+    finishMatchStatement.run(winnerProfileId, durableFinishedAt, matchId)
   }
 
   function listPlayingMatches(): LudoRoomMatchRecord[] {

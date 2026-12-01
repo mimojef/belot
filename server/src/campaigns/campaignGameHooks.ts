@@ -65,7 +65,9 @@ import { dbDateToUtc } from '../db/dbDate.js'
 // cause/rationale на Фаза 6.1.
 import { getRoomStakeLedgerScope } from '../db/matchEconomyStore.js'
 import { isCampaignsFeatureEnabled } from './campaignsFeatureFlag.js'
-import type { CampaignCreditStore } from './campaignCreditStore.js'
+import type { CampaignCreditScanHints, CampaignCreditStore } from './campaignCreditStore.js'
+import { isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
+import { LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
 // type-only — campaignPurchaseHooks.ts самата ИМПОРТИРА cursor helper-ите
 // от тоя файл (виж по-долу); пълен VALUE import тук би създал circular
 // runtime dependency между двата модула. Самата reconcile функция се
@@ -161,6 +163,9 @@ export function recordBelotMatchForCampaign(deps: {
     const eventAt = new Date(state.matchEnded.endedAt)
     const winnerTeam = state.matchEnded.winnerTeam
     const matchSourceId = getRoomStakeLedgerScope(room)
+    // Действителният вид на масата (същата функция записва
+    // belot_match_completion_ledger.table_kind — еднакво при повторна обработка).
+    const tableKind = resolveBelotRoomTableKind(room.config)
 
     // Итерира ВСИЧКИ seats (не само печелившия отбор) — "Само при победа"
     // (credit_mode) решението се прави вътре в resolveUnitsAmountForEvent,
@@ -179,9 +184,10 @@ export function recordBelotMatchForCampaign(deps: {
         eventAt,
         stakeAmount,
         didWin,
+        tableKind,
       })
 
-      if (!result.ok && result.reason !== 'no_eligible_campaign' && result.reason !== 'ineligible_profile' && result.reason !== 'not_winner') {
+      if (!result.ok && !isExpectedCampaignCreditSkip(result.reason)) {
         console.error(
           `[campaign-game-hooks] belot campaign credit failed room=${room.id} match=${matchSourceId} profile=${profileId} reason=${result.reason}`,
         )
@@ -230,9 +236,10 @@ export function recordLudoMatchForCampaign(deps: {
         eventAt,
         stakeAmount: snapshot.stake,
         didWin,
+        tableKind: LUDO_MATCH_TABLE_KIND,
       })
 
-      if (!result.ok && result.reason !== 'no_eligible_campaign' && result.reason !== 'ineligible_profile' && result.reason !== 'not_winner') {
+      if (!result.ok && !isExpectedCampaignCreditSkip(result.reason)) {
         console.error(
           `[campaign-game-hooks] ludo campaign credit failed match=${snapshot.matchId} profile=${player.profileId} reason=${result.reason} (fast-path miss — reconciliation job ще го довърши)`,
         )
@@ -246,6 +253,55 @@ export function recordLudoMatchForCampaign(deps: {
     return allOk
   } catch (error) {
     console.error('[campaign-game-hooks] unexpected error crediting ludo match (fast-path miss — reconciliation job ще го довърши)', error)
+    return false
+  }
+}
+
+/**
+ * „Свара“ — извиква се от лобито СЛЕД успешно уреждане на платен мач
+ * (svara_match_finance.status='paid', виж createSvaraLobby onPaidMatchSettled).
+ * Фактите се четат от базата (campaignCreditStore.readSvaraSettledMatch) —
+ * ТЕ СЪЩИТЕ колони, които ползва повторната обработка: участници, победител,
+ * фиксиран вход и действителният момент на приключване (finished_at — по него
+ * се определя периодът на кампанията, не по момента на уреждането).
+ * Без победител/неуреден мач → нищо. Всички участници — ЕДНА транзакция
+ * (и никаква, ако няма какво да се запише). Никога не хвърля.
+ */
+export function recordSvaraMatchForCampaign(deps: {
+  campaignCreditStore: CampaignCreditStore
+  matchId: string
+  /** Фаза 9 — виж doc коментара на recordBelotMatchForCampaign-ия еднакъв параметър по-горе. */
+  onRewardNotification?: (profileId: string, notification: import('./campaignCreditStore.js').CampaignRewardNotificationForPush) => void
+}): boolean {
+  try {
+    if (!isCampaignsFeatureEnabled()) return true
+    const { campaignCreditStore, matchId, onRewardNotification } = deps
+    const match = campaignCreditStore.readSvaraSettledMatch(matchId)
+    if (match === null) return true
+    const results = campaignCreditStore.creditMatchParticipants({
+      sourceType: 'svara_win',
+      sourceId: match.matchId,
+      eventAt: match.finishedAt,
+      stakeAmount: match.entryFee,
+      tableKind: SVARA_MATCH_TABLE_KIND,
+      participants: match.participants.map((profileId) => ({ profileId, didWin: profileId === match.winnerProfileId })),
+    })
+    let allOk = true
+    for (const { profileId, result } of results) {
+      if (!result.ok && !isExpectedCampaignCreditSkip(result.reason)) {
+        console.error(
+          `[campaign-game-hooks] svara campaign credit failed match=${match.matchId} profile=${profileId} reason=${result.reason} (fast-path miss — reconciliation job ще го довърши)`,
+        )
+        allOk = false
+        continue
+      }
+      if (result.ok && result.notification !== null) {
+        onRewardNotification?.(profileId, result.notification)
+      }
+    }
+    return allOk
+  } catch (error) {
+    console.error('[campaign-game-hooks] unexpected error crediting svara match (fast-path miss — reconciliation job ще го довърши)', error)
     return false
   }
 }
@@ -312,6 +368,23 @@ export type ReconciliationBounds = {
   /** Етап 2 — прегледани редове на заявка (default 1000) и на tick за източник (default 20 000). */
   pageSize?: number
   maxExaminedRows?: number
+  /**
+   * Подсказка: видове маси, които приема поне една кандидат-кампания
+   * (campaignCreditStore.getCreditScanHints). Само в durable cursor режим:
+   * ред с вид, който никоя не приема, не изисква обработка (би завършил
+   * без запис). undefined -> всички (досегашното поведение).
+   */
+  scanHints?: CampaignCreditScanHints
+}
+
+/** 0/1 параметри за SQL флага needs_credit. */
+function scanHintParams(hints: CampaignCreditScanHints | undefined): { privateParam: number; randomParam: number; unknownParam: number } {
+  const resolved = hints ?? PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS
+  return {
+    privateParam: resolved.acceptsPrivate ? 1 : 0,
+    randomParam: resolved.acceptsRandom ? 1 : 0,
+    unknownParam: resolved.acceptsUnknown ? 1 : 0,
+  }
 }
 
 const RECONCILIATION_UNBOUNDED_SINCE_ISO = '1970-01-01T00:00:00.000Z'
@@ -330,7 +403,7 @@ const RECONCILIATION_INITIAL_CURSOR = { eventAt: '', sourceId: '', profileId: ''
 // doc коментара за пълния "защо" (без собствен cursor, постоянно
 // недопустим prefix на пагинацията би блокирал напредването към следващи,
 // допустими редове).
-export type ReconciliationSourceType = 'belot_win' | 'belot_win_legacy' | 'ludo_win' | 'package_purchase_coin' | 'package_purchase_bundle' | 'package_purchase_vip'
+export type ReconciliationSourceType = 'belot_win' | 'belot_win_legacy' | 'ludo_win' | 'svara_win' | 'package_purchase_coin' | 'package_purchase_bundle' | 'package_purchase_vip'
 
 export type ReconciliationCursor = {
   eventAt: string
@@ -516,10 +589,10 @@ export function reconciliationEventWindowClause(
   }
 }
 
-export type ReconciliationRowSource = 'belotPrimary' | 'belotLegacy' | 'ludo' | 'coin' | 'bundle' | 'vip'
+export type ReconciliationRowSource = 'belotPrimary' | 'belotLegacy' | 'ludo' | 'svara' | 'coin' | 'bundle' | 'vip'
 
 export const RECONCILIATION_ROW_SOURCES: readonly ReconciliationRowSource[] = [
-  'belotPrimary', 'belotLegacy', 'ludo', 'coin', 'bundle', 'vip',
+  'belotPrimary', 'belotLegacy', 'ludo', 'svara', 'coin', 'bundle', 'vip',
 ]
 
 export type ReconciliationSliceStats = {
@@ -579,8 +652,8 @@ export function createReconciliationSliceController(
     sqlTotalMs: 0,
     maxSqlMs: 0,
     maxSqlLabel: null,
-    rowsBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, coin: 0, bundle: 0, vip: 0 },
-    examinedBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, coin: 0, bundle: 0, vip: 0 },
+    rowsBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, coin: 0, bundle: 0, vip: 0 },
+    examinedBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, coin: 0, bundle: 0, vip: 0 },
   }
   let sliceStartedAt = options.nowMs()
   let rowsInSlice = 0
@@ -758,7 +831,7 @@ function reconciliationCursorParams(cursor: ReconciliationCursor | null): string
 export function createReconciliationPageSelector<Row>(
   database: SqliteDatabase,
   buildSql: (hasLower: boolean, hasUpper: boolean) => string,
-  prefixParams: readonly string[],
+  prefixParams: readonly (string | number)[],
 ): (bounds: ReconciliationPageBounds, pageLimit: number) => Row[] {
   const statements = new Map<string, ReturnType<SqliteDatabase['prepare']>>()
   return (bounds, pageLimit) => {
@@ -902,6 +975,7 @@ export async function reconcileMissingBelotCampaignCredits(
       stake_amount: number
       ended_at: string
       did_win: number
+      table_kind: string | null
     }
 
     const NOT_ALREADY_CREDITED_NEW_SQL = `
@@ -946,9 +1020,12 @@ export async function reconcileMissingBelotCampaignCredits(
     // позволява seek по idx_belot_match_completion_ledger_campaign_reconciliation_seek
     // в реда на ORDER BY, без TEMP B-TREE (виж 20261105_002 миграцията).
     const belotWindow = reconciliationEventWindowClause('bmcl.ended_at', bounds.eventWindow)
+    // Подсказка за вида маса (само durable режим, виж ReconciliationBounds.scanHints).
+    const hintParams = scanHintParams(bounds.scanHints)
     const selectNewMissingCreditsSinceStatement = database.prepare(`
       SELECT bmcl.match_scope AS match_scope, bmcl.profile_id AS profile_id, bmcl.room_id AS room_id,
-             bmcl.stake_amount AS stake_amount, bmcl.ended_at AS ended_at, bmcl.did_win AS did_win
+             bmcl.stake_amount AS stake_amount, bmcl.ended_at AS ended_at, bmcl.did_win AS did_win,
+             bmcl.table_kind AS table_kind
       FROM belot_match_completion_ledger bmcl
       WHERE bmcl.is_guest_trial = 0
         AND bmcl.profile_id IS NOT NULL${belotWindow.sql}
@@ -970,7 +1047,9 @@ export async function reconcileMissingBelotCampaignCredits(
     const selectBelotPrimaryPage = createReconciliationPageSelector<BelotNewPageRow>(database, (hasLower, hasUpper) => `
       SELECT bmcl.match_scope AS match_scope, bmcl.profile_id AS profile_id, bmcl.room_id AS room_id,
              bmcl.stake_amount AS stake_amount, bmcl.ended_at AS ended_at, bmcl.did_win AS did_win,
-             CASE WHEN ${NOT_ALREADY_CREDITED_NEW_SQL}
+             bmcl.table_kind AS table_kind,
+             CASE WHEN ((bmcl.table_kind = 'private' AND ?) OR (bmcl.table_kind = 'random' AND ?) OR (bmcl.table_kind IS NULL AND ?))
+               AND ${NOT_ALREADY_CREDITED_NEW_SQL}
                AND ${NOT_TOURNAMENT_MATCH_SQL('bmcl.room_id')}
              THEN 1 ELSE 0 END AS needs_credit
       FROM belot_match_completion_ledger bmcl
@@ -978,7 +1057,7 @@ export async function reconcileMissingBelotCampaignCredits(
         AND bmcl.profile_id IS NOT NULL${belotWindow.sql}${hasLower ? BELOT_PRIMARY_AFTER_CURSOR_SQL : ''}${hasUpper ? BELOT_PRIMARY_THROUGH_CURSOR_SQL : ''}
       ORDER BY bmcl.ended_at ASC, bmcl.match_scope ASC, bmcl.profile_id ASC
       LIMIT ?;
-    `, belotWindow.params)
+    `, [hintParams.privateParam, hintParams.randomParam, hintParams.unknownParam, ...belotWindow.params])
 
     const processBelotPrimaryRow = (row: BelotNewMissingCreditRow): void => {
       result.scanned += 1
@@ -991,11 +1070,13 @@ export async function reconcileMissingBelotCampaignCredits(
           eventAt: new Date(dbDateToUtc(row.ended_at)),
           stakeAmount: row.stake_amount,
           didWin: row.did_win === 1,
+          // Трайният вид от приключването (NULL = неизвестен).
+          tableKind: row.table_kind === 'private' || row.table_kind === 'random' ? row.table_kind : null,
         })
 
         if (creditResult.ok) {
           result.credited += 1
-        } else if (creditResult.reason !== 'no_eligible_campaign' && creditResult.reason !== 'ineligible_profile' && creditResult.reason !== 'not_winner') {
+        } else if (!isExpectedCampaignCreditSkip(creditResult.reason)) {
           console.error(
             `[campaign-game-hooks] belot reconciliation credit failed match=${row.match_scope} profile=${row.profile_id} reason=${creditResult.reason}`,
           )
@@ -1131,7 +1212,7 @@ export async function reconcileMissingBelotCampaignCredits(
     type BelotLegacyPageRow = BelotLegacyMissingCreditRow & { needs_credit: number }
     const selectLegacyPage = createReconciliationPageSelector<BelotLegacyPageRow>(database, (hasLower, hasUpper) => `
       SELECT pmr.room_id AS room_id, pmr.profile_id AS profile_id, pmr.completed_at AS completed_at, pmr.did_win AS did_win,
-             CASE WHEN ${NOT_IN_NEW_LEDGER_SQL}
+             CASE WHEN ? AND ${NOT_IN_NEW_LEDGER_SQL}
                AND ${NOT_ALREADY_CREDITED_LEGACY_SQL}
                AND ${NOT_TOURNAMENT_MATCH_SQL('pmr.room_id')}
              THEN 1 ELSE 0 END AS needs_credit
@@ -1140,7 +1221,7 @@ export async function reconcileMissingBelotCampaignCredits(
         AND pmr.profile_id IS NOT NULL${legacyWindow.sql}${hasLower ? LEGACY_AFTER_CURSOR_SQL : ''}${hasUpper ? LEGACY_THROUGH_CURSOR_SQL : ''}
       ORDER BY pmr.completed_at ASC, pmr.room_id ASC, pmr.profile_id ASC
       LIMIT ?;
-    `, legacyWindow.params)
+    `, [hintParams.unknownParam, ...legacyWindow.params])
 
     const selectOwnStakeDebitStatement = database.prepare(`
       SELECT amount FROM match_economy_ledger
@@ -1195,11 +1276,13 @@ export async function reconcileMissingBelotCampaignCredits(
           eventAt: new Date(dbDateToUtc(row.completed_at)),
           stakeAmount,
           didWin: row.did_win === 1,
+          // Исторически ред — видът на масата е неизвестен (не се класифицира).
+          tableKind: null,
         })
 
         if (creditResult.ok) {
           result.credited += 1
-        } else if (creditResult.reason !== 'no_eligible_campaign' && creditResult.reason !== 'ineligible_profile' && creditResult.reason !== 'not_winner') {
+        } else if (!isExpectedCampaignCreditSkip(creditResult.reason)) {
           console.error(
             `[campaign-game-hooks] belot reconciliation (legacy sweep) credit failed room=${row.room_id} profile=${row.profile_id} reason=${creditResult.reason}`,
           )
@@ -1329,14 +1412,14 @@ export async function reconcileMissingLudoCampaignCredits(
     const selectLudoPage = createReconciliationPageSelector<LudoPageRow>(database, (hasLower, hasUpper) => `
       SELECT lrm.match_id AS match_id, ${PARTICIPANT_PROFILE_ID_SQL} AS participant_profile_id,
              lrm.winner_profile_id AS winner_profile_id, lrm.stake AS stake, lrm.finished_at AS finished_at,
-             CASE WHEN ${NOT_ALREADY_CREDITED_LUDO_SQL} THEN 1 ELSE 0 END AS needs_credit
+             CASE WHEN ? AND ${NOT_ALREADY_CREDITED_LUDO_SQL} THEN 1 ELSE 0 END AS needs_credit
       FROM ludo_room_matches lrm, json_each(lrm.players_json) je
       WHERE lrm.status = 'finished'
         AND lrm.winner_profile_id IS NOT NULL${ludoWindow.sql}
         AND lrm.finished_at IS NOT NULL${hasLower ? LUDO_AFTER_CURSOR_SQL : ''}${hasUpper ? LUDO_THROUGH_CURSOR_SQL : ''}
       ORDER BY lrm.finished_at ASC, lrm.match_id ASC, participant_profile_id ASC
       LIMIT ?;
-    `, ludoWindow.params)
+    `, [scanHintParams(bounds.scanHints).privateParam, ...ludoWindow.params])
 
     const processLudoRow = (row: LudoMissingCreditRow): void => {
       result.scanned += 1
@@ -1349,11 +1432,12 @@ export async function reconcileMissingLudoCampaignCredits(
           eventAt: new Date(dbDateToUtc(row.finished_at)),
           stakeAmount: row.stake,
           didWin: row.participant_profile_id === row.winner_profile_id,
+          tableKind: LUDO_MATCH_TABLE_KIND,
         })
 
         if (creditResult.ok) {
           result.credited += 1
-        } else if (creditResult.reason !== 'no_eligible_campaign' && creditResult.reason !== 'ineligible_profile' && creditResult.reason !== 'not_winner') {
+        } else if (!isExpectedCampaignCreditSkip(creditResult.reason)) {
           console.error(
             `[campaign-game-hooks] ludo reconciliation credit failed match=${row.match_id} profile=${row.participant_profile_id} reason=${creditResult.reason}`,
           )
@@ -1392,6 +1476,154 @@ export async function reconcileMissingLudoCampaignCredits(
   return result
 }
 
+export type SvaraCampaignReconciliationResult = {
+  scanned: number
+  credited: number
+  skippedInvalid: number
+  failed: number
+  cursorWrapped: boolean
+}
+
+/**
+ * „Свара“ reconciliation — durable източници: svara_match_finance (само
+ * status='paid' с победител — успешно уреден платен мач; held/refunded/
+ * collected никога) + svara_match_snapshots.finished_at (действителният
+ * момент на приключване; приключилият snapshot е неизменим). Разгъва се по
+ * участник (participants_json, json_each). Cursor 'svara_win' по
+ * (finished_at, match_id, участник) — seek по
+ * idx_svara_match_snapshots_finished_at (частичен, match_status='finished');
+ * тежкият snapshot_json НЕ се чете. Мач, уреден по-късно (held → paid от
+ * админ), се хваща при следващия цикъл (cursor-ът прави wrap).
+ */
+export async function reconcileMissingSvaraCampaignCredits(
+  databaseFilePath: string,
+  campaignCreditStore: CampaignCreditStore,
+  bounds: ReconciliationBounds = {},
+): Promise<SvaraCampaignReconciliationResult> {
+  const result: SvaraCampaignReconciliationResult = { scanned: 0, credited: 0, skippedInvalid: 0, failed: 0, cursorWrapped: false }
+
+  if (!isCampaignsFeatureEnabled()) return result
+
+  const sinceIso = bounds.sinceIso ?? RECONCILIATION_UNBOUNDED_SINCE_ISO
+  const limit = normalizeReconciliationLimit(bounds.limit ?? RECONCILIATION_DEFAULT_LIMIT)
+  const slicer = bounds.slicer
+  const paging = resolveReconciliationPaging(bounds)
+
+  const database = await openReconciliationDatabase(databaseFilePath, slicer)
+
+  try {
+    type SvaraMissingCreditRow = {
+      match_id: string
+      participant_profile_id: string
+      participants_json: string
+      winner_profile_id: string | null
+      entry_fee: unknown
+      finished_at: string
+    }
+
+    const svaraWindow = reconciliationEventWindowClause('s.finished_at', bounds.eventWindow)
+    const NOT_ALREADY_CREDITED_SVARA_SQL = `
+          NOT EXISTS (
+            SELECT 1 FROM campaign_unit_ledger cul
+            WHERE cul.source_type = 'svara_win'
+              AND cul.source_id = s.match_id
+              AND cul.profile_id = je.value
+          )`
+    const SVARA_FROM_SQL = `
+      FROM svara_match_snapshots s
+      JOIN svara_match_finance f ON f.match_id = s.match_id
+      JOIN json_each(f.participants_json) je
+      WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
+        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL`
+    const SVARA_COLUMNS_SQL = `s.match_id AS match_id, je.value AS participant_profile_id, f.participants_json AS participants_json,
+             f.winner_profile_id AS winner_profile_id, json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at`
+
+    const selectMissingCreditsSinceStatement = database.prepare(`
+      SELECT ${SVARA_COLUMNS_SQL}
+      ${SVARA_FROM_SQL}${svaraWindow.sql}
+        AND s.finished_at >= ?
+        AND ${NOT_ALREADY_CREDITED_SVARA_SQL}
+      ORDER BY s.finished_at ASC, s.match_id ASC, je.value ASC
+      LIMIT ?;
+    `)
+
+    const SVARA_AFTER_CURSOR_SQL = `
+        AND (s.finished_at, s.match_id, je.value) > (?, ?, ?)`
+    const SVARA_THROUGH_CURSOR_SQL = `
+        AND (s.finished_at, s.match_id, je.value) <= (?, ?, ?)`
+    type SvaraPageRow = SvaraMissingCreditRow & { needs_credit: number }
+    const selectSvaraPage = createReconciliationPageSelector<SvaraPageRow>(database, (hasLower, hasUpper) => `
+      SELECT ${SVARA_COLUMNS_SQL},
+             CASE WHEN ? AND ${NOT_ALREADY_CREDITED_SVARA_SQL} THEN 1 ELSE 0 END AS needs_credit
+      ${SVARA_FROM_SQL}${svaraWindow.sql}${hasLower ? SVARA_AFTER_CURSOR_SQL : ''}${hasUpper ? SVARA_THROUGH_CURSOR_SQL : ''}
+      ORDER BY s.finished_at ASC, s.match_id ASC, je.value ASC
+      LIMIT ?;
+    `, [scanHintParams(bounds.scanHints).privateParam, ...svaraWindow.params])
+
+    const processSvaraRow = (row: SvaraMissingCreditRow): void => {
+      result.scanned += 1
+
+      try {
+        // Същият парсер като незабавното начисляване → еднакви факти.
+        const match = parseSvaraSettledMatchRow(row)
+        if (match === null || !match.participants.includes(row.participant_profile_id)) {
+          result.skippedInvalid += 1
+          console.error(`[campaign-game-hooks] svara reconciliation: invalid settled match row match=${row.match_id} — skipping`)
+          return
+        }
+        const creditResult = campaignCreditStore.creditCampaignUnits({
+          profileId: row.participant_profile_id,
+          sourceType: 'svara_win',
+          sourceId: match.matchId,
+          eventAt: match.finishedAt,
+          stakeAmount: match.entryFee,
+          didWin: row.participant_profile_id === match.winnerProfileId,
+          tableKind: SVARA_MATCH_TABLE_KIND,
+        })
+
+        if (creditResult.ok) {
+          result.credited += 1
+        } else if (!isExpectedCampaignCreditSkip(creditResult.reason)) {
+          console.error(
+            `[campaign-game-hooks] svara reconciliation credit failed match=${row.match_id} profile=${row.participant_profile_id} reason=${creditResult.reason}`,
+          )
+        }
+      } catch (error) {
+        result.failed += 1
+        console.error(
+          `[campaign-game-hooks] svara reconciliation unexpected failure match=${row.match_id} profile=${row.participant_profile_id}`,
+          error,
+        )
+      }
+    }
+
+    if (bounds.useDurableCursor === true) {
+      const scanResult = await runBoundedReconciliationScan<SvaraPageRow>({
+        database,
+        slicer,
+        rowSource: 'svara',
+        cursorSourceType: 'svara_win',
+        limit,
+        ...paging,
+        selectPage: selectSvaraPage,
+        keyOf: (row) => ({ eventAt: row.finished_at, sourceId: row.match_id, profileId: row.participant_profile_id }),
+        needsCredit: (row) => row.needs_credit === 1,
+        processRow: processSvaraRow,
+      })
+      if (scanResult.cursorWrapped) result.cursorWrapped = true
+    } else {
+      // finished_at е 'YYYY-MM-DD HH:MM:SS' (UTC) — sinceIso се свежда до същия формат.
+      const sinceSqlite = sinceIso.slice(0, 19).replace('T', ' ')
+      const rows = selectMissingCreditsSinceStatement.all(...svaraWindow.params, sinceSqlite, limit) as SvaraMissingCreditRow[]
+      runReconciliationBatch(rows, processSvaraRow, null)
+    }
+  } finally {
+    database.close()
+  }
+
+  return result
+}
+
 // ─── Периодичен reconciliation job (§2 от одитната задача) ───
 //
 // Архитектурен модел — mirror на campaignScheduler.ts: setInterval tick,
@@ -1416,6 +1648,7 @@ export type CampaignCreditReconciliationHealth = {
   lastError: string | null
   lastBelotResult: BelotCampaignReconciliationResult | null
   lastLudoResult: LudoCampaignReconciliationResult | null
+  lastSvaraResult: SvaraCampaignReconciliationResult | null
   lastPurchaseResult: PurchaseCampaignReconciliationResult | null
   /** Последният tick е пропуснал историческите сканирания и защо (null = изпълнен). */
   lastSkipReason: 'no_credit_candidate_campaign' | null
@@ -1491,6 +1724,12 @@ export type CampaignCreditReconciliationJobDeps = {
    * непарсваем период -> без филтър (fail-open).
    */
   getCreditCandidateWindows?: () => readonly { startsAt: string; effectiveEnd: string }[]
+  /**
+   * index.ts подава campaignCreditStore.getCreditScanHints — видовете маси,
+   * приемани от кандидат-кампаниите (изчислява се веднъж на tick). Без него
+   * или при грешка -> всички (fail-open, досегашното поведение).
+   */
+  getCreditScanHints?: () => CampaignCreditScanHints
   /** Етап 2 (C) — бюджет на порция (default 50 реда / 20 ms). */
   maxRowsPerSlice?: number
   sliceBudgetMs?: number
@@ -1544,6 +1783,7 @@ export function createCampaignCreditReconciliationJob(
   let lastError: string | null = null
   let lastBelotResult: BelotCampaignReconciliationResult | null = null
   let lastLudoResult: LudoCampaignReconciliationResult | null = null
+  let lastSvaraResult: SvaraCampaignReconciliationResult | null = null
   let lastPurchaseResult: PurchaseCampaignReconciliationResult | null = null
   let lastSkipReason: CampaignCreditReconciliationHealth['lastSkipReason'] = null
 
@@ -1636,22 +1876,40 @@ export function createCampaignCreditReconciliationJob(
     lastSkipReason = null
     const eventWindow = windowDecision.window
     tickEventWindow = eventWindow ?? null
+    let scanHints: CampaignCreditScanHints | undefined
+    try {
+      scanHints = deps.getCreditScanHints?.()
+    } catch (error) {
+      scanHints = undefined
+      console.error('[campaign-credit-reconciliation] scan hints lookup failed; scanning all table kinds (fail-open)', error)
+    }
     const belotResult = await reconcileMissingBelotCampaignCredits(
-      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows },
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
     )
     lastBelotResult = belotResult
     if (stopped) return
     await slicer.checkpoint()
     const ludoResult = await reconcileMissingLudoCampaignCredits(
-      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows },
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
     )
     lastLudoResult = ludoResult
+    if (stopped) return
+    await slicer.checkpoint()
+    const svaraResult = await reconcileMissingSvaraCampaignCredits(
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
+    )
+    lastSvaraResult = svaraResult
     if (stopped) return
     await slicer.checkpoint()
     const purchaseResult = deps.reconcilePurchases
       ? await deps.reconcilePurchases(deps.databaseFilePath, deps.campaignCreditStore, { limit, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows })
       : null
     lastPurchaseResult = purchaseResult
+    if (svaraResult.scanned > 0) {
+      console.log(
+        `[campaign-credit-reconciliation] svara scanned=${svaraResult.scanned} credited=${svaraResult.credited} skippedInvalid=${svaraResult.skippedInvalid} failed=${svaraResult.failed} wrapped=${svaraResult.cursorWrapped ? 1 : 0}`,
+      )
+    }
     if (belotResult.scanned > 0 || ludoResult.scanned > 0) {
       console.log(
         `[campaign-credit-reconciliation] belot scanned=${belotResult.scanned} credited=${belotResult.credited} skippedInsufficientStakeInfo=${belotResult.skippedInsufficientStakeInfo} failed=${belotResult.failed} wrapped=${belotResult.cursorWrapped ? 1 : 0} | ludo scanned=${ludoResult.scanned} credited=${ludoResult.credited} failed=${ludoResult.failed} wrapped=${ludoResult.cursorWrapped ? 1 : 0}`,
@@ -1750,6 +2008,7 @@ export function createCampaignCreditReconciliationJob(
       lastError,
       lastBelotResult,
       lastLudoResult,
+      lastSvaraResult,
       lastPurchaseResult,
       lastSkipReason,
       lastTickDurationMs: lastTickDurationMs === null ? null : roundMs(lastTickDurationMs),

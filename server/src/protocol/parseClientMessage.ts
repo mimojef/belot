@@ -1094,7 +1094,7 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     // но-невалидно отхвърля ЦЯЛОТО съобщение (established pattern, виж
     // humanTurnTimeoutMs по-горе).
     if (parsed.type === 'request_campaign_match_credit') {
-      const gameKind = parsed.gameKind === 'belot' || parsed.gameKind === 'ludo' ? parsed.gameKind : null
+      const gameKind = parsed.gameKind === 'belot' || parsed.gameKind === 'ludo' || parsed.gameKind === 'svara' ? parsed.gameKind : null
       const roomId = normalizeRequiredText(parsed.roomId)
       const matchEndedAt =
         parsed.matchEndedAt === undefined

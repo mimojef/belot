@@ -142,6 +142,7 @@ import { SVARA_LOBBY_MESSAGE_TYPES, type SvaraLobbyClientMessage } from './games
 import {
   recordBelotMatchForCampaign,
   recordLudoMatchForCampaign,
+  recordSvaraMatchForCampaign,
   createCampaignCreditReconciliationJob,
 } from './campaigns/campaignGameHooks.js'
 import {
@@ -4292,6 +4293,9 @@ const campaignCreditReconciliationJob = campaignCreditStore !== null
       // между тях. Всяка порция = реално непрекъснато блокиране на main
       // thread-а -> 'job' група, отделно от jobAsync (целия tick с паузите).
       getCreditCandidateWindows: () => campaignCreditStore.listCreditCandidateWindows(),
+      // Етап 2 (кампании) — видовете маси, приемани от кандидат-кампаниите:
+      // редове с вид, който никоя не приема, не се обработват (без запис).
+      getCreditScanHints: () => campaignCreditStore.getCreditScanHints(),
       onSlice: (durationMs) => mainThreadTimings.record('job', 'campaignCreditReconciliationSlice', durationMs),
       setInterval: (fn, ms) => timedSetInterval('campaignCreditReconciliation', fn, ms),
       // Отложеният първи tick (performance fix A) — същото Phase 0B timing.
@@ -5551,6 +5555,17 @@ const svaraService = await createPersistentSvaraLobby({
   // Нива и рангове: същият идемпотентен запис като „Не се сърди човече“
   // (recordCompletedGameForProfile, source 'svara_match'). Без ELO.
   progression: createSvaraProgression(playerProgressStore),
+  // Кампании: след УСПЕШНО изплащане на платен мач — тематични единици по
+  // действителния момент на приключване (виж campaignGameHooks.ts). Пропуск
+  // (грешка/рестарт) се довършва от повторната обработка.
+  onPaidMatchSettled: (matchId) => {
+    if (campaignCreditStore === null) return
+    recordSvaraMatchForCampaign({
+      campaignCreditStore,
+      matchId,
+      onRewardNotification: pushCampaignRewardNotificationRealtime,
+    })
+  },
   // Общото известие „създаде маса за Свара“ (само до получатели с достъп до „Свара“).
   onPrivateTableCreated: ({ matchId, creatorProfileId }) => notifyPrivateTableCreated('svara', matchId, creatorProfileId),
   // Етап 3А: масата започна/закри се → висящите покани за нея се отменят.
@@ -7344,6 +7359,25 @@ function recordLudoMatchProgression(snapshot: LudoMatchSnapshot): boolean {
   return allRecorded
 }
 
+/**
+ * Кампании — ЕДИН трайно записан момент на действителното приключване на мач
+ * в „Не се сърди човече“: ludo_room_matches.finished_at, ако вече е записан
+ * (исторически стойности не се сменят), иначе active_ludo_match_snapshots.
+ * finished_at (записан при приключването), който след това се записва и в
+ * ludo_room_matches. Незабавното начисление, повторната обработка, изборът на
+ * версия на правилата, архивът и показването ползват тази стойност. null →
+ * без незабавно начисление (повторната обработка го довършва по
+ * ludo_room_matches.finished_at).
+ */
+function resolveLudoDurableFinishedAt(matchId: string): string | null {
+  try {
+    return ludoRoomMatchStore.getMatch(matchId)?.finishedAt ?? activeLudoMatchSnapshotStore.getFinishedAt(matchId)
+  } catch (error) {
+    console.error(`[ludo-match-snapshot] failed to read durable finished_at match=${matchId}`, error)
+    return null
+  }
+}
+
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
     persistLudoMatchSnapshot(snapshot)
@@ -7353,6 +7387,8 @@ const ludoMatchRuntime = createLudoMatchRuntime({
     // active_ludo_match_snapshots и boot recovery го довършва през същата
     // идемпотентна функция.
     const progressionRecorded = recordLudoMatchProgression(snapshot)
+    // Преди markMatchRemoved (трие реда на активния snapshot) — виж resolveLudoDurableFinishedAt.
+    const durableFinishedAt = snapshot.state.status === 'finished' ? resolveLudoDurableFinishedAt(snapshot.matchId) : null
     // Кампании (Фаза 3, КОРИГИРАНО след одит §1/§2) — fast-path начисление,
     // извиква се ТУК за незабавен credit при успех. eventAt идва от durable
     // finished_at колоната (записана ТОЧНО сега от persistLudoMatchSnapshot
@@ -7364,12 +7400,11 @@ const ludoMatchRuntime = createLudoMatchRuntime({
     // противно на §7. Recovery при fast-path миш минава изцяло през
     // createCampaignCreditReconciliationJob (ползва ludo_room_matches,
     // пишан безусловно по-долу, независимо от тоя резултат).
-    if (campaignCreditStore !== null) {
-      const finishedAtIso = activeLudoMatchSnapshotStore.getFinishedAt(snapshot.matchId)
+    if (campaignCreditStore !== null && durableFinishedAt !== null) {
       recordLudoMatchForCampaign({
         campaignCreditStore,
         snapshot,
-        eventAt: finishedAtIso !== null ? new Date(dbDateToUtc(finishedAtIso)) : new Date(),
+        eventAt: new Date(dbDateToUtc(durableFinishedAt)),
         onRewardNotification: pushCampaignRewardNotificationRealtime,
       })
     }
@@ -7402,7 +7437,7 @@ const ludoMatchRuntime = createLudoMatchRuntime({
         const winnerProfileId = snapshot.state.winnerColor === null
           ? null
           : snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
-        ludoRoomMatchStore.recordMatchFinished(snapshot.matchId, winnerProfileId)
+        ludoRoomMatchStore.recordMatchFinished(snapshot.matchId, winnerProfileId, durableFinishedAt)
         broadcastLudoGamesListToLobbyConnections()
         // Diagnostic finish + приблизителен cleanup-schedule log — виж task
         // spec §2. "cleanup_scheduled" НЕ е observed removal event (не
@@ -7740,12 +7775,12 @@ for (const persisted of restoredLudoMatches) {
     // ПРЕДИ crash-а, COALESCE-guarded в UPSERT_LUDO_MATCH_SNAPSHOT_SQL), не
     // текущия restart момент — критично за §9 (точна campaign window
     // атрибуция на вече приключил мач).
-    if (campaignCreditStore !== null) {
-      const recoveredFinishedAtIso = activeLudoMatchSnapshotStore.getFinishedAt(persisted.matchId)
+    const recoveredFinishedAt = resolveLudoDurableFinishedAt(persisted.matchId)
+    if (campaignCreditStore !== null && recoveredFinishedAt !== null) {
       recordLudoMatchForCampaign({
         campaignCreditStore,
         snapshot: persisted,
-        eventAt: recoveredFinishedAtIso !== null ? new Date(dbDateToUtc(recoveredFinishedAtIso)) : new Date(),
+        eventAt: new Date(dbDateToUtc(recoveredFinishedAt)),
         onRewardNotification: pushCampaignRewardNotificationRealtime,
       })
     }
@@ -7767,7 +7802,7 @@ for (const persisted of restoredLudoMatches) {
       const winnerProfileId = persisted.state.winnerColor === null
         ? null
         : persisted.players.find((player) => player.color === persisted.state.winnerColor)?.profileId ?? null
-      ludoRoomMatchStore.recordMatchFinished(persisted.matchId, winnerProfileId)
+      ludoRoomMatchStore.recordMatchFinished(persisted.matchId, winnerProfileId, recoveredFinishedAt)
     } catch (error) {
       console.error(`[ludo-room-match] failed to record recovered finish for match=${persisted.matchId}`, error)
     }
@@ -28520,13 +28555,13 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           return
         }
 
-        // gameKind === 'ludo' — roomId тук носи snapshot.matchId (виж
+        // gameKind === 'ludo' / 'svara' — roomId тук носи matchId (виж
         // messageTypes.ts doc коментара). Няма event_at проверка —
         // matchId вече е match-unique при самото създаване (randomUUID()
-        // per match).
+        // per match; „Свара“ — един мач на маса).
         const credit = campaignCreditStore.getMatchCreditSnapshot(
           latestConnection.profileId,
-          'ludo_win',
+          message.gameKind === 'svara' ? 'svara_win' : 'ludo_win',
           message.roomId,
           null,
         )

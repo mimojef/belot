@@ -313,14 +313,16 @@ try {
   // startsAt +1ч; начисляването проверява startsAt <= eventAt < endsAt).
   const inCampaignPeriod = () => new Date(Date.parse(created.body.campaign.startsAt) + 60_000)
 
+  // Новата кампания участва по подразбиране само с частни маси (Етап 2) —
+  // мачовете тук са от частна маса (действителният вид, както го подава hook-ът).
   // Тиквите се начисляват през истинския campaignCreditStore (същия код като
   // campaignGameHooks/campaignPurchaseHooks), върху базата на сървъра.
   creditStore = await createCampaignCreditStore(isolated.databaseFile)
   const winBelot = (profileId: string) => creditStore!.creditCampaignUnits({
-    profileId, sourceType: 'belot_win', sourceId: `room-${randomUUID()}:v1`, eventAt: inCampaignPeriod(), stakeAmount: stake, didWin: true,
+    profileId, sourceType: 'belot_win', sourceId: `room-${randomUUID()}:v1`, eventAt: inCampaignPeriod(), stakeAmount: stake, didWin: true, tableKind: 'private',
   })
   const loseBelot = (profileId: string) => creditStore!.creditCampaignUnits({
-    profileId, sourceType: 'belot_win', sourceId: `room-${randomUUID()}:v1`, eventAt: inCampaignPeriod(), stakeAmount: stake, didWin: false,
+    profileId, sourceType: 'belot_win', sourceId: `room-${randomUUID()}:v1`, eventAt: inCampaignPeriod(), stakeAmount: stake, didWin: false, tableKind: 'private',
   })
   const buyPackage = (profileId: string) => creditStore!.creditCampaignUnits({
     profileId, sourceType: 'package_purchase', sourceId: `purchase-${randomUUID()}`, eventAt: inCampaignPeriod(), packageKey,

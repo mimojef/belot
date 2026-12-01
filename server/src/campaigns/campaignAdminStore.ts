@@ -3,6 +3,7 @@ import type { CampaignActionActor, CampaignRecord, CampaignStatus } from './camp
 import { VIP_PACKAGE_CATALOG, VIP_PACKAGE_IDS } from '../db/vipPurchaseStore.js'
 import { buildSvaraConfigFromCommonEntries, type CommonEntryRow } from '../db/svaraEconomyStore.js'
 import { activeEntryFees } from '../economy/gameFinancialConfig.js'
+import { appendCampaignRuleVersion, createCampaignRuleSetReader } from './campaignEarnRuleSet.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -492,6 +493,10 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     SELECT game_kind, stake_amount, credit_mode FROM campaign_earn_rules WHERE campaign_id = ?;
   `)
 
+  // Версиите на правилата (campaign_rule_versions) — същият четец, който
+  // ползва начисляването (campaignCreditStore.ts).
+  const ruleSetReader = createCampaignRuleSetReader(database)
+
   const insertPackageEarnRuleStatement = database.prepare(`
     INSERT INTO campaign_package_earn_rules (campaign_id, package_key, units_per_purchase)
     VALUES (?, ?, ?);
@@ -712,7 +717,13 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     return selectMarketingProfileStatement.get(profileId) !== undefined
   }
 
-  function normalizeInput(input: CampaignAdminSaveInput): CampaignAdminStoreResult<NormalizedCampaignInput> {
+  // keepExistingStakes — при записване на СЪЩЕСТВУВАЩА кампания вече записано
+  // индивидуално правило остава допустимо, дори входът му да е изключен
+  // по-късно от каталога (иначе всяка редакция, напр. удължаване, би била
+  // блокирана, а правилото — принудително премахнато). Нови комбинации се
+  // проверяват спрямо текущия каталог, както досега. Активирането
+  // (validateCampaignReady) запазва строгата проверка.
+  function normalizeInput(input: CampaignAdminSaveInput, keepExistingStakes = false): CampaignAdminStoreResult<NormalizedCampaignInput> {
     const name = normalizeText(input.name, 120)
     const startsAt = normalizeIsoDate(input.startsAt)
     const endsAt = normalizeIsoDate(input.endsAt)
@@ -737,6 +748,13 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       ludo: commonStakes,
       svara: new Set(listAllowedSvaraStakes()),
     }
+    const existingCampaignId = keepExistingStakes ? normalizeOptionalText(input.campaignId, 96) : null
+    const existingRuleKeys = new Set(
+      existingCampaignId === null
+        ? []
+        : (selectExistingEarnRuleCreditModesStatement.all(existingCampaignId) as Array<{ game_kind: string; stake_amount: number }>)
+            .map((row) => `${row.game_kind}:${row.stake_amount}`),
+    )
     const purchasePackageKeys = new Set(listPurchasePackages().map((pack) => pack.packageKey))
     const activeGiftItemIds = new Set(listGiftItems().filter((item) => item.isActive).map((item) => item.giftItemId))
 
@@ -755,7 +773,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       if (stakeAmount === null || unitsPerWin === null) {
         return resultError('Входът трябва да е положително, а единиците — неотрицателно цяло число.', 'invalid_earn_rule_numbers')
       }
-      if (!allowedStakesByGame[gameKind].has(stakeAmount)) {
+      if (!allowedStakesByGame[gameKind].has(stakeAmount) && !existingRuleKeys.has(`${gameKind}:${stakeAmount}`)) {
         return resultError(
           gameKind === 'svara'
             ? 'Избран е вход, който „Свара“ не поддържа.'
@@ -1172,7 +1190,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
         return resultError('Настройките са заключени след приключване на кампанията.', 'not_editable')
       }
 
-      const normalized = normalizeInput(input)
+      const normalized = normalizeInput(input, true)
       if (!normalized.ok) {
         rollback()
         return normalized
@@ -1229,6 +1247,14 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       if (existing !== null && (existing.status === 'scheduled' || isActiveEdit) && hasOverlap(campaignId, effectiveStartsAt, next.endsAt)) {
         rollback()
         return resultError('Периодът се застъпва с друга планирана или активна кампания.', 'overlaps_existing_campaign')
+      }
+
+      // Версии на правилата (campaignEarnRuleSet.ts): досегашна кампания без
+      // версии → ТЕКУЩИТЕ (досегашни) правила стават базова версия ('' — от
+      // началото) ПРЕДИ промяната: вече изиграните мачове продължават да се
+      // оценяват по правилата, важали за тях, и при повторна обработка.
+      if (existing !== null && !ruleSetReader.hasVersions(campaignId)) {
+        appendCampaignRuleVersion(database, campaignId, ruleSetReader.loadLive(campaignId), '')
       }
 
       if (existing === null) {
@@ -1290,6 +1316,9 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       }
 
       writeRuleSettings(campaignId, defaultRule, tableKinds)
+      // Новата версия важи за мачове, приключили от този момент нататък (нова
+      // кампания — от началото). Непроменен набор → без нова версия.
+      appendCampaignRuleVersion(database, campaignId, ruleSetReader.loadLive(campaignId), existing === null ? '' : new Date().toISOString())
 
       insertEvent(campaignId, existing === null ? 'campaign_admin_created' : 'campaign_admin_config_updated', actor, {
         earnRules: next.earnRules.length,

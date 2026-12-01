@@ -37,6 +37,22 @@
 import { randomUUID } from 'node:crypto'
 import type { CampaignActionActor, CampaignId } from './campaignsStore.js'
 import type { CampaignCreditStore } from './campaignCreditStore.js'
+import { parseSvaraSettledMatchRow } from './campaignCreditStore.js'
+import { dbDateToUtc } from '../db/dbDate.js'
+import {
+  campaignRuleSetAt,
+  campaignRuleSetLetsLosersEarn,
+  campaignRuleTimelineSets,
+  createCampaignRuleSetReader,
+  decideCampaignGameCredit,
+  type CampaignGameKind,
+} from './campaignEarnRuleSet.js'
+import {
+  isCampaignTableKindEligible,
+  LUDO_MATCH_TABLE_KIND,
+  SVARA_MATCH_TABLE_KIND,
+  type CampaignTableKind,
+} from './campaignTableKind.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -44,6 +60,7 @@ export type CampaignArchivalReadiness = {
   pendingBelotWin: number
   pendingBelotLegacy: number
   pendingLudoWin: number
+  pendingSvaraWin: number
   pendingPurchaseCoin: number
   pendingPurchaseBundle: number
   pendingPurchaseVip: number
@@ -55,6 +72,7 @@ function readinessIsClear(readiness: CampaignArchivalReadiness): boolean {
     readiness.pendingBelotWin === 0 &&
     readiness.pendingBelotLegacy === 0 &&
     readiness.pendingLudoWin === 0 &&
+    readiness.pendingSvaraWin === 0 &&
     readiness.pendingPurchaseCoin === 0 &&
     readiness.pendingPurchaseBundle === 0 &&
     readiness.pendingPurchaseVip === 0 &&
@@ -69,6 +87,7 @@ export type CampaignArchiveSummary = {
   totalUnits: number
   unitsFromBelot: number
   unitsFromLudo: number
+  unitsFromSvara: number
   unitsFromPurchases: number
   unitsFromAdminAdjustments: number
   rewardsGrantedCount: number
@@ -236,27 +255,19 @@ export async function createCampaignArchiveStore(
           )`
 
   // Фаза 12.1 — "дължимо" = събитие, за което creditCampaignUnits() реално
-  // би начислил > 0 единици за ТАЗИ кампания (resolveUnitsAmountForEvent в
-  // campaignCreditStore.ts: точно съвпадение на game_kind+stake_amount /
-  // package_key). Без такова правило начисляването пише 0 единици или
-  // изобщо не пише ред (reconciliation skip) — такова събитие не е дължимо
-  // и не бива да блокира архива (иначе Белот/Ludo/покупка без earn rule
-  // блокира до следващия reconciliation sweep, а legacy ред с неопределима
-  // ставка — ЗАВИНАГИ). Последният `?` на всяка заявка е campaign_id.
+  // би начислил > 0 единици за ТАЗИ кампания. Без такова правило
+  // начисляването пише 0 единици или изобщо не пише ред — такова събитие не
+  // е дължимо и не бива да блокира архива.
   //
-  // Фаза 13 ("Само при победа" checkbox) — isWinExpr добавен: при
-  // credit_mode='winner_only' (default) губещ ред НИКОГА не е "дължим"
-  // (mirror на resolveUnitsAmountForEvent-ия !didWin -> 0 единици), значи
-  // не бива да блокира архивирането; при 'all_participants' губещ ред Е
-  // дължим точно като победител. isWinExpr е ПЪЛЕН boolean SQL израз
-  // (напр. "bmcl.did_win = 1"), не гола колона.
-  const GAME_EARN_RULE_SQL = (gameKind: 'belot' | 'ludo', stakeExpr: string, isWinExpr: string): string => `
-          EXISTS (
-            SELECT 1 FROM campaign_earn_rules er
-            WHERE er.campaign_id = ? AND er.game_kind = '${gameKind}'
-              AND er.stake_amount = ${stakeExpr} AND er.units_per_win > 0
-              AND (${isWinExpr} OR er.credit_mode = 'all_participants')
-          )`
+  // Етап 2 (Свара/общо правило/видове маси/версии) — за игрите решението
+  // вече НЕ се дублира в SQL: заявките връщат кандидат-редовете (период,
+  // допустим профил, не-турнир, без начисление) с евтин предварителен филтър
+  // (победител или кампания, при която губещ може да получи единици; вид
+  // маса, приеман от поне една версия), а окончателното "дължимо" се решава
+  // от СЪЩАТА функция като начисляването (decideCampaignGameCredit) по
+  // версията на правилата, действала в момента на мача, и със същата точна
+  // проверка на периода (ms, както resolveCampaignForEvent). Параметрите на
+  // всяка заявка: начало, край, [флагове на филтъра].
 
   // Mirror на legacy sweep-а (campaignGameHooks.ts): собствен stake_debit ->
   // неговата сума; друг участник в стаята е дебитиран, този не -> NULL
@@ -278,10 +289,14 @@ export async function createCampaignArchiveStore(
             ELSE 0
           END)`
 
-  const countPendingBelotWinStatement = database.prepare(`
-    SELECT COUNT(*) AS c FROM belot_match_completion_ledger bmcl
+  // Белот (нов ledger): видът маса е трайната колона table_kind (NULL = неизвестен).
+  const selectPendingBelotWinCandidatesStatement = database.prepare(`
+    SELECT bmcl.stake_amount AS stake_amount, bmcl.did_win AS did_win, bmcl.table_kind AS table_kind, bmcl.ended_at AS event_at
+    FROM belot_match_completion_ledger bmcl
     WHERE bmcl.is_guest_trial = 0 AND bmcl.profile_id IS NOT NULL
-      AND datetime(bmcl.ended_at) >= datetime(?) AND datetime(bmcl.ended_at) < datetime(?)
+      AND datetime(bmcl.ended_at) >= datetime(?) AND datetime(bmcl.ended_at) <= datetime(?)
+      AND (bmcl.did_win = 1 OR ?)
+      AND ((bmcl.table_kind = 'private' AND ?) OR (bmcl.table_kind = 'random' AND ?) OR (bmcl.table_kind IS NULL AND ?))
       AND ${ELIGIBLE_PROFILE_SQL.replace('{alias}', 'bmcl').replace('{column}', 'profile_id')}
       AND NOT EXISTS (
         SELECT 1 FROM tournament_matches tm WHERE tm.room_id = bmcl.room_id
@@ -289,14 +304,17 @@ export async function createCampaignArchiveStore(
       AND NOT EXISTS (
         SELECT 1 FROM campaign_unit_ledger cul
         WHERE cul.source_type = 'belot_win' AND cul.profile_id = bmcl.profile_id AND cul.source_id = bmcl.match_scope
-      )
-      AND ${GAME_EARN_RULE_SQL('belot', 'bmcl.stake_amount', 'bmcl.did_win = 1')};
+      );
   `)
 
-  const countPendingBelotLegacyStatement = database.prepare(`
-    SELECT COUNT(*) AS c FROM profile_match_results pmr
+  // Белот (legacy): видът маса винаги е неизвестен; ставката — LEGACY_BELOT_STAKE_SQL (NULL → никога не се начислява).
+  const selectPendingBelotLegacyCandidatesStatement = database.prepare(`
+    SELECT ${LEGACY_BELOT_STAKE_SQL} AS stake_amount, pmr.did_win AS did_win, pmr.completed_at AS event_at
+    FROM profile_match_results pmr
     WHERE pmr.is_guest_trial = 0 AND pmr.profile_id IS NOT NULL
-      AND datetime(pmr.completed_at) >= datetime(?) AND datetime(pmr.completed_at) < datetime(?)
+      AND datetime(pmr.completed_at) >= datetime(?) AND datetime(pmr.completed_at) <= datetime(?)
+      AND (pmr.did_win = 1 OR ?)
+      AND ?
       AND ${ELIGIBLE_PROFILE_SQL.replace('{alias}', 'pmr').replace('{column}', 'profile_id')}
       AND NOT EXISTS (
         SELECT 1 FROM tournament_matches tm WHERE tm.room_id = pmr.room_id
@@ -309,8 +327,7 @@ export async function createCampaignArchiveStore(
       AND NOT EXISTS (
         SELECT 1 FROM belot_match_completion_ledger bmcl2
         WHERE bmcl2.room_id = pmr.room_id AND bmcl2.profile_id = pmr.profile_id
-      )
-      AND ${GAME_EARN_RULE_SQL('belot', LEGACY_BELOT_STAKE_SQL, 'pmr.did_win = 1')};
+      );
   `)
 
   // Ludo: за разлика от Белот, ludo_room_matches пази ЕДИН ред на мач, не
@@ -318,11 +335,16 @@ export async function createCampaignArchiveStore(
   // campaignGameHooks.ts::reconcileMissingLudoCampaignCredits за същия
   // json_each подход, вече доказано наличен). Разгъва по участник, за да
   // може губещ participant под credit_mode='all_participants' коректно
-  // да блокира архива, докато не е начислен.
-  const countPendingLudoWinStatement = database.prepare(`
-    SELECT COUNT(*) AS c FROM ludo_room_matches lrm, json_each(lrm.players_json) je
+  // да блокира архива, докато не е начислен. Видът маса — винаги частна.
+  const selectPendingLudoWinCandidatesStatement = database.prepare(`
+    SELECT lrm.stake AS stake_amount,
+           CASE WHEN json_extract(je.value, '$.profileId') = lrm.winner_profile_id THEN 1 ELSE 0 END AS did_win,
+           lrm.finished_at AS event_at
+    FROM ludo_room_matches lrm, json_each(lrm.players_json) je
     WHERE lrm.status = 'finished' AND lrm.winner_profile_id IS NOT NULL
-      AND datetime(lrm.finished_at) >= datetime(?) AND datetime(lrm.finished_at) < datetime(?)
+      AND datetime(lrm.finished_at) >= datetime(?) AND datetime(lrm.finished_at) <= datetime(?)
+      AND (json_extract(je.value, '$.profileId') = lrm.winner_profile_id OR ?)
+      AND ?
       AND EXISTS (
         SELECT 1 FROM profiles p
         WHERE p.profile_id = json_extract(je.value, '$.profileId') AND p.profile_kind = 'human' AND p.is_temporary = 0
@@ -331,9 +353,38 @@ export async function createCampaignArchiveStore(
         SELECT 1 FROM campaign_unit_ledger cul
         WHERE cul.source_type = 'ludo_win' AND cul.source_id = lrm.match_id
           AND cul.profile_id = json_extract(je.value, '$.profileId')
-      )
-      AND ${GAME_EARN_RULE_SQL('ludo', 'lrm.stake', `json_extract(je.value, '$.profileId') = lrm.winner_profile_id`)};
+      );
   `)
+
+  // „Свара“: само успешно уредени платени мачове (status='paid', победител),
+  // по действителния момент на приключване (finished_at — 'YYYY-MM-DD
+  // HH:MM:SS', затова границите се подават в същия формат: индексът
+  // idx_svara_match_snapshots_finished_at). Без snapshot_json. Видът маса —
+  // винаги частна. Параметри: начало, край (включително, секунди), флагове.
+  let selectPendingSvaraWinCandidatesStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+  function pendingSvaraWinCandidatesStatement(): ReturnType<SqliteDatabase['prepare']> {
+    selectPendingSvaraWinCandidatesStatement ??= database.prepare(`
+      SELECT s.match_id AS match_id, f.participants_json AS participants_json, f.winner_profile_id AS winner_profile_id,
+             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at, je.value AS profile_id
+      FROM svara_match_snapshots s
+      JOIN svara_match_finance f ON f.match_id = s.match_id
+      JOIN json_each(f.participants_json) je
+      WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
+        AND s.finished_at >= ? AND s.finished_at <= ?
+        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
+        AND (je.value = f.winner_profile_id OR ?)
+        AND ?
+        AND EXISTS (
+          SELECT 1 FROM profiles p
+          WHERE p.profile_id = je.value AND p.profile_kind = 'human' AND p.is_temporary = 0
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM campaign_unit_ledger cul
+          WHERE cul.source_type = 'svara_win' AND cul.source_id = s.match_id AND cul.profile_id = je.value
+        );
+    `)
+    return selectPendingSvaraWinCandidatesStatement
+  }
 
   // packageKeyColumn — същата колона, която campaignPurchaseHooks.ts
   // (PURCHASE_LEDGER_CONFIGS) подава като packageKey при начисляване.
@@ -360,15 +411,82 @@ export async function createCampaignArchiveStore(
   const countPendingBundleStatement = makePendingPurchaseStatement('bundle_purchase_ledger', 'package_key_snapshot')
   const countPendingVipStatement = makePendingPurchaseStatement('vip_purchase_ledger', 'package_id')
 
+  const ruleSetReader = createCampaignRuleSetReader(database)
+
+  function toSqliteSeconds(ms: number): string {
+    return new Date(ms).toISOString().slice(0, 19).replace('T', ' ')
+  }
+
   function computeReadiness(campaign: CampaignRow): CampaignArchivalReadiness {
     const startsAt = campaign.starts_at
     const effectiveEndIso = getEffectiveWindowEndIso(campaign)
     const one = (stmt: ReturnType<SqliteDatabase['prepare']>) =>
       (stmt.get(startsAt, effectiveEndIso, campaign.campaign_id) as { c: number }).c
+
+    // Игри — решението на начисляването (виж doc коментара по-горе).
+    const startMs = new Date(dbDateToUtc(startsAt)).getTime()
+    const endMs = new Date(dbDateToUtc(effectiveEndIso)).getTime()
+    const timeline = ruleSetReader.loadTimeline(campaign.campaign_id)
+    const ruleSets = campaignRuleTimelineSets(timeline)
+    const losersFlag = ruleSets.some(campaignRuleSetLetsLosersEarn) ? 1 : 0
+    const acceptsFlag = (kind: CampaignTableKind | null) => (ruleSets.some((rules) => isCampaignTableKindEligible(rules.tableKinds, kind)) ? 1 : 0)
+    const privateFlag = acceptsFlag('private')
+    const randomFlag = acceptsFlag('random')
+    const unknownFlag = acceptsFlag(null)
+    const isDue = (event: { gameKind: CampaignGameKind; eventAt: Date; stakeAmount: number | null; didWin: boolean; tableKind: CampaignTableKind | null }): boolean => {
+      const eventMs = event.eventAt.getTime()
+      // Точно като resolveCampaignForEvent (ms): извън периода → никога за тази кампания.
+      if (!Number.isFinite(eventMs) || !(startMs <= eventMs && eventMs < endMs)) return false
+      if (event.stakeAmount === null) return false
+      const decision = decideCampaignGameCredit(campaignRuleSetAt(timeline, event.eventAt.toISOString()), {
+        gameKind: event.gameKind,
+        stakeAmount: event.stakeAmount,
+        didWin: event.didWin,
+        tableKind: event.tableKind,
+      })
+      return decision.kind === 'units' && decision.units > 0
+    }
+    const eventAtOf = (raw: string) => new Date(dbDateToUtc(raw))
+
+    let pendingBelotWin = 0
+    for (const row of selectPendingBelotWinCandidatesStatement.all(
+      startsAt, effectiveEndIso, losersFlag, privateFlag, randomFlag, unknownFlag,
+    ) as Array<{ stake_amount: number; did_win: number; table_kind: string | null; event_at: string }>) {
+      const tableKind = row.table_kind === 'private' || row.table_kind === 'random' ? row.table_kind : null
+      if (isDue({ gameKind: 'belot', eventAt: eventAtOf(row.event_at), stakeAmount: row.stake_amount, didWin: row.did_win === 1, tableKind })) pendingBelotWin += 1
+    }
+
+    let pendingBelotLegacy = 0
+    for (const row of selectPendingBelotLegacyCandidatesStatement.all(
+      startsAt, effectiveEndIso, losersFlag, unknownFlag,
+    ) as Array<{ stake_amount: number | null; did_win: number; event_at: string }>) {
+      if (isDue({ gameKind: 'belot', eventAt: eventAtOf(row.event_at), stakeAmount: row.stake_amount, didWin: row.did_win === 1, tableKind: null })) pendingBelotLegacy += 1
+    }
+
+    let pendingLudoWin = 0
+    for (const row of selectPendingLudoWinCandidatesStatement.all(
+      startsAt, effectiveEndIso, losersFlag, privateFlag,
+    ) as Array<{ stake_amount: number; did_win: number; event_at: string }>) {
+      if (isDue({ gameKind: 'ludo', eventAt: eventAtOf(row.event_at), stakeAmount: row.stake_amount, didWin: row.did_win === 1, tableKind: LUDO_MATCH_TABLE_KIND })) pendingLudoWin += 1
+    }
+
+    let pendingSvaraWin = 0
+    if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      for (const row of pendingSvaraWinCandidatesStatement().all(
+        toSqliteSeconds(Math.floor(startMs / 1000) * 1000), toSqliteSeconds(Math.ceil(endMs / 1000) * 1000), losersFlag, privateFlag,
+      ) as Array<{ match_id: string; participants_json: string; winner_profile_id: string | null; entry_fee: unknown; finished_at: string; profile_id: string }>) {
+        // Същият парсер като начисляването; невалиден ред не се начислява → не е дължим.
+        const match = parseSvaraSettledMatchRow(row)
+        if (match === null || !match.participants.includes(row.profile_id)) continue
+        if (isDue({ gameKind: 'svara', eventAt: match.finishedAt, stakeAmount: match.entryFee, didWin: row.profile_id === match.winnerProfileId, tableKind: SVARA_MATCH_TABLE_KIND })) pendingSvaraWin += 1
+      }
+    }
+
     return {
-      pendingBelotWin: one(countPendingBelotWinStatement),
-      pendingBelotLegacy: one(countPendingBelotLegacyStatement),
-      pendingLudoWin: one(countPendingLudoWinStatement),
+      pendingBelotWin,
+      pendingBelotLegacy,
+      pendingLudoWin,
+      pendingSvaraWin,
       pendingPurchaseCoin: one(countPendingCoinStatement),
       pendingPurchaseBundle: one(countPendingBundleStatement),
       pendingPurchaseVip: one(countPendingVipStatement),
@@ -433,9 +551,9 @@ export async function createCampaignArchiveStore(
   const insertSummaryStatement = database.prepare(`
     INSERT INTO campaign_archive_summary (
       campaign_id, ended_reason, participants_count, total_units,
-      units_from_belot, units_from_ludo, units_from_purchases, units_from_admin_adjustments,
+      units_from_belot, units_from_ludo, units_from_svara, units_from_purchases, units_from_admin_adjustments,
       rewards_granted_count, unit_icon_url_at_archive
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
   `)
 
   const markCampaignArchivedStatement = database.prepare(`
@@ -477,9 +595,10 @@ export async function createCampaignArchiveStore(
       const unitsOf = (sourceType: string) => unitsBySource.find((row) => row.source_type === sourceType)?.total ?? 0
       const unitsFromBelot = unitsOf('belot_win')
       const unitsFromLudo = unitsOf('ludo_win')
+      const unitsFromSvara = unitsOf('svara_win')
       const unitsFromPurchases = unitsOf('package_purchase')
       const unitsFromAdminAdjustments = unitsOf('admin_adjustment')
-      const totalUnits = unitsFromBelot + unitsFromLudo + unitsFromPurchases + unitsFromAdminAdjustments
+      const totalUnits = unitsFromBelot + unitsFromLudo + unitsFromSvara + unitsFromPurchases + unitsFromAdminAdjustments
 
       const participantsCount = (countParticipantsStatement.get(campaignId) as { c: number }).c
       const rewardsGrantedCount = (countRewardsGrantedStatement.get(campaignId) as { c: number }).c
@@ -487,7 +606,7 @@ export async function createCampaignArchiveStore(
 
       insertSummaryStatement.run(
         campaignId, endedReason, participantsCount, totalUnits,
-        unitsFromBelot, unitsFromLudo, unitsFromPurchases, unitsFromAdminAdjustments,
+        unitsFromBelot, unitsFromLudo, unitsFromSvara, unitsFromPurchases, unitsFromAdminAdjustments,
         rewardsGrantedCount, unitIconUrlAtArchive,
       )
 
@@ -516,7 +635,7 @@ export async function createCampaignArchiveStore(
 
   const selectArchiveSummaryStatement = database.prepare(`
     SELECT campaign_id, ended_reason, participants_count, total_units,
-           units_from_belot, units_from_ludo, units_from_purchases, units_from_admin_adjustments,
+           units_from_belot, units_from_ludo, units_from_svara, units_from_purchases, units_from_admin_adjustments,
            rewards_granted_count, unit_icon_url_at_archive, archived_at
     FROM campaign_archive_summary
     WHERE campaign_id = ?
@@ -535,7 +654,7 @@ export async function createCampaignArchiveStore(
     const summaryRow = selectArchiveSummaryStatement.get(campaignId) as
       | {
           campaign_id: string; ended_reason: string; participants_count: number; total_units: number
-          units_from_belot: number; units_from_ludo: number; units_from_purchases: number; units_from_admin_adjustments: number
+          units_from_belot: number; units_from_ludo: number; units_from_svara: number; units_from_purchases: number; units_from_admin_adjustments: number
           rewards_granted_count: number; unit_icon_url_at_archive: string | null; archived_at: string
         }
       | undefined
@@ -559,6 +678,7 @@ export async function createCampaignArchiveStore(
         totalUnits: summaryRow.total_units,
         unitsFromBelot: summaryRow.units_from_belot,
         unitsFromLudo: summaryRow.units_from_ludo,
+        unitsFromSvara: summaryRow.units_from_svara,
         unitsFromPurchases: summaryRow.units_from_purchases,
         unitsFromAdminAdjustments: summaryRow.units_from_admin_adjustments,
         rewardsGrantedCount: summaryRow.rewards_granted_count,

@@ -100,6 +100,14 @@ export function createSvaraLobby(deps: {
    * запис (само тестове). Не участва във финансовото уреждане.
    */
   progression?: SvaraProgression
+  /**
+   * Кампании: платен мач, уреден успешно (svara_match_finance.status='paid').
+   * Вика се веднъж на мач (в паметта), СЛЕД изплащането и преди доставката
+   * на финалното състояние; не участва във финансовото уреждане и грешка в
+   * него не го спира. Надеждността е в базата — пропуск (грешка, рестарт)
+   * се довършва от повторната обработка на кампаниите.
+   */
+  onPaidMatchSettled?: (matchId: string) => void
   /** Общото известие „създаде маса за Свара“ — само след успешно създадена маса (notifications/privateTableCreatedNotice.ts). */
   onPrivateTableCreated?: (input: { matchId: string; creatorProfileId: string }) => void
   /**
@@ -269,6 +277,7 @@ export function createSvaraLobby(deps: {
     runtime.releaseMatch(matchId)
     finishedDismissals.delete(matchId)
     progressionDone.delete(matchId)
+    campaignSettledDone.delete(matchId)
     endTableChat(matchId)
     endAllSpectators(matchId, 'unavailable')
   }
@@ -373,6 +382,19 @@ export function createSvaraLobby(deps: {
     if (!recordProgression(matchId, playerIds, winnerId)) { scheduleProgressionRetry(matchId, playerIds, winnerId); return }
     progressionDone.add(matchId)
     notifyProgressUpdated(matchId, notifyIds)
+  }
+  // ── Кампании при уреден платен мач (виж deps.onPaidMatchSettled) ─────────────
+  const campaignSettledDone = new Set<string>()
+  function notifyPaidMatchSettled(matchId: string): void {
+    if (!deps.onPaidMatchSettled || !paidEconomy || campaignSettledDone.has(matchId) || !runtime.hasMatch(matchId)) return
+    try {
+      if (runtime.getPublicTable(matchId).phase !== 'finished') return
+      const status = paidEconomy.getFinance(matchId)?.status
+      // 'collected' — още неуредено (уреждането се опитва отново при следващия publish).
+      if (status === 'collected') return
+      campaignSettledDone.add(matchId)
+      if (status === 'paid') deps.onPaidMatchSettled(matchId)
+    } catch (cause) { deps.onError?.(cause) }
   }
   /** Вика се от publish() веднага след уреждането — преди изпращането на 'finished' към клиентите. */
   function recordProgressionIfFinished(matchId: string): void {
@@ -604,6 +626,9 @@ export function createSvaraLobby(deps: {
     // Нивото/рангът — преди изпращането на 'finished': клиентът презарежда
     // профила (/api/auth/me) точно при тази фаза.
     recordProgressionIfFinished(matchId)
+    // Кампании — след успешно изплащане, преди доставката (клиентът пита за
+    // начислените единици при финалното състояние).
+    notifyPaidMatchSettled(matchId)
     if (recoveryState !== 'ready') return
     // Етап 6: гласът/чатът — никога не спират доставката (уреждането е по-горе).
     try { syncCommunication(matchId) } catch (cause) { deps.onError?.(cause) }
@@ -869,6 +894,13 @@ export function createSvaraLobby(deps: {
           })
           if (report.refunded.length + report.settled.length + report.unrecoverable.length + report.failed.length > 0) {
             deps.onError?.(new Error(`[svara-paid] boot reconcile ${JSON.stringify(report)}`))
+          }
+          // Кампании: изплатените при старта (приключили по време на престоя).
+          if (deps.onPaidMatchSettled) {
+            for (const settled of report.settled) {
+              if (settled.status !== 'paid') continue
+              try { deps.onPaidMatchSettled(settled.matchId) } catch (cause) { deps.onError?.(cause) }
+            }
           }
         }
         recoverRecentProgression()

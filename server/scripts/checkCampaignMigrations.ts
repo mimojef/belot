@@ -273,6 +273,7 @@ const DEPENDENT_MIGRATION_FILENAMES = [
   '20261022_001_add_credit_mode_to_campaign_earn_rules.sql',
   '20261027_001_preserve_ludo_and_campaign_financial_attribution.sql',
   '20261201_001_campaigns_svara_default_rule_table_kinds.sql',
+  '20261201_002_campaign_rule_versions.sql',
 ]
 {
   const beforeFileNames = realMigrationFileNames.filter(
