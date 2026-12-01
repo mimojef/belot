@@ -276,6 +276,13 @@ export type ServerRoomConfig = {
    */
   isPrivateTableOrigin?: boolean
   /**
+   * True само за маси, създадени от опашката за случайна игра
+   * (createMatchedRoomFromEntries). Само маркер за трайния вид на масата
+   * (кампании: 'random'); не влияе на играта. Липсващо = стара маса или друг
+   * произход — видът е неизвестен (не се приема за случайна).
+   */
+  isMatchmakingOrigin?: boolean
+  /**
    * Гласов чат (Етап 2б): постоянният voiceTableId, пренесен от PrivateRoom
    * при старта; запазва се в JSON snapshot-а и през "Преиграй" (същата
    * ServerRoom). Липсващ/null = масата е без гласов чат.

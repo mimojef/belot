@@ -265,10 +265,14 @@ assert(
 // Самоизтриване, Етап 4E2 — 20261027_001 прави ALTER TABLE
 // campaign_unit_ledger/campaign_reward_claims/campaign_manual_adjustments
 // (Фаза 0 таблици) — същата hard dependency.
+// „Свара“, общо правило и видове маси — 20261201_001 пресъздава
+// campaign_earn_rules/campaign_unit_ledger/campaign_credit_reconciliation_state
+// и добавя колони към campaigns/campaign_archive_summary — същата hard dependency.
 const DEPENDENT_MIGRATION_FILENAMES = [
   '20261018_001_add_campaign_archive_icon_and_rank_snapshot.sql',
   '20261022_001_add_credit_mode_to_campaign_earn_rules.sql',
   '20261027_001_preserve_ludo_and_campaign_financial_attribution.sql',
+  '20261201_001_campaigns_svara_default_rule_table_kinds.sql',
 ]
 {
   const beforeFileNames = realMigrationFileNames.filter(

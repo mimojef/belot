@@ -24,6 +24,7 @@ import { getSofiaDayBoundsUtc } from './sofiaDayBounds.js'
 // за real-money stake/payout ledger-а (виж matchEconomyStore.ts doc
 // коментара) — belot_match_completion_ledger's PRIMARY KEY компонент.
 import { getRoomStakeLedgerScope } from './matchEconomyStore.js'
+import { resolveBelotRoomTableKind } from '../campaigns/campaignTableKind.js'
 import { createProfileDeletionVisibilityReader, sqlProfileVisibleForDeletion } from './profileDeletionVisibility.js'
 import { buildProfileGalleryImageApiUrl } from '../uploads/profileGalleryImageAccess.js'
 
@@ -993,8 +994,10 @@ export async function createPlayerProgressStore(
       did_win,
       stake_amount,
       ended_at,
-      is_guest_trial
+      is_guest_trial,
+      table_kind
     ) VALUES (
+      ?,
       ?,
       ?,
       ?,
@@ -2046,6 +2049,7 @@ export async function createPlayerProgressStore(
     // мач (логнато ВЕДНЪЖ) — profile_match_results's собствен insert
     // по-долу остава напълно незасегнат.
     const matchScope = getRoomStakeLedgerScope(room)
+    const belotTableKind = resolveBelotRoomTableKind(room.config)
     const endedAtIso = new Date(matchEnded.endedAt).toISOString()
     const rawStakeAmount = room.config.stakeAmount
     const belotLedgerStakeAmount =
@@ -2085,6 +2089,9 @@ export async function createPlayerProgressStore(
             belotLedgerStakeAmount,
             endedAtIso,
             room.config.isGuestTrial ? 1 : 0,
+            // Трайният вид на масата (кампании) — само по действителния
+            // произход на стаята; null = неизвестен (виж campaignTableKind.ts).
+            belotTableKind,
           )
         }
         database.exec('COMMIT;')

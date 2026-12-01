@@ -586,6 +586,17 @@ export async function createCampaignsStore(databaseFilePath: string): Promise<Ca
         source.unitNamePlural,
         source.giftSenderProfileId,
       )
+      // Общото правило и видовете маси — точно копие на източника (клонинг на
+      // досегашна кампания остава без общо правило и без филтър по вид маса).
+      database.prepare(`
+        UPDATE campaigns SET
+          (default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+           default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables) =
+          (SELECT default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+                  default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
+           FROM campaigns WHERE campaign_id = ?)
+        WHERE campaign_id = ?;
+      `).run(sourceCampaignId, newCampaignId)
       const earnRows = database.prepare(`
         SELECT game_kind, stake_amount, units_per_win, credit_mode
         FROM campaign_earn_rules

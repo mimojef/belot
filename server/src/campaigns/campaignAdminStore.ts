@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { CampaignActionActor, CampaignRecord, CampaignStatus } from './campaignsStore.js'
 import { VIP_PACKAGE_CATALOG, VIP_PACKAGE_IDS } from '../db/vipPurchaseStore.js'
+import { buildSvaraConfigFromCommonEntries, type CommonEntryRow } from '../db/svaraEconomyStore.js'
+import { activeEntryFees } from '../economy/gameFinancialConfig.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
-export type CampaignAdminGameKind = 'belot' | 'ludo'
+export type CampaignAdminGameKind = 'belot' | 'ludo' | 'svara'
+export const CAMPAIGN_ADMIN_GAME_KINDS: readonly CampaignAdminGameKind[] = ['belot', 'ludo', 'svara']
 export type CampaignAdminRewardType = 'yellow_coins' | 'vip_days' | 'gift_item'
 
 // Фаза 10 — четирите тематични визуални ресурса. Козметична конфигурация:
@@ -23,12 +26,48 @@ export type CampaignThemeAssetKind = 'unit_icon' | 'table_bg_desktop' | 'table_b
 // от резултата. Виж resolveUnitsAmountForEvent (campaignCreditStore.ts).
 export type CampaignAdminEarnRuleCreditMode = 'winner_only' | 'all_participants'
 
+/**
+ * Индивидуално правило (изключение) за една игра и един вход. unitsPerWin 0 е
+ * позволено: изключва комбинацията от начисляване въпреки общото правило.
+ * Заменя изцяло общото правило за тази комбинация (вкл. „Само при победа“).
+ */
 export type CampaignAdminEarnRule = {
   gameKind: CampaignAdminGameKind
   stakeAmount: number
   unitsPerWin: number
   creditMode: CampaignAdminEarnRuleCreditMode
 }
+
+/**
+ * Общо правило (fallback) — важи за всички допустими платени входове на
+ * включените игри, вкл. входове, добавени по-късно в каталога; без отделни
+ * записи по вход. enabled=false — изключено изцяло (досегашните кампании).
+ */
+export type CampaignAdminDefaultRule = {
+  enabled: boolean
+  belot: boolean
+  ludo: boolean
+  svara: boolean
+  unitsPerWin: number
+  creditMode: CampaignAdminEarnRuleCreditMode
+}
+
+/**
+ * Видове маси, участващи в кампанията — глобално, с предимство пред всички
+ * правила. null — досегашна кампания (без филтър: предишната допустимост).
+ */
+export type CampaignAdminTableKinds = { private: boolean; random: boolean } | null
+
+/** Нова кампания: общото правило е включено за трите игри, 1 единица, само при победа. */
+export const NEW_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {
+  enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only',
+}
+/** Досегашна кампания (миграцията): общото правило е изключено. */
+export const LEGACY_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {
+  enabled: false, belot: false, ludo: false, svara: false, unitsPerWin: 1, creditMode: 'winner_only',
+}
+/** Нова кампания: само частни маси. */
+export const NEW_CAMPAIGN_TABLE_KINDS: NonNullable<CampaignAdminTableKinds> = { private: true, random: false }
 
 export type CampaignAdminPackageEarnRule = {
   packageKey: string
@@ -50,6 +89,8 @@ export type CampaignAdminCampaignSnapshot = CampaignRecord & {
   earnRules: CampaignAdminEarnRule[]
   packageEarnRules: CampaignAdminPackageEarnRule[]
   rewardTiers: CampaignAdminRewardTier[]
+  defaultRule: CampaignAdminDefaultRule
+  tableKinds: CampaignAdminTableKinds
 }
 
 export type CampaignAdminMarketingProfile = {
@@ -75,9 +116,15 @@ export type CampaignAdminGiftItem = {
 }
 
 export type CampaignAdminReferenceData = {
+  /**
+   * Допустимите входове по игра, от централния каталог match_rooms (включени
+   * стаи). „Свара“ — само съвместимите с нея входове (същата функция като
+   * формата „Нова маса“: buildSvaraConfigFromCommonEntries).
+   */
   allowedStakes: {
     belot: number[]
     ludo: number[]
+    svara: number[]
   }
   purchasePackages: CampaignAdminPurchasePackage[]
   giftItems: CampaignAdminGiftItem[]
@@ -100,6 +147,10 @@ export type CampaignAdminSaveInput = {
   earnRules: CampaignAdminEarnRule[]
   packageEarnRules: CampaignAdminPackageEarnRule[]
   rewardTiers: CampaignAdminRewardTier[]
+  /** Липсва → нова кампания: NEW_CAMPAIGN_DEFAULT_RULE; съществуваща: без промяна. */
+  defaultRule?: CampaignAdminDefaultRule
+  /** Липсва → нова кампания: NEW_CAMPAIGN_TABLE_KINDS; съществуваща: без промяна. null — само за досегашна кампания без филтър. */
+  tableKinds?: CampaignAdminTableKinds
 }
 
 export type CampaignAdminStoreResult<T> =
@@ -196,6 +247,45 @@ type NormalizedCampaignInput = {
   earnRules: CampaignAdminEarnRule[]
   packageEarnRules: CampaignAdminPackageEarnRule[]
   rewardTiers: CampaignAdminRewardTier[]
+  /** undefined — не е подадено (решава saveCampaignConfiguration спрямо новата/съществуващата кампания). */
+  defaultRule: CampaignAdminDefaultRule | undefined
+  tableKinds: CampaignAdminTableKinds | undefined
+}
+
+type CampaignRuleSettingsRow = {
+  campaign_id: string
+  default_rule_enabled: number
+  default_rule_belot: number
+  default_rule_ludo: number
+  default_rule_svara: number
+  default_rule_units_per_win: number
+  default_rule_credit_mode: CampaignAdminEarnRuleCreditMode
+  include_private_tables: number | null
+  include_random_tables: number | null
+}
+
+function ruleSettingsFromRow(row: CampaignRuleSettingsRow | undefined): { defaultRule: CampaignAdminDefaultRule; tableKinds: CampaignAdminTableKinds } {
+  if (row === undefined) return { defaultRule: { ...LEGACY_CAMPAIGN_DEFAULT_RULE }, tableKinds: null }
+  return {
+    defaultRule: {
+      enabled: row.default_rule_enabled === 1,
+      belot: row.default_rule_belot === 1,
+      ludo: row.default_rule_ludo === 1,
+      svara: row.default_rule_svara === 1,
+      unitsPerWin: row.default_rule_units_per_win,
+      creditMode: row.default_rule_credit_mode === 'all_participants' ? 'all_participants' : 'winner_only',
+    },
+    // И двете NULL — досегашна кампания; непълна двойка се чете строго (виж campaignTableKind.ts).
+    tableKinds: row.include_private_tables === null && row.include_random_tables === null
+      ? null
+      : { private: row.include_private_tables === 1, random: row.include_random_tables === 1 },
+  }
+}
+
+function normalizeNonNegativeInteger(value: unknown, max: number): number | null {
+  const numberValue = typeof value === 'number' ? value : Number(value)
+  if (!Number.isInteger(numberValue) || numberValue < 0 || numberValue > max) return null
+  return numberValue
 }
 
 function normalizeText(value: unknown, maxLength: number): string {
@@ -328,6 +418,30 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       gift_sender_profile_id = ?,
       updated_at = CURRENT_TIMESTAMP
     WHERE campaign_id = ?;
+  `)
+
+  // Общо правило и видове маси (миграция 20261201_001). Отделно от
+  // insert/updateCampaignStatement — досегашните заявки остават непроменени.
+  const updateRuleSettingsStatement = database.prepare(`
+    UPDATE campaigns
+    SET
+      default_rule_enabled = ?,
+      default_rule_belot = ?,
+      default_rule_ludo = ?,
+      default_rule_svara = ?,
+      default_rule_units_per_win = ?,
+      default_rule_credit_mode = ?,
+      include_private_tables = ?,
+      include_random_tables = ?
+    WHERE campaign_id = ?;
+  `)
+
+  const selectRuleSettingsByIdStatement = database.prepare(`
+    SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+      default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
+    FROM campaigns
+    WHERE campaign_id = ?
+    LIMIT 1;
   `)
 
   const updateMarketingSenderStatement = database.prepare(`
@@ -563,12 +677,29 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     }))
   }
 
+  // „Свара“: само входовете от общия каталог, съвместими с нея (кратни на 100,
+  // точно разпределение при 2/3/4 играчи) — същата функция, от която идват
+  // входовете на формата „Нова маса“ (svaraEconomyStore.getActiveConfig).
+  // Грешка/несъвместим каталог → празен списък (fail-closed: правило за
+  // „Свара“ не може да се запише за несъществуващ вход).
+  function listAllowedSvaraStakes(): number[] {
+    try {
+      const hasCommission = (database.prepare('PRAGMA table_info(match_rooms)').all() as Array<{ name: string }>).some((c) => c.name === 'site_commission_bps')
+      const rows = database.prepare(`SELECT stake_amount, is_enabled${hasCommission ? ', site_commission_bps' : ''} FROM match_rooms ORDER BY stake_amount ASC;`).all() as CommonEntryRow[]
+      const config = buildSvaraConfigFromCommonEntries(rows)
+      return config.ok ? activeEntryFees(config.config) : []
+    } catch {
+      return []
+    }
+  }
+
   function getReferenceData(): CampaignAdminReferenceData {
     const allowedStakes = listAllowedStakes()
     return {
       allowedStakes: {
         belot: allowedStakes,
         ludo: allowedStakes,
+        svara: listAllowedSvaraStakes(),
       },
       purchasePackages: listPurchasePackages(),
       giftItems: listGiftItems(),
@@ -600,7 +731,12 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       return resultError('Подателят трябва да е активен профил с роля „marketing“.', 'invalid_marketing_profile')
     }
 
-    const allowedStakes = new Set(listAllowedStakes())
+    const commonStakes = new Set(listAllowedStakes())
+    const allowedStakesByGame: Record<CampaignAdminGameKind, Set<number>> = {
+      belot: commonStakes,
+      ludo: commonStakes,
+      svara: new Set(listAllowedSvaraStakes()),
+    }
     const purchasePackageKeys = new Set(listPurchasePackages().map((pack) => pack.packageKey))
     const activeGiftItemIds = new Set(listGiftItems().filter((item) => item.isActive).map((item) => item.giftItemId))
 
@@ -609,16 +745,23 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     if (!Array.isArray(input.earnRules)) return resultError('Правилата за игри са невалидни.', 'invalid_earn_rules')
     for (const rawRule of input.earnRules) {
       const gameKind = rawRule?.gameKind
-      if (gameKind !== 'belot' && gameKind !== 'ludo') {
+      if (gameKind !== 'belot' && gameKind !== 'ludo' && gameKind !== 'svara') {
         return resultError('Невалиден тип игра в правило за начисляване.', 'invalid_game_kind')
       }
       const stakeAmount = normalizePositiveInteger(rawRule.stakeAmount, 1_000_000_000)
-      const unitsPerWin = normalizePositiveInteger(rawRule.unitsPerWin, 1_000_000)
+      // 0 е позволено: индивидуалното правило изключва комбинацията (игра, вход)
+      // от начисляване въпреки общото правило.
+      const unitsPerWin = normalizeNonNegativeInteger(rawRule.unitsPerWin, 1_000_000)
       if (stakeAmount === null || unitsPerWin === null) {
-        return resultError('Залогът и единиците за победа трябва да са положителни цели числа.', 'invalid_earn_rule_numbers')
+        return resultError('Входът трябва да е положително, а единиците — неотрицателно цяло число.', 'invalid_earn_rule_numbers')
       }
-      if (!allowedStakes.has(stakeAmount)) {
-        return resultError('Избран е залог, който не съществува като включена стая.', 'invalid_stake')
+      if (!allowedStakesByGame[gameKind].has(stakeAmount)) {
+        return resultError(
+          gameKind === 'svara'
+            ? 'Избран е вход, който „Свара“ не поддържа.'
+            : 'Избран е залог, който не съществува като включена стая.',
+          'invalid_stake',
+        )
       }
       const key = `${gameKind}:${stakeAmount}`
       if (earnKeys.has(key)) {
@@ -694,30 +837,97 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       rewardTiers.push({ tierId: null, thresholdUnits, rewards })
     }
 
-    if (earnRules.length + packageEarnRules.length === 0) {
-      return resultError('Кампанията трябва да има поне едно правило за начисляване.', 'empty_earn_rules')
+    // Общо правило — undefined: не е подадено (решава се при записа).
+    let defaultRule: CampaignAdminDefaultRule | undefined
+    if (input.defaultRule !== undefined) {
+      const raw = input.defaultRule as Partial<Record<keyof CampaignAdminDefaultRule, unknown>> | null
+      if (raw === null || typeof raw !== 'object') return resultError('Общото правило е невалидно.', 'invalid_default_rule')
+      const flags = ['enabled', 'belot', 'ludo', 'svara'] as const
+      if (flags.some((flag) => typeof raw[flag] !== 'boolean')) return resultError('Общото правило е невалидно.', 'invalid_default_rule')
+      const unitsPerWin = normalizePositiveInteger(raw.unitsPerWin, 1_000_000)
+      if (unitsPerWin === null) return resultError('Единиците в общото правило трябва да са положително цяло число.', 'invalid_default_rule_units')
+      defaultRule = {
+        enabled: raw.enabled === true,
+        belot: raw.belot === true,
+        ludo: raw.ludo === true,
+        svara: raw.svara === true,
+        unitsPerWin,
+        creditMode: raw.creditMode === 'all_participants' ? 'all_participants' : 'winner_only',
+      }
     }
+
+    // Видове маси — undefined: не е подадено; null: само досегашна кампания (проверява се при записа).
+    let tableKinds: CampaignAdminTableKinds | undefined
+    if (input.tableKinds === null) {
+      tableKinds = null
+    } else if (input.tableKinds !== undefined) {
+      const raw = input.tableKinds as Partial<Record<'private' | 'random', unknown>>
+      if (typeof raw !== 'object' || typeof raw.private !== 'boolean' || typeof raw.random !== 'boolean') {
+        return resultError('Видовете маси са невалидни.', 'invalid_table_kinds')
+      }
+      tableKinds = { private: raw.private, random: raw.random }
+    }
+
+    return finishNormalizedInput({
+      name,
+      startsAt,
+      endsAt,
+      unitNameSingular,
+      unitNamePlural,
+      giftSenderProfileId,
+      earnRules,
+      packageEarnRules,
+      rewardTiers,
+      defaultRule,
+      tableKinds,
+    })
+  }
+
+  /** Общите изисквания след нормализацията — след като общото правило е известно (вкл. наследеното/по подразбиране). */
+  function finishNormalizedInput(value: NormalizedCampaignInput): CampaignAdminStoreResult<NormalizedCampaignInput> {
+    const { rewardTiers, giftSenderProfileId } = value
     if (rewardTiers.length === 0) {
       return resultError('Кампанията трябва да има поне един награден праг.', 'empty_reward_tiers')
     }
     if (rewardTiers.some((tier) => tier.rewards.some((reward) => reward.rewardType === 'gift_item')) && giftSenderProfileId === null) {
       return resultError('Подарък-наградите изискват marketing подател.', 'missing_gift_sender')
     }
+    return { ok: true, value }
+  }
 
-    return {
-      ok: true,
-      value: {
-        name,
-        startsAt,
-        endsAt,
-        unitNameSingular,
-        unitNamePlural,
-        giftSenderProfileId,
-        earnRules,
-        packageEarnRules,
-        rewardTiers,
-      },
+  /**
+   * Поне едно правило за начисляване: индивидуално правило за игра, правило
+   * за покупка или включено общо правило с поне една игра. Вика се СЛЕД като
+   * общото правило е определено (подадено, наследено или по подразбиране).
+   */
+  function requireAnyEarnRule(
+    earnRules: readonly CampaignAdminEarnRule[],
+    packageEarnRules: readonly CampaignAdminPackageEarnRule[],
+    defaultRule: CampaignAdminDefaultRule,
+  ): { ok: false; message: string; reason?: string } | null {
+    const activeDefaultRule = defaultRule.enabled && (defaultRule.belot || defaultRule.ludo || defaultRule.svara)
+    if (earnRules.length + packageEarnRules.length === 0 && !activeDefaultRule) {
+      return resultError('Кампанията трябва да има поне едно правило за начисляване.', 'empty_earn_rules')
     }
+    return null
+  }
+
+  function getRuleSettings(campaignId: string): { defaultRule: CampaignAdminDefaultRule; tableKinds: CampaignAdminTableKinds } {
+    return ruleSettingsFromRow(selectRuleSettingsByIdStatement.get(campaignId) as CampaignRuleSettingsRow | undefined)
+  }
+
+  function writeRuleSettings(campaignId: string, defaultRule: CampaignAdminDefaultRule, tableKinds: CampaignAdminTableKinds): void {
+    updateRuleSettingsStatement.run(
+      defaultRule.enabled ? 1 : 0,
+      defaultRule.belot ? 1 : 0,
+      defaultRule.ludo ? 1 : 0,
+      defaultRule.svara ? 1 : 0,
+      defaultRule.unitsPerWin,
+      defaultRule.creditMode,
+      tableKinds === null ? null : tableKinds.private ? 1 : 0,
+      tableKinds === null ? null : tableKinds.random ? 1 : 0,
+      campaignId,
+    )
   }
 
   function hasOverlap(campaignId: string, startsAt: string, endsAt: string): boolean {
@@ -863,11 +1073,20 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       tiersByCampaignId.set(row.campaign_id, existing)
     }
 
+    const ruleSettingsRows = database.prepare(`
+      SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+        default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
+      FROM campaigns
+      WHERE campaign_id IN (${placeholders});
+    `).all(...ids) as CampaignRuleSettingsRow[]
+    const ruleSettingsByCampaignId = new Map(ruleSettingsRows.map((row) => [row.campaign_id, row]))
+
     return campaigns.map((campaign) => ({
       ...campaign,
       earnRules: earnByCampaignId.get(campaign.campaignId) ?? [],
       packageEarnRules: packageByCampaignId.get(campaign.campaignId) ?? [],
       rewardTiers: tiersByCampaignId.get(campaign.campaignId) ?? [],
+      ...ruleSettingsFromRow(ruleSettingsByCampaignId.get(campaign.campaignId)),
     }))
   }
 
@@ -961,6 +1180,44 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
 
       const next = normalized.value
       const campaignId = existing?.campaignId ?? randomUUID()
+
+      // Общо правило и видове маси:
+      //  • нова кампания — подаденото или по подразбиране (общото правило
+      //    включено; само частни маси); „без филтър“ (null) не е позволено;
+      //  • досегашна (draft/scheduled) — неподаденото се пази; null (без
+      //    филтър) остава само ако кампанията вече е такава;
+      //  • активна — видовете маси и „Само при победа“ на общото правило са
+      //    ЗАКЛЮЧЕНИ (подаденото се игнорира, както credit_mode на
+      //    индивидуалните правила по-долу): иначе повторната обработка би
+      //    приложила новата допустимост към вече изиграни мачове.
+      const existingSettings = existing === null ? null : getRuleSettings(existing.campaignId)
+      let defaultRule: CampaignAdminDefaultRule = next.defaultRule ?? existingSettings?.defaultRule ?? { ...NEW_CAMPAIGN_DEFAULT_RULE }
+      let tableKinds: CampaignAdminTableKinds
+      if (existingSettings === null) {
+        if (next.tableKinds === null) {
+          rollback()
+          return resultError('Изберете видовете маси, участващи в кампанията.', 'invalid_table_kinds')
+        }
+        tableKinds = next.tableKinds ?? { ...NEW_CAMPAIGN_TABLE_KINDS }
+      } else if (isActiveEdit) {
+        tableKinds = existingSettings.tableKinds
+        defaultRule = { ...defaultRule, creditMode: existingSettings.defaultRule.creditMode }
+      } else if (next.tableKinds === undefined) {
+        tableKinds = existingSettings.tableKinds
+      } else if (next.tableKinds === null) {
+        if (existingSettings.tableKinds !== null) {
+          rollback()
+          return resultError('Изберете видовете маси, участващи в кампанията.', 'invalid_table_kinds')
+        }
+        tableKinds = null
+      } else {
+        tableKinds = next.tableKinds
+      }
+      const missingRule = requireAnyEarnRule(next.earnRules, next.packageEarnRules, defaultRule)
+      if (missingRule !== null) {
+        rollback()
+        return missingRule
+      }
       // startsAt е заключен за активна кампания — игнорира подаденото,
       // винаги пази съществуващата стойност (не reject, за да не чупи
       // UI round-trip през datetime-local конверсията на непипнатото поле).
@@ -1032,11 +1289,15 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
         }
       }
 
+      writeRuleSettings(campaignId, defaultRule, tableKinds)
+
       insertEvent(campaignId, existing === null ? 'campaign_admin_created' : 'campaign_admin_config_updated', actor, {
         earnRules: next.earnRules.length,
         packageEarnRules: next.packageEarnRules.length,
         rewardTiers: next.rewardTiers.length,
         activeRestrictedEdit: isActiveEdit,
+        defaultRule,
+        tableKinds,
       })
       database.exec('COMMIT;')
 
@@ -1066,9 +1327,13 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       earnRules: snapshot.earnRules,
       packageEarnRules: snapshot.packageEarnRules,
       rewardTiers: snapshot.rewardTiers,
+      defaultRule: snapshot.defaultRule,
+      tableKinds: snapshot.tableKinds,
     })
 
     if (!validation.ok) return validation
+    const missingRule = requireAnyEarnRule(snapshot.earnRules, snapshot.packageEarnRules, snapshot.defaultRule)
+    if (missingRule !== null) return missingRule
     return { ok: true, value: snapshot }
   }
 

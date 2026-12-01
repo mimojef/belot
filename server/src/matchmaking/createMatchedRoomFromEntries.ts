@@ -116,6 +116,8 @@ export function createMatchedRoomFromEntries(
       allowBots: true,
       isPrivate: false,
       stakeAmount: stake,
+      // Трайният вид на масата (кампании): случайна игра. Само маркер.
+      isMatchmakingOrigin: true,
     },
   })
 

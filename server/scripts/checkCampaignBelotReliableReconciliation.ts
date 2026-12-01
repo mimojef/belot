@@ -1037,6 +1037,25 @@ await check('[S25] Payout законно отложен/никога неизв�
   assert.equal(countMatchEconomyLedgerRowsForRoom(match1.id), 0, 'payout наистина никога не е извършен (доказва разграничението, не пропуск в теста)')
 })
 
+await check('[S25b] Трайният вид на масата: частна / случайна / неизвестен произход — belot_match_completion_ledger.table_kind', async () => {
+  // Само действителният произход на стаята (campaignTableKind.ts): частна маса,
+  // маса от опашката за случайна игра; всичко друго — неизвестно (NULL).
+  const cases: Array<{ label: string; config: Record<string, unknown>; expected: string | null }> = [
+    { label: 'частна', config: { isPrivateTableOrigin: true }, expected: 'private' },
+    { label: 'случайна', config: { isMatchmakingOrigin: true }, expected: 'random' },
+    { label: 'неизвестен произход', config: {}, expected: null },
+  ]
+  for (const item of cases) {
+    const seats: Record<Seat, string> = { bottom: randomUUID(), top: randomUUID(), right: randomUUID(), left: randomUUID() }
+    for (const [seat, id] of Object.entries(seats)) insertProfile(id, `S25b ${item.label} ${seat}`)
+    const base = makeBelotRoom(`belot-room-${randomUUID()}`, seats, { stakeAmount: 100 })
+    const room = { ...base, config: { ...base.config, ...item.config } } as ServerRoom
+    settleMatchNormally(room)
+    const kinds = rawDb.prepare(`SELECT DISTINCT table_kind AS k FROM belot_match_completion_ledger WHERE room_id = ?;`).all(room.id) as Array<{ k: string | null }>
+    assert.deepEqual(kinds.map((r) => r.k), [item.expected], `${item.label}: ${JSON.stringify(kinds)}`)
+  }
+})
+
 await check('[S26] Source review: abortQuarantinedRoom.ts никога не викa match-completion side effects', async () => {
   const abortSource = await readFile(resolve(serverRoot, 'src/core/abortQuarantinedRoom.ts'), 'utf8')
   assert.ok(

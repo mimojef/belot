@@ -301,8 +301,14 @@ try {
     assert(!result.ok && result.reason === 'duplicate_tier_threshold', `expected duplicate_tier_threshold, got ${JSON.stringify(result)}`)
   })
 
-  await check('[12] Нулеви earn+package rules -> empty_earn_rules', () => {
-    const result = adminStore.saveCampaignConfiguration(minimalSaveInput({ earnRules: [], packageEarnRules: [] }), ADMIN_ACTOR)
+  // Нова кампания вече получава общото правило по подразбиране (Етап 1,
+  // „Свара“/общо правило) — „поне едно правило“ важи, когато и то е изключено.
+  await check('[12] Нулеви earn+package rules и изключено общо правило -> empty_earn_rules', () => {
+    const result = adminStore.saveCampaignConfiguration(minimalSaveInput({
+      earnRules: [],
+      packageEarnRules: [],
+      defaultRule: { enabled: false, belot: false, ludo: false, svara: false, unitsPerWin: 1, creditMode: 'winner_only' },
+    }), ADMIN_ACTOR)
     assert(!result.ok && result.reason === 'empty_earn_rules', `expected empty_earn_rules, got ${JSON.stringify(result)}`)
   })
 
