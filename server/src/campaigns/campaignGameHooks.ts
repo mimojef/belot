@@ -276,6 +276,8 @@ export function recordSvaraMatchForCampaign(deps: {
   try {
     if (!isCampaignsFeatureEnabled()) return true
     const { campaignCreditStore, matchId, onRewardNotification } = deps
+    // Без кандидат-кампания (вкл. приключила неархивирана) — без четене на мача.
+    if (!campaignCreditStore.hasCreditCandidateCampaign()) return true
     const match = campaignCreditStore.readSvaraSettledMatch(matchId)
     if (match === null) return true
     const results = campaignCreditStore.creditMatchParticipants({
