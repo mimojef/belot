@@ -21,6 +21,7 @@ import { createActiveRoomSnapshotStore } from './db/activeRoomSnapshotStore.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
+import { BELOT_LAG_API_BASE_PATH, createBelotLagHttpHandler, createBelotLagSwitch, getBelotLagDiagnosticsOffFile } from './diagnostics/belotLagDiagnostics.js'
 import {
   createRateLimitedLogWriter,
   formatResumeRoomLogLine,
@@ -26710,6 +26711,24 @@ async function handleDailyRewardsRequest(
   return true
 }
 
+// Диагностика на лаг в „Белот“ — само наблюдение; без база, с лимити и
+// независим изключвател (виж diagnostics/belotLagDiagnostics.ts).
+const isBelotLagDiagnosticsEnabled = createBelotLagSwitch({
+  envValue: process.env.BELOT_LAG_DIAGNOSTICS_ENABLED,
+  offFile: getBelotLagDiagnosticsOffFile(),
+})
+const handleBelotLagRequest = createBelotLagHttpHandler({
+  isEnabled: isBelotLagDiagnosticsEnabled,
+  isAllowedOrigin: (req) => isAllowedVisitorRequestOrigin(req),
+  readJsonBody: (req, maxBytes) => readJsonRequestBody(req, maxBytes),
+  resolveConnection: (connectionId, proof) => {
+    const connection = getConnectionById(serverState, connectionId)
+    if (connection === null || connection.profileId === null || !reconnectAttemptProofs.verify(connectionId, connection.profileId, proof)) return null
+    return { profileId: connection.profileId, currentRoomId: connection.currentRoomId, currentSeat: connection.currentSeat }
+  },
+  write: (line) => console.log(line),
+})
+
 async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -26736,6 +26755,10 @@ async function handleHttpRequest(
   // Monitoring-only: fixed, finite pathname-prefix категория, изчислена ВЕДНЪЖ
   // тук — не пипа dispatch веригата надолу (виж monitoring audit §6/§14).
   activityCounters.incrementHttpCategory(classifyHttpRequestPath(requestUrl.pathname))
+
+  if (requestUrl.pathname.startsWith(BELOT_LAG_API_BASE_PATH) && await handleBelotLagRequest(req, res, requestUrl.pathname)) {
+    return
+  }
 
   // Guard-нат вътрешно (флаг + loopback, виж localTournamentTestModeGuard.ts) —
   // извън strictly-local режима pathname проверката е единственият разход и
@@ -27576,6 +27599,7 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
     profileId: connection.profileId,
     // Етап 4: доказателство за ТАЗИ връзка (само за удостоверени; null за гост).
     attemptProof: reconnectAttemptProofs.issue(connection.id, connection.profileId),
+    lagDiagnostics: isBelotLagDiagnosticsEnabled(),
   })
 
   // Фаза 10 — bootstrap flush на всяко ново connection (login/reconnect/

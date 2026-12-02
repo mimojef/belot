@@ -20,6 +20,8 @@ import {
   attemptPendingChatRefresh as attemptPendingChatRefreshTracker,
 } from './pendingChatRefreshTracker'
 import { createActiveRoomFlowController } from './app/activeRoom/createActiveRoomFlowController'
+import { createBelotLagBrowserDeps } from './app/diagnostics/belotLagBrowserDeps'
+import { createBelotLagDiagnostics, observeBelotLagClient, observeBelotLagClientOptions } from './app/diagnostics/belotLagDiagnostics'
 import {
   isMatchEndedPreviewRequest,
   renderMatchEndedPreview,
@@ -9300,7 +9302,16 @@ function completeActiveRoomSoftReconnectSync(ok: boolean, failure?: SoftReconnec
   sync.done(ok, failure)
 }
 
-client = createGameServerClient({
+// Диагностика на лаг (само наблюдение): декоратор около клиента и callback-ите
+// му. Без нея поведението е същото; включва се от сървъра в 'connected'.
+const belotLagDiagnostics = createBelotLagDiagnostics(createBelotLagBrowserDeps({
+  build: CURRENT_BUILD_ID,
+  apiBaseUrl: getApiBaseUrl,
+  isConnected: () => client.isConnected(),
+  getBufferedAmount: () => client.getBufferedAmount(),
+}))
+
+client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(observeBelotLagClientOptions(belotLagDiagnostics, {
   onOpen: () => {
     clearReconnectTimer()
     // Етап 3: при незавършено тихо възстановяване на активна стая паузата
@@ -10413,7 +10424,7 @@ client = createGameServerClient({
     }
     requestPwaUpdateApplyAttempt()
   },
-})
+})))
 
 const disposeViewportResizeHandler = createViewportResizeHandler(() => {
   const activeElement = document.activeElement

@@ -988,6 +988,8 @@ export type ConnectedMessage = {
    * негов предишен опит. Не е удостоверение; не се логва.
    */
   attemptProof?: string | null
+  /** Диагностика на лаг (само наблюдение): true — приемат се отчети (виж diagnostics/belotLagDiagnostics.ts). */
+  lagDiagnostics?: boolean
 }
 
 export type PongMessage = {

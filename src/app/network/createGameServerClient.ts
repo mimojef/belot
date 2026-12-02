@@ -1869,6 +1869,8 @@ export type ConnectedMessage = {
    * негов предишен опит. Не е удостоверение; не се логва.
    */
   attemptProof?: string | null
+  /** Диагностика на лаг (само наблюдение): true — сървърът приема отчети. Липсва при стар сървър. */
+  lagDiagnostics?: boolean
 }
 
 export type PongMessage = {
@@ -4011,6 +4013,8 @@ export type GameServerClient = {
   /** Милисекунди от последното съобщение (или open) на текущия OPEN socket; null без такъв. */
   getMsSinceLastServerMessage: () => number | null
   isConnected: () => boolean
+  /** Неизпратени байтове в текущия socket (само за диагностика). */
+  getBufferedAmount: () => number
   /** Гласов чат: voice_presence (presence/lease). false = WS не е отворен (нищо не е изпратено). */
   sendVoicePresence: (message: VoicePresenceClientMessage) => boolean
   ping: () => void
@@ -4749,6 +4753,7 @@ export function createGameServerClient(
     abandonUnresponsiveSocket,
     getMsSinceLastServerMessage,
     isConnected,
+    getBufferedAmount: () => socket?.bufferedAmount ?? 0,
     sendVoicePresence: (message: VoicePresenceClientMessage): boolean => {
       if (!isConnected()) return false
       send(message)
