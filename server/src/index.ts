@@ -429,7 +429,7 @@ import { updateConnectionHeartbeat } from './core/updateConnectionHeartbeat.js'
 import { updateHumanParticipantInRoom } from './core/updateHumanParticipantInRoom.js'
 import { updateServerConnectionInState } from './core/updateServerConnectionInState.js'
 import { updateServerRoomInState } from './core/updateServerRoomInState.js'
-import { upsertServerConnection } from './core/upsertServerConnection.js'
+import { insertServerConnectionInPlace, replaceServerConnectionInPlace } from './core/serverConnectionsInPlace.js'
 import { upsertServerRoom } from './core/upsertServerRoom.js'
 import { addQueueEntry } from './matchmaking/addQueueEntry.js'
 import { createInitialMatchmakingState } from './matchmaking/createInitialMatchmakingState.js'
@@ -27551,7 +27551,9 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
     sessionId: authSession?.sessionId ?? null,
   })
 
-  serverState = upsertServerConnection(serverState, connection)
+  // O(1) запис на място (без копие на целия connections обект) — виж
+  // core/serverConnectionsInPlace.ts.
+  insertServerConnectionInPlace(serverState, connection)
   socketRegistry.set(connection.id, socket)
   if (authSession !== null && authSession.profile.profileId !== null) {
     coPlayAccountIdByConnection.set(connection.id, authSession.account.accountId)
@@ -27816,7 +27818,9 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
           connection.id,
         )
 
-        serverState = updateServerConnectionInState(
+        // O(1) замяна на записа на място — при всяко входящо съобщение
+        // (core/serverConnectionsInPlace.ts).
+        replaceServerConnectionInPlace(
           serverState,
           connection.id,
           heartbeatConnection,
@@ -32443,8 +32447,9 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
       ludoRoomsStore.removeConnection(connection.id)
       if (connection.profileId) ludoMatchRuntime.disconnect(connection.profileId, connection.id)
 
-      // Финален close: handleDisconnect + премахване на записа от
-      // serverState.connections (виж core/releaseClosedConnection.ts).
+      // Финален close: участникът в стаята -> disconnected + O(1) премахване
+      // на записа от serverState.connections на място (виж
+      // core/releaseClosedConnection.ts).
       reconnectAttemptProofs.release(connection.id)
       const result = releaseClosedConnection(serverState, connection.id)
       const disconnectState = result.serverState

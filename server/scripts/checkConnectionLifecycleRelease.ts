@@ -30,6 +30,21 @@
  *      реалния close.
  *  [8] Benchmark: размер, heap и цена на едно обновяване след 10 000
  *      цикъла — старо (само handleDisconnect) срещу ново поведение.
+ *
+ * O(1) оптимизация (docs/ws-mass-reconnect-quadratic-load.md): connect,
+ * heartbeat и close променят serverState.connections НА МЯСТО, а
+ * транзакционните пътища остават с чисти функции:
+ *  [9]  close не копира `connections` (същият обект), премахва само своя
+ *       запис; стаята е нов обект, както преди.
+ *  [10] insert/replace на място: същият обект, договорът на
+ *       updateServerConnectionInState (липсващ запис / различен id -> грешка).
+ *  [11] Транзакция create_room, изхвърлена (няма капацитет): committed
+ *       връзката не е закачена за маса, маса няма; последващи heartbeat и
+ *       close на място не я „възкресяват“.
+ *  [12] Транзакция handlePrivateRoomReady, изхвърлена (капацитет/залог): 4
+ *       връзки закачени в изчисленото състояние -> committed непроменени.
+ *  [13] Мащаб: 5000 връзки, масово затваряне -> 0 записа, без копия;
+ *       старо (handleDisconnect + removeServerConnection) срещу ново.
  */
 
 import { attachConnectionToRoomSeat } from '../src/core/attachConnectionToRoomSeat.js'
@@ -40,12 +55,19 @@ import { handleCreateRoom } from '../src/core/handleCreateRoom.js'
 import { handleDisconnect } from '../src/core/handleDisconnect.js'
 import { handleJoinRoom } from '../src/core/handleJoinRoom.js'
 import { markHumanParticipantReconnected } from '../src/core/markHumanParticipantReconnected.js'
+import { createHumanParticipant } from '../src/core/createHumanParticipant.js'
+import { createServerRoom } from '../src/core/createServerRoom.js'
+import { seatParticipantInRoom } from '../src/core/seatParticipantInRoom.js'
 import { releaseClosedConnection } from '../src/core/releaseClosedConnection.js'
+import { removeServerConnection } from '../src/core/removeServerConnection.js'
+import { insertServerConnectionInPlace, replaceServerConnectionInPlace } from '../src/core/serverConnectionsInPlace.js'
 import type { ConnectionId, ServerState } from '../src/core/serverTypes.js'
+import { updateConnectionHeartbeat } from '../src/core/updateConnectionHeartbeat.js'
 import { updateHumanParticipantInRoom } from '../src/core/updateHumanParticipantInRoom.js'
 import { updateServerConnectionInState } from '../src/core/updateServerConnectionInState.js'
 import { updateServerRoomInState } from '../src/core/updateServerRoomInState.js'
 import { upsertServerConnection } from '../src/core/upsertServerConnection.js'
+import { upsertServerRoom } from '../src/core/upsertServerRoom.js'
 
 let passed = 0
 let failed = 0
@@ -141,7 +163,11 @@ function setupRoom() {
 
 check('[3] Close по време на игра: участникът disconnected, стаята върната, записът изчезва', () => {
   const setup = setupRoom()
+  // handleDisconnect е чиста функция (копира) — изчислява се ПРЕДИ
+  // releaseClosedConnection, който вече променя setup.state.connections на място.
   const oldBehavior = handleDisconnect(setup.state, setup.guestId)
+  const hostBefore = setup.state.connections[setup.hostId]
+  const roomBefore = setup.state.rooms[setup.roomId]
   const released = releaseClosedConnection(setup.state, setup.guestId)
   assert(released.released, 'очаквах released:true')
   assert(released.room !== null, 'очаквах стаята да бъде върната')
@@ -149,7 +175,11 @@ check('[3] Close по време на игра: участникът disconnecte
   assert(participant !== null && participant.kind === 'human', 'участникът изчезна')
   assert(participant.connectionId === null && participant.isConnected === false, 'участникът не е маркиран disconnected')
   assert(!(setup.guestId in released.serverState.connections), 'записът на затворената връзка остана')
-  assert(released.serverState.connections[setup.hostId] === setup.state.connections[setup.hostId], 'host връзката е променена')
+  assert(hostBefore !== undefined && released.serverState.connections[setup.hostId] === hostBefore, 'host връзката е променена')
+  assert(released.serverState.connections[setup.hostId]!.status === 'connected', 'host връзката не е connected')
+  assert(released.serverState.rooms[setup.roomId] !== roomBefore, 'стаята трябва да е нов обект (чисто обновяване)')
+  assert(setup.state.rooms[setup.roomId] === roomBefore, 'входното rooms е променено на място')
+  assert(oldBehavior.serverState.connections[setup.guestId]!.status === 'disconnected', 'старото поведение трябваше да остави disconnected запис')
   // Същото състояние на стаята като старото поведение (само handleDisconnect);
   // lastSeenAt/updatedAt са Date.now() и се нормализират.
   const normalizeRoom = (room: unknown) => JSON.stringify(room, (key, value) => (key === 'lastSeenAt' || key === 'updatedAt' ? 0 : value))
@@ -204,6 +234,172 @@ check('[7] Displaced, но незатворен socket остава "disconnecte
   assert(conn !== undefined && conn.status === 'disconnected', 'displaced записът трябва да съществува със status disconnected')
   const closed = releaseClosedConnection(displaced, setup.hostId).serverState
   assert(!(setup.hostId in closed.connections), 'след close записът трябва да изчезне')
+})
+
+// ─── O(1) операции на място ─────────────────────────────────────────────────
+check('[9] Close не копира connections: същият обект, премахнат е само собственият запис', () => {
+  // Без стая: state-ът се връща същият, записът изчезва на място.
+  let state = createInitialServerState()
+  const a = connect(state, 'profile-a')
+  state = a.state
+  const b = connect(state, 'profile-b')
+  state = b.state
+  const connections = state.connections
+  const bBefore = state.connections[b.id]
+  const released = releaseClosedConnection(state, a.id)
+  assert(released.released && released.room === null, 'очаквах released:true без стая')
+  assert(released.serverState === state, 'без стая state обектът трябва да е същият')
+  assert(released.serverState.connections === connections, 'connections е копиран')
+  assert(!(a.id in connections) && connections[b.id] === bBefore, 'засегнат е чужд запис')
+  assert(released.released && released.connection.status === 'disconnected' && released.connection.id === a.id, 'върнатият connection трябва да е disconnected')
+
+  // Със стая: нов ServerState и нов rooms, но същият connections обект.
+  const setup = setupRoom()
+  const setupConnections = setup.state.connections
+  const withRoom = releaseClosedConnection(setup.state, setup.guestId)
+  assert(withRoom.serverState !== setup.state, 'със стая очаквах нов ServerState')
+  assert(withRoom.serverState.rooms !== setup.state.rooms, 'със стая очаквах нов rooms обект')
+  assert(withRoom.serverState.connections === setupConnections, 'connections е копиран при close със стая')
+})
+
+check('[10] insert/replace на място: същият обект и договорът на updateServerConnectionInState', () => {
+  const state = createInitialServerState()
+  const connections = state.connections
+  const conn = createServerConnection({ profileId: 'profile-x', playerId: 'profile-x', userAgent: 'synthetic-test' })
+  insertServerConnectionInPlace(state, conn)
+  assert(state.connections === connections && state.connections[conn.id] === conn, 'insert не е на място')
+  const beat = updateConnectionHeartbeat(conn, conn.id)
+  replaceServerConnectionInPlace(state, conn.id, beat)
+  assert(state.connections === connections && state.connections[conn.id] === beat, 'replace не е на място')
+  assert(conn.lastSeenAt <= beat.lastSeenAt && beat !== conn, 'heartbeat трябва да е нов обект (записите остават неизменими)')
+  let missingThrew = false
+  try {
+    replaceServerConnectionInPlace(state, 'missing-id', { ...beat, id: 'missing-id' })
+  } catch {
+    missingThrew = true
+  }
+  assert(missingThrew && !('missing-id' in state.connections), 'replace на липсващ запис трябва да хвърли и да не го създаде')
+  let mismatchThrew = false
+  try {
+    replaceServerConnectionInPlace(state, conn.id, { ...beat, id: 'other-id' })
+  } catch {
+    mismatchThrew = true
+  }
+  assert(mismatchThrew && state.connections[conn.id] === beat, 'replace с различен id трябва да хвърли без промяна')
+})
+
+check('[11] create_room изхвърлен (няма капацитет): committed връзката не е закачена, маса няма', () => {
+  let state = createInitialServerState()
+  const host = connect(state, 'profile-host')
+  state = host.state
+  const other = connect(state, 'profile-other')
+  state = other.state
+  const connections = state.connections
+  const rooms = state.rooms
+  const hostBefore = state.connections[host.id]!
+  // Index.ts: handleCreateRoom(...) -> activeRoomRuntime.ensureRoom() не успява
+  // -> return БЕЗ commit на result.serverState.
+  const discarded = handleCreateRoom(state, host.id, 'Host')
+  assert(discarded.serverState.connections[host.id]!.currentRoomId === discarded.room.id, 'изчисленото състояние трябваше да закачи връзката')
+  assert(discarded.serverState.connections !== connections, 'транзакционният път трябва да копира connections')
+  assert(state.connections[host.id] === hostBefore, 'handleCreateRoom промени committed връзката')
+  // Горещите пътища продължават върху committed state-а.
+  replaceServerConnectionInPlace(state, host.id, updateConnectionHeartbeat(state.connections[host.id]!, host.id))
+  const closedOther = releaseClosedConnection(state, other.id)
+  state = closedOther.serverState
+  const hostNow = state.connections[host.id]!
+  assert(hostNow.currentRoomId === null && hostNow.currentSeat === null, 'committed връзката е закачена за несъществуваща маса')
+  assert(hostNow.status === 'connected', 'committed връзката не е connected')
+  assert(state.rooms === rooms && Object.keys(state.rooms).length === 0, 'маса се появи в committed state')
+  assert(state.connections === connections, 'горещите пътища трябва да работят на място')
+  assert(closedOther.room === null, 'close на връзка без маса намери маса')
+  // Изхвърленото копие не е засегнато от операциите на място.
+  assert(other.id in discarded.serverState.connections && discarded.serverState.connections[host.id]!.currentRoomId === discarded.room.id, 'изхвърленото копие е променено')
+})
+
+check('[12] handlePrivateRoomReady изхвърлен (капацитет/залог): 4-те връзки остават незакачени', () => {
+  let state = createInitialServerState()
+  const ids: ConnectionId[] = []
+  for (let i = 0; i < 4; i += 1) {
+    const opened = connect(state, `profile-member-${i}`)
+    state = opened.state
+    ids.push(opened.id)
+  }
+  const connections = state.connections
+  const rooms = state.rooms
+  const before = new Map(ids.map((id) => [id, state.connections[id]!]))
+  // Index.ts: upsertServerRoom + attachConnectionToRoomSeat/updateServerConnectionInState
+  // за всяка жива връзка -> ensureRoom() или collectRoomStakes() не успява -> return
+  // БЕЗ `serverState = nextServerState`.
+  let room = createServerRoom()
+  let next = upsertServerRoom(state, room)
+  const seats = ['bottom', 'right', 'top', 'left'] as const
+  ids.forEach((id, index) => {
+    const seat = seats[index]!
+    room = seatParticipantInRoom(room, seat, createHumanParticipant({ connectionId: id }))
+    next = updateServerRoomInState(next, room.id, room)
+    next = updateServerConnectionInState(next, id, attachConnectionToRoomSeat(getConnectionById(next, id)!, id, room, seat))
+  })
+  assert(ids.every((id) => next.connections[id]!.currentRoomId === room.id), 'изчисленото състояние трябваше да закачи и 4-те')
+  assert(next.connections !== connections, 'транзакционният път трябва да копира connections')
+  // Горещите пътища върху committed state-а: heartbeat на член 0, close на член 3.
+  replaceServerConnectionInPlace(state, ids[0]!, updateConnectionHeartbeat(state.connections[ids[0]!]!, ids[0]!))
+  const closed = releaseClosedConnection(state, ids[3]!)
+  state = closed.serverState
+  assert(closed.room === null, 'close намери изхвърлената маса')
+  assert(state.connections[ids[1]!] === before.get(ids[1]!) && state.connections[ids[2]!] === before.get(ids[2]!), 'committed връзки са променени')
+  for (const id of ids.slice(0, 3)) {
+    const conn = state.connections[id]!
+    assert(conn.currentRoomId === null && conn.currentSeat === null && conn.status === 'connected', `връзка ${id} е закачена за несъществуваща маса`)
+  }
+  assert(!(ids[3]! in state.connections), 'затворената връзка остана')
+  assert(state.rooms === rooms && !(room.id in state.rooms), 'изхвърлената маса се появи в committed state')
+  assert(ids.every((id) => next.connections[id]!.currentRoomId === room.id), 'изхвърленото копие е променено')
+})
+
+check('[13] Масово затваряне: 0 записа, без копия на connections; старо срещу ново', () => {
+  function build(count: number) {
+    const state = createInitialServerState()
+    const ids: ConnectionId[] = []
+    for (let i = 0; i < count; i += 1) {
+      const conn = createServerConnection({ profileId: `profile-${i}`, playerId: `profile-${i}`, userAgent: 'synthetic-test' })
+      insertServerConnectionInPlace(state, conn)
+      ids.push(conn.id)
+    }
+    return { state, ids }
+  }
+  function releaseAllNew(count: number): number {
+    const { state: initial, ids } = build(count)
+    const connections = initial.connections
+    let state = initial
+    const startedAt = performance.now()
+    for (const id of ids) {
+      state = releaseClosedConnection(state, id).serverState
+      if (state.connections !== connections) throw new Error('connections е копиран')
+    }
+    const ms = performance.now() - startedAt
+    assert(connectionCount(state) === 0, `ново (${count}): остават ${connectionCount(state)} записа`)
+    return ms
+  }
+  function releaseAllOld(count: number): number {
+    const { state: initial, ids } = build(count)
+    let state = initial
+    const startedAt = performance.now()
+    for (const id of ids) state = removeServerConnection(handleDisconnect(state, id).serverState, id)
+    const ms = performance.now() - startedAt
+    assert(connectionCount(state) === 0, `старо (${count}): остават ${connectionCount(state)} записа`)
+    return ms
+  }
+  const rows: string[] = []
+  for (const count of [1000, 2000]) {
+    const oldMs = releaseAllOld(count)
+    const newMs = releaseAllNew(count)
+    rows.push(`N=${count}: старо ${oldMs.toFixed(0)} ms, ново ${newMs.toFixed(1)} ms`)
+    assert(newMs < oldMs, `N=${count}: новото не е по-бързо`)
+  }
+  const new5000 = releaseAllNew(5000)
+  rows.push(`N=5000: ново ${new5000.toFixed(1)} ms`)
+  console.log(`        ${rows.join(' | ')}`)
 })
 
 // ─── [8] Benchmark: старо срещу ново поведение ─────────────────────────────
