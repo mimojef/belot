@@ -93,6 +93,7 @@ const activeSummary347of500 = {
         { tierRewardId: 'r-500-vip', reward: { rewardType: 'vip_days', days: 3 }, status: 'locked' },
       ],
     },
+    earnHint: 'Всяка победа на частна маса ви носи 1 тиква.',
   },
   lastFinished: {
     campaignId: 'campaign-finished-1',
@@ -187,11 +188,28 @@ async function runScenarios(page: Page, viewportLabel: string): Promise<void> {
       assert(!text.includes(removed), `compact card must not contain "${removed}"`)
     }
     assert(text.trim().startsWith('Събирай'), 'card title must be just "Събирай" (+ icon)')
-    assert(text.includes('Всяка спечелена игра или покупка ви носи тикви'), 'missing hint "Всяка спечелена игра или покупка ви носи <единици>"')
+    assert(text.includes('Всяка победа на частна маса ви носи 1 тиква.'), 'missing server-provided earn hint')
+    assert(!text.includes('Всяка спечелена игра или покупка'), 'old static hint must be gone')
     // Първи ред: следващата награда е преди числовия прогрес.
     const rewardsIndex = text.indexOf('50 000')
     const progressIndex = text.indexOf('347/500')
     assert(rewardsIndex !== -1 && progressIndex !== -1 && rewardsIndex < progressIndex, 'rewards must appear before numeric progress')
+  })
+
+  await check(`[${viewportLabel}] [D1b] Без earnHint (стар сървър) или null -> няма описателен текст`, async () => {
+    await mount(page, { own: true, summary: { ...activeSummary347of500, active: { ...activeSummary347of500.active, earnHint: undefined } } })
+    await card(page).waitFor({ state: 'visible' })
+    assert((await card(page).locator('[data-player-profile-campaign-hint="1"]').count()) === 0, 'hint must be hidden without earnHint')
+    await mount(page, { own: true, summary: { ...activeSummary347of500, active: { ...activeSummary347of500.active, earnHint: null } } })
+    await card(page).waitFor({ state: 'visible' })
+    assert((await card(page).locator('[data-player-profile-campaign-hint="1"]').count()) === 0, 'hint must be hidden for earnHint=null')
+  })
+
+  await check(`[${viewportLabel}] [D1c] earnHint се показва като текст (HTML се екранира)`, async () => {
+    await mount(page, { own: true, summary: { ...activeSummary347of500, active: { ...activeSummary347of500.active, earnHint: 'Победите <b>x</b> ви носят тикви.' } } })
+    const hint = card(page).locator('[data-player-profile-campaign-hint="1"]')
+    assert(((await hint.textContent()) ?? '') === 'Победите <b>x</b> ви носят тикви.', 'hint must render as plain text')
+    assert((await hint.locator('b').count()) === 0, 'hint HTML must be escaped')
   })
 
   await check(`[${viewportLabel}] [D2] active:null -> карето не се показва`, async () => {

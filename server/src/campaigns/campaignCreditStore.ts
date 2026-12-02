@@ -46,6 +46,7 @@ import {
   decideCampaignGameCredit,
   type CampaignGameKind,
 } from './campaignEarnRuleSet.js'
+import { describeCampaignEarnHint } from './campaignEarnHint.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -283,6 +284,8 @@ export type ActiveCampaignProfileProgress = {
    * награди са получени!", §3).
    */
   nextIncompleteTier: CampaignProfileTierView | null
+  /** Описателният текст под брояча по действащите правила (campaignEarnHint.ts); null — не се показва. */
+  earnHint: string | null
 }
 
 /**
@@ -1583,6 +1586,26 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     }
   }
 
+  const selectEarningPackageUnitsStatement = database.prepare(`
+    SELECT units_per_purchase FROM campaign_package_earn_rules WHERE campaign_id = ? AND units_per_purchase > 0;
+  `)
+
+  /** Текстът по правилата, действащи в момента. Грешка в правилата → без текст (обобщението не се проваля). */
+  function describeActiveCampaignEarnHint(campaign: CampaignBasicSummaryRow): string | null {
+    try {
+      return describeCampaignEarnHint({
+        rules: ruleSetReader.ruleSetAt(campaign.campaign_id, new Date().toISOString()),
+        purchaseUnits: (selectEarningPackageUnitsStatement.all(campaign.campaign_id) as Array<{ units_per_purchase: number }>)
+          .map((row) => row.units_per_purchase),
+        unitNameSingular: campaign.unit_name_singular,
+        unitNamePlural: campaign.unit_name_plural,
+      })
+    } catch (error) {
+      console.error(`[campaign-credit-store] earn hint failed campaign=${campaign.campaign_id}`, error)
+      return null
+    }
+  }
+
   function getProfileCampaignSummary(profileId: string): PlayerCampaignProfileSummary {
     const activeCampaignRow = selectActiveCampaignForProfileSummaryStatement.get() as CampaignBasicSummaryRow | undefined
     let active: ActiveCampaignProfileProgress | null = null
@@ -1599,6 +1622,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
         unitsTotal,
         tiers,
         nextIncompleteTier,
+        earnHint: describeActiveCampaignEarnHint(activeCampaignRow),
       }
     }
 

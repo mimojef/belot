@@ -2343,7 +2343,8 @@ function renderActiveCampaignCard(active: ActiveCampaignProfileProgress, allRewa
   const unitIconHtml = (sizePx: number) => active.unitIconUrl
     ? `<img src="${escapeHtml(active.unitIconUrl)}" alt="" style="width:${sizePx}px;height:${sizePx}px;margin:-8px 0;display:block;object-fit:contain;flex:0 0 auto;" onerror="this.style.display='none'" />`
     : ''
-  const hintText = `Всяка спечелена игра или покупка ви носи ${escapeHtml(active.unitNamePlural.toLocaleLowerCase('bg-BG'))}`
+  // Текстът идва от сървъра по действащите правила (campaignEarnHint.ts) — без него не се показва нищо.
+  const earnHint = typeof active.earnHint === 'string' ? active.earnHint.trim() : ''
 
   // Компактен първи ред: име вляво; следващата награда + прогрес вдясно.
   // Всички прагове са напълно предоставени — §3: "Всички награди са получени!"
@@ -2408,7 +2409,7 @@ function renderActiveCampaignCard(active: ActiveCampaignProfileProgress, allRewa
             "
           >${allRewardsExpanded ? 'Скрий наградите' : allCollected ? 'Всички събрани награди' : 'Виж всички награди'}</button>
         ` : ''}
-        <span data-player-profile-campaign-hint="1" style="margin-left:auto;max-width:100%;min-width:0;font-size:12px;font-weight:800;line-height:1.25;color:${themed('rgba(226,232,240,0.78)', LIGHT_MUTED)};text-align:right;">${hintText}</span>
+        ${earnHint !== '' ? `<span data-player-profile-campaign-hint="1" style="margin-left:auto;max-width:100%;min-width:0;font-size:12px;font-weight:800;line-height:1.25;color:${themed('rgba(226,232,240,0.78)', LIGHT_MUTED)};text-align:right;">${escapeHtml(earnHint)}</span>` : ''}
       </div>
 
       ${renderCampaignAllRewardsPanelHtml(active, allRewardsExpanded)}

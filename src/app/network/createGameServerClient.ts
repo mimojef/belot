@@ -2105,6 +2105,8 @@ export type ActiveCampaignProfileProgress = {
   unitsTotal: number
   tiers: PlayerCampaignTierView[]
   nextIncompleteTier: PlayerCampaignTierView | null
+  /** Текстът под брояча по действащите правила на кампанията (сървърът го изгражда); null/липсва — не се показва. */
+  earnHint?: string | null
 }
 
 export type LastFinishedCampaignProfileResult = {
