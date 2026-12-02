@@ -1157,6 +1157,22 @@ export function createSvaraLobbyController(options: Options) {
   // detectSvaraFinalCall): „+N“ и звукът както при всяко „Плати“; чиповете
   // ги пуска сцената (там е и редът спрямо обръщането на картите).
   let previousSnapshotForBets: SvaraMatchSnapshotMessage | null = null
+  // Мачът, за който tracker-ите по-горе пазят видените действия. roundId се
+  // повтаря във всеки мач (deal-1, deal-2, …) — без нулиране при НОВ мач в
+  // същата страница началните действия се смятат за вече показани (без глас,
+  // балонче, „+N“ и чипове). Нулира се само при реална смяна на matchId —
+  // reconnect/resume и нова снимка на СЪЩИЯ мач запазват паметта (без повторение).
+  let animationMatchId: string | null = null
+  function resetAnimationMemoryOnMatchChange(matchId: string): void {
+    if (animationMatchId === matchId) return
+    if (animationMatchId !== null) {
+      betAnimationTracker.reset()
+      foldAnimationTracker.reset()
+      lookAnimationTracker.reset()
+      previousSnapshotForBets = null
+    }
+    animationMatchId = matchId
+  }
   const finalCallsShown = new Set<string>()
   function flushFinalCall(): void {
     const prev = previousSnapshotForBets
@@ -1657,6 +1673,7 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     setSnapshot(next: SvaraMatchSnapshotMessage | null) {
+      if (next) resetAnimationMemoryOnMatchChange(next.matchId)
       snapshot = next
       if (pendingDecision) {
         const round = next?.round
@@ -1679,6 +1696,7 @@ export function createSvaraLobbyController(options: Options) {
       if (spectatorTable === null) { settingsOpen = false; exitConfirmOpen = false; message = '' }
       watchPendingMatchId = null
       spectatorTable = table
+      resetAnimationMemoryOnMatchChange(table.matchId)
       snapshot = spectatorViewSnapshot(next)
       render()
       flushFoldAndLookAnimations()
