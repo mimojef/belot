@@ -17,11 +17,15 @@ import type {
   SvaraPublicTable,
   SvaraSeatStatus,
   SvaraSpectatorSnapshot,
+  SvaraSpectatorViewer,
   SvaraStartMode,
   TableCreateSettings,
 } from '../../network/createGameServerClient'
 import { renderTableListVoiceBadge } from '../../tables/tableListVoiceBadge'
 import { sharedServerClock } from '../../network/serverClock'
+import { playSvaraSound } from './table/svaraSound'
+/** Звукът при появата на зрител — същият като в Белот. */
+const SVARA_SPECTATOR_VIEWER_APPEARS_SOUND_SRC = '/audio/game-sounds/spectator-viewer-appears.mp3'
 import { resolveSvaraMatchEndOutcome, SVARA_MATCH_END_ANIMATION_MS } from './table/svaraMatchEndPopup'
 import { detectSvaraAnteChange, formatSvaraAnteCountdown, SVARA_ANTE_FLASH_MS, type SvaraAnteSeen } from './table/svaraAnteIndicator'
 import { DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
@@ -1020,7 +1024,21 @@ export function createSvaraLobbyController(options: Options) {
       gameSoundsEnabled: isGameSoundsEnabled(),
       matchEnd: matchEndHints(table),
       spectator: myTable === null && spectatorTable !== null && spectatorTable.matchId === table.matchId,
+      // Индикатор за зрители — само участник в собствения си мач (зрителят не го вижда).
+      spectatorViewers: myTable !== null && myTable.matchId === table.matchId && table.phase === 'in-progress' && spectatorViewers?.matchId === table.matchId ? spectatorViewers.viewers : [],
+      spectatorViewersOpen,
     }
+  }
+
+  // Индикатор за зрители (като Белот/„Човече“): последният сървърен списък за
+  // мача (svara_spectators). Звук само при реален преход 0 → ≥1 за вече
+  // получен списък на същия мач — първият (пресен изглед/remount) е без звук.
+  let spectatorViewers: { matchId: string; viewers: SvaraSpectatorViewer[] } | null = null
+  let spectatorViewersOpen = false
+  function setSpectatorViewersOpen(open: boolean): void {
+    if (spectatorViewersOpen === open) return
+    spectatorViewersOpen = open
+    render()
   }
 
   function syncTableMotion(): void {
@@ -1062,7 +1080,7 @@ export function createSvaraLobbyController(options: Options) {
   function regionKey(el: Element, index: number): string {
     const data = (el as HTMLElement).dataset
     if (data.svaraSeatIndex !== undefined) return `seat:${data.svaraSeatIndex}`
-    for (const name of ['svaraFelt', 'svaraFeltCenter', 'svaraAnteIndicator', 'svaraResultOverlay', 'svaraResultBanner', 'svaraDiagnostics', 'svaraActionBar', 'svaraDecisionMount', 'svaraTopBar', 'svaraSettingsMount', 'svaraExitConfirmMount'] as const) {
+    for (const name of ['svaraFelt', 'svaraFeltCenter', 'svaraAnteIndicator', 'svaraSpectatorViewers', 'svaraResultOverlay', 'svaraResultBanner', 'svaraDiagnostics', 'svaraActionBar', 'svaraDecisionMount', 'svaraTopBar', 'svaraSettingsMount', 'svaraExitConfirmMount'] as const) {
       if (data[name] !== undefined) return name
     }
     return `#${index}`
@@ -1565,6 +1583,8 @@ export function createSvaraLobbyController(options: Options) {
     on(options.root.querySelector('[data-svara-settings-toggle]'), 'click', () => setSettingsOpen(!settingsOpen))
     on(options.root.querySelector('[data-svara-settings-close]'), 'click', () => setSettingsOpen(false))
     on(options.root.querySelector('[data-svara-settings-backdrop]'), 'click', () => setSettingsOpen(false))
+    on(options.root.querySelector('[data-svara-spectator-viewers-toggle]'), 'click', () => setSpectatorViewersOpen(!spectatorViewersOpen))
+    on(options.root.querySelector('[data-svara-spectator-viewers-backdrop]'), 'click', () => setSpectatorViewersOpen(false))
     // Общата настройка „Звуци в играта“ (запазва се в gameSoundSettings.ts;
     // изключването спира и вече звучащите игрови звуци).
     on(options.root.querySelector('[data-svara-sounds-toggle]'), 'click', () => { setGameSoundsEnabled(!isGameSoundsEnabled()); render() })
@@ -1721,6 +1741,28 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     getSpectatingMatchId(): string | null { return spectatorTable?.matchId ?? watchPendingMatchId },
+    /**
+     * Принудителен remount (несвързан пълен render на лобито изтрива DOM-а на
+     * Свара) по време на гледане: абонаментът на сървъра НЕ е прекратен
+     * (destroy с keepSpectating) — новият екземпляр продължава да приема
+     * svara_spectator_update за същия мач, вместо да се върне в списъка.
+     */
+    resumeSpectating(matchId: string) {
+      if (myTable !== null || spectatorTable !== null) return
+      watchPendingMatchId = matchId
+      render()
+    },
+    /** Кой гледа мача (svara_spectators) — само за индикатора при участника. */
+    setSpectatorViewers(matchId: string, viewers: SvaraSpectatorViewer[]) {
+      const previous = spectatorViewers?.matchId === matchId ? spectatorViewers.viewers : null
+      spectatorViewers = { matchId, viewers: viewers.map((viewer) => ({ profileId: viewer.profileId, displayName: viewer.displayName })) }
+      if (viewers.length === 0) spectatorViewersOpen = false
+      // Звук при появата на иконата (като Белот/„Човече“): реален преход 0 → ≥1.
+      if (previous !== null && previous.length === 0 && viewers.length > 0 && myTable?.matchId === matchId) {
+        playSvaraSound(SVARA_SPECTATOR_VIEWER_APPEARS_SOUND_SRC)
+      }
+      render()
+    },
     // Отказана lobby заявка (вкл. напускане) освобождава бутоните — иначе
     // „Изход“ остава завинаги неактивен („…“) до следващо обновяване на масата,
     // което при приключил мач никога не идва.
@@ -1786,11 +1828,12 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     requestExit,
-    destroy() {
+    destroy(destroyOptions: { keepSpectating?: boolean } = {}) {
       clearCampaignCreditTimer()
       // Наблюдение („Гледай“): напускане на екрана → край на абонамента.
+      // Принудителен remount (keepSpectating) — абонаментът остава за новия екземпляр.
       const watched = spectatorTable?.matchId ?? watchPendingMatchId
-      if (watched) { spectatorTable = null; watchPendingMatchId = null; options.onUnwatch?.(watched) }
+      if (watched) { spectatorTable = null; watchPendingMatchId = null; if (!destroyOptions.keepSpectating) options.onUnwatch?.(watched) }
       creationRequest++
       createOpen = false
       if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }

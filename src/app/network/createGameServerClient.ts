@@ -2495,6 +2495,9 @@ export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string;
 export type SvaraSpectatorSnapshot = Omit<SvaraMatchSnapshotMessage, 'type' | 'you'> & { type: 'svara_spectator_snapshot' }
 export type SvaraSpectatorUpdateMessage = { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshot }
 export type SvaraSpectatorEndedMessage = { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left'; requestId?: string }
+/** Кой гледа мача (само до участниците) — за индикатора за зрители. */
+export type SvaraSpectatorViewer = { profileId: string; displayName: string }
+export type SvaraSpectatorsMessage = { type: 'svara_spectators'; matchId: string; spectators: SvaraSpectatorViewer[] }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
@@ -3788,6 +3791,7 @@ export type ServerMessage =
   | SvaraTableLeftMessage
   | SvaraSpectatorUpdateMessage
   | SvaraSpectatorEndedMessage
+  | SvaraSpectatorsMessage
   | SvaraLobbyErrorMessage
   | SvaraTableExpiredMessage
   | TableInviteServerMessage

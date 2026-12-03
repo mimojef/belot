@@ -696,6 +696,43 @@ export function createSvaraLobby(deps: {
     const watchers = spectatorsByMatch.get(matchId)
     watchers?.delete(connectionId)
     if (watchers && watchers.size === 0) spectatorsByMatch.delete(matchId)
+    publishSpectatorViewers(matchId)
+  }
+  /** Зрителите на мача без повторения по профил (един профил през няколко връзки — веднъж). */
+  function spectatorViewers(matchId: string): Array<{ profileId: string; displayName: string }> {
+    const seen = new Set<string>()
+    const viewers: Array<{ profileId: string; displayName: string }> = []
+    for (const connectionId of spectatorsByMatch.get(matchId) ?? []) {
+      const profileId = connections.get(connectionId)?.profileId
+      if (!profileId || seen.has(profileId)) continue
+      seen.add(profileId)
+      viewers.push({ profileId, displayName: presentPlayer(profileId).displayName ?? 'Играч' })
+    }
+    return viewers
+  }
+  /** Списъкът със зрителите до един участник — само докато мачът тече. */
+  function deliverSpectatorViewers(transport: Transport, matchId: string): void {
+    if (!runtime.hasMatch(matchId) || runtime.getPublicTable(matchId).phase !== 'in-progress') return
+    deliver(transport, { type: 'svara_spectators', matchId, spectators: spectatorViewers(matchId) })
+  }
+  /**
+   * Промяна в зрителите (гледа / спря / прекъсната връзка / друга маса) → до
+   * свързаните участници (не до зрителите), като индикатора в Белот и „Човече“.
+   * Само изглед — никога не спира доставката на мача.
+   */
+  function publishSpectatorViewers(matchId: string): void {
+    try {
+      if (!runtime.hasMatch(matchId)) return
+      const table = runtime.getPublicTable(matchId)
+      if (table.phase !== 'in-progress') return
+      const message: SvaraLobbyServerMessage = { type: 'svara_spectators', matchId, spectators: spectatorViewers(matchId) }
+      for (const transport of connections.values()) {
+        const profileId = transport.profileId
+        if (!profileId || !table.players.some((p) => p.playerId === profileId && p.status !== 'exited')) continue
+        if (transport.getSession()?.profile.profileId !== profileId) continue
+        deliver(transport, message)
+      }
+    } catch (cause) { deps.onError?.(cause) }
   }
   function endSpectator(connectionId: string, matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left', requestId?: string): void {
     stopSpectating(connectionId)
@@ -947,6 +984,7 @@ export function createSvaraLobby(deps: {
       progress(table.matchId)
       if (runtime.getPublicTable(table.matchId).players.some((p) => p.playerId === transport.profileId && p.status !== 'exited')) {
         snapshot(transport, table.matchId, transport.profileId)
+        deliverSpectatorViewers(transport, table.matchId)
       }
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
@@ -1110,6 +1148,7 @@ export function createSvaraLobby(deps: {
           watchers.add(connectionId)
           spectatorsByMatch.set(message.matchId, watchers)
           deliverSpectator(connectionId, message.matchId)
+          publishSpectatorViewers(message.matchId)
           return
         }
         if (message.type === 'submit_svara_command') {
@@ -1263,6 +1302,7 @@ export function createSvaraLobby(deps: {
             error(transport, 'not_a_participant'); return
           }
           snapshot(transport, message.matchId, playerId)
+          deliverSpectatorViewers(transport, message.matchId)
           return
         }
         // Етап 3А: заключена маса — само създателят и профилите с приета покана

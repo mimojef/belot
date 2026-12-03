@@ -109,6 +109,12 @@ export type SvaraLobbyServerMessage =
   | { type: 'svara_spectator_update'; matchId: string; table: SvaraPublicTable; snapshot: SvaraSpectatorSnapshotMessage }
   /** Край на наблюдението: мачът приключи/липсва, правото отпадна или зрителят излезе. */
   | { type: 'svara_spectator_ended'; matchId: string; reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left'; requestId?: string }
+  /**
+   * Кой гледа мача (без повторения по профил) — само до участниците, при
+   * всяка промяна на зрителите и при пресен изглед (reconnect/заявка за
+   * състоянието). Само изглед; не е част от мача. Празен списък — няма зрители.
+   */
+  | { type: 'svara_spectators'; matchId: string; spectators: Array<{ profileId: string; displayName: string }> }
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_svara_tables_list', 'create_svara_table', 'join_svara_table',

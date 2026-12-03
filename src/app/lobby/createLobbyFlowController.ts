@@ -4037,7 +4037,7 @@ export function createLobbyFlowController(
   // Свара (Етап 2Б.3.7.2) — mirror на _ludoLobbyController TOCTOU guard-а
   // по-горе, за реалния lobby/активна-маса controller.
   let _svaraLobbyController: {
-    destroy: () => void
+    destroy: (options?: { keepSpectating?: boolean }) => void
     setTables: (tables: SvaraPublicTable[], finished?: import("../network/createGameServerClient").SvaraFinishedMatch[]) => void
     setMyTable: (table: SvaraPublicTable | null) => void
     setSnapshot: (snapshot: SvaraMatchSnapshotMessage | null) => void
@@ -4058,6 +4058,9 @@ export function createLobbyFlowController(
     setSpectatorTiming: (timing: SvaraMatchTimingMessage) => void
     endSpectating: (matchId: string, reason: 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left') => void
     getSpectatingMatchId: () => string | null
+    resumeSpectating: (matchId: string) => void
+    /** Индикатор за зрители — кой гледа собствения мач. */
+    setSpectatorViewers: (matchId: string, viewers: import('../network/createGameServerClient').SvaraSpectatorViewer[]) => void
     /** Кампании — спечелените единици в края на мача (виж createSvaraLobbyController). */
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
   } | null = null
@@ -4161,6 +4164,20 @@ export function createLobbyFlowController(
   // openSvaraLobbyOverlay) — без да чакаме нов round-trip.
   let _svaraLastSnapshot: SvaraMatchSnapshotMessage | null = null
   let _svaraLastTiming: SvaraMatchTimingMessage | null = null
+  // Наблюдение („Гледай“): несвързан пълен render на лобито изтрива DOM-а на
+  // Свара и контролерът се монтира наново (виж guard-а в render). Гледането
+  // НЕ бива да приключва от това: абонаментът на сървъра остава, гледаният мач
+  // се пренася към новия екземпляр и последното обновяване/таймери се подават
+  // веднага (без празен кадър и без връщане в списъка с масите).
+  let _svaraLastSpectatorUpdate: { table: SvaraPublicTable; snapshot: import('../network/createGameServerClient').SvaraSpectatorSnapshot } | null = null
+  let _svaraLastSpectatorTiming: SvaraMatchTimingMessage | null = null
+  let _svaraRemountSpectating: string | null = null
+  function clearSvaraSpectatorCache(matchId: string): void {
+    if (_svaraLastSpectatorUpdate?.table.matchId === matchId) _svaraLastSpectatorUpdate = null
+    if (_svaraLastSpectatorTiming?.matchId === matchId) _svaraLastSpectatorTiming = null
+  }
+  // Индикатор за зрители: последният списък за собствения мач (replay при remount).
+  let _svaraLastSpectators: { matchId: string; spectators: import('../network/createGameServerClient').SvaraSpectatorViewer[] } | null = null
   // This is only the view to revalidate, never proof of server membership.
   let _svaraReconnect: { matchId: string; listed: boolean; snapshotRevision: number | null } | null = null
   const _svaraDismissedMatches = new Set<string>()
@@ -4408,7 +4425,7 @@ export function createLobbyFlowController(
         canWatch: () => (options.getAuthSession?.()?.profile?.profileId ?? null) !== null,
         // „Гледай“ е VIP функция (както в Белот): без VIP → общият прозорец; сървърът проверява отново.
         onWatch: (matchId) => gateSpectatorWatch(() => options.onSvaraWatch?.(matchId)),
-        onUnwatch: (matchId) => options.onSvaraUnwatch?.(matchId),
+        onUnwatch: (matchId) => { clearSvaraSpectatorCache(matchId); options.onSvaraUnwatch?.(matchId) },
         // Етап 6: „Гласов чат“ без VIP → VIP прозорецът; чатът и гласът след всяко рендериране.
         onGetVip: () => {
           state.shopActiveTab = 'vip'
@@ -4430,17 +4447,40 @@ export function createLobbyFlowController(
         _svaraLobbyController.setSnapshot(_svaraLastSnapshot)
       }
       if (_svaraLastTiming) _svaraLobbyController.setTiming(_svaraLastTiming)
+      if (_svaraLastSpectators) _svaraLobbyController.setSpectatorViewers(_svaraLastSpectators.matchId, _svaraLastSpectators.spectators)
+      // Гледане, пренесено през принудителния remount — продължава в новия екземпляр.
+      const resumeWatch = _svaraRemountSpectating
+      _svaraRemountSpectating = null
+      if (resumeWatch) {
+        _svaraLobbyController.resumeSpectating(resumeWatch)
+        if (_svaraLastSpectatorUpdate?.table.matchId === resumeWatch) _svaraLobbyController.setSpectatorUpdate(_svaraLastSpectatorUpdate.table, _svaraLastSpectatorUpdate.snapshot)
+        if (_svaraLastSpectatorTiming?.matchId === resumeWatch) _svaraLobbyController.setSpectatorTiming(_svaraLastSpectatorTiming)
+      }
       requestTableInviteState('svara')
       applyPendingInvitedTable()
     } finally {
       _isOpeningSvaraLobbyOverlay = false
+      // Пренесеното гледане не стигна до нов екземпляр (напр. екранът се смени
+      // междувременно) → абонаментът на сървъра се прекратява, както при изход.
+      if (_svaraRemountSpectating && !_svaraLobbyController) {
+        const orphan = _svaraRemountSpectating
+        _svaraRemountSpectating = null
+        clearSvaraSpectatorCache(orphan)
+        options.onSvaraUnwatch?.(orphan)
+      }
     }
   }
 
-  function closeSvaraLobbyOverlay(): void {
-    _svaraLobbyController?.destroy()
+  function closeSvaraLobbyOverlay(keepSpectating = false): void {
+    _svaraLobbyController?.destroy({ keepSpectating })
     _svaraLobbyController = null
     _svaraRemountMyTable = null
+    if (!keepSpectating && _svaraRemountSpectating) {
+      const carried = _svaraRemountSpectating
+      _svaraRemountSpectating = null
+      clearSvaraSpectatorCache(carried)
+      options.onSvaraUnwatch?.(carried)
+    }
     // Следващият mount-нат controller instance стартира с чисто snapshot
     // състояние (нов createSvaraLobbyController() closure) — тракерът на
     // ревизията трябва да се нулира заедно с него, иначе първият push след
@@ -9183,8 +9223,11 @@ export function createLobbyFlowController(
           // ПЪРВИЯ (валиден) snapshot след remount-а завинаги, защото все
           // още сочи към ревизията на ПРЕДИШНИЯ (вече унищожен) instance.
           const carriedMyTable = _svaraLobbyController.getMyTable()
-          closeSvaraLobbyOverlay()
+          // Гледането („Гледай“) се пренася — remount-ът не е изход от него.
+          const carriedSpectating = carriedMyTable === null ? _svaraLobbyController.getSpectatingMatchId() : null
+          closeSvaraLobbyOverlay(carriedSpectating !== null)
           _svaraRemountMyTable = carriedMyTable
+          _svaraRemountSpectating = carriedSpectating
           void openSvaraLobbyOverlay()
         }
       } else {
@@ -22968,15 +23011,26 @@ export function createLobbyFlowController(
     // Наблюдение („Гледай“): само към mount-натия контролер (без кеширане —
     // при нов mount наблюдението се отваря наново с „Гледай“).
     if (message.type === 'svara_spectator_update') {
+      // Кеш само за пренасяне през принудителен remount (виж _svaraRemountSpectating).
+      if (_svaraLobbyController?.getSpectatingMatchId() === message.matchId) _svaraLastSpectatorUpdate = { table: message.table, snapshot: message.snapshot }
       _svaraLobbyController?.setSpectatorUpdate(message.table, message.snapshot)
       return true
     }
     if (message.type === 'svara_spectator_ended') {
+      clearSvaraSpectatorCache(message.matchId)
       _svaraLobbyController?.endSpectating(message.matchId, message.reason)
+      return true
+    }
+    // Индикатор за зрители — кой гледа собствения мач (само участникът го получава).
+    if (message.type === 'svara_spectators') {
+      if (_svaraDismissedMatches.has(message.matchId)) return true
+      _svaraLastSpectators = { matchId: message.matchId, spectators: message.spectators }
+      _svaraLobbyController?.setSpectatorViewers(message.matchId, message.spectators)
       return true
     }
     if (message.type === 'svara_match_timing' && _svaraLobbyController?.getMyTableId() == null
       && _svaraLobbyController?.getSpectatingMatchId() === message.matchId) {
+      _svaraLastSpectatorTiming = message
       _svaraLobbyController.setSpectatorTiming(message)
       return true
     }

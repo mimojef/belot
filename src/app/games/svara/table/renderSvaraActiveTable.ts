@@ -89,6 +89,36 @@ export type RenderSvaraActiveTableInput = {
    * за действия е невидима (зрителят не участва). Липсва/false → без промяна.
    */
   spectator?: boolean
+  /**
+   * Индикатор за зрители (като в Белот и „Човече“): кой гледа мача — само за
+   * участник; празен/липсващ → без икона. spectatorViewersOpen — отворен списък.
+   */
+  spectatorViewers?: ReadonlyArray<{ profileId: string; displayName: string }>
+  spectatorViewersOpen?: boolean
+}
+
+/** Иконата „човече с лупа“ на Белот — гледа наляво надолу, т.е. към масата от горния десен ъгъл. */
+export const SVARA_SPECTATOR_VIEWER_ICON_URL = '/images/belot/belot-spectator-viewer.webp'
+
+/**
+ * Индикатор за зрители — горният десен ъгъл на сукното (огледално на антето
+ * горе вляво; под горната лента, без да закрива бутоните ѝ). Контейнерът е
+ * винаги наличен (стабилен регион); иконата — само при поне един зрител.
+ * Списъкът е под иконата; прозрачен фон го затваря при клик навън (като „Настройки“).
+ */
+function renderSpectatorViewersHtml(input: RenderSvaraActiveTableInput): string {
+  const viewers = input.spectator ? [] : input.spectatorViewers ?? []
+  if (viewers.length === 0) return '<div data-svara-spectator-viewers="1"></div>'
+  const open = input.spectatorViewersOpen === true
+  const rows = viewers.map((viewer) => `<div data-svara-spectator-viewer-row="1" style="padding:8px 0;border-bottom:1px solid rgba(255,255,255,0.08);color:#f0e6cf;font-size:13px;line-height:1.4;"><span style="font-weight:700;color:#d4a520;">${esc(viewer.displayName)}</span> гледа вашата игра.</div>`).join('')
+  const popover = open
+    ? `<div data-svara-spectator-viewers-backdrop="1" style="position:fixed;inset:0;z-index:44;background:transparent;"></div>
+      <div data-svara-spectator-viewers-popover="1" role="dialog" aria-label="Зрители" style="position:absolute;top:calc(100% + 6px);right:0;z-index:46;width:max-content;max-width:min(280px, calc(100vw - 24px));max-height:240px;overflow-y:auto;box-sizing:border-box;padding:8px 14px;background:rgba(15,23,42,0.98);border:1px solid rgba(212,165,32,0.4);border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,0.5);font-family:Inter, system-ui, sans-serif;text-align:left;">${rows}</div>`
+    : ''
+  return `<div data-svara-spectator-viewers="1" style="position:absolute;right:8px;top:8px;z-index:45;width:clamp(32px, 9vw, 48px);height:clamp(32px, 9vw, 48px);">
+    <button type="button" data-svara-spectator-viewers-toggle="1" aria-label="Зрители гледат играта" aria-haspopup="dialog" aria-expanded="${open}" style="position:relative;z-index:46;display:block;width:100%;height:100%;border:0;background:transparent;padding:0;margin:0;cursor:pointer;-webkit-tap-highlight-color:transparent;"><img src="${SVARA_SPECTATOR_VIEWER_ICON_URL}" alt="" draggable="false" style="width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;"></button>
+    ${popover}
+  </div>`
 }
 
 /** Общата видима продължителност на fold балончето — контролерът спира да подава ефекта след това. */
@@ -579,6 +609,7 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
     ${topBarHtml(input)}
     <div data-svara-felt="1" data-svara-scene-host="1" style="position:relative;flex:0 0 auto;min-height:240px;">
       ${renderSvaraAnteIndicatorHtml(snapshot, input.serverNow)}
+      ${renderSpectatorViewersHtml(input)}
       <div data-svara-diagnostics="1" style="${SR_ONLY}">rev ${snapshot?.revision ?? '—'}</div>
     </div>
     ${actionBar}
