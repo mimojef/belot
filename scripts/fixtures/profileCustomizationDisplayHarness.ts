@@ -7,6 +7,8 @@
 import { renderLafcheMessageRow, renderTopicMessageRow, renderTopicReplyRow } from '/src/app/lobby/renderTopicsScreen.ts'
 import { renderLightMobileChatConversation, renderTopicsPersonalChatPanel } from '/src/app/lobby/renderLobbyScreen.ts'
 import { setProfileCustomizationExpiryHandler } from '/src/app/profileCustomization/customizationDisplay.ts'
+import { renderUnifiedCustomizationPreview } from '/src/app/profileCustomization/renderUnifiedCustomizationPreview.ts'
+import { getRoleNicknameColor } from '/src/app/lobby/roleNicknameColor.ts'
 import {
   getPendingProfileCustomizationCheckout,
   rememberPendingProfileCustomizationCheckout,
@@ -75,6 +77,19 @@ const container = () => document.getElementById('rows') as HTMLElement
     lastRender()
   },
   renderCount: () => renderCount,
+  /** Общият преглед (прозорец/попъп) със същите входни данни — за сравнение с реалния ник. */
+  renderPreview(values: { theme: 'dark' | 'light'; role: string | null; nicknameColor: string | null }) {
+    lastRender = null
+    container().innerHTML = `<div data-kind="preview">${renderUnifiedCustomizationPreview({
+      displayName: 'Мишо',
+      theme: values.theme,
+      staffNicknameColor: getRoleNicknameColor(values.role),
+      nicknameColor: values.nicknameColor,
+      messageColor: null,
+      emojiBefore: null,
+      emojiAfter: null,
+    })}</div>`
+  },
   showPopup(checkoutSessionId: string | null, theme: 'dark' | 'light', role: string | null = null) {
     showProfileCustomizationPurchasePopup({ getApiBaseUrl: () => '', checkoutSessionId, displayName: 'Мишо', nameHighlightRole: role, theme })
   },

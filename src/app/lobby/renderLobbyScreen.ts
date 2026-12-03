@@ -9565,8 +9565,8 @@ function renderMobileChatPanel(state: LobbyScreenState, light = false): string {
           const displayName = conversation.friend.displayName?.trim() || 'Играч'
           const avatarUrl = conversation.friend.avatarUrl?.trim() ?? ''
           const unreadBadge = formatNotificationBadgeCount(conversation.unreadCount)
-          // Ролев цвят на ника (pika_team/marketing) — приоритет пред
-          // стандартния/активния цвят на името.
+          // Цвят на ника: активен закупен цвят → ролев (pika_team/marketing)
+          // → стандартния/активния цвят на името (resolveNicknameColor).
           const roleNameColor = resolveConversationNameColor(conversation, light)
           // Светъл вариант (телефон): същият бутон и атрибут, само визия —
           // бял "чип" 12px, кръгъл аватар, виолетов активен разговор, червена значка.

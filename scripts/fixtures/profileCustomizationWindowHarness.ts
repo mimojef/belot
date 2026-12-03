@@ -7,11 +7,12 @@ import { showProfileCustomizationWindow, type ProfileCustomizationWindowDeps } f
 const navigations: string[] = []
 
 ;(window as unknown as { __customizationHarness: unknown }).__customizationHarness = {
-  open: (theme: 'dark' | 'light', stripeReturn: ProfileCustomizationWindowDeps['stripeReturn'] = null, adminGrant: ProfileCustomizationWindowDeps['adminGrant'] = null) => {
+  open: (theme: 'dark' | 'light', stripeReturn: ProfileCustomizationWindowDeps['stripeReturn'] = null, adminGrant: ProfileCustomizationWindowDeps['adminGrant'] = null, nameHighlightRole: string | null = null) => {
     showProfileCustomizationWindow({
       getApiBaseUrl: () => '',
       displayName: 'Мишо<b>',
       theme,
+      nameHighlightRole,
       stripeReturn,
       navigateToCheckout: (url) => { navigations.push(url) },
       adminGrant,

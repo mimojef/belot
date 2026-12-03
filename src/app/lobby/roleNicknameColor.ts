@@ -8,7 +8,8 @@
 // Цветът на ролята има приоритет пред VIP статус и стандартното (златисто/
 // тъмно) оцветяване — caller-ът го ползва вместо подразбиращия се цвят,
 // когато резултатът не е null. Всички други роли → null (цветът им не се
-// променя).
+// променя). Активен закупен цвят на ника (персонализация) печели пред
+// ролевия — виж resolveNicknameColor в profileCustomization/customizationDisplay.ts.
 
 export type NicknameHighlightRole = 'pika_team' | 'marketing'
 

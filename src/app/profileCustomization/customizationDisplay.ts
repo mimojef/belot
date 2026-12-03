@@ -9,9 +9,10 @@
 // постарому (вкл. досегашното оцветяване на никовете).
 //
 // Правила:
-//   * Цвят на ника: служебният цвят (pika_team/marketing, #F72585) има
-//     приоритет; после закупеният; иначе стандартният — #FFFFFF на тъмния
-//     десктоп фон, #000000 на светлия мобилен.
+//   * Цвят на ника: активният закупен цвят има приоритет за ВСИЧКИ роли;
+//     после служебният цвят (pika_team/marketing, #F72585); иначе
+//     стандартният — #FFFFFF на тъмния десктоп фон, #000000 на светлия
+//     мобилен. Изтекъл/премахнат закупен цвят -> отново служебният.
 //   * Емоджи пред/след ника — само визуална украса около името (името,
 //     кликът и атрибутите остават същите).
 //   * Цвят на текста — само текстът на съобщенията на автора; при липса —
@@ -121,8 +122,9 @@ export function resolveActiveCustomization(
 
 /**
  * Цвят на ника. При изключена персонализация: ролевият или досегашният
- * (legacyColor) — без промяна. При включена: ролевият → закупеният →
- * стандартният за интерфейса (бял/черен).
+ * (legacyColor) — без промяна. При включена: активният закупен (за всички
+ * роли) → ролевият → стандартният за интерфейса (бял/черен); в ограничения
+ * изглед (standardDefaults=false) последният е досегашният legacyColor.
  */
 export function resolveNicknameColor(
   display: ProfileCustomizationDisplay | null | undefined,
@@ -144,8 +146,10 @@ export function resolveNicknameColor(
 ): string | null {
   const active = resolveActiveCustomization(display)
   if (active === null) return roleColor ?? legacyColor
-  if (display?.standardDefaults === false) return roleColor ?? active.nicknameColor ?? legacyColor
-  return roleColor ?? active.nicknameColor ?? (light ? DEFAULT_NICKNAME_COLOR_LIGHT : DEFAULT_NICKNAME_COLOR_DARK)
+  // Активният (неизтекъл) закупен цвят печели за ВСИЧКИ роли; изтекъл/
+  // премахнат -> null -> автоматично служебният, ако ролята има такъв.
+  if (display?.standardDefaults === false) return active.nicknameColor ?? roleColor ?? legacyColor
+  return active.nicknameColor ?? roleColor ?? (light ? DEFAULT_NICKNAME_COLOR_LIGHT : DEFAULT_NICKNAME_COLOR_DARK)
 }
 
 /** Цвят на текста на съобщение на автора — закупеният или досегашният. */

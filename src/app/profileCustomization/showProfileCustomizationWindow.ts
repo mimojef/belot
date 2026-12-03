@@ -94,7 +94,7 @@ export type ProfileCustomizationWindowDeps = {
   displayName: string
   /** Темата на АКТИВНИЯ интерфейс (светлата мобилна рамка или десктоп), не размерът на екрана. */
   theme: 'dark' | 'light'
-  /** Текущата служебна роля на зрителя — #F72585 има приоритет в прегледа. */
+  /** Текущата служебна роля на зрителя — #F72585 в прегледа, когато няма закупен цвят. */
   nameHighlightRole?: string | null
   /** След връщане от Stripe: session id-то на поръчката ('success') или 'cancel'. */
   stripeReturn?: { status: 'success'; checkoutSessionId: string } | { status: 'cancel' } | null

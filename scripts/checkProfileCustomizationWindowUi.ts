@@ -151,7 +151,7 @@ async function serveApi(route: Route): Promise<void> {
 const equipRequests: Array<Record<string, unknown>> = []
 const grantRequests: Array<Record<string, unknown>> = []
 
-// Получател за административния режим: служебна роля (pika_team) -> #F72585 има приоритет в прегледа.
+// Получател за административния режим: служебна роля (pika_team) -> #F72585 в прегледа само без закупен цвят.
 const targetProfileId = randomUUID()
 {
   const accountId = randomUUID()
@@ -216,7 +216,7 @@ try {
   const baseUrl = `http://127.0.0.1:${port}/scripts/fixtures/profileCustomizationWindowHarness.html`
   browser = await chromium.launch()
 
-  async function openWindow(viewport: { width: number; height: number }, theme: 'dark' | 'light', stripeReturn: unknown = null, adminGrant: unknown = null): Promise<{ page: Page; errors: string[] }> {
+  async function openWindow(viewport: { width: number; height: number }, theme: 'dark' | 'light', stripeReturn: unknown = null, adminGrant: unknown = null, role: string | null = null): Promise<{ page: Page; errors: string[] }> {
     const context = await browser!.newContext({ viewport, hasTouch: theme === 'light', isMobile: theme === 'light', locale: 'bg-BG', timezoneId: 'Europe/Sofia' })
     const page = await context.newPage()
     const errors: string[] = []
@@ -225,7 +225,7 @@ try {
     await page.route('**/api/admin/profile-customization/**', serveAdminApi)
     await page.goto(baseUrl)
     await page.waitForFunction(() => (window as any).__customizationHarness !== undefined, undefined, { timeout: 15_000 })
-    await page.evaluate(({ t, r, g }) => (window as any).__customizationHarness.open(t, r, g), { t: theme, r: stripeReturn, g: adminGrant })
+    await page.evaluate(({ t, r, g, role }) => (window as any).__customizationHarness.open(t, r, g, role), { t: theme, r: stripeReturn, g: adminGrant, role })
     await page.locator('[data-pc-inventory="1"]').waitFor({ timeout: 10_000 })
     return { page, errors }
   }
@@ -417,13 +417,14 @@ try {
     await own.page.close()
   })
 
-  await check('[A2] Чужд профил: ясен получател, истинският му ник (служебният #F72585 има приоритет); само "Приложи безплатно" без цена; инвентарът е само за преглед', async () => {
+  await check('[A2] Чужд профил (служебна роля): ясен получател, истинският му ник (#F72585 без закупен цвят; избраният/използваният цвят има приоритет); само "Приложи безплатно" без цена; инвентарът е само за преглед', async () => {
     const foreign = await openWindow({ width: 1280, height: 900 }, 'dark', null, { targetProfileId, isSelf: false })
     assert((await foreign.page.locator('[data-pc-recipient]').innerText()).includes('Получател'), 'получател')
     assert((await foreign.page.locator('[data-pc-preview-name="1"]').innerText()) === 'Получател', 'никът на получателя')
-    assert(await previewNameColor(foreign.page) === 'rgb(247, 37, 133)', `служебен цвят ${await previewNameColor(foreign.page)}`)
+    assert(await previewNameColor(foreign.page) === 'rgb(247, 37, 133)', `служебен цвят без закупен ${await previewNameColor(foreign.page)}`)
     assert(await payButton(foreign.page).count() === 0 && (await foreign.page.locator('[data-pc-grant="1"]').innerText()) === 'Приложи безплатно', 'само безплатно')
     await foreign.page.locator('[data-pc-swatch="green-1"]').click()
+    assert(await previewNameColor(foreign.page) === 'rgb(20, 137, 30)', `избраният зелен пред служебния ${await previewNameColor(foreign.page)}`)
     await openSection(foreign.page, 'emoji_after')
     await foreign.page.locator('[data-pc-emoji]').nth(4).click()
     await foreign.page.locator('[data-pc-days="emoji_after"]').selectOption('60')
@@ -437,9 +438,17 @@ try {
     assert(owned.length === 2 && owned.some((item) => item.kind === 'emoji_after' && item.remainingDays === 60), JSON.stringify(owned))
     assert(!store.getProfileOwnedItems(profileId).some((item) => item.kind === 'emoji_after'), 'на admin не е предоставено нищо')
     assert(await foreign.page.locator('[data-pc-owned-card]').count() === 2 && await foreign.page.locator('[data-pc-inventory="1"] [data-pc-equip], [data-pc-inventory="1"] [data-pc-unequip]').count() === 0, 'инвентарът е само за преглед')
+    // Сигналът от production: "Използва се" на цвета трябва да съвпада с цвета в прегледа (не служебния).
+    assert(await foreign.page.locator('[data-pc-owned-card="nickname_color|green-1"]').getAttribute('data-pc-owned-state') === 'equipped', 'зеленият се използва')
+    assert(await previewNameColor(foreign.page) === 'rgb(20, 137, 30)', `използваният зелен в прегледа ${await previewNameColor(foreign.page)}`)
     await shot(foreign.page, 'desktop-admin-foreign')
     assert(foreign.errors.length === 0, foreign.errors.join(' | '))
     await foreign.page.close()
+    // Повторно отваряне (само от сървърните данни, без избор): използваният цвят, не #F72585.
+    const reopened = await openWindow({ width: 1280, height: 900 }, 'dark', null, { targetProfileId, isSelf: false })
+    assert(await previewNameColor(reopened.page) === 'rgb(20, 137, 30)', `след повторно отваряне ${await previewNameColor(reopened.page)}`)
+    assert(reopened.errors.length === 0, reopened.errors.join(' | '))
+    await reopened.page.close()
   })
 
   await check('[A3] Мобилен административен режим за чужд профил: светла тема, без хоризонтално превъртане', async () => {
@@ -450,6 +459,41 @@ try {
     assert(overflow <= 0 && await foreign.page.locator('[data-pc-grant="1"]').isVisible(), `превъртане ${overflow}`)
     await shot(foreign.page, 'mobile-admin-foreign')
     await foreign.page.close()
+  })
+
+  await check('[A4] Собствен профил със служебна роля (pika_team): използваният/избраният закупен цвят пред #F72585; без закупен -> #F72585', async () => {
+    const hexToRgb = (hex: string) => `rgb(${parseInt(hex.slice(1, 3), 16)}, ${parseInt(hex.slice(3, 5), 16)}, ${parseInt(hex.slice(5, 7), 16)})`
+    const own = await openWindow({ width: 1280, height: 900 }, 'dark', null, null, 'pika_team')
+    const equipped = store.getProfileActiveItems(profileId).nickname_color
+    const expectedInitial = equipped !== null ? hexToRgb(equipped.value) : 'rgb(247, 37, 133)'
+    assert(await previewNameColor(own.page) === expectedInitial, `начален ${await previewNameColor(own.page)} / ${expectedInitial}`)
+    // Двата клона през "Използвай"/"Премахни" на притежаван цвят; накрая състоянието е като в началото.
+    const ownedNick = store.getProfileOwnedItems(profileId).find((item) => item.kind === 'nickname_color')
+    assert(ownedNick !== undefined, 'няма притежаван цвят на ника')
+    const target = equipped ?? ownedNick
+    const stateIs = (state: string) => own.page.waitForFunction(([sel, s]) => document.querySelector(sel as string)?.getAttribute('data-pc-owned-state') === s, [`[data-pc-owned-card="nickname_color|${target.itemId}"]`, state])
+    if (equipped === null) {
+      await card(own.page, 'nickname_color', target.itemId).locator('[data-pc-equip]').click()
+      await stateIs('equipped')
+      assert(await previewNameColor(own.page) === hexToRgb(target.value), `използван ${await previewNameColor(own.page)}`)
+    }
+    await card(own.page, 'nickname_color', target.itemId).locator('[data-pc-unequip]').click()
+    await stateIs('available')
+    assert(await previewNameColor(own.page) === 'rgb(247, 37, 133)', `премахнат -> служебният ${await previewNameColor(own.page)}`)
+    if (equipped !== null) {
+      await card(own.page, 'nickname_color', target.itemId).locator('[data-pc-equip]').click()
+      await stateIs('equipped')
+      assert(await previewNameColor(own.page) === hexToRgb(target.value), `отново използван ${await previewNameColor(own.page)}`)
+    }
+    assert((store.getProfileActiveItems(profileId).nickname_color?.itemId ?? null) === (equipped?.itemId ?? null), 'състоянието е възстановено')
+    // Клик върху притежаван цвят отваря детайлите (I4) — избира се НЕпритежаван.
+    const ownedIds = new Set(store.getProfileOwnedItems(profileId).filter((item) => item.kind === 'nickname_color').map((item) => item.itemId))
+    const pick = store.listColors().find((color) => !ownedIds.has(color.colorId))
+    assert(pick !== undefined, 'няма непритежаван цвят')
+    await own.page.locator(`[data-pc-swatch="${pick.colorId}"]`).first().click()
+    assert(await previewNameColor(own.page) === hexToRgb(pick.hex), `избраният ${pick.colorId} ${await previewNameColor(own.page)}`)
+    assert(own.errors.length === 0, own.errors.join(' | '))
+    await own.page.close()
   })
 
   console.log('\n[M] Мобилен (светла тема)')

@@ -7,9 +7,9 @@
 //    Здравейте на всички! 😊
 //
 // Комбинира ВСИЧКИ подадени стойности (активните + избраното в момента).
-// Цвят на ника: служебният #F72585 (pika_team/marketing) има приоритет, после
-// закупеният, иначе стандартният за интерфейса (бял на тъмния десктоп, черен
-// на светлия мобилен). Текстът: закупеният цвят или стандартният на
+// Цвят на ника: закупеният (активен или избран) има приоритет за ВСИЧКИ роли,
+// после служебният #F72585 (pika_team/marketing), иначе стандартният за
+// интерфейса (бял на тъмния десктоп, черен на светлия мобилен). Текстът: закупеният цвят или стандартният на
 // интерфейса. Всичко е escape-нато; цветовете се валидират.
 
 import { DEFAULT_NICKNAME_COLOR_DARK, DEFAULT_NICKNAME_COLOR_LIGHT } from './customizationDisplay'
@@ -24,7 +24,7 @@ const DEFAULT_MESSAGE_COLOR_LIGHT = '#111827'
 export type UnifiedPreviewValues = {
   displayName: string
   theme: 'dark' | 'light'
-  /** Служебен цвят (pika_team/marketing) — приоритет пред закупения. */
+  /** Служебен цвят (pika_team/marketing) — само когато няма закупен цвят. */
   staffNicknameColor: string | null
   nicknameColor: string | null
   messageColor: string | null
@@ -47,8 +47,9 @@ function safeHex(value: string | null): string | null {
 
 export function renderUnifiedCustomizationPreview(values: UnifiedPreviewValues): string {
   const light = values.theme === 'light'
-  const nameColor = safeHex(values.staffNicknameColor)
-    ?? safeHex(values.nicknameColor)
+  // Същият ред като resolveNicknameColor (реалното показване в сайта).
+  const nameColor = safeHex(values.nicknameColor)
+    ?? safeHex(values.staffNicknameColor)
     ?? (light ? DEFAULT_NICKNAME_COLOR_LIGHT : DEFAULT_NICKNAME_COLOR_DARK)
   const messageColor = safeHex(values.messageColor) ?? (light ? DEFAULT_MESSAGE_COLOR_LIGHT : DEFAULT_MESSAGE_COLOR_DARK)
   const background = light ? '#FFFFFF' : '#121212'

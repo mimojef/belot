@@ -440,8 +440,9 @@ function renderTopicAuthorBlock(
 ): string {
   // Ролевият цвят на ника (pika_team/marketing) има приоритет пред
   // стандартното оцветяване — само цветът, размер/тегло остават.
-  // Персонализация (Етап 3): при включена функция — роля → закупен цвят →
-  // стандартен бял/черен; при изключена — досегашният златист/тъмен.
+  // Персонализация (Етап 3): при включена функция — активен закупен цвят
+  // (за всички роли) → роля → стандартен бял/черен; при изключена —
+  // роля → досегашният златист/тъмен.
   const roleNameColor = getRoleNicknameColor(senderNameHighlightRole)
   const authorNameColor = resolveNicknameColor(senderCustomization, roleNameColor, light, light ? TOPIC_LIGHT_AUTHOR_COLOR : TOPIC_AUTHOR_NAME_COLOR)
   // MUTE/UNMUTE compact icon бутон — само за модератор, само за активната

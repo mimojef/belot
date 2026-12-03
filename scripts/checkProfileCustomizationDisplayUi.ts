@@ -112,12 +112,22 @@ const CASES = [
   msg('expired', { senderCustomization: disp({ nicknameColor: '#4A67F7', emojiBefore: '🦋' }, PAST) }),
   msg('restricted', { senderCustomization: disp({ emojiBefore: '🦋' }, FUTURE, false) }),
   msg('unsafe', { senderCustomization: { ...disp({ nicknameColor: 'red;background:url(x)' }), emojiBefore: '<img src=x onerror="window.__xss=1">', emojiBeforeUntil: FUTURE } }),
-  // Шестият цвят Розов #DC408E (20261108_004): ник + текст; и при служебна роля (официалният #F72585 печели само за ника).
+  // Шестият цвят Розов #DC408E (20261108_004): ник + текст; и при служебна роля (закупеният цвят печели и пред #F72585).
   msg('rose', { senderCustomization: disp({ nicknameColor: '#DC408E', messageColor: '#DC408E' }) }),
   msg('staffRose', { senderNameHighlightRole: 'pika_team', senderCustomization: disp({ nicknameColor: '#DC408E', messageColor: '#DC408E' }) }),
-  // Седмият цвят Оранжев #C65A00 (20261108_005); и при marketing (официалният #F72585 печели само за ника).
+  // Седмият цвят Оранжев #C65A00 (20261108_005); и при marketing (закупеният цвят печели и пред #F72585).
   msg('amber', { senderCustomization: disp({ nicknameColor: '#C65A00', messageColor: '#C65A00' }) }),
   msg('staffAmber', { senderNameHighlightRole: 'marketing', senderCustomization: disp({ nicknameColor: '#C65A00', messageColor: '#C65A00' }) }),
+  // Служебна роля БЕЗ закупен цвят на ника -> служебният #F72585 (само емоджи / празно / изключена функция).
+  msg('staffPlain', { senderNameHighlightRole: 'pika_team', senderCustomization: disp({ emojiBefore: '🦋', messageColor: '#1B8648' }) }),
+  msg('staffEmpty', { senderNameHighlightRole: 'marketing', senderCustomization: disp({}) }),
+  msg('staffOff', { senderNameHighlightRole: 'pika_team' }),
+  // Служебна роля с ИЗТЕКЛА персонализация -> автоматично отново #F72585.
+  msg('staffExpired', { senderNameHighlightRole: 'pika_team', senderCustomization: disp({ nicknameColor: '#4A67F7', emojiBefore: '🦋' }, PAST) }),
+  // Ограничен изглед (standardDefaults=false): закупеният пред служебния; без закупен -> служебният.
+  msg('staffRestricted', { senderNameHighlightRole: 'marketing', senderCustomization: disp({ nicknameColor: '#4A67F7' }, FUTURE, false) }),
+  msg('staffRestrictedPlain', { senderNameHighlightRole: 'marketing', senderCustomization: disp({ emojiBefore: '🦋' }, FUTURE, false) }),
+  msg('restrictedNick', { senderCustomization: disp({ nicknameColor: '#4A67F7' }, FUTURE, false) }),
 ]
 
 const RGB = {
@@ -215,9 +225,9 @@ try {
       }
     })
 
-    await check(`[T6 ${label}] Служебна роля (marketing): #F72585 има приоритет пред закупения цвят; емоджито се показва`, async () => {
+    await check(`[T6 ${label}] Служебна роля (marketing) с активен закупен цвят: закупеният има приоритет пред #F72585; емоджито се показва`, async () => {
       for (const kind of ['lafche', 'root', 'reply']) {
-        assert(await colorOf(nameButton(page, 'staff', kind)) === RGB.pink, kind)
+        assert(await colorOf(nameButton(page, 'staff', kind)) === RGB.blue, kind)
         assert((await nameButton(page, 'staff', kind).innerText()).includes('👑'), `${kind} емоджи`)
       }
     })
@@ -236,21 +246,46 @@ try {
       assert(await page.locator('[data-case="off"] b').count() === 0, 'името не е HTML')
     })
 
-    await check(`[T9 ${label}] Розов #DC408E: ник и текст в Лафче, публикации и отговори; при pika_team никът е официалният #F72585, текстът остава розов`, async () => {
+    await check(`[T9 ${label}] Розов #DC408E: ник и текст в Лафче, публикации и отговори; и при pika_team никът е закупеният розов (не #F72585)`, async () => {
       for (const kind of ['lafche', 'root', 'reply']) {
         assert(await colorOf(nameButton(page, 'rose', kind)) === RGB.rose, `${kind} ник`)
         assert(await bodyColor(page, 'rose', kind) === RGB.rose, `${kind} текст`)
-        assert(await colorOf(nameButton(page, 'staffRose', kind)) === RGB.pink, `${kind} служебен ник`)
+        assert(await colorOf(nameButton(page, 'staffRose', kind)) === RGB.rose, `${kind} служебен ник`)
         assert(await bodyColor(page, 'staffRose', kind) === RGB.rose, `${kind} служебен текст`)
       }
     })
 
-    await check(`[T10 ${label}] Оранжев #C65A00: ник и текст в Лафче, публикации и отговори; при marketing никът е официалният #F72585, текстът остава оранжев`, async () => {
+    await check(`[T10 ${label}] Оранжев #C65A00: ник и текст в Лафче, публикации и отговори; и при marketing никът е закупеният оранжев (не #F72585)`, async () => {
       for (const kind of ['lafche', 'root', 'reply']) {
         assert(await colorOf(nameButton(page, 'amber', kind)) === RGB.amber, `${kind} ник`)
         assert(await bodyColor(page, 'amber', kind) === RGB.amber, `${kind} текст`)
-        assert(await colorOf(nameButton(page, 'staffAmber', kind)) === RGB.pink, `${kind} служебен ник`)
+        assert(await colorOf(nameButton(page, 'staffAmber', kind)) === RGB.amber, `${kind} служебен ник`)
         assert(await bodyColor(page, 'staffAmber', kind) === RGB.amber, `${kind} служебен текст`)
+      }
+    })
+
+    await check(`[T11 ${label}] Служебна роля без закупен цвят на ника: #F72585 (само емоджи / празна / изключена функция); емоджито и цветът на текста не се засягат`, async () => {
+      for (const kind of ['lafche', 'root', 'reply']) {
+        assert(await colorOf(nameButton(page, 'staffPlain', kind)) === RGB.pink, `${kind} само емоджи`)
+        assert((await nameButton(page, 'staffPlain', kind).innerText()).trim() === '🦋 Автор<b>', `${kind} емоджи`)
+        assert(await bodyColor(page, 'staffPlain', kind) === RGB.green, `${kind} текст`)
+        assert(await colorOf(nameButton(page, 'staffEmpty', kind)) === RGB.pink, `${kind} празна`)
+        assert(await colorOf(nameButton(page, 'staffOff', kind)) === RGB.pink, `${kind} изключена функция`)
+      }
+    })
+
+    await check(`[T12 ${label}] Служебна роля с изтекла персонализация: автоматично отново #F72585, изтеклото емоджи изчезва`, async () => {
+      for (const kind of ['lafche', 'root', 'reply']) {
+        assert(await colorOf(nameButton(page, 'staffExpired', kind)) === RGB.pink, `${kind} цвят`)
+        assert((await nameButton(page, 'staffExpired', kind).innerText()).trim() === 'Автор<b>', `${kind} без емоджи`)
+      }
+    })
+
+    await check(`[T13 ${label}] Ограничен изглед: закупеният цвят пред служебния; служебна роля без закупен -> #F72585; обикновен с закупен -> закупеният`, async () => {
+      for (const kind of ['lafche', 'root', 'reply']) {
+        assert(await colorOf(nameButton(page, 'staffRestricted', kind)) === RGB.blue, `${kind} служебен + закупен`)
+        assert(await colorOf(nameButton(page, 'staffRestrictedPlain', kind)) === RGB.pink, `${kind} служебен без закупен`)
+        assert(await colorOf(nameButton(page, 'restrictedNick', kind)) === RGB.blue, `${kind} обикновен + закупен`)
       }
     })
 
@@ -272,6 +307,40 @@ try {
     assert(await colorOf(nameButton(page, 'soon', 'lafche')) === RGB.white && (await nameButton(page, 'soon', 'lafche').innerText()).trim() === 'Автор<b>', 'след')
     await page.waitForTimeout(1200)
     assert(await page.evaluate(() => (window as any).__displayHarness.renderCount()) === after, 'без повторни таймери')
+  })
+
+  await check('[S2] Служебна роля: закупеният цвят изтича по време на сесията -> никът автоматично става отново #F72585', async () => {
+    const { page } = await openPage(false)
+    const soon = new Date(Date.now() + 1500).toISOString()
+    await page.evaluate((cases) => (window as any).__displayHarness.renderTopics(cases), [msg('staffSoon', { senderNameHighlightRole: 'pika_team', senderCustomization: disp({ nicknameColor: '#4A67F7' }, soon) })])
+    assert(await colorOf(nameButton(page, 'staffSoon', 'lafche')) === RGB.blue, 'преди изтичане — закупеният')
+    await page.waitForTimeout(2600)
+    for (const kind of ['lafche', 'root', 'reply']) assert(await colorOf(nameButton(page, 'staffSoon', kind)) === RGB.pink, `${kind} след изтичане`)
+  })
+
+  console.log('\n[V] Предварителен преглед = реално показване на ника')
+
+  await check('[V1] Матрица роля × закупен цвят × тема: цветът в общия преглед съвпада с ника в Лафче/Теми', async () => {
+    const roles: Array<string | null> = [null, 'pika_team', 'marketing', 'admin']
+    const states = ['none', 'active', 'expired'] as const
+    const mismatches: string[] = []
+    for (const mobile of [false, true]) {
+      const theme = mobile ? 'light' : 'dark'
+      const { page } = await openPage(mobile)
+      for (const role of roles) {
+        for (const state of states) {
+          const display = state === 'none' ? disp({}) : disp({ nicknameColor: '#E81729' }, state === 'active' ? FUTURE : PAST)
+          await page.evaluate((cases) => (window as any).__displayHarness.renderTopics(cases), [msg('v', { senderNameHighlightRole: role, senderCustomization: display })])
+          const real = await Promise.all(['lafche', 'root', 'reply'].map((kind) => colorOf(nameButton(page, 'v', kind))))
+          // Прозорецът подава в прегледа само неизтекъл (използван) цвят.
+          await page.evaluate((v) => (window as any).__displayHarness.renderPreview(v), { theme, role, nicknameColor: state === 'active' ? '#E81729' : null })
+          const preview = await colorOf(page.locator('[data-pc-preview-name="1"]'))
+          const expected = state === 'active' ? 'rgb(232, 23, 41)' : role === 'pika_team' || role === 'marketing' ? RGB.pink : mobile ? RGB.black : RGB.white
+          if (preview !== expected || real.some((color) => color !== expected)) mismatches.push(`${theme}/${role}/${state}: преглед ${preview}, реален ${real.join(',')}, очакван ${expected}`)
+        }
+      }
+    }
+    assert(mismatches.length === 0, mismatches.join(' | '))
   })
 
   console.log('\n[C] Лични чатове')
@@ -353,6 +422,22 @@ try {
       assert(await textColor(page, scope, 'от приятел') === RGB.amber, `${scope} събеседник`)
       if (mobile) assert(await textColor(page, scope, 'мое съобщение') === RGB.amber, 'собствено (мобилен)')
       await shot(page, `${scope}-orange`)
+      assert(errors.length === 0, errors.join(' | '))
+    }
+  })
+
+  await check('[C2d] Служебен събеседник в личния чат (десктоп и мобилен): закупен цвят -> закупеният; без закупен -> #F72585', async () => {
+    for (const mobile of [false, true]) {
+      const scope = mobile ? 'mobile-chat' : 'desktop-chat'
+      const { page, errors } = await openPage(mobile)
+      await page.evaluate(({ c, m }) => (window as any).__displayHarness.renderPersonalChat(c, m), { c: { ...conversation(true), friendNameHighlightRole: 'pika_team' }, m: chatMessages })
+      assert(await colorOf(headerName(page, scope)) === RGB.blue, `${scope} със закупен ${await colorOf(headerName(page, scope))}`)
+      await page.evaluate(({ c, m }) => (window as any).__displayHarness.renderPersonalChat(c, m), {
+        c: { ...conversation(true), friendNameHighlightRole: 'marketing', friendCustomization: disp({ emojiBefore: '🦋', emojiAfter: '🦋', messageColor: '#1B8648' }) },
+        m: chatMessages,
+      })
+      assert(await colorOf(headerName(page, scope)) === RGB.pink, `${scope} без закупен ${await colorOf(headerName(page, scope))}`)
+      assert(await textColor(page, scope, 'от приятел') === RGB.green, `${scope} текстът не се засяга`)
       assert(errors.length === 0, errors.join(' | '))
     }
   })
@@ -440,10 +525,14 @@ try {
     assert(await colorOf(page.locator('[data-pc-preview-name="1"]')) === 'rgb(43, 116, 217)', 'новият цвят')
   })
 
-  await check('[P4] Служебна роля: #F72585 има приоритет и в прегледа', async () => {
+  await check('[P4] Служебна роля в попъпа: закупеният цвят има приоритет пред #F72585; без закупен цвят -> #F72585', async () => {
     const { page } = await openPopup(false, 'cs_p4', [ok(purchase('paid', 'new'))], 'pika_team')
     await page.waitForFunction(() => document.querySelector('#pcp-title')?.getAttribute('data-pcp-state') === 'success')
-    assert(await colorOf(page.locator('[data-pc-preview-name="1"]')) === RGB.pink, 'розово')
+    assert(await colorOf(page.locator('[data-pc-preview-name="1"]')) === 'rgb(43, 116, 217)', 'закупеният син')
+    const onlyEmoji = { nickname_color: null, message_color: null, emoji_before: { itemId: 'e1', value: '🦋', label: null, activeUntil: FUTURE, remainingDays: 30 }, emoji_after: null }
+    const plain = await openPopup(false, 'cs_p4b', [ok(purchase('paid', 'new', { kind: 'emoji_before', kindLabel: 'Емоджи пред никнейма', itemType: 'emoji', itemValue: '🦋', itemLabel: null }), onlyEmoji)], 'marketing')
+    await plain.page.waitForFunction(() => document.querySelector('#pcp-title')?.getAttribute('data-pcp-state') === 'success')
+    assert(await colorOf(plain.page.locator('[data-pc-preview-name="1"]')) === RGB.pink, 'служебният без закупен')
   })
 
   await check('[P5] Webhook не идва: след автоматичните опити — "Провери отново" (без фалшив успех/отказ); ръчната проверка показва успеха', async () => {
