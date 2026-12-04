@@ -292,15 +292,19 @@ export function createSvaraRealScene(options: { onOpenProfile?: (playerId: strin
   }
   /**
    * Значки за всички сравнявани (само `comparedPlayers`, бройките са сървърните
-   * `comparisonPoints`). `appearInMs` = кога се появяват анимирано; null = веднага, без анимация.
+   * `comparisonPoints`) — или, след доброволно „Покажи“ на единствения останал,
+   * за победителя (сървърното `handPoints`, изпратено само след 'revealed').
+   * `appearInMs` = кога се появяват анимирано; null = веднага, без анимация.
    */
-  function showCompareBadges(round: Extract<NonNullable<SvaraMatchSnapshotMessage['round']>, { kind: 'showdown-display' }>, appearInMs: number | null): void {
+  function showCompareBadges(round: Extract<NonNullable<SvaraMatchSnapshotMessage['round']>, { kind: 'showdown-display' | 'reveal-choice' }>, appearInMs: number | null): void {
     if (!layout) return
     clearCompareBadges()
     compareRoundId = round.roundId
     const entries: Array<{ sceneSeat: number; points: number }> = []
-    for (const playerId of round.comparedPlayers) {
-      const points = round.comparisonPoints[playerId]
+    const shown = round.kind === 'showdown-display'
+      ? round.comparedPlayers.map((playerId) => ({ playerId, points: round.comparisonPoints[playerId] }))
+      : round.decision === 'revealed' ? [{ playerId: round.winnerId, points: round.handPoints }] : []
+    for (const { playerId, points } of shown) {
       const seat = seatOfPlayer(playerId)
       if (typeof points !== 'number' || !seat) continue
       entries.push({ sceneSeat: sceneSeatOf(seat.seatIndex), points })
@@ -729,6 +733,8 @@ export function createSvaraRealScene(options: { onOpenProfile?: (playerId: strin
     for (const [sceneSeat, hand] of [...hands]) if (!keep.has(sceneSeat)) { remove(hand.ids); hands.delete(sceneSeat) }
     // Сравняване: бройките върху сравняваните ръце (текущо състояние, без анимация).
     if (round?.kind === 'showdown-display') showCompareBadges(round, null)
+    // Доброволно „Покажи“: бройките върху показаната ръка на победителя.
+    if (round?.kind === 'reveal-choice' && round.decision === 'revealed') showCompareBadges(round, null)
     // Купчинки на играчите.
     for (const seat of snapshot.seats) reconcileStack(sceneSeatOf(seat.seatIndex), stackCount(seat.stack), false)
     // Банка: по малка купчинка на всяко място с вноска; заключените — отделно.
@@ -927,13 +933,20 @@ export function createSvaraRealScene(options: { onOpenProfile?: (playerId: strin
       done.add(`reveal:${round.roundId}`)
       const seat = seatOfPlayer(round.winnerId)
       const hand = seat ? hands.get(sceneSeatOf(seat.seatIndex)) : undefined
+      let flipped = false
       if (seat && hand && !hand.revealed) {
         const sceneSeat = sceneSeatOf(seat.seatIndex)
         setHandFaces(hand, round.cards.map((c) => svaraCardCodeToFaceSrc(c)))
         hand.revealed = true
+        flipped = true
         play(hand.ids.map((id, slot) => sceneSeat === 0 ? svaraOwnRevealMove(layout!, id, slot, 150 + slot) : svaraFlipInPlaceMove(layout!, id, revealedState(sceneSeat, slot), slot)))
       }
+      // Бройките — както при сравняване: след като картите се обърнат (у
+      // победителя, погледнал по-рано, те вече са открити — веднага).
+      if (seat && hand) showCompareBadges(round, flipped ? OWN_REVEAL_DONE_MS : 0)
     }
+    // Показът вече е започнал (напр. remount по време на него) — значката без анимация.
+    if (round?.kind === 'reveal-choice' && round.decision === 'revealed' && done.has(`reveal:${round.roundId}`) && compareRoundId !== round.roundId) showCompareBadges(round, null)
 
     // Без раздаване и без заключена банка — остатъкът от банката изчезва.
     if (!round && snapshot.lockedPots.length === 0 && pot.length > 0) {
