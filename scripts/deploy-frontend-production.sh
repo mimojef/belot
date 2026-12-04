@@ -19,7 +19,12 @@
 #
 # Обхват: САМО frontend release publish + atomic switch.
 #   НЕ рестартира PM2, НЕ рестартира backend, НЕ прави DB migrations, НЕ
-#   пипа DB, НЕ прави nginx reload/restart. Не чисти стари releases/assets.
+#   пипа DB, НЕ прави nginx reload/restart. Не чисти shared assets/.
+#   Release retention (стъпка 9b): САМО след успешен deploy + записан marker
+#   пази 3 обикновени release директории (активна + 2 предишни) плюс
+#   изключенията — виж scripts/lib/frontendReleaseRetention.sh.
+#   FRONTEND_RELEASE_RETENTION=dry-run (по подразбиране — само план, нищо не
+#   се трие) | apply (реално изтриване, само изрично) | off (изключено).
 #
 # Изисква: git, npm, node, sha256sum (или shasum), curl, stat. Изпълнява се от
 # /var/www/belot-v2 (production repo checkout == production deploy root).
@@ -52,6 +57,9 @@ LOCK_FILE="/var/lock/belot-v2-frontend-production.lock"
 # предварително, никога при частичен/неуспешен deploy.
 DEPLOY_STATE_DIR="/var/lib/belot-v2/deploy-state"
 FRONTEND_STATE_FILE="$DEPLOY_STATE_DIR/frontend.json"
+# По избор: имена на release директории (по едно на ред, # коментари),
+# които retention-ът никога не трие. Невалиден ред -> retention SKIPPED.
+FRONTEND_PROTECTED_RELEASES_FILE="$DEPLOY_STATE_DIR/frontend-protected-releases"
 
 log() { printf '[deploy-frontend] %s\n' "$1"; }
 fail() { printf '[deploy-frontend] STOP: %s\n' "$1" >&2; exit 1; }
@@ -581,6 +589,71 @@ fi
 ACTIVE_TMP_ASSET=""
 log "Deployment state: OK — $FRONTEND_STATE_FILE (gitSha=$GIT_SHA, releasePath=$NEW_RELEASE)"
 
+# ─── 9b. Release retention (само след успешен deploy + записан marker) ──────
+# Достига се САМО след успешен build, switch, post-switch проверки и marker
+# запис (всеки провал по-горе прекратява скрипта преди тази точка). Държим
+# все още flock-а от началото (fd 200). Retention-ът е best-effort: SKIPPED/
+# ERROR НЕ правят deploy-а неуспешен (той вече е успешен), само се отчитат.
+# Пипа само releases/<id> директории; никога shared assets/ или current.
+section "Release retention"
+
+RETENTION_LIB="$PROJECT_ROOT/scripts/lib/frontendReleaseRetention.sh"
+# По подразбиране САМО dry-run: реално изтриване единствено при изрично
+# FRONTEND_RELEASE_RETENTION=apply (или ръчно: scripts/frontend-release-retention.sh --apply).
+if [ -n "${FRONTEND_RELEASE_RETENTION:-}" ]; then
+  RETENTION_MODE="$FRONTEND_RELEASE_RETENTION"
+  RETENTION_MODE_SOURCE="FRONTEND_RELEASE_RETENTION=$FRONTEND_RELEASE_RETENTION"
+else
+  RETENTION_MODE="dry-run"
+  RETENTION_MODE_SOURCE="по подразбиране"
+fi
+log "Release retention режим: $RETENTION_MODE ($RETENTION_MODE_SOURCE)"
+if [ "$RETENTION_MODE" = "dry-run" ]; then
+  log "  dry-run: само план (KEEP/DELETE/PROTECTED), нищо не се трие. Реално изтриване: FRONTEND_RELEASE_RETENTION=apply"
+fi
+RETENTION_STATUS=""
+case "$RETENTION_MODE" in
+  apply|dry-run)
+    if [ -f "$RETENTION_LIB" ]; then
+      RETENTION_RC=0
+      (
+        set +e
+        # shellcheck source=lib/frontendReleaseRetention.sh
+        . "$RETENTION_LIB"
+        frr_run --mode "$RETENTION_MODE" \
+          --project-root "$PROJECT_ROOT" \
+          --releases-dir "$RELEASES_DIR" \
+          --current-link "$CURRENT_LINK" \
+          --marker-file "$FRONTEND_STATE_FILE" \
+          --protected-list "$FRONTEND_PROTECTED_RELEASES_FILE" \
+          --expected-release "$NEW_RELEASE" \
+          --expected-git-sha "$GIT_SHA" \
+          --rollback-ref "$OLD_RELEASE"
+      ) || RETENTION_RC=$?
+      case "$RETENTION_RC" in
+        0)
+          if [ "$RETENTION_MODE" = "dry-run" ]; then
+            RETENTION_STATUS="DRY-RUN — само план, нищо не е изтрито ($RETENTION_MODE_SOURCE)"
+          else
+            RETENTION_STATUS="OK (apply — $RETENTION_MODE_SOURCE)"
+          fi
+          ;;
+        2) RETENTION_STATUS="SKIPPED — нищо не е изтрито (виж причината по-горе)" ;;
+        *) RETENTION_STATUS="ERROR (rc=$RETENTION_RC) — спряно при първата грешка; deploy-ът остава успешен" ;;
+      esac
+    else
+      RETENTION_STATUS="SKIPPED — библиотеката липсва ($RETENTION_LIB)"
+    fi
+    ;;
+  off)
+    RETENTION_STATUS="OFF (FRONTEND_RELEASE_RETENTION=off) — нищо не е изтрито"
+    ;;
+  *)
+    RETENTION_STATUS="SKIPPED — непозната стойност FRONTEND_RELEASE_RETENTION=$RETENTION_MODE (apply|dry-run|off)"
+    ;;
+esac
+log "Release retention: $RETENTION_STATUS"
+
 # ─── 10. Summary ─────────────────────────────────────────────────────────────
 section "Summary"
 
@@ -593,6 +666,7 @@ log "Pre-switch checks:        OK (checksum, read permissions, reference closure
 log "Shared asset permissions: $HASHED_PERMISSIONS_FIXED коригирани (a+r)"
 log "Switch result:            OK (current -> $RELEASE_ID)"
 log "Post-deploy checks:       OK (/, entry JS/CSS, /health)"
+log "Release retention:        $RETENTION_STATUS"
 log "Rollback command (ако е нужно по-късно):"
 if [ -n "$OLD_RELEASE" ]; then
   log "  $ROLLBACK_CMD"
