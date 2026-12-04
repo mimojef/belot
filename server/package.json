@@ -375,9 +375,9 @@
   "dependencies": {
     "dotenv": "^17.4.2",
     "livekit-server-sdk": "2.19.2",
-    "sharp": "^0.35.3",
+    "sharp": "^0.35.6",
     "stripe": "^22.1.1",
-    "ws": "^8.20.0"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@types/node": "^25.6.0",
