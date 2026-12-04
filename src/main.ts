@@ -172,14 +172,16 @@ import {
   showSelfDeletionDialog,
   type SelfDeletionSubmitResult,
 } from './app/profileDeletion/showSelfDeletionDialog'
-import {
-  describeAdminProfileDeletionCancelError,
-  showAdminProfileDeletionsPanel,
-  type AdminProfileDeletionFilters,
-  type AdminProfileDeletionRow,
+// Само типове: самите прозорци (admin "Заявки за изтриване", admin
+// "Персонализация" и "Персонализация" от профила) се зареждат с dynamic
+// import при първо отваряне — виж openLazyPopup по-долу. `import type`
+// (не `import { type … }`) — при verbatimModuleSyntax второто оставя
+// side-effect import и модулът остава в основния bundle.
+import type {
+  AdminProfileDeletionFilters,
+  AdminProfileDeletionRow,
 } from './app/adminProfileDeletions/showAdminProfileDeletionsPanel'
-import { showAdminProfileCustomizationPanel } from './app/adminProfileCustomization/showAdminProfileCustomizationPanel'
-import { showProfileCustomizationWindow, type ProfileCustomizationWindowDeps } from './app/profileCustomization/showProfileCustomizationWindow'
+import type { ProfileCustomizationWindowDeps } from './app/profileCustomization/showProfileCustomizationWindow'
 import {
   getPendingProfileCustomizationCheckout,
   rememberPendingProfileCustomizationCheckout,
@@ -1220,6 +1222,13 @@ async function fetchAdminProfileDeletions(filters: AdminProfileDeletionFilters):
 }
 
 async function postAdminProfileDeletionCancel(requestId: string, reason: string): Promise<{ ok: true; state: 'cancelled' | 'pending_confirmation' } | { ok: false; code: string | null; message: string }> {
+  // Вика се само от вече отворения панел — модулът му е зареден (кеширан).
+  let describeAdminProfileDeletionCancelError: (code: string | null, message: string | null) => string
+  try {
+    ({ describeAdminProfileDeletionCancelError } = await loadAdminProfileDeletionsPanelModule())
+  } catch {
+    return { ok: false, code: null, message: 'Няма връзка със сървъра.' }
+  }
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/admin/profile-deletions/${encodeURIComponent(requestId)}/cancel`, {
       method: 'POST',
@@ -1236,10 +1245,108 @@ async function postAdminProfileDeletionCancel(requestId: string, reason: string)
   }
 }
 
+// ─── Lazy прозорци (bundle оптимизация, Етап 1) ───────────────────────────
+// Прозорците по-долу са отделни chunks (dynamic import), а не част от
+// основния bundle. Общи правила:
+//  - едно зареждане на прозорец наведнъж — повторни натискания, докато chunk-ът
+//    се зарежда, се игнорират (без двойно отваряне);
+//  - след зареждане прозорецът се показва само ако потребителят е още в същия
+//    контекст (същият профил, същият екран, без влизане/излизане от игра);
+//  - неуспешно зареждане -> кратко неблокиращо съобщение; следващо натискане
+//    опитва отново. Веднъж зареден, модулът е кеширан от браузъра и
+//    отварянето е практически синхронно, както преди.
+
+const loadAdminProfileDeletionsPanelModule = () => import('./app/adminProfileDeletions/showAdminProfileDeletionsPanel')
+const loadAdminProfileCustomizationPanelModule = () => import('./app/adminProfileCustomization/showAdminProfileCustomizationPanel')
+const loadProfileCustomizationWindowModule = () => import('./app/profileCustomization/showProfileCustomizationWindow')
+
+type LazyPopupOpenContext = {
+  profileId: string | null
+  screen: string | null
+  activeGame: 'belot' | 'ludo' | 'svara' | null
+}
+
+function captureLazyPopupOpenContext(): LazyPopupOpenContext {
+  let activeGame: LazyPopupOpenContext['activeGame'] = null
+  if (activeRoom.hasActiveRoom()) activeGame = 'belot'
+  else if (lobby?.hasActiveLudoMatch()) activeGame = 'ludo'
+  else if (lobby?.hasActiveSvaraGameView()) activeGame = 'svara'
+  return {
+    profileId: currentAuthSession?.profile.profileId ?? null,
+    screen: lobby?.getCurrentScreen() ?? null,
+    activeGame,
+  }
+}
+
+function isSameLazyPopupOpenContext(a: LazyPopupOpenContext, b: LazyPopupOpenContext): boolean {
+  return a.profileId === b.profileId && a.screen === b.screen && a.activeGame === b.activeGame
+}
+
+const LAZY_POPUP_STATUS_HOST_ID = 'lazy-popup-load-status'
+const LAZY_POPUP_LOADING_DELAY_MS = 350
+const LAZY_POPUP_ERROR_VISIBLE_MS = 5_000
+const LAZY_POPUP_LOAD_ERROR_TEXT = 'Прозорецът не можа да се зареди. Проверете връзката и опитайте отново.'
+let lazyPopupStatusHideTimer: number | null = null
+
+/** Неблокиращо съобщение (pointer-events:none) — не покрива и не спира интерфейса. */
+function showLazyPopupStatus(kind: 'loading' | 'error', text: string): void {
+  hideLazyPopupStatus()
+  const host = document.createElement('div')
+  host.id = LAZY_POPUP_STATUS_HOST_ID
+  host.setAttribute('data-lazy-popup-status', kind)
+  host.setAttribute('role', kind === 'error' ? 'alert' : 'status')
+  host.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite')
+  host.style.cssText = 'position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom, 0px));transform:translateX(-50%);z-index:210001;max-width:min(92vw,420px);box-sizing:border-box;padding:12px 16px;border-radius:8px;border:1px solid rgba(212,165,32,0.55);background:rgba(17,17,17,0.96);color:#f8fafc;font:600 14px/1.45 Arial,Helvetica,sans-serif;text-align:center;box-shadow:0 12px 32px rgba(0,0,0,0.4);pointer-events:none;'
+  host.textContent = text
+  document.body.appendChild(host)
+  if (kind === 'error') {
+    lazyPopupStatusHideTimer = window.setTimeout(hideLazyPopupStatus, LAZY_POPUP_ERROR_VISIBLE_MS)
+  }
+}
+
+function hideLazyPopupStatus(kind?: 'loading'): void {
+  const host = document.getElementById(LAZY_POPUP_STATUS_HOST_ID)
+  if (kind !== undefined && host?.getAttribute('data-lazy-popup-status') !== kind) return
+  if (lazyPopupStatusHideTimer !== null) {
+    window.clearTimeout(lazyPopupStatusHideTimer)
+    lazyPopupStatusHideTimer = null
+  }
+  host?.remove()
+}
+
+const lazyPopupLoadsInFlight = new Set<string>()
+
+function openLazyPopup<TModule>(key: string, load: () => Promise<TModule>, show: (module: TModule) => void): void {
+  if (lazyPopupLoadsInFlight.has(key)) return
+  const context = captureLazyPopupOpenContext()
+  lazyPopupLoadsInFlight.add(key)
+  const loadingTimer = window.setTimeout(() => showLazyPopupStatus('loading', 'Зареждане…'), LAZY_POPUP_LOADING_DELAY_MS)
+  void (async () => {
+    let module: TModule
+    try {
+      module = await load()
+    } catch {
+      if (isSameLazyPopupOpenContext(context, captureLazyPopupOpenContext())) {
+        showLazyPopupStatus('error', LAZY_POPUP_LOAD_ERROR_TEXT)
+      }
+      return
+    } finally {
+      window.clearTimeout(loadingTimer)
+      hideLazyPopupStatus('loading')
+      lazyPopupLoadsInFlight.delete(key)
+    }
+    if (!isSameLazyPopupOpenContext(context, captureLazyPopupOpenContext())) return
+    show(module)
+  })()
+}
+
 function openAdminProfileDeletionsPanel(): void {
   // Само UI предпазител — сървърът проверява ролята при всяка заявка.
   if (currentAuthSession?.account.role !== 'admin') return
-  showAdminProfileDeletionsPanel({ fetchList: fetchAdminProfileDeletions, cancelRequest: postAdminProfileDeletionCancel })
+  openLazyPopup('admin-profile-deletions', loadAdminProfileDeletionsPanelModule, (module) => {
+    if (currentAuthSession?.account.role !== 'admin') return
+    module.showAdminProfileDeletionsPanel({ fetchList: fetchAdminProfileDeletions, cancelRequest: postAdminProfileDeletionCancel })
+  })
 }
 
 /**
@@ -1250,19 +1357,23 @@ function openAdminProfileDeletionsPanel(): void {
  */
 function openProfileCustomizationWindow(stripeReturn: ProfileCustomizationWindowDeps['stripeReturn'] = null): void {
   if (currentAuthSession === null || currentAuthSession.profileCustomizationAvailable !== true) return
-  const ownProfileId = currentAuthSession.profile.profileId
-  showProfileCustomizationWindow({
-    getApiBaseUrl,
-    displayName: currentAuthSession.profile.displayName,
-    theme: isLobbyMobileLightFrameActive() ? 'light' : 'dark',
-    nameHighlightRole: currentAuthSession.account.role,
-    stripeReturn,
-    navigateToCheckout: (url) => { window.location.assign(url) },
-    // Пълен admin в собствения профил: И "Плати" (реален Stripe), И "Приложи
-    // безплатно (Админ)". Сървърът проверява ролята при всяка заявка.
-    adminGrant: currentAuthSession.account.role === 'admin' && ownProfileId !== null
-      ? { targetProfileId: ownProfileId, isSelf: true }
-      : null,
+  openLazyPopup('profile-customization-window', loadProfileCustomizationWindowModule, (module) => {
+    // Сесията/флагът се проверяват пак — може да са се сменили, докато chunk-ът се зарежда.
+    if (currentAuthSession === null || currentAuthSession.profileCustomizationAvailable !== true) return
+    const ownProfileId = currentAuthSession.profile.profileId
+    module.showProfileCustomizationWindow({
+      getApiBaseUrl,
+      displayName: currentAuthSession.profile.displayName,
+      theme: isLobbyMobileLightFrameActive() ? 'light' : 'dark',
+      nameHighlightRole: currentAuthSession.account.role,
+      stripeReturn,
+      navigateToCheckout: (url) => { window.location.assign(url) },
+      // Пълен admin в собствения профил: И "Плати" (реален Stripe), И "Приложи
+      // безплатно (Админ)". Сървърът проверява ролята при всяка заявка.
+      adminGrant: currentAuthSession.account.role === 'admin' && ownProfileId !== null
+        ? { targetProfileId: ownProfileId, isSelf: true }
+        : null,
+    })
   })
 }
 
@@ -1274,15 +1385,19 @@ function openAdminProfileCustomizationGrantWindow(targetProfileId: string): void
     openProfileCustomizationWindow()
     return
   }
-  showProfileCustomizationWindow({
-    getApiBaseUrl,
-    // Никът и ролята на получателя идват от сървъра (target в snapshot-а).
-    displayName: '',
-    theme: isLobbyMobileLightFrameActive() ? 'light' : 'dark',
-    nameHighlightRole: null,
-    stripeReturn: null,
-    navigateToCheckout: () => { /* в административен режим няма плащане */ },
-    adminGrant: { targetProfileId, isSelf: false },
+  // Същият ключ като собствения прозорец — един и същ DOM host.
+  openLazyPopup('profile-customization-window', loadProfileCustomizationWindowModule, (module) => {
+    if (currentAuthSession?.account.role !== 'admin') return
+    module.showProfileCustomizationWindow({
+      getApiBaseUrl,
+      // Никът и ролята на получателя идват от сървъра (target в snapshot-а).
+      displayName: '',
+      theme: isLobbyMobileLightFrameActive() ? 'light' : 'dark',
+      nameHighlightRole: null,
+      stripeReturn: null,
+      navigateToCheckout: () => { /* в административен режим няма плащане */ },
+      adminGrant: { targetProfileId, isSelf: false },
+    })
   })
 }
 
@@ -1306,7 +1421,10 @@ function openProfileCustomizationPurchasePopup(checkoutSessionId: string | null)
 function openAdminProfileCustomizationPanel(): void {
   // Само UI предпазител — сървърът проверява ролята при всяка заявка.
   if (currentAuthSession?.account.role !== 'admin') return
-  showAdminProfileCustomizationPanel({ getApiBaseUrl })
+  openLazyPopup('admin-profile-customization', loadAdminProfileCustomizationPanelModule, (module) => {
+    if (currentAuthSession?.account.role !== 'admin') return
+    module.showAdminProfileCustomizationPanel({ getApiBaseUrl })
+  })
 }
 
 /**
