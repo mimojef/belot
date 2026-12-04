@@ -11,8 +11,8 @@
 # Използва се от:
 #   - scripts/deploy-frontend-production.sh — САМО след успешен switch,
 #     успешни post-switch проверки и успешно записан frontend.json marker,
-#     под същия flock (стъпка 9b; по подразбиране dry-run, изтриване само
-#     при изрично FRONTEND_RELEASE_RETENTION=apply);
+#     под същия flock (стъпка 9b; по подразбиране apply, FRONTEND_RELEASE_RETENTION
+#     =dry-run само показва плана, =off изключва);
 #   - scripts/frontend-release-retention.sh — ръчен преглед (dry-run по
 #     подразбиране) / прилагане под същия flock.
 #

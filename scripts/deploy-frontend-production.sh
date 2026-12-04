@@ -23,8 +23,9 @@
 #   Release retention (стъпка 9b): САМО след успешен deploy + записан marker
 #   пази 3 обикновени release директории (активна + 2 предишни) плюс
 #   изключенията — виж scripts/lib/frontendReleaseRetention.sh.
-#   FRONTEND_RELEASE_RETENTION=dry-run (по подразбиране — само план, нищо не
-#   се трие) | apply (реално изтриване, само изрично) | off (изключено).
+#   FRONTEND_RELEASE_RETENTION=apply (по подразбиране — автоматично почистване
+#   на по-старите обикновени releases) | dry-run (само план, нищо не се трие)
+#   | off (изключено). При провал/невалидно състояние нищо не се трие.
 #
 # Изисква: git, npm, node, sha256sum (или shasum), curl, stat. Изпълнява се от
 # /var/www/belot-v2 (production repo checkout == production deploy root).
@@ -598,13 +599,15 @@ log "Deployment state: OK — $FRONTEND_STATE_FILE (gitSha=$GIT_SHA, releasePath
 section "Release retention"
 
 RETENTION_LIB="$PROJECT_ROOT/scripts/lib/frontendReleaseRetention.sh"
-# По подразбиране САМО dry-run: реално изтриване единствено при изрично
-# FRONTEND_RELEASE_RETENTION=apply (или ръчно: scripts/frontend-release-retention.sh --apply).
+# По подразбиране apply (одобрено 04.12.2026 след първото production
+# почистване): пази активната + 2 предишни валидни + изключенията, трие само
+# по-старите обикновени releases. dry-run = само план; off = изключено.
+# Всички проверки на библиотеката остават — при невалидно състояние SKIPPED.
 if [ -n "${FRONTEND_RELEASE_RETENTION:-}" ]; then
   RETENTION_MODE="$FRONTEND_RELEASE_RETENTION"
   RETENTION_MODE_SOURCE="FRONTEND_RELEASE_RETENTION=$FRONTEND_RELEASE_RETENTION"
 else
-  RETENTION_MODE="dry-run"
+  RETENTION_MODE="apply"
   RETENTION_MODE_SOURCE="по подразбиране"
 fi
 log "Release retention режим: $RETENTION_MODE ($RETENTION_MODE_SOURCE)"

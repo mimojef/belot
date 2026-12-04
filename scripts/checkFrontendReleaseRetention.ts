@@ -13,7 +13,8 @@
  *
  * Употреба (от корена; на Windows — от Git Bash, за да е наличен bash):
  *   node server/node_modules/tsx/dist/cli.mjs scripts/checkFrontendReleaseRetention.ts
- *   ... scripts/checkFrontendReleaseRetention.ts --only=default-mode   (само режима на стъпка 9b)
+ *   ... scripts/checkFrontendReleaseRetention.ts --only=default-mode       (само режима на стъпка 9b; default = apply)
+ *   ... scripts/checkFrontendReleaseRetention.ts --only=default-mode+cli   (+ ръчния CLI; default = dry-run)
  */
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -181,7 +182,7 @@ function expectSkipped(label: string, f: Fixture, run: () => { code: number; out
   }
 }
 
-// ─── Режим на стъпка 9b в worker-а (default = dry-run) ─────────────────────
+// ─── Режим на стъпка 9b в worker-а (default = apply) ───────────────────────
 // Изпълнява РЕАЛНИЯ блок "Release retention" от deploy-frontend-production.sh
 // (извлечен от source-а) върху симулирана структура — без build/switch/HTTP.
 const ONLY = process.argv.find((a) => a.startsWith('--only='))?.slice('--only='.length) ?? null
@@ -201,10 +202,14 @@ function workerRetentionBlock(): string {
   return src.slice(start, end + endMarker.length)
 }
 
-function runWorkerBlock(f: Fixture, envValue: string | undefined): { code: number; out: string } {
-  // Production checkout-ът съдържа библиотеката в scripts/lib — същото тук.
+// Production checkout-ът съдържа библиотеката в scripts/lib — същото тук (идемпотентно).
+function installWorkerLib(f: Fixture): void {
   fs.mkdirSync(path.join(f.project, 'scripts', 'lib'), { recursive: true })
   fs.copyFileSync(LIB, path.join(f.project, 'scripts', 'lib', 'frontendReleaseRetention.sh'))
+}
+
+function runWorkerBlock(f: Fixture, envValue: string | undefined): { code: number; out: string } {
+  installWorkerLib(f)
   const harness = [
     'set -euo pipefail',
     "log() { printf '[deploy-frontend] %s\\n' \"$1\"; }",
@@ -231,28 +236,33 @@ function runWorkerBlock(f: Fixture, envValue: string | undefined): { code: numbe
 }
 
 function defaultModeTests(): void {
-  console.log('\n── Режим на retention в worker-а (default = dry-run) ──')
+  console.log('\n── Режим на retention в worker-а (default = apply) ──')
 
-  check('[12a] worker без FRONTEND_RELEASE_RETENTION -> dry-run по подразбиране, нищо не е изтрито', () => {
+  check('[12a] worker без FRONTEND_RELEASE_RETENTION -> apply по подразбиране, остават активната + 2 предишни', () => {
     const f = makeFixture(12)
+    installWorkerLib(f)
+    const snap = snapshotOutside(f)
     const r = runWorkerBlock(f, undefined)
     assert(r.code === 0 && /WORKER_BLOCK_EXIT_OK/.test(r.out), `rc=${r.code}\n${r.out}`)
-    assert(/Release retention режим: dry-run \(по подразбиране\)/.test(r.out), `режимът не е показан ясно:\n${r.out}`)
-    assert(/\[release-retention\] Режим: dry-run/.test(r.out), 'библиотеката не е извикана в dry-run')
-    assert(plan(r.out, 'DELETE').length === 9 && plan(r.out, 'KEEP').length === 3, `планът не е показан:\n${r.out}`)
-    assert(/Release retention: DRY-RUN — само план, нищо не е изтрито \(по подразбиране\)/.test(r.out), `статус:\n${r.out}`)
-    assert(releaseEntries(f).length === 12, `изтрито при default: остават ${releaseEntries(f).length}`)
+    assert(/Release retention режим: apply \(по подразбиране\)/.test(r.out), `режимът не е показан ясно:\n${r.out}`)
+    assert(/\[release-retention\] Режим: apply/.test(r.out), 'библиотеката не е извикана в apply')
+    assert(/Release retention: OK \(apply — по подразбиране\)/.test(r.out), `статус:\n${r.out}`)
+    assert(JSON.stringify(releaseEntries(f)) === JSON.stringify(f.names.slice(9)), `остават: ${releaseEntries(f)}`)
+    assert(snapshotOutside(f) === snap, 'shared assets/ или друго извън releases/ е засегнато')
+    assert(fs.realpathSync(f.current) === fs.realpathSync(path.join(f.releases, f.names[11])), 'current е променен')
   })
-  check('[12b] FRONTEND_RELEASE_RETENTION="" (празно) -> също dry-run по подразбиране', () => {
+  check('[12b] FRONTEND_RELEASE_RETENTION="" (празно) -> също apply по подразбиране', () => {
     const f = makeFixture(8)
     const r = runWorkerBlock(f, '')
-    assert(r.code === 0 && /режим: dry-run \(по подразбиране\)/.test(r.out), r.out)
-    assert(releaseEntries(f).length === 8, 'изтрито при празна стойност')
+    assert(r.code === 0 && /режим: apply \(по подразбиране\)/.test(r.out), r.out)
+    assert(JSON.stringify(releaseEntries(f)) === JSON.stringify(f.names.slice(5)), `остават: ${releaseEntries(f)}`)
   })
-  check('[12c] FRONTEND_RELEASE_RETENTION=dry-run (изрично) -> dry-run, нищо не е изтрито', () => {
+  check('[12c] FRONTEND_RELEASE_RETENTION=dry-run (изрично) -> само план, нищо не е изтрито', () => {
     const f = makeFixture(8)
     const r = runWorkerBlock(f, 'dry-run')
     assert(r.code === 0 && /режим: dry-run \(FRONTEND_RELEASE_RETENTION=dry-run\)/.test(r.out), r.out)
+    assert(plan(r.out, 'DELETE').length === 5 && plan(r.out, 'KEEP').length === 3, `планът не е показан:\n${r.out}`)
+    assert(/Release retention: DRY-RUN — само план, нищо не е изтрито/.test(r.out), r.out)
     assert(releaseEntries(f).length === 8, 'изтрито при dry-run')
   })
   check('[12d] FRONTEND_RELEASE_RETENTION=apply (изрично) -> реално изтриване до 3', () => {
@@ -286,16 +296,63 @@ function defaultModeTests(): void {
     assert(r.code === 0 && /Release retention: SKIPPED — нищо не е изтрито/.test(r.out), r.out)
     assert(releaseEntries(f).length === 8, 'изтрито при несъответствие')
   })
-  check('[12h] source: default е dry-run; няма ":-apply"; документацията в заглавието казва dry-run', () => {
+  check('[12h] source: default на worker-а е apply; заглавието казва apply; CLI-то остава dry-run по подразбиране', () => {
     const src = fs.readFileSync(WORKER, 'utf8').replace(/\r\n/g, '\n')
-    assert(!/FRONTEND_RELEASE_RETENTION:-apply/.test(src), 'остава default apply')
-    assert(/RETENTION_MODE="dry-run"\n\s+RETENTION_MODE_SOURCE="по подразбиране"/.test(src), 'липсва default dry-run')
-    assert(/FRONTEND_RELEASE_RETENTION=dry-run \(по подразбиране/.test(src), 'заглавният коментар не е обновен')
+    assert(/RETENTION_MODE="apply"\n\s+RETENTION_MODE_SOURCE="по подразбиране"/.test(src), 'липсва default apply')
+    assert(!/RETENTION_MODE="dry-run"\n\s+RETENTION_MODE_SOURCE="по подразбиране"/.test(src), 'остава default dry-run')
+    assert(/FRONTEND_RELEASE_RETENTION=apply \(по подразбиране/.test(src), 'заглавният коментар не е обновен')
+    const cli = fs.readFileSync(CLI, 'utf8').replace(/\r\n/g, '\n')
+    assert(/^MODE="dry-run"$/m.test(cli), 'CLI-то вече не е dry-run по подразбиране')
+    assert(/--apply\) MODE="apply"/.test(cli) && (cli.match(/MODE="apply"/g) ?? []).length === 1, 'apply в CLI-то не е само чрез изричен --apply')
+  })
+  check('[12i] default apply + marker != current (невалидно състояние) -> SKIPPED, нищо не е изтрито', () => {
+    const f = makeFixture(8)
+    writeMarker(f, path.join(f.releases, f.names[6]))
+    const r = runWorkerBlock(f, undefined)
+    assert(r.code === 0 && /режим: apply \(по подразбиране\)/.test(r.out), r.out)
+    assert(/Release retention: SKIPPED — нищо не е изтрито/.test(r.out), r.out)
+    assert(releaseEntries(f).length === 8, 'изтрито при несъответствие')
+  })
+  check('[12j] default apply + current.new (недовършен switch) -> SKIPPED, нищо не е изтрито', () => {
+    const f = makeFixture(8)
+    linkDir(path.join(f.releases, f.names[7]), `${f.current}.new`)
+    const r = runWorkerBlock(f, undefined)
+    assert(r.code === 0 && /Release retention: SKIPPED — нищо не е изтрито/.test(r.out), r.out)
+    assert(releaseEntries(f).length === 8, 'изтрито при current.new')
+  })
+  check('[12k] default apply + невалиден списък със защитени -> SKIPPED, нищо не е изтрито', () => {
+    const f = makeFixture(8)
+    fs.writeFileSync(f.protectedList, '../outside\n')
+    const r = runWorkerBlock(f, undefined)
+    assert(r.code === 0 && /Release retention: SKIPPED — нищо не е изтрито/.test(r.out), r.out)
+    assert(releaseEntries(f).length === 8, 'изтрито при невалиден списък')
+  })
+  check('[12l] default apply пази изрично защитен и rollback reference -> активна + 2 + защитен', () => {
+    const f = makeFixture(10)
+    fs.writeFileSync(f.protectedList, `${f.names[1]}\n`)
+    const r = runWorkerBlock(f, undefined)
+    assert(r.code === 0 && /Release retention: OK \(apply — по подразбиране\)/.test(r.out), r.out)
+    // OLD_RELEASE в harness-а = предпоследният (вече в KEEP) -> остават 1 + 7,8,9.
+    assert(JSON.stringify(releaseEntries(f)) === JSON.stringify([f.names[1], f.names[7], f.names[8], f.names[9]]), `остават: ${releaseEntries(f)}`)
+    assert(/PROTECTED: \S+ \(изрично защитен/.test(r.out), r.out)
+  })
+  check('[12m] default apply + провал преди switch (current = стар, а не новият release) -> SKIPPED, нищо не е изтрито', () => {
+    const f = makeFixture(10, 8)
+    writeMarker(f, path.join(f.releases, f.names[8]))
+    // Harness-ът подава NEW_RELEASE = последния (names[9]) != current -> SKIPPED.
+    const r = runWorkerBlock(f, undefined)
+    assert(r.code === 0 && /Release retention: SKIPPED — нищо не е изтрито/.test(r.out), r.out)
+    assert(releaseEntries(f).length === 10, 'изтрито при current != новия release')
   })
 }
 
 if (ONLY === 'default-mode') {
   defaultModeTests()
+  finish()
+}
+if (ONLY === 'default-mode+cli') {
+  defaultModeTests()
+  cliTests()
   finish()
 }
 
@@ -552,8 +609,8 @@ check('[10b] стар release съдържа symlink навън -> release-ът 
   expectSkipped('[10f] невалиден режим -> SKIPPED', f, () => bash(RUN_LIB, [toBash(LIB), '--mode', 'yes', '--project-root', toBash(f.project), '--releases-dir', toBash(f.releases), '--current-link', toBash(f.current), '--marker-file', toBash(f.marker)]), /невалиден режим/)
 }
 
-console.log('\n── CLI (dry-run по подразбиране, lock) ──')
-{
+function cliTests(): void {
+  console.log('\n── CLI (dry-run по подразбиране, lock) ──')
   const stubDir = fs.mkdtempSync(path.join(BASE, 'stub-'))
   // TEST-ONLY flock stub: на Linux production flock е истински; тук проверяваме
   // само реакцията на CLI-то при свободен/зает lock.
@@ -598,5 +655,6 @@ console.log('\n── CLI (dry-run по подразбиране, lock) ──')
   })
 }
 
+cliTests()
 defaultModeTests()
 finish()
