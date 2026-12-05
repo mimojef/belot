@@ -4066,6 +4066,8 @@ export function createLobbyFlowController(
     setSpectatorViewers: (matchId: string, viewers: import('../network/createGameServerClient').SvaraSpectatorViewer[]) => void
     /** Кампании — спечелените единици в края на мача (виж createSvaraLobbyController). */
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
+    /** Back по време на собствен активен мач → съществуващото потвърждение за напускане (true — показано/вече отворено). */
+    openExitConfirm: () => boolean
     /** Подаръци в играта (виж createSvaraLobbyController / svaraGifts.ts). */
     applyGiftSent: (matchId: string, gift: import('../network/createGameServerClient').SvaraActiveGift) => void
     setActiveGifts: (matchId: string, gifts: readonly import('../network/createGameServerClient').SvaraActiveGift[]) => void
@@ -4258,11 +4260,26 @@ export function createLobbyFlowController(
     _svaraTablesSubscribedClientId = _svaraConnectionClientId
     options.onSvaraTablesOpen?.()
   }
+  // Back по време на собствен активен мач (игровата рамка): един предпазен
+  // запис в историята със СЪЩИЯ адрес, за да е първото Back винаги в
+  // документа (popstate → потвърждението за напускане), дори предишният запис
+  // да е друг документ (пряк вход/презареждане). Маркерът е в history.state —
+  // оцелява презареждане, затова не се добавя втори път (историята не расте).
+  function ensureSvaraBackGuard(): void {
+    if (state.currentScreen !== 'svara' || !state.svaraActiveGame) return
+    const current = history.state as { svaraGameGuard?: boolean } | null
+    if (current?.svaraGameGuard === true) return
+    history.pushState({ ...(current ?? {}), svaraGameGuard: true }, '', window.location.pathname)
+  }
   function setSvaraActiveGame(active: boolean): void {
     if (state.svaraActiveGame === active) return
     state.svaraActiveGame = active
     writeSvaraActiveGameHint(active)
-    if (state.currentScreen === 'svara' && isPhoneLayoutViewport()) render()
+    ensureSvaraBackGuard()
+    // Игровата рамка (само масата, без хедър/навигация/футър) е на всички
+    // устройства — смяната ѝ минава през обичайния remount на Свара, който
+    // пренася масата и гледането (виж guard-а в render()).
+    if (state.currentScreen === 'svara') render()
   }
   // Масата на контролера, пренесена през принудителен remount (смяна на
   // рамката или несвързан full-root render): новият instance я получава веднага,
@@ -18802,6 +18819,8 @@ export function createLobbyFlowController(
       if (result === 'granted') {
         state.svaraPageStatus = 'granted'
         render()
+        // Презареждане/пряк вход по време на собствен мач — предпазният запис за Back.
+        ensureSvaraBackGuard()
         return
       }
       state.svaraPageStatus = result
@@ -25948,6 +25967,15 @@ export function createLobbyFlowController(
     }
     if (_ludoLobbyController) {
       _ludoLobbyController.requestExit()
+      return
+    }
+    // Свара — собствен активен мач в игровата рамка (като Белот): Back не
+    // скрива тихо масата и не изпраща напускане. Адресът се връща (един запис
+    // срещу изразходвания — историята не расте) и се показва СЪЩОТО
+    // потвърждение като от иконата за изход: отказ → играта продължава;
+    // потвърждение → обичайното напускане. Вече отворено потвърждение не се дублира.
+    if (state.currentScreen === 'svara' && state.svaraActiveGame && _svaraLobbyController?.openExitConfirm() === true) {
+      history.pushState({ ...((history.state as object | null) ?? {}), svaraGameGuard: true }, '', '/games/svara')
       return
     }
     const path = window.location.pathname

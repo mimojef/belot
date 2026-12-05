@@ -17896,6 +17896,25 @@ export function renderLobbyScreen(
   // екрани (списък, чакаща маса); при активна игра остава досегашната тъмна
   // (svaraActiveGame, виж setSvaraActiveGame в createLobbyFlowController).
   const isMobileSvaraLobbyView = isPhoneLayout && state.view === 'svara' && state.profile.profileId !== null && !isMobileBlockedPage && state.svaraActiveGame !== true
+  // Свара — игрова рамка (като активната игра на Белот): при собствен
+  // започнал/приключил мач (svaraActiveGame) на всички устройства се рисува
+  // САМО масата — без хедър, навигация, футър и лоби чат; общите прозорци и
+  // известия по-долу остават. Отказан достъп → обичайната страница (с навигацията).
+  // Наблюдението не е част от тази рамка (svaraActiveGame е само за участник).
+  const isSvaraGameFrame = state.view === 'svara' && state.svaraActiveGame === true && state.profile.profileId !== null
+    && !isMobileBlockedPage && (state.svaraPageStatus === 'granted' || state.svaraPageStatus === 'checking')
+  const svaraGameFrameAttribute = isSvaraGameFrame ? ' data-svara-game-frame="1"' : ''
+  // Масата заема освободеното място: без заглавието „Свара“ и отстъпите на
+  // страницата; на desktop без мащаба на лобито (--lobby-scale = 1, без zoom).
+  const svaraGameFrameStyle = isSvaraGameFrame ? `<style data-svara-game-frame-style="1">
+      [data-svara-game-frame="1"] { --lobby-scale: 1 !important; }
+      [data-svara-game-frame="1"] [data-svara-page] { padding:0 !important; max-width:none !important; width:100% !important; }
+      [data-svara-game-frame="1"] [data-svara-page-title] { display:none !important; }
+      [data-svara-game-frame="1"] [data-svara-lobby-mount] { margin:0 !important; }
+    </style>` : ''
+  const svaraGameFrameContent = isSvaraGameFrame
+    ? `${svaraGameFrameStyle}<main data-svara-game-main="1" style="margin:0;padding:0;">${renderSvaraPage(state.svaraPageStatus, isPhoneLayout)}</main>`
+    : ''
   // "Настройки" (/settings) — само регистриран на телефон, в светлата рамка.
   const isMobileSettingsView = isPhoneLayout && state.view === 'settings' && state.profile.profileId !== null && !isMobileBlockedPage
   const isMemberMobileLight = isMemberMobileLobby || isMobileBlockedPage || isMobileTopicsShell || isMobileChatShell || isMobileTournamentsView || isMobileAdCampaignsView || isMobilePrivateRoomsView || isMobileLudoLobbyView || isMobileSvaraLobbyView || isMobileSettingsView || (isMobileLightInfoView && state.profile.profileId !== null)
@@ -17913,9 +17932,9 @@ export function renderLobbyScreen(
   const nextRootHtml = isPhoneLayout ? `
     <div
       ${mobileLayoutAttribute}
-      data-lobby-screen-root="1"${isGuestMobileLight ? ' data-lobby-guest-mobile-light="1"' : ''}${isMemberMobileLight ? ' data-lobby-member-mobile-light="1"' : ''}${isMobileTopicsShell ? ' data-lobby-topics-shell="1"' : ''}${isMobileChatShell ? ' data-lobby-chat-shell="1"' : ''}
+      data-lobby-screen-root="1"${isGuestMobileLight ? ' data-lobby-guest-mobile-light="1"' : ''}${isMemberMobileLight ? ' data-lobby-member-mobile-light="1"' : ''}${isMobileTopicsShell ? ' data-lobby-topics-shell="1"' : ''}${isMobileChatShell ? ' data-lobby-chat-shell="1"' : ''}${svaraGameFrameAttribute}
       style="
-        position:fixed;inset:0;
+        position:fixed;inset:0;${isSvaraGameFrame ? 'box-sizing:border-box;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);' : ''}
         background:${isMobileLightFrame ? MOBILE_LIGHT_PAGE_BACKGROUND : '#000000'};color:${isMobileLightFrame ? '#14142B' : '#ffffff'};
         font-family:${isMobileLightFrame ? GUEST_MOBILE_LOBBY_FONT_FAMILY : 'Arial, Helvetica, sans-serif'};
         ${state.view === 'topics' && !isMobileBlockedPage
@@ -17924,8 +17943,8 @@ export function renderLobbyScreen(
         z-index:50;
       "
     >
-      ${isGuestMobileLight ? renderGuestMobileLobbyHeader() : isMemberMobileLight ? renderGuestMobileLobbyHeader(state) : renderMobileMenu(state)}
-      ${state.view === 'topics' && !isMobileBlockedPage
+      ${isSvaraGameFrame ? '' : isGuestMobileLight ? renderGuestMobileLobbyHeader() : isMemberMobileLight ? renderGuestMobileLobbyHeader(state) : renderMobileMenu(state)}
+      ${isSvaraGameFrame ? svaraGameFrameContent : state.view === 'topics' && !isMobileBlockedPage
         ? `<div style="flex:1;min-height:0;display:flex;flex-direction:column;">${renderMobileLobbyScreenContent(state, profileName, canStartSearch)}</div>${isMobileTopicsShell ? `${renderGuestMobileLobbyBottomNav(state, false)}${renderGuestMobileLobbyMenu(state)}` : ''}`
         : `${isMobileBlockedPage ? `<main style="padding:12px;">${renderLightMobileBlockedPlayersPage(state)}</main>` : renderMobileLobbyScreenContent(state, profileName, canStartSearch, isMobileLightInfoView)}${isMobileChatShell ? '' : renderMobileFooter(isMobileLightFrame ? 'light' : 'dark')}${isGuestMobileLight ? `${renderGuestMobileLobbyBottomNav(state, isGuestMobileLobby)}${renderGuestMobileLobbyMenu()}` : isMemberMobileLight ? `${renderGuestMobileLobbyBottomNav(state, isMemberMobileLobby)}${renderGuestMobileLobbyMenu(state)}` : ''}`}
 
@@ -18017,11 +18036,11 @@ export function renderLobbyScreen(
   ` : `
     <div
       ${mobileLayoutAttribute}
-      data-lobby-screen-root="1"
+      data-lobby-screen-root="1"${svaraGameFrameAttribute}
       style="
         position: fixed;
         inset: 0;
-        background: #242424;
+        background: ${isSvaraGameFrame ? '#030303' : '#242424'};
         color: #ffffff;
         font-family: Arial, Helvetica, sans-serif;
         ${state.view === 'topics'
@@ -18038,7 +18057,7 @@ export function renderLobbyScreen(
            изглед има overflow (Topics е hidden, Chat обикновено без overflow,
            Lobby/Players/... скролват). Scale стълбата отчита двата gutter-а —
            виж renderDesktopLobbyScaleDownMediaQueries. */
-        scrollbar-gutter: stable both-edges;
+        scrollbar-gutter: ${isSvaraGameFrame ? 'auto' : 'stable both-edges'};
         z-index: 50;
       "
     >
@@ -18058,7 +18077,7 @@ export function renderLobbyScreen(
         ${renderDesktopLobbyScaleDownMediaQueries()}
       </style>
 
-      <div data-lobby-scale-stage="1" style="${state.view === 'topics'
+      ${isSvaraGameFrame ? svaraGameFrameContent : `<div data-lobby-scale-stage="1" style="${state.view === 'topics'
         ? 'width:100%;height:100%;display:flex;flex-direction:column;min-height:0;'
         : `width:${PIKA_DESKTOP_CONTENT_MAX_WIDTH_PX}px; margin:0 auto; zoom:var(--lobby-scale);${state.view === 'chat' ? ' flex:1 1 0; display:flex; flex-direction:column;' : ''}`}">
         ${state.view === 'topics'
@@ -18199,7 +18218,7 @@ export function renderLobbyScreen(
             `}
           ${state.view === 'topics' ? '' : renderFooter()}
         </div>
-      </div>
+      </div>`}
 
       ${state.isSearching ? `
         <div style="

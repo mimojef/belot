@@ -1804,6 +1804,19 @@ export function createSvaraLobbyController(options: Options) {
       watchPendingMatchId = matchId
       render()
     },
+    /**
+     * Back по време на собствен започнал/приключил мач (игровата рамка): СЪЩОТО
+     * потвърждение като от иконата за изход — нищо не се изпраща без изричното
+     * „Напусни“. true — потвърждението е показано (или вече е отворено / напускането
+     * тече); false — няма активна собствена маса (обичайната навигация).
+     */
+    openExitConfirm(): boolean {
+      if (myTable === null || myTable.phase === 'lobby') return false
+      if (leavePending || exitConfirmOpen) return true
+      settingsOpen = false
+      setExitConfirmOpen(true)
+      return true
+    },
     // ── Подаръци в играта (svara_gift_sent / svara_active_gifts / svara_gift_send_result) ──
     applyGiftSent(matchId: string, gift: SvaraActiveGift) { svaraGifts.applySent(matchId, gift) },
     setActiveGifts(matchId: string, gifts: readonly SvaraActiveGift[]) { svaraGifts.setActive(matchId, gifts) },

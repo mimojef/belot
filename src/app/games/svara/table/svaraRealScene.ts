@@ -400,8 +400,11 @@ export function createSvaraRealScene(options: {
     const zoom = target.offsetWidth > 0 ? rect.width / target.offsetWidth : 1
     const viewportHeight = window.innerHeight / (zoom || 1)
     const fullscreen = document.fullscreenElement !== null && document.fullscreenElement.contains(target)
-    // Място за бутоните за действие и рамката (и заглавката, ако не е цял екран).
-    const available = viewportHeight - (fullscreen ? 90 : 160)
+    // Игровата рамка (активен мач — без хедъра на сайта): като цял екран за резерва.
+    const inGameFrame = target.closest('[data-svara-game-frame="1"]') !== null
+    const chromeless = fullscreen || inGameFrame
+    // Място за бутоните за действие и рамката (и заглавката, ако не е цял екран/игрова рамка).
+    const available = viewportHeight - (chromeless ? 90 : 160)
     if (width >= 560) {
       // Сукното е по цялата ширина — височината е мястото от горния му ръб до
       // долния край на екрана, без лентата с бутоните за действие (до 0.6×
@@ -424,7 +427,9 @@ export function createSvaraRealScene(options: {
     let stageTop = 0
     for (let el: HTMLElement | null = target; el; el = el.offsetParent as HTMLElement | null) stageTop += el.offsetTop
     const room = viewportHeight - stageTop - PHONE_ACTION_BAR_RESERVE_PX
-    const wanted = Math.max(width * 1.2, Math.min(width * 1.5, room))
+    // Игровата рамка (без хедъра на сайта): сукното използва освободеното място
+    // до панела с бутоните (без горната граница 1.5× от страницата с хедъра).
+    const wanted = Math.max(width * 1.2, inGameFrame ? room : Math.min(width * 1.5, room))
     return { width, height: Math.round(Math.max(240, Math.min(wanted, available))) }
   }
 
