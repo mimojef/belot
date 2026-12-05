@@ -47,7 +47,7 @@ import {
   type RenderSvaraActiveTableInput,
 } from './table/renderSvaraActiveTable'
 import { deriveSvaraActionButtons } from './table/svaraBettingActions'
-import { createSvaraBetAnimationTracker, detectSvaraFinalCall, detectSvaraFinalStayBlind, isSvaraOpeningPay, svaraRaiseAmount, type SvaraNewBetEntry } from './table/svaraBetAnimationTracker'
+import { createSvaraBetAnimationTracker, detectSvaraFinalCall, detectSvaraFinalStayBlind, isSvaraOpeningPay, svaraBlindPotRaiseAmount, svaraRaiseAmount, type SvaraNewBetEntry } from './table/svaraBetAnimationTracker'
 import { createSvaraFoldAnimationTracker, detectSvaraFinalFold } from './table/svaraFoldAnimationTracker'
 import { createSvaraLookAnimationTracker } from './table/svaraLookAnimationTracker'
 import { playSvaraLookVoice, preloadSvaraLookVoice } from './table/svaraLookVoice'
@@ -1315,13 +1315,15 @@ export function createSvaraLobbyController(options: Options) {
   //
   // Залог на тъмно (blind-bet или Ол-ин без поглеждане) — вместо „Вдигам“: гласът „Тъмни!“ и балончето
   // „Тъмни N“ (N = реално внесеното с действието), а „+N“ над банката само
-  // ако реално вдига текущия залог (N там = увеличението, като при „Вдигам“).
+  // ако реално вдига текущия залог — също с реално внесеното (svaraBlindPotRaiseAmount),
+  // не с увеличението в „светла“ стойност (тъмният се брои двойно само за изравняването).
   function announceRaiseIfAny(seatIndex: number, entry: SvaraNewBetEntry): void {
     const amount = svaraRaiseAmount(entry)
     // Ол-ин без поглеждане: сървърът го записва с blind: true (само тогава).
     if (entry.kind === 'blind-bet' || (entry.kind === 'all-in' && entry.blind)) {
       tableScene.showSpeech(seatIndex, `Тъмни ${formatAmount(entry.added)}`)
-      if (amount !== null) tableScene.showPotRaise(formatAmount(amount))
+      const potRaise = svaraBlindPotRaiseAmount(entry)
+      if (potRaise !== null) tableScene.showPotRaise(formatAmount(potRaise))
       playSvaraBlindVoice(seatVoiceGender(seatIndex))
       return
     }
