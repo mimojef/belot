@@ -150,21 +150,34 @@ for (const path of NEW_PATHS) {
   })
 }
 
-// ─── [5] renderLobbyScreen.ts — извиква новите render функции ───────────────
+// ─── [5] Публичните страници се рендерират през lazy loader-а ───────────────
+// (Етап 2 на JS оптимизацията: renderLobbyScreen -> renderPublicInfoPage ->
+// dynamic import() на всяка страница в publicInfoPagesLazy.ts).
 
-console.log('\n[5] renderLobbyScreen.ts извиква новите render функции')
+console.log('\n[5] renderLobbyScreen.ts рендерира публичните страници през lazy loader-а')
 const lobbyScreenPath = join(projectRoot, 'src', 'app', 'lobby', 'renderLobbyScreen.ts')
 const lobbyScreenSource = await readFile(lobbyScreenPath, 'utf8')
+const lazyPagesPath = join(projectRoot, 'src', 'app', 'lobby', 'publicInfoPagesLazy.ts')
+const lazyPagesSource = await readFile(lazyPagesPath, 'utf8').catch(() => '')
 
-for (const fn of ['renderLearnPage', 'renderFaqPage', 'renderAboutPage', 'renderFairPlayPage']) {
-  await check(`[5] renderLobbyScreen.ts извиква ${fn}(`, () => {
-    if (!lobbyScreenSource.includes(`${fn}(`)) {
-      throw new Error(`Липсва извикване на ${fn}(`)
+await check('[5] renderLobbyScreen.ts импортира renderPublicInfoPage от ./publicInfoPagesLazy', () => {
+  if (!/import \{ renderPublicInfoPage \} from '\.\/publicInfoPagesLazy'/.test(lobbyScreenSource)) {
+    throw new Error("Липсва import { renderPublicInfoPage } from './publicInfoPagesLazy'")
+  }
+})
+await check('[5] renderLobbyScreen.ts вика renderPublicInfoPage(state.view…) за desktop и мобилния изглед', () => {
+  const calls = lobbyScreenSource.match(/renderPublicInfoPage\(state\.view/g) ?? []
+  if (calls.length < 2) throw new Error(`Очаквам >= 2 извиквания, има ${calls.length}`)
+})
+for (const [fn, file] of [['renderRulesPage', 'renderRulesPage'], ['renderStrategyPage', 'renderStrategyPage'], ['renderLearnPage', 'renderLearnPage'], ['renderFaqPage', 'renderFaqPage'], ['renderAboutPage', 'renderAboutPage'], ['renderFairPlayPage', 'renderFairPlayPage']] as const) {
+  await check(`[5] publicInfoPagesLazy.ts зарежда ${fn} с dynamic import('./${file}')`, () => {
+    if (!lazyPagesSource.includes(`import('./${file}').then((m) => m.${fn})`)) {
+      throw new Error(`Липсва import('./${file}').then((m) => m.${fn})`)
     }
   })
-  await check(`[5] renderLobbyScreen.ts импортира ${fn}`, () => {
-    if (!lobbyScreenSource.includes(`import { ${fn} } from`)) {
-      throw new Error(`Липсва import { ${fn} } from ...`)
+  await check(`[5] renderLobbyScreen.ts НЕ импортира статично ${fn} (иначе остава в основния bundle)`, () => {
+    if (lobbyScreenSource.includes(`import { ${fn} } from`)) {
+      throw new Error(`Статичен import { ${fn} } в renderLobbyScreen.ts`)
     }
   })
 }
@@ -229,15 +242,23 @@ await check('[6.6] renderMobileFooter все още съдържа terms/privacy
 
 console.log('\n[7] Съществуващата логика на /rules и /strategy не е пипната')
 
-await check('[7.1] renderRulesPage.ts все още експортира renderRulesPage(isMobile = false)', () => {
-  if (!lobbyScreenSource.includes('renderRulesPage')) {
-    throw new Error('renderLobbyScreen.ts вече не reference-ва renderRulesPage')
+await check('[7.1] renderRulesPage.ts все още експортира renderRulesPage(isMobile = false)', async () => {
+  const source = await readFile(join(projectRoot, 'src', 'app', 'lobby', 'renderRulesPage.ts'), 'utf8')
+  if (!source.includes('export function renderRulesPage(isMobile = false')) {
+    throw new Error('renderRulesPage.ts вече не експортира renderRulesPage(isMobile = false…)')
+  }
+  if (!lazyPagesSource.includes('renderRulesPage')) {
+    throw new Error('publicInfoPagesLazy.ts вече не reference-ва renderRulesPage')
   }
 })
 
-await check('[7.2] renderStrategyPage.ts все още експортира renderStrategyPage(isMobile = false)', () => {
-  if (!lobbyScreenSource.includes('renderStrategyPage')) {
-    throw new Error('renderLobbyScreen.ts вече не reference-ва renderStrategyPage')
+await check('[7.2] renderStrategyPage.ts все още експортира renderStrategyPage(isMobile = false)', async () => {
+  const source = await readFile(join(projectRoot, 'src', 'app', 'lobby', 'renderStrategyPage.ts'), 'utf8')
+  if (!source.includes('export function renderStrategyPage(isMobile = false')) {
+    throw new Error('renderStrategyPage.ts вече не експортира renderStrategyPage(isMobile = false…)')
+  }
+  if (!lazyPagesSource.includes('renderStrategyPage')) {
+    throw new Error('publicInfoPagesLazy.ts вече не reference-ва renderStrategyPage')
   }
 })
 

@@ -93,15 +93,13 @@ import {
   renderPrivateRoomJoinConfirmPopup,
   type PrivateRoomInviteEligibleFriend,
 } from './privateRoomPopupMarkup'
-import { renderRulesPage } from './renderRulesPage'
 import { renderMoreGamesScreen } from '../games/ludo/renderMoreGamesScreen'
 import { isLudoFeatureEnabled } from '../games/ludo/ludoFeatureFlag'
 import { renderSvaraPage, type SvaraPageStatus } from '../games/svara/renderSvaraPage'
-import { renderStrategyPage } from './renderStrategyPage'
-import { renderLearnPage } from './renderLearnPage'
-import { renderFaqPage } from './renderFaqPage'
-import { renderAboutPage } from './renderAboutPage'
-import { renderFairPlayPage } from './renderFairPlayPage'
+// Правила/Съвети/Научи/ЧЗВ/За Pika.bg/Честна игра — lazy (dynamic import при
+// първо отваряне; виж publicInfoPagesLazy.ts). Синхронният договор на
+// renderLobbyScreen е запазен: до зареждането се показва индикатор.
+import { renderPublicInfoPage } from './publicInfoPagesLazy'
 import {
   type DecodedProfileImageFile,
   decodeProfileImageFile,
@@ -9892,18 +9890,8 @@ function renderMobileLobbyScreenContent(
             ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
           : state.view === 'svara'
             ? `${renderSvaraPage(state.svaraPageStatus, true, state.profile.profileId !== null && state.svaraActiveGame !== true)}${renderSpectatorVipPopup(state, true)}`
-          : state.view === 'rules'
-            ? renderRulesPage(true, isLightInfoView)
-          : state.view === 'strategy'
-            ? renderStrategyPage(true, isLightInfoView)
-          : state.view === 'learn'
-            ? renderLearnPage(true, isLightInfoView)
-          : state.view === 'faq'
-            ? renderFaqPage(true, isLightInfoView)
-          : state.view === 'about'
-            ? renderAboutPage(true, isLightInfoView)
-          : state.view === 'fair-play'
-            ? renderFairPlayPage(true, isLightInfoView)
+          : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'
+            ? renderPublicInfoPage(state.view, true, isLightInfoView)
           : state.view === 'settings'
             ? (state.profile.profileId !== null ? renderLightMobileSettingsPage(state) : '')
           : ''}
@@ -18193,18 +18181,8 @@ export function renderLobbyScreen(
                 ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
               : state.view === 'svara'
                 ? `${renderSvaraPage(state.svaraPageStatus, false)}${renderSpectatorVipPopup(state, false)}`
-              : state.view === 'rules'
-                ? renderRulesPage()
-              : state.view === 'strategy'
-                ? renderStrategyPage()
-              : state.view === 'learn'
-                ? renderLearnPage()
-              : state.view === 'faq'
-                ? renderFaqPage()
-              : state.view === 'about'
-                ? renderAboutPage()
-              : state.view === 'fair-play'
-                ? renderFairPlayPage()
+              : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'
+                ? renderPublicInfoPage(state.view)
               : `
               ${state.profile.profileId !== null
                 ? renderHeroSection(state, profileName, state.profile.avatarUrl, state.profile.yellowCoinsBalance, state.profile.wonGamesCount, state.profile.completedGamesCount, state.profile.rankTitle, state.profile.level, isPhoneLayout)

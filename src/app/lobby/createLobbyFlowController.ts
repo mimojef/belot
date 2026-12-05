@@ -25,6 +25,7 @@ import type { AdminCampaignEditorDraft, AdminCampaignLiveTop10Entry, AdminCampai
 import type { AdminCampaignAction, AdminCampaignFilter } from '../adminCampaigns/renderAdminCampaignsPanel.js'
 import type { GiftLimitErrorPayload, PikaTeamDailyGiftLimitErrorPayload, MarketingDailyGiftLimitErrorPayload } from './formatGiftLimitError'
 import { applyRouteSeo } from '../seo/applyRouteSeo'
+import { setPublicInfoPageLoadListener } from './publicInfoPagesLazy'
 import { LUDO_GAME_SCREEN_Z_INDEX } from '../games/ludo/ludoLayerHierarchy'
 import {
   MATCHMAKING_COUNTDOWN_PENDING_TEXT,
@@ -21391,6 +21392,13 @@ export function createLobbyFlowController(
   // таймер в customizationDisplay.ts (не polling) пренарисува в момента на
   // най-ранното изтичане сред показаните; оттам нататък стандартният вид.
   setProfileCustomizationExpiryHandler(() => { render() })
+
+  // Публичните информационни страници се зареждат lazy (publicInfoPagesLazy.ts):
+  // при готовност/грешка — прерисуване САМО ако екранът още е същият, за да
+  // не се покаже закъсняла страница върху друг екран.
+  setPublicInfoPageLoadListener((key) => {
+    if (state.currentScreen === key) render()
+  })
 
   function render(): void {
     options.onBeforeRender?.()
