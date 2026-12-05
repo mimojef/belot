@@ -667,6 +667,18 @@ export function createSvaraRealScene(options: {
     const remaining = play(inputs)
     later(remaining + 30, () => remove(hand.ids))
   }
+  /**
+   * Инвариант на проектора (05.12.2026): след settle() на масата остават само
+   * картите на текущите ръце. settle() спира анимациите и отложените махания —
+   * напр. прибиращите се карти от collectHand() вече не са в `hands` и без
+   * това остават завинаги на мястото си (натрупване при следващите раздавания).
+   */
+  function removeStrayCards(): void {
+    const owned = new Set<string>()
+    for (const hand of hands.values()) for (const id of hand.ids) owned.add(id)
+    const stray = renderer.spriteIds().filter((id) => id.startsWith('card-') && !owned.has(id))
+    if (stray.length) remove(stray)
+  }
   function setHandFaces(hand: CardHand, faces: (string | null)[]): void {
     faces.forEach((face, slot) => {
       if (!face || hand.faces[slot] === face) return
@@ -707,6 +719,11 @@ export function createSvaraRealScene(options: {
     for (let k = 0; k < cardsTotal; k += 1) {
       const seat = snapshot.seats.find((s) => s.playerId === participants[k % n])
       if (!seat) continue
+      // Отказал още при раздаването (отсъстващ — §8 плаща Вход и автоматично
+      // отказва; сървърът не му дава карти: folded, cardCount 0): без карти на
+      // мястото му — като settle(). Темпото не се сменя (n и интервалът остават
+      // по участниците; неговите полети просто ги няма).
+      if (seat.folded || seat.cardCount <= 0) continue
       const sceneSeat = sceneSeatOf(seat.seatIndex)
       let hand = created.get(sceneSeat)
       if (!hand) {
@@ -775,6 +792,7 @@ export function createSvaraRealScene(options: {
       setNow(settledHandStates(sceneSeat, hand))
     }
     for (const [sceneSeat, hand] of [...hands]) if (!keep.has(sceneSeat)) { remove(hand.ids); hands.delete(sceneSeat) }
+    removeStrayCards()
     // Сравняване: бройките върху сравняваните ръце (текущо състояние, без анимация).
     if (round?.kind === 'showdown-display') showCompareBadges(round, null)
     // Доброволно „Покажи“: бройките върху показаната ръка на победителя.
