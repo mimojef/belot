@@ -39,6 +39,11 @@ export interface GiftFlightAnimationOptions {
   onLanded: () => void
   /** Извиква се вместо onLanded, ако анимацията е cancel-ната (напр. epoch/teardown). */
   onCancelled?: () => void
+  /**
+   * Къде се закача слоят на полета (по подразбиране document.body). Нужно за
+   * игра на цял екран (Fullscreen API на елемент) — иначе полетът е невидим.
+   */
+  container?: HTMLElement | null
 }
 
 const DEFAULT_FLIGHT_DURATION_MS = 1600
@@ -64,12 +69,16 @@ export function playGiftFlightAnimation(options: GiftFlightAnimationOptions): vo
     return
   }
 
+  const container = options.container ?? document.body
   let layer = document.body.querySelector<HTMLElement>(`[${layerAttribute}="1"]`)
   if (!layer) {
     layer = document.createElement('div')
     layer.setAttribute(layerAttribute, '1')
     layer.style.cssText = ['position:fixed', 'inset:0', 'pointer-events:none', `z-index:${options.zIndex ?? 60}`].join(';')
-    document.body.appendChild(layer)
+    container.appendChild(layer)
+  } else if (layer.parentElement !== container) {
+    // Влизане/излизане от цял екран между два полета — слоят следва контейнера.
+    container.appendChild(layer)
   }
 
   const flyer = document.createElement('img')

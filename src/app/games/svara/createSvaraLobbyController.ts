@@ -59,6 +59,8 @@ import { fetchSvaraTableCreationOptions, type SvaraTableCreationOptions } from '
 import { createSvaraRealScene } from './table/svaraRealScene'
 import { VIOLET_3D_BUTTON_CLASS } from '../../../ui/layout/violet3dButton'
 import { computeSvaraResultVisualState } from './table/svaraResultAnimation'
+import { createSvaraGifts, type SvaraGiftOptions } from './svaraGifts'
+import type { SvaraActiveGift, SvaraGiftSendResultMessage } from '../../network/createGameServerClient'
 
 export type SvaraCreateDialogState = {
   open: boolean
@@ -129,6 +131,11 @@ type Options = {
    * Отговорът идва през applyCampaignMatchCreditResult. Липсва → без ред.
    */
   onCampaignMatchCreditRequest?: (matchId: string) => void
+  /**
+   * Подаръци в играта (като „Не се сърди човече“): общият каталог, проверката
+   * за блокиране, баланс и изпращането. Липсва → без икона за подарък.
+   */
+  gifts?: SvaraGiftOptions
 }
 
 export type SvaraTableInvites = {
@@ -263,6 +270,38 @@ export function createSvaraLobbyController(options: Options) {
       const player = viewTable()?.players.find((participant) => participant.playerId === playerId)
       if (player && !player.isBot) options.onOpenProfile?.(player.playerId, player.displayName ?? null) // ВРЕМЕННО: ботовете нямат профил
     },
+    // Иконата за подарък до чуждо каре (само участник в течащия мач).
+    onGiftIconClick: (playerId) => {
+      const player = viewTable()?.players.find((participant) => participant.playerId === playerId)
+      svaraGifts.open(playerId, player?.displayName ?? 'Играч')
+    },
+  })
+  // ── Подаръци в играта (като „Не се сърди човече“) ──
+  // Същото правило като на сървъра (send_svara_gift): само участник в
+  // СОБСТВЕНИЯ течащ мач, активен или „Липсва“, към друг такъв участник (не
+  // бот). Зрителят (spectatorTable) никога не подарява — само вижда полета и
+  // подаръка върху аватара. Сървърът проверява всичко отново.
+  function canSendGiftTo(playerId: string): boolean {
+    if (!options.gifts || myTable === null || spectatorTable !== null || myTable.phase !== 'in-progress') return false
+    if (playerId === options.localProfileId || snapshot?.matchId !== myTable.matchId || snapshot.result.finished) return false
+    const inGame = (id: string) => {
+      const status = snapshot!.seats.find((seat) => seat.playerId === id)?.status
+      return status === 'active' || status === 'absent'
+    }
+    if (!inGame(options.localProfileId) || !inGame(playerId)) return false
+    return myTable.players.find((player) => player.playerId === playerId)?.isBot !== true
+  }
+  const svaraGifts = createSvaraGifts({
+    options: options.gifts,
+    getMatchId: () => viewTable()?.matchId ?? null,
+    canSendTo: canSendGiftTo,
+    getAvatarElement: (playerId) => {
+      const seat = options.root.querySelector<HTMLElement>(`[data-svara-scene-profile="${CSS.escape(playerId)}"]`)
+      return seat?.querySelector<HTMLElement>('[data-svara-belot-profile-seat-btn]') ?? seat
+    },
+    // На цял екран е видимо само поддървото на масата — прозорецът и полетът са в него.
+    getContainer: () => (tableElementRef && document.fullscreenElement === tableElementRef ? tableElementRef : null),
+    onChange: () => render(),
   })
   // Активните, все още визуализирани fold/look ефекти — анкетирани към
   // АБСОЛЮТНО сървърно "сега" в момента на откриване (sharedServerClock), не
@@ -299,6 +338,8 @@ export function createSvaraLobbyController(options: Options) {
 
   function render(): void {
     pruneExpiredEffects(sharedServerClock.getServerNow())
+    // Получателят на отворения прозорец за подарък напусна/отпадна или мачът свърши.
+    svaraGifts.closeIfInvalid()
     const isActiveTable = viewTable() !== null && viewTable()!.phase !== 'lobby'
     light = !isActiveTable && options.root.closest('[data-lobby-member-mobile-light="1"]') !== null
     ensureTick()
@@ -356,6 +397,9 @@ export function createSvaraLobbyController(options: Options) {
     // the decision dialog in fullscreen through snapshots and command ACKs.
     const patched = isActiveTable && patchActiveTable(html)
     if (patched) { /* обновено по региони */ } else if (fullscreenSupported && tableElementRef && document.fullscreenElement === tableElementRef && isActiveTable) {
+      // Подаръци на цял екран: прозорецът, toast-ът, полетът и известието за блокиране живеят в масата
+      // (единственото видимо поддърво) — пренасят се през подмяната ѝ.
+      const giftLayers = Array.from(tableElementRef.querySelectorAll<HTMLElement>(':scope > [data-svara-gift-modal-host], :scope > [data-svara-gift-toast], :scope > [data-svara-gift-flight-layer], :scope > [data-svara-gift-block-popup]'))
       const template = document.createElement('template')
       template.innerHTML = html
       const nextTable = template.content.querySelector<HTMLElement>('[data-svara-table]')
@@ -363,6 +407,7 @@ export function createSvaraLobbyController(options: Options) {
         tableElementRef.innerHTML = nextTable.innerHTML
         tableElementRef.style.cssText = nextTable.style.cssText
       }
+      for (const layer of giftLayers) tableElementRef.appendChild(layer)
     } else options.root.innerHTML = html
     if (!patched) {
       const liveTable = options.root.querySelector('[data-svara-table]')
@@ -1027,6 +1072,10 @@ export function createSvaraLobbyController(options: Options) {
       // Индикатор за зрители — само участник в собствения си мач (зрителят не го вижда).
       spectatorViewers: myTable !== null && myTable.matchId === table.matchId && table.phase === 'in-progress' && spectatorViewers?.matchId === table.matchId ? spectatorViewers.viewers : [],
       spectatorViewersOpen,
+      // Подаръци: на кого локалният участник може да подари сега (иконата) и
+      // активните подаръци върху аватарите (виждат ги и зрителите).
+      giftTargets: (snapshot?.matchId === table.matchId ? snapshot.seats : []).map((seat) => seat.playerId).filter(canSendGiftTo),
+      giftOverlays: svaraGifts.overlaysFor(table.matchId),
     }
   }
 
@@ -1087,6 +1136,9 @@ export function createSvaraLobbyController(options: Options) {
   }
   const isPersistentNode = (el: Element) => (el as HTMLElement).dataset.svaraSceneStage !== undefined || (el as HTMLElement).dataset.svaraBetFlash !== undefined
     || (el as HTMLElement).dataset.svaraAnteFlash !== undefined
+    // Подаръците на цял екран (прозорец, toast, полет, известие за блокиране) — закачени към масата, не са регион.
+    || (el as HTMLElement).dataset.svaraGiftModalHost !== undefined || (el as HTMLElement).dataset.svaraGiftToast !== undefined
+    || (el as HTMLElement).dataset.svaraGiftFlightLayer !== undefined || (el as HTMLElement).dataset.svaraGiftBlockPopup !== undefined
   function recordRegions(container: Element, path: string): void {
     ;[...container.children].filter((c) => !isPersistentNode(c)).forEach((child, i) => {
       const key = `${path}/${regionKey(child, i)}`
@@ -1752,6 +1804,12 @@ export function createSvaraLobbyController(options: Options) {
       watchPendingMatchId = matchId
       render()
     },
+    // ── Подаръци в играта (svara_gift_sent / svara_active_gifts / svara_gift_send_result) ──
+    applyGiftSent(matchId: string, gift: SvaraActiveGift) { svaraGifts.applySent(matchId, gift) },
+    setActiveGifts(matchId: string, gifts: readonly SvaraActiveGift[]) { svaraGifts.setActive(matchId, gifts) },
+    applyGiftSendResult(message: SvaraGiftSendResultMessage) { svaraGifts.handleSendResult(message) },
+    /** Общ отказ на чакащ подарък (svara_lobby_error със същия requestId) — true, ако е бил за него. */
+    failPendingGift(requestId: string, text: string): boolean { return svaraGifts.failPending(requestId, text) },
     /** Кой гледа мача (svara_spectators) — само за индикатора при участника. */
     setSpectatorViewers(matchId: string, viewers: SvaraSpectatorViewer[]) {
       const previous = spectatorViewers?.matchId === matchId ? spectatorViewers.viewers : null
@@ -1846,6 +1904,7 @@ export function createSvaraLobbyController(options: Options) {
       if (tickTimer !== null) { clearInterval(tickTimer); tickTimer = null }
       if (anteTimer !== null) { clearInterval(anteTimer); anteTimer = null }
       tableScene.destroy()
+      svaraGifts.destroy()
       if (fullscreenSupported) document.removeEventListener('fullscreenchange', handleFullscreenChange)
       document.removeEventListener('keydown', handleExitConfirmKeydown)
       if (fullscreenSupported && document.fullscreenElement === tableElementRef && tableElementRef !== null) {

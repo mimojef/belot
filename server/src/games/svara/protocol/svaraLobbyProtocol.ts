@@ -25,6 +25,25 @@ export type SvaraLobbyClientMessage =
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   // ВРЕМЕННО — тестови ботове (docs/svara-test-bots-local.md). Сървърът проверява флаг, роля admin и създател.
   | { type: 'fill_svara_table_with_bots'; matchId: string; requestId: string }
+  /**
+   * Подарък в играта (като „Не се сърди човече“): само участник в течащия мач
+   * към друг участник; плащането е общото giftItemStore.sendGiftItem
+   * (context 'svara'). requestId — ключ за идемпотентност (двойно натискане).
+   */
+  | { type: 'send_svara_gift'; matchId: string; recipientProfileId: string; giftItemId: string; requestId: string }
+
+/** Активен подарък върху аватара на получателя (60 s) — само публични полета. */
+export type SvaraActiveGift = {
+  transactionId: string
+  giftItemId: string
+  giftName: string
+  imageUrl: string
+  senderProfileId: string
+  senderDisplayName: string
+  recipientProfileId: string
+  sentAt: string
+  expiresAt: string
+}
 
 export type SvaraGameplayClientMessage = {
   type: 'submit_svara_command'
@@ -115,6 +134,13 @@ export type SvaraLobbyServerMessage =
    * състоянието). Само изглед; не е част от мача. Празен списък — няма зрители.
    */
   | { type: 'svara_spectators'; matchId: string; spectators: Array<{ profileId: string; displayName: string }> }
+  /** Нов подарък в мача — до участниците (без напусналите) и зрителите; презентация (полет + аватар). */
+  | ({ type: 'svara_gift_sent'; matchId: string } & SvaraActiveGift)
+  /** Личният отговор към изпращача (като ludo_gift_send_result). */
+  | { type: 'svara_gift_send_result'; matchId: string; requestId: string; ok: boolean; message?: string; code?: string
+      transactionId?: string; chargedPrice?: number; senderBalanceAfter?: number; isReplay?: boolean }
+  /** Активните подаръци в мача при пресен изглед (reconnect/заявка за състоянието/начало на наблюдение) — без полет. */
+  | { type: 'svara_active_gifts'; matchId: string; gifts: SvaraActiveGift[] }
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_svara_tables_list', 'create_svara_table', 'join_svara_table',
@@ -122,6 +148,7 @@ export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'submit_svara_command',
   'watch_svara_table', 'unwatch_svara_table', // административно наблюдение
   'fill_svara_table_with_bots', // ВРЕМЕННО — тестови ботове
+  'send_svara_gift',
 ])
 
 const validId = (value: unknown): value is string =>
@@ -178,6 +205,10 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     if (input.seat === undefined) return { type: input.type, matchId: input.matchId, requestId: input.requestId }
     if (typeof input.seat !== 'number' || !Number.isSafeInteger(input.seat) || input.seat < 0 || input.seat > 3) return null
     return { type: input.type, matchId: input.matchId, requestId: input.requestId, seat: input.seat }
+  }
+  if (input.type === 'send_svara_gift') {
+    if (!validId(input.matchId) || !validId(input.recipientProfileId) || !validId(input.giftItemId)) return null
+    return { type: input.type, matchId: input.matchId, recipientProfileId: input.recipientProfileId.trim(), giftItemId: input.giftItemId.trim(), requestId: input.requestId }
   }
   if (input.type === 'leave_svara_table' || input.type === 'start_svara_table' || input.type === 'fill_svara_table_with_bots'
     || input.type === 'watch_svara_table' || input.type === 'unwatch_svara_table') {

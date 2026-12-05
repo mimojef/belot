@@ -1102,6 +1102,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     // групата, за разлика от read-only reaction съобщенията по-долу.
     case 'send_table_gift':
     case 'send_ludo_gift':
+    case 'send_svara_gift':
     case 'toggle_topic_message_like':
     case 'create_topic':
     case 'subscribe_topics_directory':
@@ -5590,6 +5591,26 @@ const svaraService = await createPersistentSvaraLobby({
   onTableChatEnded: (matchId) => tableChat.clearTable('svara', matchId),
   // Наблюдение („Гледай“) е VIP функция — същият сървърен vipStore като в Белот и „Човече“.
   isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
+  // Подаръци в играта — СЪЩАТА услуга като Белот/„Човече“ (баланс, плащане,
+  // блокиране, идемпотентност по requestId); context 'svara', roomId = matchId.
+  // Без лично известие (createDeliveryNotification) — презентацията е в мача.
+  gifts: {
+    send: ({ senderProfileId, recipientProfileId, giftItemId, requestId, matchId }) => {
+      const result = giftItemStore.sendGiftItem(senderProfileId, recipientProfileId, giftItemId, requestId, 'svara', matchId)
+      if (!result.ok) return { ok: false, message: result.message, ...(result.code ? { code: result.code } : {}) }
+      return {
+        ok: true,
+        isReplay: result.isReplay,
+        transactionId: result.transaction.transactionId,
+        giftItemId: result.transaction.giftItemId,
+        giftName: result.giftItem?.name ?? '',
+        imageUrl: result.giftItem?.imageUrl ?? '',
+        chargedPrice: result.transaction.chargedPrice,
+        senderBalanceAfter: result.senderBalanceAfter,
+      }
+    },
+    onImageReleased: (imageUrl) => { void tryFinalizeDeletedGiftImage(imageUrl) },
+  },
   // Достъпът на всички човешки участници се проверява при старт на нов мач.
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
   // Турнир блокира само след старта; записване в предстоящ ('open') — не
@@ -21779,6 +21800,14 @@ async function tryFinalizeDeletedGiftImage(imageUrl: string): Promise<void> {
       }
     }
   }
+
+  // Същата "C" проверка за подаръците в „Свара“ (активните са в lobby-то;
+  // при изтичане/замяна то вика отново тази функция — onImageReleased).
+  // Стартовата проверка (§7D) може теоретично да изпревари инициализацията
+  // на svaraLobby (top-level await) — тогава в Свара още няма активни подаръци.
+  let svaraGiftActive = false
+  try { svaraGiftActive = svaraLobby.isGiftImageActive(trimmedUrl) } catch { /* още неинициализирано → няма активни */ }
+  if (svaraGiftActive) return
 
   void deleteUploadFileByUrl(trimmedUrl)
 }

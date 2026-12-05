@@ -1,5 +1,5 @@
 import { createSvaraMatchSnapshotStore } from '../../db/svaraMatchSnapshotStore.js'
-import { createSvaraLobby, type SvaraVoiceHooks } from './createSvaraLobby.js'
+import { createSvaraLobby, type SvaraGiftHooks, type SvaraVoiceHooks } from './createSvaraLobby.js'
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
 import type { SvaraClock } from './runtime/createSvaraLifecycle.js'
 import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' // ВРЕМЕННО — тестови ботове
@@ -36,6 +36,8 @@ export async function createPersistentSvaraLobby(deps: {
   onTableChatEnded?: (matchId: string) => void
   /** Наблюдение („Гледай“) е VIP функция — виж createSvaraLobby. */
   isVipActive?: (profileId: string) => boolean
+  /** Подаръци в играта — общата услуга (виж createSvaraLobby SvaraGiftHooks). */
+  gifts?: SvaraGiftHooks
 }) {
   let persistence: SvaraMatchPersistence
   let close = () => {}

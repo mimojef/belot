@@ -1126,6 +1126,8 @@ export type ClientMessage =
   | { type: 'request_svara_table_state'; matchId: string }
   /** Наблюдение („Гледай“) — сървърът проверява достъпа. */
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
+  /** Подарък в играта — сървърът проверява участниците и плащането (общата услуга). */
+  | { type: 'send_svara_gift'; matchId: string; recipientProfileId: string; giftItemId: string; requestId: string }
   | { type: 'submit_svara_command'; matchId: string; commandId: string; expectedRevision: number; command: SvaraParticipantCommand }
   | {
       // "Играещи"/"Приключили" табове — виж PrivateGamesListMessage.
@@ -2499,6 +2501,35 @@ export type SvaraSpectatorEndedMessage = { type: 'svara_spectator_ended'; matchI
 export type SvaraSpectatorViewer = { profileId: string; displayName: string }
 export type SvaraSpectatorsMessage = { type: 'svara_spectators'; matchId: string; spectators: SvaraSpectatorViewer[] }
 export type SvaraLobbyErrorMessage = { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
+/** Подарък в играта (mirror на server SvaraActiveGift) — само публични полета. */
+export type SvaraActiveGift = {
+  transactionId: string
+  giftItemId: string
+  giftName: string
+  imageUrl: string
+  senderProfileId: string
+  senderDisplayName: string
+  recipientProfileId: string
+  sentAt: string
+  expiresAt: string
+}
+/** Нов подарък в мача — до участниците и зрителите (полет + подарък върху аватара). */
+export type SvaraGiftSentMessage = { type: 'svara_gift_sent'; matchId: string } & SvaraActiveGift
+/** Личният отговор към изпращача (като ludo_gift_send_result). */
+export type SvaraGiftSendResultMessage = {
+  type: 'svara_gift_send_result'
+  matchId: string
+  requestId: string
+  ok: boolean
+  message?: string
+  code?: string
+  transactionId?: string
+  chargedPrice?: number
+  senderBalanceAfter?: number
+  isReplay?: boolean
+}
+/** Активните подаръци при пресен изглед (reconnect/заявка/начало на наблюдение) — без полет. */
+export type SvaraActiveGiftsMessage = { type: 'svara_active_gifts'; matchId: string; gifts: SvaraActiveGift[] }
 /** Етап 3Б: чакащата маса е закрита след срока за изчакване (идва преди svara_table_left). */
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
 
@@ -3792,6 +3823,9 @@ export type ServerMessage =
   | SvaraSpectatorUpdateMessage
   | SvaraSpectatorEndedMessage
   | SvaraSpectatorsMessage
+  | SvaraGiftSentMessage
+  | SvaraGiftSendResultMessage
+  | SvaraActiveGiftsMessage
   | SvaraLobbyErrorMessage
   | SvaraTableExpiredMessage
   | TableInviteServerMessage
@@ -4089,6 +4123,7 @@ export type GameServerClient = {
   /** Наблюдение („Гледай“) на започнал мач (сървърът проверява достъпа). */
   watchSvaraTable: (matchId: string) => void
   unwatchSvaraTable: (matchId: string) => void
+  sendSvaraGift: (matchId: string, recipientProfileId: string, giftItemId: string, requestId: string) => void
   submitSvaraCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   subscribeTournamentMatches: (tournamentId: string, token: string) => void
   unsubscribeTournamentMatches: (tournamentId: string) => void
@@ -4585,6 +4620,9 @@ export function createGameServerClient(
   function requestSvaraTableState(matchId: string): void { send({ type: 'request_svara_table_state', matchId }) }
   function watchSvaraTable(matchId: string): void { send({ type: 'watch_svara_table', matchId, requestId: crypto.randomUUID() }) }
   function unwatchSvaraTable(matchId: string): void { send({ type: 'unwatch_svara_table', matchId, requestId: crypto.randomUUID() }) }
+  function sendSvaraGift(matchId: string, recipientProfileId: string, giftItemId: string, requestId: string): void {
+    send({ type: 'send_svara_gift', matchId, recipientProfileId, giftItemId, requestId })
+  }
   function submitSvaraCommand(matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand): void {
     send({ type: 'submit_svara_command', matchId, commandId, expectedRevision, command })
   }
@@ -4818,6 +4856,7 @@ export function createGameServerClient(
     requestSvaraTableState,
     watchSvaraTable,
     unwatchSvaraTable,
+    sendSvaraGift,
     submitSvaraCommand,
     subscribeTournamentMatches,
     unsubscribeTournamentMatches,

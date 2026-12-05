@@ -1134,6 +1134,8 @@ export type CreateLobbyFlowControllerOptions = {
   /** Наблюдение („Гледай“) на започнал мач на „Свара“ (сървърът проверява достъпа и заключените маси). */
   onSvaraWatch?: (matchId: string) => void
   onSvaraUnwatch?: (matchId: string) => void
+  /** Подарък в играта на „Свара“ (като onSendLudoGift) — сървърът проверява участниците и плащането. */
+  onSvaraGiftSend?: (matchId: string, recipientProfileId: string, giftItemId: string, requestId: string) => void
   onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
   /** Етап 6: след всяко рендериране на „Свара“ — текстовият чат и гласът се закачат (main.ts). */
   onSvaraCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
@@ -4064,6 +4066,11 @@ export function createLobbyFlowController(
     setSpectatorViewers: (matchId: string, viewers: import('../network/createGameServerClient').SvaraSpectatorViewer[]) => void
     /** Кампании — спечелените единици в края на мача (виж createSvaraLobbyController). */
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
+    /** Подаръци в играта (виж createSvaraLobbyController / svaraGifts.ts). */
+    applyGiftSent: (matchId: string, gift: import('../network/createGameServerClient').SvaraActiveGift) => void
+    setActiveGifts: (matchId: string, gifts: readonly import('../network/createGameServerClient').SvaraActiveGift[]) => void
+    applyGiftSendResult: (message: import('../network/createGameServerClient').SvaraGiftSendResultMessage) => void
+    failPendingGift: (requestId: string, text: string) => boolean
   } | null = null
   let _isOpeningSvaraLobbyOverlay = false
   // Етап 5: общите покани от чакалните на Свара/Човече (src/app/tables/createTableInviteController.ts).
@@ -4179,6 +4186,13 @@ export function createLobbyFlowController(
   }
   // Индикатор за зрители: последният списък за собствения мач (replay при remount).
   let _svaraLastSpectators: { matchId: string; spectators: import('../network/createGameServerClient').SvaraSpectatorViewer[] } | null = null
+  // Подаръци в играта: последните активни подаръци за мача (по получател) —
+  // replay при принудителен remount, за да не изчезне подаръкът от аватара.
+  let _svaraActiveGifts: { matchId: string; gifts: import('../network/createGameServerClient').SvaraActiveGift[] } | null = null
+  function rememberSvaraGift(matchId: string, gift: import('../network/createGameServerClient').SvaraActiveGift): void {
+    const others = _svaraActiveGifts?.matchId === matchId ? _svaraActiveGifts.gifts.filter((entry) => entry.recipientProfileId !== gift.recipientProfileId) : []
+    _svaraActiveGifts = { matchId, gifts: [...others, gift] }
+  }
   // This is only the view to revalidate, never proof of server membership.
   let _svaraReconnect: { matchId: string; listed: boolean; snapshotRevision: number | null } | null = null
   const _svaraDismissedMatches = new Set<string>()
@@ -4434,6 +4448,37 @@ export function createLobbyFlowController(
         },
         onCommunicationRendered: (input) => options.onSvaraCommunicationRendered?.(input),
         onCampaignMatchCreditRequest: (matchId) => options.onSvaraCampaignMatchCreditRequest?.(matchId),
+        // Подаръци в играта — същото свързване като в „Не се сърди човече“
+        // (общият каталог, проверката за блокиране, баланс от сесията).
+        gifts: {
+          onSend: (matchId, recipientProfileId, giftItemId, requestId) => options.onSvaraGiftSend?.(matchId, recipientProfileId, giftItemId, requestId),
+          onCatalogLoad: () => options.onGiftItemCatalogLoad?.() ?? Promise.resolve({ ok: false, message: 'Подаряването временно не е налично.' }),
+          onRecipientProfileLoad: options.onProfileByIdLoad,
+          // action — избрано от известието на цял екран (svaraGifts.ts showBlocked),
+          // след изхода от цял екран: същите обработчици като бутоните на общото известие.
+          onRecipientBlocked: (blockedProfileId, code, action) => {
+            if (action === 'block') {
+              state.profileAccessBlockPopup = { profileId: blockedProfileId, code }
+              void blockFromAccessDenialPopup(blockedProfileId)
+              return
+            }
+            if (action === 'unblock') {
+              void (async () => {
+                if (!(await unblockPlayer(blockedProfileId))) return
+                await openProtectedProfileById(blockedProfileId)
+                showNextGiftItemNotification()
+              })()
+              return
+            }
+            showGiftRecipientBlockedPopup(blockedProfileId, code)
+          },
+          isConnected: () => state.isConnected,
+          getWalletBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
+          onBalanceUpdate: (newBalance) => {
+            const authSession = options.getAuthSession?.() ?? null
+            if (authSession?.profile) authSession.profile.yellowCoinsBalance = newBalance
+          },
+        },
       })
       // Веднага replay-ваме последния познат snapshot/timing — без да чакаме
       // новия round-trip, който onRefresh()/setTables() auto-detect ще
@@ -4449,6 +4494,7 @@ export function createLobbyFlowController(
       }
       if (_svaraLastTiming) _svaraLobbyController.setTiming(_svaraLastTiming)
       if (_svaraLastSpectators) _svaraLobbyController.setSpectatorViewers(_svaraLastSpectators.matchId, _svaraLastSpectators.spectators)
+      if (_svaraActiveGifts) _svaraLobbyController.setActiveGifts(_svaraActiveGifts.matchId, _svaraActiveGifts.gifts)
       // Гледане, пренесено през принудителния remount — продължава в новия екземпляр.
       const resumeWatch = _svaraRemountSpectating
       _svaraRemountSpectating = null
@@ -22962,6 +23008,9 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'svara_lobby_error') {
+      // Общ отказ (напр. сървърът спира, изгубена сесия) на чакащ подарък —
+      // освобождава прозореца за избор на подарък със съобщението.
+      if (message.requestId && _svaraLobbyController?.failPendingGift(message.requestId, message.message)) return true
       if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
         clearSvaraView()
@@ -23027,6 +23076,27 @@ export function createLobbyFlowController(
     if (message.type === 'svara_spectator_ended') {
       clearSvaraSpectatorCache(message.matchId)
       _svaraLobbyController?.endSpectating(message.matchId, message.reason)
+      return true
+    }
+    // Подаръци в играта (като ludo_gift_sent/ludo_gift_send_result): полетът и
+    // подаръкът върху аватара — за участниците и зрителите; отговорът — само
+    // към изпращача. Активните подаръци се кешират за принудителен remount.
+    if (message.type === 'svara_gift_sent') {
+      if (_svaraDismissedMatches.has(message.matchId)) return true
+      const { type: _type, matchId: giftMatchId, ...gift } = message
+      void _type
+      rememberSvaraGift(giftMatchId, gift)
+      _svaraLobbyController?.applyGiftSent(giftMatchId, gift)
+      return true
+    }
+    if (message.type === 'svara_active_gifts') {
+      if (_svaraDismissedMatches.has(message.matchId)) return true
+      _svaraActiveGifts = { matchId: message.matchId, gifts: message.gifts }
+      _svaraLobbyController?.setActiveGifts(message.matchId, message.gifts)
+      return true
+    }
+    if (message.type === 'svara_gift_send_result') {
+      _svaraLobbyController?.applyGiftSendResult(message)
       return true
     }
     // Индикатор за зрители — кой гледа собствения мач (само участникът го получава).

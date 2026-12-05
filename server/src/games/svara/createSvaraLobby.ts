@@ -10,7 +10,7 @@ import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' //
 import { exitAndAbortTestBotMatch, isLastHumanLeavingTestBotMatch } from './testBots/abortSvaraTestBotMatch.js' // ВРЕМЕННО — тестови ботове
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
 import { isSvaraTestFeatureEnabled } from './svaraFeatureFlag.js'
-import { parseSvaraLobbyMessage, type SvaraFinishedMatch, type SvaraLobbyClientMessage, type SvaraLobbyErrorCode, type SvaraLobbyServerMessage } from './protocol/svaraLobbyProtocol.js'
+import { parseSvaraLobbyMessage, type SvaraActiveGift, type SvaraFinishedMatch, type SvaraLobbyClientMessage, type SvaraLobbyErrorCode, type SvaraLobbyServerMessage } from './protocol/svaraLobbyProtocol.js'
 import { serializeSvaraSnapshotForClient, serializeSvaraSpectatorSnapshotForClient, type SvaraPublicTable } from './protocol/svaraSnapshotProtocol.js'
 import { participantsIfCommandStartsMatch, reconcileSvaraPaidMatches, type SvaraPaidEconomy } from './svaraPaidEconomy.js'
 import { getSvaraProgressionParticipants, type SvaraProgression } from './svaraProgression.js'
@@ -45,6 +45,24 @@ export type SvaraVoiceHooks = {
   /** Само четене: решението за говорене преди включване (за svara_table_updated към самия участник). */
   describeSpeak?: (voiceTableId: string, profileId: string) => { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null
 }
+
+/**
+ * Подаръци в играта (като „Не се сърди човече“): плащането, идемпотентността
+ * по requestId, проверките за баланс и блокиране са в ОБЩАТА услуга
+ * (index.ts → giftItemStore.sendGiftItem, context 'svara', roomId = matchId).
+ * Lobby-то решава само КОЙ на КОГО може да подари в мача и разпраща
+ * презентацията. Липсва → подаряването в Свара е недостъпно.
+ */
+export type SvaraGiftSendOutcome =
+  | { ok: true; isReplay: boolean; transactionId: string; giftItemId: string; giftName: string; imageUrl: string; chargedPrice: number; senderBalanceAfter: number | null }
+  | { ok: false; message: string; code?: string }
+export type SvaraGiftHooks = {
+  send: (input: { senderProfileId: string; recipientProfileId: string; giftItemId: string; requestId: string; matchId: string }) => SvaraGiftSendOutcome
+  /** Изображението вече не е активен подарък в Свара (изтичане/замяна/край на мача) — за финализиране на изтрит подарък. */
+  onImageReleased?: (imageUrl: string) => void
+}
+/** Колко време подаръкът стои върху аватара на получателя (като Белот и „Човече“). */
+export const SVARA_GIFT_OVERLAY_DURATION_MS = 60_000
 
 /** Етап 6: мястото на профила спрямо гласовата маса (форма на VoiceSeatLookup от voiceChatService). */
 export type SvaraVoiceSeat =
@@ -125,6 +143,8 @@ export function createSvaraLobby(deps: {
   onTableChatEnded?: (matchId: string) => void
   /** Наблюдение („Гледай“) е VIP функция: активният VIP на профила (сървърният vipStore). Липсва → без VIP (fail closed). */
   isVipActive?: (profileId: string) => boolean
+  /** Подаръци в играта — общата услуга (виж SvaraGiftHooks). */
+  gifts?: SvaraGiftHooks
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
@@ -133,6 +153,10 @@ export function createSvaraLobby(deps: {
   const commands = createSvaraCommandExecutor(runtime)
   const connections = new Map<string, Transport>()
   const subscribers = new Set<string>()
+  // Подаръци в играта: активният подарък върху аватара на всеки получател
+  // (по мач → получател) и таймерът за изтичането му. Само презентация —
+  // плащането е вече извършено от общата услуга.
+  const activeGifts = new Map<string, Map<string, { gift: SvaraActiveGift; cancel: () => void }>>()
   // Presentation membership only. Never part of the immutable finished state.
   const finishedDismissals = new Map<string, Set<string>>()
   const currentViews = new WeakMap<Transport, string>()
@@ -280,6 +304,7 @@ export function createSvaraLobby(deps: {
     campaignSettledDone.delete(matchId)
     endTableChat(matchId)
     endAllSpectators(matchId, 'unavailable')
+    clearMatchGifts(matchId)
   }
   function scheduleFinishedRelease(matchId: string): void {
     if (stopped || !deps.persistence || finishedReleases.has(matchId) || !runtime.hasMatch(matchId)) return
@@ -763,6 +788,59 @@ export function createSvaraLobby(deps: {
     }
   }
 
+  // ── Подаръци в играта ─────────────────────────────────────────────────────
+  /** Изпращач и получател: само в течащия мач (активен или „Липсва“); отпаднал/напуснал/бот — не. */
+  const isGiftParticipantStatus = (status: string) => status === 'active' || status === 'absent'
+  function releaseGiftImage(imageUrl: string): void {
+    if (!imageUrl) return
+    try { deps.gifts?.onImageReleased?.(imageUrl) } catch (cause) { deps.onError?.(cause) }
+  }
+  function currentGifts(matchId: string): SvaraActiveGift[] {
+    const now = clock.now()
+    return [...activeGifts.get(matchId)?.values() ?? []].map((entry) => entry.gift).filter((gift) => Date.parse(gift.expiresAt) > now)
+  }
+  /** Пресен изглед (reconnect, заявка за състоянието, начало на наблюдение): активните подаръци без полет. */
+  function deliverActiveGifts(transport: Transport, matchId: string): void {
+    const gifts = currentGifts(matchId)
+    if (gifts.length > 0) deliver(transport, { type: 'svara_active_gifts', matchId, gifts })
+  }
+  function rememberGift(matchId: string, gift: SvaraActiveGift): void {
+    const byRecipient = activeGifts.get(matchId) ?? new Map<string, { gift: SvaraActiveGift; cancel: () => void }>()
+    const previous = byRecipient.get(gift.recipientProfileId)
+    previous?.cancel()
+    const cancel = clock.schedule(() => {
+      const entries = activeGifts.get(matchId)
+      if (entries?.get(gift.recipientProfileId)?.gift.transactionId !== gift.transactionId) return
+      entries.delete(gift.recipientProfileId)
+      if (entries.size === 0) activeGifts.delete(matchId)
+      releaseGiftImage(gift.imageUrl)
+    }, Math.max(0, Date.parse(gift.expiresAt) - clock.now()))
+    byRecipient.set(gift.recipientProfileId, { gift, cancel })
+    activeGifts.set(matchId, byRecipient)
+    // Замененият подарък вече не е активна справка към своето изображение.
+    if (previous && previous.gift.imageUrl !== gift.imageUrl) releaseGiftImage(previous.gift.imageUrl)
+  }
+  function clearMatchGifts(matchId: string): void {
+    const entries = activeGifts.get(matchId)
+    if (!entries) return
+    activeGifts.delete(matchId)
+    for (const { gift, cancel } of entries.values()) { cancel(); releaseGiftImage(gift.imageUrl) }
+  }
+  /** До участниците в мача (без напусналите) през всичките им живи връзки и до зрителите. */
+  function publishGift(matchId: string, message: SvaraLobbyServerMessage): void {
+    const table = runtime.getPublicTable(matchId)
+    for (const transport of connections.values()) {
+      const profileId = transport.profileId
+      if (!profileId || transport.getSession()?.profile.profileId !== profileId) continue
+      if (!table.players.some((p) => p.playerId === profileId && p.status !== 'exited')) continue
+      deliver(transport, message)
+    }
+    for (const connectionId of spectatorsByMatch.get(matchId) ?? []) {
+      const transport = connections.get(connectionId)
+      if (transport) deliver(transport, message)
+    }
+  }
+
   // ── Етап 6: текстов и гласов чат (общите tableChatService / voiceChatService) ──
   // Lobby-то само съобщава авторитетните промени: седнал/станал в чакалнята,
   // старт, отпаднал/излязъл в мача, край. Гласът е за активните и „Липсва“;
@@ -985,6 +1063,7 @@ export function createSvaraLobby(deps: {
       if (runtime.getPublicTable(table.matchId).players.some((p) => p.playerId === transport.profileId && p.status !== 'exited')) {
         snapshot(transport, table.matchId, transport.profileId)
         deliverSpectatorViewers(transport, table.matchId)
+        deliverActiveGifts(transport, table.matchId)
       }
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
@@ -1017,6 +1096,20 @@ export function createSvaraLobby(deps: {
       for (const cancel of waitingExpiries.values()) cancel()
       waitingExpiries.clear()
       finishedDismissals.clear()
+      // Подаръците са само в паметта; изтритите изображения се довършват при следващия старт.
+      for (const entries of activeGifts.values()) for (const { cancel } of entries.values()) cancel()
+      activeGifts.clear()
+    },
+    /**
+     * Активен ли е подарък в Свара с това изображение (за финализирането на
+     * изтрит подарък в index.ts — като активните подаръци в Белот и „Човече“).
+     */
+    isGiftImageActive(imageUrl: string): boolean {
+      const now = clock.now()
+      for (const entries of activeGifts.values()) {
+        for (const { gift } of entries.values()) if (gift.imageUrl === imageUrl && Date.parse(gift.expiresAt) > now) return true
+      }
+      return false
     },
     findCommitment,
     isContinuingParticipant,
@@ -1148,7 +1241,49 @@ export function createSvaraLobby(deps: {
           watchers.add(connectionId)
           spectatorsByMatch.set(message.matchId, watchers)
           deliverSpectator(connectionId, message.matchId)
+          deliverActiveGifts(transport, message.matchId)
           publishSpectatorViewers(message.matchId)
+          return
+        }
+        // Подарък в играта (като „Не се сърди човече“): само участник в течащия
+        // мач към друг участник в течащия мач; зрителите не подаряват. Всеки
+        // отказ отговаря със svara_gift_send_result за СЪЩИЯ requestId, за да
+        // освободи прозореца за избор. Плащането — само общата услуга.
+        if (message.type === 'send_svara_gift') {
+          const giftResult = (result: Omit<Extract<SvaraLobbyServerMessage, { type: 'svara_gift_send_result' }>, 'type' | 'matchId' | 'requestId'>) =>
+            deliver(transport, { type: 'svara_gift_send_result', matchId: message.matchId, requestId: message.requestId, ...result })
+          if (!deps.gifts) { giftResult({ ok: false, message: 'Подаряването временно не е налично.' }); return }
+          if (!runtime.hasMatch(message.matchId)) { giftResult({ ok: false, message: 'Масата не съществува.' }); return }
+          const giftTable = runtime.getPublicTable(message.matchId)
+          if (giftTable.phase !== 'in-progress') { giftResult({ ok: false, message: 'Играта вече е приключила.' }); return }
+          const sender = giftTable.players.find((p) => p.playerId === playerId)
+          if (!sender || !isGiftParticipantStatus(sender.status)) { giftResult({ ok: false, message: 'Не участваш в тази игра.' }); return }
+          if (message.recipientProfileId === playerId) { giftResult({ ok: false, message: 'Не можеш да си изпратиш подарък сам на себе си.' }); return }
+          const recipient = giftTable.players.find((p) => p.playerId === message.recipientProfileId)
+          if (!recipient || !isGiftParticipantStatus(recipient.status) || testBots?.isBot(recipient.playerId)) {
+            giftResult({ ok: false, message: 'Играчът вече не е на масата.' }); return
+          }
+          let outcome: SvaraGiftSendOutcome
+          try {
+            outcome = deps.gifts.send({ senderProfileId: playerId, recipientProfileId: recipient.playerId, giftItemId: message.giftItemId, requestId: message.requestId, matchId: message.matchId })
+          } catch (cause) {
+            deps.onError?.(cause)
+            giftResult({ ok: false, message: 'Подаряването временно не е налично.' }); return
+          }
+          if (!outcome.ok) { giftResult({ ok: false, message: outcome.message, ...(outcome.code ? { code: outcome.code } : {}) }); return }
+          // Идемпотентен повтор (същият requestId) — успех без втори полет/запис.
+          if (!outcome.isReplay) {
+            const now = clock.now()
+            const gift: SvaraActiveGift = {
+              transactionId: outcome.transactionId, giftItemId: outcome.giftItemId, giftName: outcome.giftName, imageUrl: outcome.imageUrl,
+              senderProfileId: playerId, senderDisplayName: presentPlayer(playerId).displayName ?? 'Играч',
+              recipientProfileId: recipient.playerId, sentAt: new Date(now).toISOString(), expiresAt: new Date(now + SVARA_GIFT_OVERLAY_DURATION_MS).toISOString(),
+            }
+            rememberGift(message.matchId, gift)
+            publishGift(message.matchId, { type: 'svara_gift_sent', matchId: message.matchId, ...gift })
+          }
+          giftResult({ ok: true, transactionId: outcome.transactionId, chargedPrice: outcome.chargedPrice, isReplay: outcome.isReplay,
+            ...(outcome.senderBalanceAfter !== null ? { senderBalanceAfter: outcome.senderBalanceAfter } : {}) })
           return
         }
         if (message.type === 'submit_svara_command') {
@@ -1303,6 +1438,7 @@ export function createSvaraLobby(deps: {
           }
           snapshot(transport, message.matchId, playerId)
           deliverSpectatorViewers(transport, message.matchId)
+          deliverActiveGifts(transport, message.matchId)
           return
         }
         // Етап 3А: заключена маса — само създателят и профилите с приета покана

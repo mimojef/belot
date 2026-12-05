@@ -50,6 +50,12 @@ export interface GiftPickerModalConfig {
   onBalanceUpdate?: (newBalance: number) => void
   /** Optional: извиква се след всяко затваряне на отворен picker (×, backdrop, success). */
   onClose?: () => void
+  /**
+   * Optional: къде се закачат прозорецът и toast-ът (по подразбиране
+   * document.body). Нужно за игра на цял екран (Fullscreen API на елемент):
+   * тогава браузърът показва само поддървото на този елемент.
+   */
+  getContainer?: () => HTMLElement | null
 }
 
 type GiftPickerModalState = {
@@ -89,6 +95,7 @@ export function createGiftPickerModal(config: GiftPickerModalConfig): GiftPicker
   let modal: GiftPickerModalState | null = null
   let catalogRequestToken = 0
   let toastTimerId: number | null = null
+  const container = (): HTMLElement => config.getContainer?.() ?? document.body
 
   function syncModal(): void {
     const existing = document.body.querySelector<HTMLElement>(`[${config.hostAttribute}="1"]`)
@@ -99,6 +106,8 @@ export function createGiftPickerModal(config: GiftPickerModalConfig): GiftPicker
     }
 
     if (existing) {
+      // Влизане/излизане от цял екран, докато е отворен — местим възела.
+      if (existing.parentElement !== container()) container().appendChild(existing)
       existing.innerHTML = renderInnerHtml()
       return
     }
@@ -127,7 +136,7 @@ export function createGiftPickerModal(config: GiftPickerModalConfig): GiftPicker
         if (giftItemId) submit(giftItemId)
       }
     })
-    document.body.appendChild(host)
+    container().appendChild(host)
   }
 
   function renderInnerHtml(): string {
@@ -348,7 +357,7 @@ export function createGiftPickerModal(config: GiftPickerModalConfig): GiftPicker
       'pointer-events:none',
     ].join(';')
     toast.textContent = text
-    document.body.appendChild(toast)
+    container().appendChild(toast)
 
     toastTimerId = window.setTimeout(() => {
       toastTimerId = null

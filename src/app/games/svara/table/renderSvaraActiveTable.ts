@@ -95,6 +95,13 @@ export type RenderSvaraActiveTableInput = {
    */
   spectatorViewers?: ReadonlyArray<{ profileId: string; displayName: string }>
   spectatorViewersOpen?: boolean
+  /**
+   * Подаръци в играта: играчите, на които локалният участник може да подари
+   * сега (иконата до карето им) — празно за зрителя. Сървърът проверява отново.
+   */
+  giftTargets?: readonly string[]
+  /** Активните подаръци върху аватарите (по получател) — виждат ги и зрителите. */
+  giftOverlays?: Readonly<Record<string, { transactionId: string; imageUrl: string; giftName: string }>>
 }
 
 /** Иконата „човече с лупа“ на Белот — гледа наляво надолу, т.е. към масата от горния десен ъгъл. */
@@ -166,6 +173,10 @@ export type SvaraSceneSeatHud = {
    * на него; на зрителя — никога), за хора (не ботове). null → без индикатор.
    */
   voiceSpeakingProfileId: string | null
+  /** Подарък: иконата до карето (локалният участник може да подари на този играч). */
+  giftCanSend: boolean
+  /** Подарък: активният подарък върху аватара; null — няма. */
+  giftOverlay: { transactionId: string; imageUrl: string; giftName: string } | null
 }
 
 /**
@@ -267,6 +278,9 @@ export function renderSvaraSceneSeatHuds(rawInput: RenderSvaraActiveTableInput):
       dim: seat.status === 'eliminated' || seat.status === 'exited' ? 'eliminated' : seat.status === 'absent' && !snapshot.result.finished ? 'absent' : null,
       absenceDeadlineAt: seat.status === 'absent' && !snapshot.result.finished ? seat.absenceDeadlineAt ?? null : null,
       voiceSpeakingProfileId: voiceTable && !isBot ? seat.playerId : null,
+      // Подаръци: никога за собственото място, бот или зрител (giftTargets е празно за него).
+      giftCanSend: !input.spectator && !isLocal && !isBot && (input.giftTargets?.includes(seat.playerId) ?? false),
+      giftOverlay: input.giftOverlays?.[seat.playerId] ?? null,
     }
   })
 }
