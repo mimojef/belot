@@ -218,6 +218,23 @@ function tournamentWaitingRoundLabel(roundType: string | null): string {
   return 'Турнирен мач'
 }
 
+// syncSeatPanels highlight patch — виж isSeatPanelsMarkupEquivalentIgnoringHighlight.
+const SEAT_PANEL_ANCHOR_IGNORED_ATTRIBUTES: ReadonlySet<string> = new Set(['data-seat-highlighted'])
+const SEAT_PANEL_PROFILE_CARD_IGNORED_ATTRIBUTES: ReadonlySet<string> = new Set(['style'])
+const SEAT_PANEL_COUNTDOWN_FILL_IGNORED_ATTRIBUTES: ReadonlySet<string> = new Set([
+  'style',
+  'data-countdown-key',
+  'data-countdown-active',
+])
+const SEAT_PANEL_DIFFED_CONTENT_ATTRIBUTES: readonly string[] = [
+  'data-seat-bid-bubble',
+  'data-seat-declaration-bubble',
+  'data-seat-emoji-bubble',
+  'data-seat-phrase-bubble',
+  'data-active-room-seat-card-fan',
+  'data-seat-gift-overlay',
+]
+
 
 export function createActiveRoomFlowController(
   options: CreateActiveRoomFlowControllerOptions,
@@ -1567,25 +1584,154 @@ export function createActiveRoomFlowController(
     document.body.querySelector(`[${BIDDING_POPUP_HOST_ATTR}]`)?.remove()
   }
 
+  // Атрибути, които сравнението за highlight patch пропуска, защото се
+  // синхронизират отделно: подсветката (тук) и countdown fill-ът (diff-ът в
+  // syncSeatPanels, вкл. рестарта при нов ход).
+  function getSeatPanelHighlightIgnoredAttributes(element: Element): ReadonlySet<string> | null {
+    if (element.hasAttribute('data-active-room-seat-anchor')) return SEAT_PANEL_ANCHOR_IGNORED_ATTRIBUTES
+    if (element.hasAttribute('data-seat-profile-card')) return SEAT_PANEL_PROFILE_CARD_IGNORED_ATTRIBUTES
+    if (element.hasAttribute('data-seat-countdown-fill')) return SEAT_PANEL_COUNTDOWN_FILL_IGNORED_ATTRIBUTES
+    return null
+  }
+
+  function areSeatPanelAttributesEquivalent(current: Element, next: Element): boolean {
+    // Gift overlay slot-ът се мутира отвън (syncTableGiftOverlays /
+    // hideTableGiftOverlayNode) и full rebuild-ът също го запазва — затова
+    // при него сравняваме само ключа на seat-а.
+    if (next.hasAttribute('data-seat-gift-overlay') || current.hasAttribute('data-seat-gift-overlay')) {
+      return current.getAttribute('data-seat-gift-overlay') === next.getAttribute('data-seat-gift-overlay')
+    }
+
+    const ignored = getSeatPanelHighlightIgnoredAttributes(next)
+    let compared = 0
+    for (const attr of Array.from(next.attributes)) {
+      if (ignored?.has(attr.name)) continue
+      if (current.getAttribute(attr.name) !== attr.value) return false
+      compared += 1
+    }
+    let currentCount = 0
+    for (const attr of Array.from(current.attributes)) {
+      if (!ignored?.has(attr.name)) currentCount += 1
+    }
+    return currentCount === compared
+  }
+
+  function areSeatPanelNodesEquivalentIgnoringHighlight(current: Node, next: Node): boolean {
+    if (current.nodeType !== next.nodeType) return false
+    if (next.nodeType !== Node.ELEMENT_NODE) {
+      return current.nodeValue === next.nodeValue
+    }
+
+    const currentElement = current as Element
+    const nextElement = next as Element
+    if (currentElement.tagName !== nextElement.tagName) return false
+    if (!areSeatPanelAttributesEquivalent(currentElement, nextElement)) return false
+
+    // Съдържанието на тези wrapper-и се синхронизира от diff-а в
+    // syncSeatPanels (балончета, ветрила) или отвън (gift overlay).
+    for (const attr of SEAT_PANEL_DIFFED_CONTENT_ATTRIBUTES) {
+      if (nextElement.hasAttribute(attr)) return true
+    }
+
+    return areSeatPanelChildNodesEquivalentIgnoringHighlight(currentElement, nextElement)
+  }
+
+  function areSeatPanelChildNodesEquivalentIgnoringHighlight(current: Node, next: Node): boolean {
+    const currentChildren = current.childNodes
+    const nextChildren = next.childNodes
+    if (currentChildren.length !== nextChildren.length) return false
+    for (let index = 0; index < nextChildren.length; index += 1) {
+      if (!areSeatPanelNodesEquivalentIgnoringHighlight(currentChildren[index]!, nextChildren[index]!)) {
+        return false
+      }
+    }
+    return true
+  }
+
+  function isSeatPanelsMarkupEquivalentIgnoringHighlight(host: HTMLElement, temp: DocumentFragment): boolean {
+    // Самият host носи собствени атрибути (data-seat-panels-host, mobile
+    // z-index) — сравняваме само съдържанието му.
+    return areSeatPanelChildNodesEquivalentIgnoringHighlight(host, temp)
+  }
+
+  function applySeatPanelHighlightAttributes(existingAnchor: HTMLElement, nextAnchor: HTMLElement): void {
+    const nextHighlighted = nextAnchor.getAttribute('data-seat-highlighted')
+    if (nextHighlighted === null) {
+      existingAnchor.removeAttribute('data-seat-highlighted')
+    } else if (existingAnchor.getAttribute('data-seat-highlighted') !== nextHighlighted) {
+      existingAnchor.setAttribute('data-seat-highlighted', nextHighlighted)
+    }
+
+    const existingCard = existingAnchor.querySelector<HTMLElement>('[data-seat-profile-card]')
+    const nextCard = nextAnchor.querySelector<HTMLElement>('[data-seat-profile-card]')
+    if (!existingCard || !nextCard) return
+    const nextStyle = nextCard.getAttribute('style')
+    if (nextStyle === null) {
+      existingCard.removeAttribute('style')
+    } else if (existingCard.getAttribute('style') !== nextStyle) {
+      existingCard.setAttribute('style', nextStyle)
+    }
+  }
+
   function syncSeatPanels(html: string): void {
     let host = document.body.querySelector<HTMLDivElement>('[data-seat-panels-host="1"]')
 
-    if (host && host.innerHTML.length > 0) {
-      const temp = document.createElement('div')
-      temp.innerHTML = html
+    // hasChildNodes() вместо innerHTML.length > 0 — същият резултат (host-ът
+    // се пълни само през innerHTML, който не създава празни text node-ове),
+    // без да сериализира цялото поддърво при всяко извикване.
+    if (host && host.hasChildNodes()) {
+      // <template> парсва в инертен документ: временните <img> (аватари,
+      // карти) не стартират зареждане, нищо не се стилизира. Възлите се
+      // четат само за сравнение; единственият преместен в host-а е
+      // countdown fill-ът (adoption-ът е автоматичен).
+      const template = document.createElement('template')
+      template.innerHTML = html
+      const temp = template.content
       let ok = true
+      const anchorPairs: Array<{ existing: HTMLElement; next: HTMLElement }> = []
+      let highlightChanged = false
 
-      // Force full rebuild if any seat's avatarUrl or highlighted state changed
+      // Force full rebuild if any seat's avatarUrl changed. Смяна САМО на
+      // подсветката (всеки ход в bidding/playing) се patch-ва на място по-долу.
       for (const anchor of Array.from(temp.querySelectorAll<HTMLElement>('[data-active-room-seat-anchor]'))) {
         const seatKey = anchor.getAttribute('data-active-room-seat-anchor')!
         const existing = host.querySelector<HTMLElement>(`[data-active-room-seat-anchor="${seatKey}"]`)
         if (
           !existing ||
-          existing.getAttribute('data-seat-avatar-url') !== anchor.getAttribute('data-seat-avatar-url') ||
-          existing.getAttribute('data-seat-highlighted') !== anchor.getAttribute('data-seat-highlighted')
+          existing.getAttribute('data-seat-avatar-url') !== anchor.getAttribute('data-seat-avatar-url')
         ) {
           ok = false
           break
+        }
+        anchorPairs.push({ existing, next: anchor })
+        if (existing.getAttribute('data-seat-highlighted') !== anchor.getAttribute('data-seat-highlighted')) {
+          highlightChanged = true
+        }
+      }
+
+      // Преди: всяка смяна на data-seat-highlighted -> full rebuild на целия
+      // host (повторно парсване, нов <style> с @keyframes, нови аватари и
+      // ветрила) при всеки ход. Сега: ако новият markup е идентичен с текущия
+      // DOM във всичко, освен подсветката (атрибута на anchor-а + style на
+      // профилното каре) и регионите, които diff-ът по-долу синхронизира
+      // сам, patch-ваме само тези два атрибута. При КАКВАТО И ДА Е друга
+      // разлика (име, ниво, dealer badge, cutter badge, позиция, gift икона,
+      // <style>, ...) остава старото поведение — full rebuild — така
+      // patch-ът никога не оставя остарял панел, който rebuild-ът би поправил.
+      if (ok && highlightChanged) {
+        // Активна countdown лента без ключ: diff-ът по-долу не може да
+        // различи нов ход от продължаващ (рестартът е по data-countdown-key),
+        // а full rebuild винаги я стартира наново — пазим старото поведение.
+        const hasUnkeyedActiveCountdown = Array.from(
+          temp.querySelectorAll<HTMLElement>('[data-seat-countdown-fill]'),
+        ).some((fill) => fill.getAttribute('data-countdown-active') === '1' && !fill.getAttribute('data-countdown-key'))
+
+        if (!hasUnkeyedActiveCountdown && isSeatPanelsMarkupEquivalentIgnoringHighlight(host, temp)) {
+          for (const { existing, next } of anchorPairs) {
+            applySeatPanelHighlightAttributes(existing, next)
+          }
+        } else {
+          ok = false
         }
       }
 
@@ -1601,17 +1747,20 @@ export function createActiveRoomFlowController(
         const existingActive = existing.getAttribute('data-countdown-active') ?? '0'
         const sameCountdown = newKey !== '' && newKey === existingKey
         if (!sameCountdown || newActive !== existingActive) {
-          if (newKey !== existingKey) existing.setAttribute('data-countdown-key', newKey)
-          if (newActive !== existingActive) existing.setAttribute('data-countdown-active', newActive)
           const newStyle = fill.getAttribute('style') ?? ''
           if (newKey !== existingKey && newActive === '1') {
             // Нов ход на същия seat: идентичен style string (напр. същият
-            // animation-delay) не би рестартирал CSS анимацията — форсираме
-            // restart, за да започне лентата от позицията на новия deadline.
-            existing.style.animation = 'none'
-            void existing.offsetWidth
-            existing.setAttribute('style', newStyle)
-          } else if (existing.getAttribute('style') !== newStyle) {
+            // animation-delay) не би рестартирал CSS анимацията — подменяме
+            // fill елемента с новия (празен div, без външни референции):
+            // нов елемент винаги стартира CSS анимацията наново, от позицията
+            // на новия deadline. Преди: animation='none' + offsetWidth —
+            // принудителен style/layout на целия документ при всеки ход.
+            existing.replaceWith(fill)
+            continue
+          }
+          if (newKey !== existingKey) existing.setAttribute('data-countdown-key', newKey)
+          if (newActive !== existingActive) existing.setAttribute('data-countdown-active', newActive)
+          if (existing.getAttribute('style') !== newStyle) {
             existing.setAttribute('style', newStyle)
           }
         }
