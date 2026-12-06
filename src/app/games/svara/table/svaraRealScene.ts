@@ -32,6 +32,7 @@ import { createSvaraSceneShell, svaraSceneStageZ } from '../scene/svaraSceneShel
 import { svaraBelotHandsSpec } from './svaraBelotHands'
 import { detectSvaraFinalCall } from './svaraBetAnimationTracker'
 import { renderSvaraBelotSeatCardHtml, renderSvaraBelotSpeechBubbleHtml, svaraBelotCardScale, svaraBelotCardSize, SVARA_BELOT_BID_BUBBLE_LIFETIME_MS, SVARA_BELOT_CARD_EDGE_MARGIN_PX } from './svaraBelotSeatCard'
+import { applySvaraGiftButtonPlacement, computeSvaraGiftButtonPlacement, createSvaraGiftButton } from './svaraGiftButton'
 import { playSvaraSound } from './svaraSound'
 import { sharedServerClock } from '../../../network/serverClock'
 import { getSvaraVisualSlot } from './svaraSeatLayout'
@@ -223,6 +224,20 @@ export function createSvaraRealScene(options: {
   const cardCache = new Map<number, string>()
   /** Мащабът на профилните карета от Белот (CSS px на сцената). */
   let cardScale = 1
+  /** CSS px на екрана за 1 px на сцената (zoom на лобито на desktop). */
+  let stageZoom = 1
+  /**
+   * Бутонът за подарък по място — в контейнера с баланса (слоят над картите),
+   * не в карето (то отваря профила). Пресъздава се само при нужда.
+   */
+  const giftButtons = new Map<number, HTMLButtonElement>()
+  function onGiftButton(playerId: string): void {
+    if (input?.seatHuds.some((hud) => hud.playerId === playerId && hud.giftCanSend)) options.onGiftIconClick?.(playerId)
+  }
+  function removeGiftButton(sceneSeat: number): void {
+    giftButtons.get(sceneSeat)?.remove()
+    giftButtons.delete(sceneSeat)
+  }
 
   // Лицата на картите се зареждат предварително (публични файлове — никакво
   // разкриване): обръщането не чака мрежата.
@@ -1037,6 +1052,8 @@ export function createSvaraRealScene(options: {
   function renderHud(): void {
     if (!input || !layout) return
     const visible: number[] = []
+    // Сензорен екран → по-голям бутон за подарък (44 px).
+    const coarsePointer = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches
     for (const hud of input.seatHuds) {
       const sceneSeat = sceneSeatOf(hud.seatIndex)
       visible.push(sceneSeat)
@@ -1056,7 +1073,7 @@ export function createSvaraRealScene(options: {
       if (hud.isToAct) node.node.dataset.svaraToAct = '1'; else delete node.node.dataset.svaraToAct
       // Профилното каре от Белот (същият компонент, мащаб и таймер в полето с името).
       const slot = layout.seats[sceneSeat]!.slot
-      const cardKey = JSON.stringify([slot, hud.name, hud.avatarSrc, hud.isBot, hud.isLocal, hud.isDealer, hud.isToAct, hud.turnTimer?.deadlineAt ?? null, cardScale, hud.voiceSpeakingProfileId, hud.playerId, hud.giftCanSend])
+      const cardKey = JSON.stringify([slot, hud.name, hud.avatarSrc, hud.isBot, hud.isLocal, hud.isDealer, hud.isToAct, hud.turnTimer?.deadlineAt ?? null, cardScale, hud.voiceSpeakingProfileId, hud.playerId])
       if (node.card && cardCache.get(sceneSeat) !== cardKey) {
         cardCache.set(sceneSeat, cardKey)
         node.card.innerHTML = renderSvaraBelotSeatCardHtml({
@@ -1064,7 +1081,6 @@ export function createSvaraRealScene(options: {
           turn: hud.turnTimer ? { remainingMs: hud.turnTimer.fraction * hud.turnTimer.totalMs, totalMs: hud.turnTimer.totalMs, key: String(hud.turnTimer.deadlineAt) } : null,
           scale: cardScale,
           voiceSpeakingProfileId: hud.voiceSpeakingProfileId,
-          giftProfileId: hud.giftCanSend ? hud.playerId : null,
         })
       }
       // Подаръкът върху аватара — СЛЕД карето (ново каре = празен слот); не пресъздава карето.
@@ -1165,6 +1181,18 @@ export function createSvaraRealScene(options: {
         const mount = node.info.querySelector('[data-svara-seat-flash-mount]')
         for (const flash of flashes) mount?.appendChild(flash)
       }
+      // Подарък: до значката с баланса (извън карето и аватара) — собствена зона
+      // за натискане в слоя над картите; профилът е в слоя на каретата.
+      if (hud.giftCanSend) {
+        let giftButton = giftButtons.get(sceneSeat)
+        if (!giftButton) { giftButton = createSvaraGiftButton(onGiftButton); giftButtons.set(sceneSeat, giftButton) }
+        if (giftButton.dataset.svaraGiftIcon !== hud.playerId) giftButton.dataset.svaraGiftIcon = hud.playerId
+        applySvaraGiftButtonPlacement(giftButton, computeSvaraGiftButtonPlacement({
+          slot, layout, sceneSeat, cardScale, zoom: stageZoom, coarsePointer, balanceGap: slot === 'top' ? gapX : gapBelow,
+        }))
+        // innerHTML на информацията (по-горе) го откача — връща се в контейнера.
+        if (giftButton.parentElement !== node.info) node.info.appendChild(giftButton)
+      } else removeGiftButton(sceneSeat)
     }
     for (let i = 0; i < 4; i += 1) {
       if (visible.includes(i)) continue
@@ -1180,6 +1208,7 @@ export function createSvaraRealScene(options: {
       seat.node.querySelectorAll('[data-svara-dealer-badge]').forEach((el) => el.remove())
       seat.info.innerHTML = ''
       hudCache.delete(i)
+      removeGiftButton(i)
     }
     shell.applyLayout(layout, visible)
     shell.setPot(input.potTotal, false)
@@ -1244,6 +1273,7 @@ export function createSvaraRealScene(options: {
     if (key === sizeKey) return false
     sizeKey = key
     cardScale = scale
+    stageZoom = zoom > 0 ? zoom : 1
     layout = computeSvaraSceneLayout(size.width, size.height, {
       ...REAL_LAYOUT_OPTIONS,
       seatCards: { side: svaraBelotCardSize('left', scale), bottom: svaraBelotCardSize('bottom', scale), margin: SVARA_BELOT_CARD_EDGE_MARGIN_PX },
@@ -1350,6 +1380,7 @@ export function createSvaraRealScene(options: {
     busySeats.clear()
     hudCache.clear()
     cardCache.clear()
+    for (const sceneSeat of [...giftButtons.keys()]) removeGiftButton(sceneSeat)
     pendingBets = []
     pendingLook = false
     for (const timer of timers) window.clearTimeout(timer)
@@ -1360,15 +1391,9 @@ export function createSvaraRealScene(options: {
     previous = null
   }
 
+  // Профилът: само кликове в слоя с каретата. Бутонът за подарък е в друг слой
+  // (до баланса, svaraGiftButton.ts) — неговите събития не минават оттук.
   shell.seatsLayer.addEventListener('click', (event) => {
-    // Иконата за подарък е в карето — тя не отваря профила.
-    const giftIcon = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-svara-gift-icon]') : null
-    if (giftIcon) {
-      event.stopPropagation()
-      const giftPlayerId = giftIcon.dataset.svaraGiftIcon
-      if (giftPlayerId && input?.seatHuds.some((hud) => hud.playerId === giftPlayerId && hud.giftCanSend)) options.onGiftIconClick?.(giftPlayerId)
-      return
-    }
     const node = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-svara-scene-seat]') : null
     const playerId = node?.dataset.svaraSceneProfile
     if (!playerId || !input) return

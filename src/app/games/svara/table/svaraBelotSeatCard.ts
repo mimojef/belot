@@ -31,9 +31,6 @@ const BELOT_BOTTOM_CARD = { w: 360, h: 138, innerScale: 0.8 }
 const DEALER_BADGE_SIZE = 42
 const DEALER_BADGE_FONT = 22
 const DEALER_BADGE_OVERHANG = 14
-/** Иконата за подарък в аватара: размер и отстъп от ъгъла на екрана (px). */
-const SVARA_GIFT_ICON_PX = 24
-const SVARA_GIFT_ICON_INSET_PX = 4
 /** Отстъп на каретата от ръба (getCuttingSeatPanelAnchorStyle: 5px). */
 export const SVARA_BELOT_CARD_EDGE_MARGIN_PX = 5
 
@@ -76,12 +73,8 @@ export type SvaraBelotSeatCardInput = {
    * не в режим на зрител). null/липсва → без slot.
    */
   voiceSpeakingProfileId?: string | null
-  /**
-   * Подарък в играта: профилът на играча, на когото локалният участник може да
-   * подари сега → СЪЩАТА икона на Белот (renderSeatGiftActionIcon) до карето.
-   * null/липсва → без икона (собственото място, бот, зрител, недопустим).
-   */
-  giftProfileId?: string | null
+  // Бутонът за подарък НЕ е в карето (то отваря профила): svaraGiftButton.ts,
+  // до значката с баланса. Слотът за получен подарък върху аватара остава тук.
 }
 
 /** Позицията на котвата на Белот, центрирана в мястото на сцената (видимото каре е в центъра). */
@@ -113,12 +106,11 @@ export function renderSvaraBelotSpeechBubbleHtml(slot: Seat, scale: number, labe
 }
 
 export function renderSvaraBelotSeatCardHtml(input: SvaraBelotSeatCardInput): string {
-  const giftProfileId = input.giftProfileId ?? null
   const seat: RoomSeatSnapshot = {
     seat: input.slot,
-    // profileId само за иконата за подарък (рисуването на Белот я показва при
-    // profileId + controlledSeat ≠ това място); гласовият индикатор е отделен (по-долу).
-    profileId: giftProfileId,
+    // Без profileId: рисуването на Белот не добавя своя икона за подарък в
+    // карето; гласовият индикатор е отделен (по-долу).
+    profileId: null,
     displayName: input.name,
     isOccupied: true,
     isBot: input.isBot,
@@ -152,9 +144,6 @@ export function renderSvaraBelotSeatCardHtml(input: SvaraBelotSeatCardInput): st
     true,
     // Собственото (долно) място: етикетът „ТИ“ над името, както в Белот.
     input.isLocal ? input.slot : undefined,
-    // Подарък: „контролираното“ място е друго (собственото е долу) → иконата се
-    // рисува за това каре; без подарък — legacy семантиката (без икона).
-    giftProfileId ? (input.slot === 'bottom' ? 'top' : 'bottom') : undefined,
   )
   const template = document.createElement('template')
   template.innerHTML = html.trim()
@@ -201,35 +190,6 @@ export function renderSvaraBelotSeatCardHtml(input: SvaraBelotSeatCardInput): st
       el.removeAttribute(attr.name)
       el.setAttribute(attr.name.replace('data-', 'data-svara-belot-'), attr.value)
     }
-  }
-  if (giftProfileId) {
-    // Иконата за подарък на Белот (renderSeatGiftActionIcon — същата рамка,
-    // цветове и SVG). Мястото на Белот (до карето, извън него) в Свара пада
-    // върху ветрилото с карти и купчинката чипове, затова иконата е в долния
-    // ляв ъгъл на аватара: там няма карти, чипове, залог, баланс, таймер (той
-    // е в полето с името), значка за дилър (горен ъгъл) и гласов индикатор
-    // (горе вдясно). Размерът е постоянен на екрана (компенсиран мащаб на
-    // сцената × вътрешния мащаб на карето и zoom-а на лобито — като гласовия
-    // индикатор). Кликът се обработва от сцената по data-svara-gift-icon.
-    const giftIcon = anchor.querySelector<HTMLElement>('[data-svara-belot-active-room-gift-icon]')
-    const avatar = anchor.querySelector<HTMLElement>('[data-svara-belot-profile-seat-btn]')
-    if (giftIcon && avatar) {
-      giftIcon.dataset.svaraGiftIcon = giftProfileId
-      giftIcon.setAttribute('aria-label', 'Изпрати подарък')
-      const k = input.scale > 0 ? input.scale * size.innerScale : size.innerScale
-      const units = (px: number) => `calc(${Math.round((px / k) * 10) / 10}px / var(--lobby-scale, 1))`
-      Object.assign(giftIcon.style, {
-        left: units(SVARA_GIFT_ICON_INSET_PX), bottom: units(SVARA_GIFT_ICON_INSET_PX), right: 'auto', top: 'auto', transform: 'none',
-        width: units(SVARA_GIFT_ICON_PX), height: units(SVARA_GIFT_ICON_PX), borderRadius: units(7), borderWidth: units(2),
-        boxShadow: 'none',
-      })
-      const icon = giftIcon.querySelector<SVGElement>('svg')
-      if (icon) { icon.style.width = '64%'; icon.style.height = '64%' }
-      avatar.appendChild(giftIcon)
-    }
-    // profileId кара рисуването на Белот да добави и свой (невидим тук) гласов
-    // слот — Свара има собствен (по-долу), затова този се маха.
-    for (const slotEl of anchor.querySelectorAll('.pika-voice-speaking')) slotEl.remove()
   }
   // Зеленото микрофонче „говори“ — СЛЕД преименуването (общият CSS търси
   // data-voice-speaking-profile). Като в Белот (renderSeatVoiceSpeakingSlot):
