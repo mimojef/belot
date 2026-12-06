@@ -80,10 +80,22 @@ export const MAIN_THREAD_TIMING_GROUPS = [
   ...MAIN_THREAD_WALL_TIMING_GROUPS,
 ] as const
 
+// NESTED SYNC — синхронно време ВЪТРЕ в някоя от горните операции (напр.
+// SQLite заявка в WS handler, HTTP маршрут или job). НЕ се събира с тях
+// (двойно броене) и НЕ е част от MAIN_THREAD_TIMING_GROUPS: приема се само от
+// екземпляр, създаден с { nestedGroups: true } (отделният екземпляр на
+// [slow-loop] диагностиката) — никога не влиза в CPU incident контекста.
+export const MAIN_THREAD_NESTED_TIMING_GROUPS = [
+  // node:sqlite DatabaseSync/StatementSync (sqliteTiming.ts), label = '<метод>.<глагол>[.<таблица>]'.
+  'sqlite',
+] as const
+
 export type MainThreadSyncTimingGroup = (typeof MAIN_THREAD_SYNC_TIMING_GROUPS)[number]
 export type MainThreadHttpActiveTimingGroup = (typeof MAIN_THREAD_HTTP_ACTIVE_TIMING_GROUPS)[number]
 export type MainThreadWallTimingGroup = (typeof MAIN_THREAD_WALL_TIMING_GROUPS)[number]
+export type MainThreadNestedTimingGroup = (typeof MAIN_THREAD_NESTED_TIMING_GROUPS)[number]
 export type MainThreadTimingGroup = MainThreadSyncTimingGroup | MainThreadHttpActiveTimingGroup | MainThreadWallTimingGroup
+export type MainThreadAnyTimingGroup = MainThreadTimingGroup | MainThreadNestedTimingGroup
 
 const WALL_GROUP_SET: ReadonlySet<string> = new Set(MAIN_THREAD_WALL_TIMING_GROUPS)
 
@@ -105,21 +117,22 @@ export type MainThreadTimingStat = {
 }
 
 // Sparse: само групи/label-и с поне един запис в прозореца.
-export type MainThreadTimingSnapshot = Partial<Record<MainThreadTimingGroup, Record<string, MainThreadTimingStat>>>
+export type MainThreadTimingSnapshot = Partial<Record<MainThreadAnyTimingGroup, Record<string, MainThreadTimingStat>>>
 
 export const MAX_LABELS_PER_GROUP = 128
 export const OVERFLOW_LABEL = 'other'
 export const INVALID_LABEL = 'invalid_label'
 const LABEL_PATTERN = /^[A-Za-z0-9_.:-]{1,64}$/
 const GROUP_SET: ReadonlySet<string> = new Set(MAIN_THREAD_TIMING_GROUPS)
+const GROUP_SET_WITH_NESTED: ReadonlySet<string> = new Set([...MAIN_THREAD_TIMING_GROUPS, ...MAIN_THREAD_NESTED_TIMING_GROUPS])
 
-type WindowState = Map<MainThreadTimingGroup, Map<string, MainThreadTimingStat>>
+type WindowState = Map<MainThreadAnyTimingGroup, Map<string, MainThreadTimingStat>>
 
 function zeroStat(): MainThreadTimingStat {
   return { count: 0, totalDurationMs: 0, maxDurationMs: 0, slow50: 0, slow100: 0, slow250: 0, slow500: 0 }
 }
 
-function recordInto(window: WindowState, group: MainThreadTimingGroup, label: string, durationMs: number): void {
+function recordInto(window: WindowState, group: MainThreadAnyTimingGroup, label: string, durationMs: number): void {
   let labels = window.get(group)
   if (labels === undefined) {
     labels = new Map()
@@ -182,7 +195,8 @@ export type MainThreadTimingMetrics = {
   recordSince(group: MainThreadTimingGroup, label: string, startedAt: number): number
   // Записва вече измерена продължителност. Невалидна група/продължителност
   // се игнорира; невалиден label → INVALID_LABEL. Никога не хвърля.
-  record(group: MainThreadTimingGroup, label: string, durationMs: number): void
+  // Вложените групи (MAIN_THREAD_NESTED_TIMING_GROUPS) се приемат само при { nestedGroups: true }.
+  record(group: MainThreadAnyTimingGroup, label: string, durationMs: number): void
   // Измерва синхронен fn (връща/хвърля каквото fn връща/хвърля; записва в
   // finally, т.е. и при exception).
   time<T>(group: MainThreadTimingGroup, label: string, fn: () => T): T
@@ -201,13 +215,15 @@ export type MainThreadTimingMetrics = {
 
 export function createMainThreadTimingMetrics(
   nowMs: () => number = () => performance.now(),
+  options: { nestedGroups?: boolean } = {},
 ): MainThreadTimingMetrics {
+  const allowedGroups = options.nestedGroups === true ? GROUP_SET_WITH_NESTED : GROUP_SET
   let oneSecond: WindowState = new Map()
   let tenSecond: WindowState = new Map()
 
-  function record(group: MainThreadTimingGroup, label: string, durationMs: number): void {
+  function record(group: MainThreadAnyTimingGroup, label: string, durationMs: number): void {
     try {
-      if (!GROUP_SET.has(group) || !Number.isFinite(durationMs) || durationMs < 0) return
+      if (!allowedGroups.has(group) || !Number.isFinite(durationMs) || durationMs < 0) return
       const safeLabel = sanitizeMainThreadTimingLabel(label)
       recordInto(oneSecond, group, safeLabel, durationMs)
       recordInto(tenSecond, group, safeLabel, durationMs)

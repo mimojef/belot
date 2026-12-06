@@ -594,6 +594,8 @@ import { createGameWorkerBatchMetrics, type GameWorkerBatchMetrics } from './mon
 import { createStartupTimeline, type StartupShadowTotals, type StartupTimeline } from './monitoring/startupTimeline.js'
 import { createEventLoopMonitor } from './monitoring/eventLoopHealth.js'
 import { createPerfMinuteAggregator, isPerfMinuteLogEnabled } from './monitoring/perfMinuteAggregator.js'
+import { createSlowLoopCollector, resolveSlowLoopConfig, type SlowLoopCollector } from './monitoring/slowLoopDiagnostics.js'
+import { installSqliteTiming } from './monitoring/sqliteTiming.js'
 import {
   createForensicRingBuffer,
   createBucketAccumulator,
@@ -906,7 +908,12 @@ let monitoringHistoryPurgeIntervalId: ReturnType<typeof setInterval> | null = nu
 
 // ─── CPU incident forensics (отделен слой, не пипа monitoring_history) ────────
 const activityCounters: ActivityCounters = createActivityCounters()
-const eventLoopMonitor = createEventLoopMonitor()
+// [slow-loop] (лаг диагностика под прага на CPU инцидентите): SLOW_LOOP_DIAG=0
+// изключва изцяло, SLOW_LOOP_MS — прагът (150), SLOW_LOOP_SQLITE=0 — без SQLite.
+const slowLoopConfig = resolveSlowLoopConfig(process.env)
+const eventLoopMonitor = createEventLoopMonitor({
+  slowSampleThresholdMs: slowLoopConfig.enabled ? slowLoopConfig.thresholdMs : null,
+})
 // [perf-minute] (лаг диагностика, Етап 5) — захранва се от 10 s bucket tick-а,
 // без собствен таймер; PERF_MINUTE_LOG=0 го изключва.
 const perfMinuteAggregator = isPerfMinuteLogEnabled(process.env.PERF_MINUTE_LOG)
@@ -922,6 +929,22 @@ const backgroundJobMetrics: BackgroundJobMetrics = createBackgroundJobMetrics()
 // runtime/snapshot/completion/journal/jobs). Същите 1s/10s прозорци като
 // backgroundJobMetrics; snapshot-ва се в 1s forensic tick-а заедно с тях.
 const mainThreadTimings: MainThreadTimingMetrics = createMainThreadTimingMetrics()
+// [slow-loop] — синхронните node:sqlite операции на главната нишка, в ОТДЕЛЕН
+// екземпляр (група 'sqlite', вложена в горните операции — не влиза в CPU
+// incident контекста и не се събира с тях). Само 1 s прозорецът се чете.
+let sqliteTimings: MainThreadTimingMetrics | null = null
+if (slowLoopConfig.sqliteTiming) {
+  try {
+    const metrics = createMainThreadTimingMetrics(undefined, { nestedGroups: true })
+    if (installSqliteTiming((label, durationMs) => metrics.record('sqlite', label, durationMs)) !== null) sqliteTimings = metrics
+    else console.warn('[slow-loop] SQLite timing not installed (API unavailable)')
+  } catch (error) {
+    console.warn('[slow-loop] SQLite timing not installed:', error instanceof Error ? error.message : String(error))
+  }
+}
+const slowLoopCollector: SlowLoopCollector | null = slowLoopConfig.enabled
+  ? createSlowLoopCollector({ thresholdMs: slowLoopConfig.thresholdMs, sqliteTiming: sqliteTimings !== null })
+  : null
 // Phase 0C — game worker batch forensics (round trip vs worker wall vs worker
 // thread CPU), същите 1s/10s прозорци.
 const gameWorkerBatchMetrics: GameWorkerBatchMetrics = createGameWorkerBatchMetrics()
@@ -33080,6 +33103,26 @@ try {
     // (не само при spike), за да няма cumulative false attribution.
     const oneSecondMainThreadTimings = mainThreadTimings.snapshotOneSecondAndReset()
     const oneSecondGameWorkerBatches = gameWorkerBatchMetrics.snapshotOneSecondAndReset()
+    // [slow-loop] — СЪЩИТЕ вече снети 1 s прозорци + бавните прозорци от
+    // event-loop опашката; независимо от CPU incident праговете по-долу.
+    const oneSecondSqlite = sqliteTimings !== null ? sqliteTimings.snapshotOneSecondAndReset() : null
+    if (slowLoopCollector !== null) {
+      try {
+        const slow = eventLoopMonitor.drainSlowSamples()
+        slowLoopCollector.observeSecond({
+          slowSamples: slow.samples,
+          droppedSlowSamples: slow.dropped,
+          droppedSlowMaxMs: slow.droppedMaxMs,
+          mainThread: oneSecondMainThreadTimings,
+          sqlite: oneSecondSqlite,
+          gc: oneSecondGc,
+          backgroundJobs: oneSecondBackgroundJobs,
+          activity: oneSecondActivity,
+        })
+      } catch {
+        // диагностика — никога не пречи на incident пътя
+      }
+    }
 
     if (snap.processCpuNowPercent === null) return
 
@@ -33170,6 +33213,17 @@ try {
           eventLoopDelayMaxMs: eventLoopMonitor.drainMaxDelayMs(),
         })
         if (perfMinuteLine !== null) console.log(perfMinuteLine)
+      } catch {
+        // мониторинг — никога не пречи на incident пътя
+      }
+    }
+
+    // [slow-loop] — най-много един ред на bucket и само при бавен прозорец.
+    if (slowLoopCollector !== null) {
+      try {
+        sqliteTimings?.snapshotTenSecondAndReset()
+        const slowLoopLine = slowLoopCollector.flush(Date.now())
+        if (slowLoopLine !== null) console.log(slowLoopLine)
       } catch {
         // мониторинг — никога не пречи на incident пътя
       }
