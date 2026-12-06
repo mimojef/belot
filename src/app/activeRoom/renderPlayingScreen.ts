@@ -64,6 +64,7 @@ import {
 import { getViewportStageMetrics, isPhoneLayoutViewport } from '../../ui/layout/viewportStage'
 import { computeSeatCountdownRemainingMs, resolveHumanTurnTimeoutMs } from './reactionCountdown'
 import { sharedServerClock } from '../network/serverClock'
+import { reportBelotHandTapOutcome } from '../diagnostics/belotHandTapSignal'
 
 const PLAY_CARD_ENTRY_ANIMATION_MS = 400
 const COMPLETED_TRICK_PREVIEW_MS = 220
@@ -2481,6 +2482,7 @@ export function renderPlayingScreen(options: RenderPlayingScreenOptions): void {
     declarationKeys: string[] = [],
   ): void {
     if (cache.pendingPlayCardSent || !canSubmitHandCard(cardId)) {
+      reportBelotHandTapOutcome('blocked')
       return
     }
 
@@ -2511,6 +2513,7 @@ export function renderPlayingScreen(options: RenderPlayingScreenOptions): void {
       cache.submittedDeclarationKeys = previousSubmittedDeclarationKeys
       cache.lastPlayedCardRect = null
       playedCardFlySourceByCache.delete(cache)
+      reportBelotHandTapOutcome('blocked')
       return
     }
 
@@ -2556,6 +2559,7 @@ export function renderPlayingScreen(options: RenderPlayingScreenOptions): void {
         if (!canSubmitHandCard(cardId)) {
           cache.pendingDeclarationPrompt = null
           removeDeclarationPrompt(root)
+          reportBelotHandTapOutcome('blocked')
           return
         }
 
@@ -2597,6 +2601,7 @@ export function renderPlayingScreen(options: RenderPlayingScreenOptions): void {
 
   function handleHandCardChoice(button: HTMLButtonElement, cardId: string): void {
     if (isTouchClickRetargetedAwayFrom(cardId)) {
+      reportBelotHandTapOutcome('retarget')
       return
     }
 
@@ -2605,6 +2610,7 @@ export function renderPlayingScreen(options: RenderPlayingScreenOptions): void {
       cache.pendingDeclarationPrompt !== null ||
       !canSubmitHandCard(cardId)
     ) {
+      reportBelotHandTapOutcome('blocked')
       return
     }
 

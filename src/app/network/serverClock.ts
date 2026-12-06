@@ -15,9 +15,17 @@
  */
 
 const MAX_SAMPLES = 8
-// Скок на клиентския часовник (ръчна промяна, sleep/resume) — старите
-// samples стават невалидни.
+// Скок на клиентския часовник (ръчна промяна, синхронизация, sleep/resume) —
+// старите samples стават невалидни. Разпознава се по промяна на разликата
+// Date.now − монотонен часовник (06.12.2026): закъсняла доставка (мрежа, зает
+// браузър) НЕ променя тази разлика и вече не изтрива най-добрите samples —
+// преди това sample, закъснял с > 2 s, заместваше оценката и лентата показваше
+// с толкова повече оставащо време (production: остатък 2,4 s показан като 5 s).
 const CLOCK_JUMP_RESET_MS = 2000
+
+function defaultMonotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()
+}
 
 export type ServerClock = {
   recordServerNowSample: (serverNow: unknown, receivedAt?: number) => void
@@ -26,9 +34,11 @@ export type ServerClock = {
   reset: () => void
 }
 
-export function createServerClock(): ServerClock {
+export function createServerClock(options: { monotonicNow?: () => number } = {}): ServerClock {
+  const monotonicNow = options.monotonicNow ?? defaultMonotonicNow
   let samples: number[] = []
   let offsetMs = 0
+  let wallMinusMonotonic: number | null = null
 
   function recordServerNowSample(serverNow: unknown, receivedAt: number = Date.now()): void {
     if (typeof serverNow !== 'number' || !Number.isFinite(serverNow) || serverNow <= 0) {
@@ -36,10 +46,12 @@ export function createServerClock(): ServerClock {
     }
 
     const sample = serverNow - receivedAt
+    const drift = receivedAt - monotonicNow()
 
-    if (samples.length > 0 && Math.abs(sample - offsetMs) > CLOCK_JUMP_RESET_MS) {
+    if (wallMinusMonotonic !== null && Math.abs(drift - wallMinusMonotonic) > CLOCK_JUMP_RESET_MS) {
       samples = []
     }
+    wallMinusMonotonic = drift
 
     samples.push(sample)
     if (samples.length > MAX_SAMPLES) {
@@ -56,6 +68,7 @@ export function createServerClock(): ServerClock {
   function reset(): void {
     samples = []
     offsetMs = 0
+    wallMinusMonotonic = null
   }
 
   return {

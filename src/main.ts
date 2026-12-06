@@ -22,6 +22,7 @@ import {
 import { createActiveRoomFlowController } from './app/activeRoom/createActiveRoomFlowController'
 import { createBelotLagBrowserDeps } from './app/diagnostics/belotLagBrowserDeps'
 import { createBelotLagDiagnostics, observeBelotLagClient, observeBelotLagClientOptions } from './app/diagnostics/belotLagDiagnostics'
+import { setBelotHandTapListener } from './app/diagnostics/belotHandTapSignal'
 import {
   isMatchEndedPreviewRequest,
   renderMatchEndedPreview,
@@ -9430,6 +9431,7 @@ const belotLagDiagnostics = createBelotLagDiagnostics(createBelotLagBrowserDeps(
   isConnected: () => client.isConnected(),
   getBufferedAmount: () => client.getBufferedAmount(),
 }))
+setBelotHandTapListener((outcome) => belotLagDiagnostics.onHandTapOutcome(outcome))
 
 client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(observeBelotLagClientOptions(belotLagDiagnostics, {
   onOpen: () => {

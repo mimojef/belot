@@ -1,8 +1,26 @@
 // Браузърните зависимости на диагностиката за лаг (виж belotLagDiagnostics.ts).
-import type { BelotLagDeps } from './belotLagDiagnostics'
+import { LAG_TAP, type BelotLagDeps } from './belotLagDiagnostics'
 
 const BASE_PATH = '/api/belot-lag'
 const LONG_TASK_MIN_MS = 250
+// Прозорци върху масата (анонси, „Долу картите“, поемане от бот, модални диалози).
+const TAP_DIALOG_SELECTOR = '[data-declaration-prompt-root], [data-sweep-offer-prompt-root], [data-bot-takeover-overlay], [role="dialog"], [aria-modal="true"]'
+const TAP_HAND_CARD_SELECTOR = '[data-playing-bottom-hand-host] [data-card-id]'
+
+type TapTarget = { closest?: (selector: string) => { classList?: { contains: (name: string) => boolean }; hasAttribute?: (name: string) => boolean } | null }
+
+/**
+ * Категория на докосването само по атрибутите на целта (без координати и без
+ * съдържание на картите): разрешена/неразрешена карта, прозорец или друго.
+ */
+export function classifyBelotTapTarget(target: unknown): number {
+  const el = target as TapTarget | null
+  if (!el || typeof el.closest !== 'function') return LAG_TAP.other
+  if (el.closest(TAP_DIALOG_SELECTOR)) return LAG_TAP.dialog
+  const card = el.closest(TAP_HAND_CARD_SELECTOR)
+  if (!card) return LAG_TAP.other
+  return card.classList?.contains('play-hand-card--active') && !card.hasAttribute?.('disabled') ? LAG_TAP.ok : LAG_TAP.bad
+}
 
 export function createBelotLagBrowserDeps(input: {
   build: string
@@ -63,10 +81,11 @@ export function createBelotLagBrowserDeps(input: {
     },
     attachListeners: (handlers) => {
       const onVisibility = (): void => handlers.onVisibility(document.visibilityState === 'hidden')
+      const onPointerDown = (event: Event): void => handlers.onPointerDown(classifyBelotTapTarget(event.target))
       window.addEventListener('online', handlers.onOnline)
       window.addEventListener('offline', handlers.onOffline)
       document.addEventListener('visibilitychange', onVisibility)
-      document.addEventListener('pointerdown', handlers.onPointerDown, { passive: true, capture: true })
+      document.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true })
       let observer: PerformanceObserver | null = null
       try {
         if (PerformanceObserver.supportedEntryTypes?.includes('longtask')) {
@@ -84,7 +103,7 @@ export function createBelotLagBrowserDeps(input: {
         window.removeEventListener('online', handlers.onOnline)
         window.removeEventListener('offline', handlers.onOffline)
         document.removeEventListener('visibilitychange', onVisibility)
-        document.removeEventListener('pointerdown', handlers.onPointerDown, { capture: true })
+        document.removeEventListener('pointerdown', onPointerDown, { capture: true })
         observer?.disconnect()
       }
     },

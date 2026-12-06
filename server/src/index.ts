@@ -593,6 +593,7 @@ import {
 import { createGameWorkerBatchMetrics, type GameWorkerBatchMetrics } from './monitoring/gameWorkerBatchMetrics.js'
 import { createStartupTimeline, type StartupShadowTotals, type StartupTimeline } from './monitoring/startupTimeline.js'
 import { createEventLoopMonitor } from './monitoring/eventLoopHealth.js'
+import { createPerfMinuteAggregator, isPerfMinuteLogEnabled } from './monitoring/perfMinuteAggregator.js'
 import {
   createForensicRingBuffer,
   createBucketAccumulator,
@@ -906,6 +907,11 @@ let monitoringHistoryPurgeIntervalId: ReturnType<typeof setInterval> | null = nu
 // ─── CPU incident forensics (отделен слой, не пипа monitoring_history) ────────
 const activityCounters: ActivityCounters = createActivityCounters()
 const eventLoopMonitor = createEventLoopMonitor()
+// [perf-minute] (лаг диагностика, Етап 5) — захранва се от 10 s bucket tick-а,
+// без собствен таймер; PERF_MINUTE_LOG=0 го изключва.
+const perfMinuteAggregator = isPerfMinuteLogEnabled(process.env.PERF_MINUTE_LOG)
+  ? createPerfMinuteAggregator()
+  : null
 const cpuForensicRingBuffer: ForensicRingBuffer = createForensicRingBuffer()
 const cpuBucketAccumulator: BucketAccumulator = createBucketAccumulator()
 const cpuIncidentDetector: CpuIncidentDetector = createCpuIncidentDetector()
@@ -33154,6 +33160,20 @@ try {
       backgroundJobs: backgroundJobMetrics.snapshotTenSecondAndReset(),
       gc: gcMetrics.snapshotTenSecondAndReset(),
     })
+
+    if (perfMinuteAggregator !== null) {
+      try {
+        const perfMinuteLine = perfMinuteAggregator.observeBucket({
+          monotonicNowMs: performance.now(),
+          roomSnapshotWrite: bucket.backgroundJobs.roomSnapshotWrite,
+          eventLoopDelayP99Ms: bucket.eventLoopDelayP99Ms,
+          eventLoopDelayMaxMs: eventLoopMonitor.drainMaxDelayMs(),
+        })
+        if (perfMinuteLine !== null) console.log(perfMinuteLine)
+      } catch {
+        // мониторинг — никога не пречи на incident пътя
+      }
+    }
 
     cpuForensicRingBuffer.push(bucket)
     cpuIncidentDetector.observeBucket(bucket, cpuForensicRingBuffer.toArray())

@@ -13,7 +13,8 @@
 import { readFileSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
 import { Readable } from 'node:stream'
-import { createBelotLagDiagnostics, observeBelotLagClient, observeBelotLagClientOptions, getLagThresholdMs, LAG_EVENT, LAG_WATCHDOG2_MS, type BelotLagListeners, type BelotLagReport } from '../src/app/diagnostics/belotLagDiagnostics.js'
+import { createBelotLagDiagnostics, observeBelotLagClient, observeBelotLagClientOptions, getLagThresholdMs, LAG_EVENT, LAG_TAP, LAG_TRIGGERS, LAG_WATCHDOG2_MS, type BelotLagListeners, type BelotLagReport } from '../src/app/diagnostics/belotLagDiagnostics.js'
+import { classifyBelotTapTarget } from '../src/app/diagnostics/belotLagBrowserDeps.js'
 import * as server from '../server/src/diagnostics/belotLagDiagnostics.js'
 
 let passed = 0
@@ -319,6 +320,120 @@ for (const status of [403, 404]) {
   ok(!/Date\.now|setInterval|localStorage|console\./.test(source), 'само монотонен часовник; без setInterval, localStorage и console')
 }
 
+console.log('\n[D] 06.12.2026 — времева корелация, докосвания в хода, потиснати епизоди')
+{
+  // D1 — production (маса 305d9a3b, 19:37:54 → 19:38:03): long task 1100 ms, после 9 s
+  // нормална игра, после закъсняло (1718 ms) чуждо състояние. Тежкият кадър НЕ е причина.
+  const w = createWorld({ turnMs: 5_000 })
+  await start(w)
+  w.listeners!.onLongTask(1_100, w.now)
+  for (let i = 0; i < 6; i++) { w.state(); await w.advance(1_500) }
+  w.state({ sentAgo: 30 + 1_718 })
+  await settle(w)
+  const r = w.posts[0]
+  ok(r?.trigger === 'late_state' && r.cls === 'ws_delay', 'D1 тежък кадър 9 s по-рано → ws_delay (не js_block)', r && { trigger: r.trigger, cls: r.cls, sum: r.sum })
+  ok(r?.sum.longTaskMs === 1_100 && r.sum.jsCorrMs === 0, 'D1 longTaskMs се пази (съвместимост), jsCorrMs = 0', r?.sum)
+}
+{
+  // D2 — истинско блокиране: главната нишка е заета точно докато съобщението чака.
+  const w = createWorld({ turnMs: 5_000 })
+  await start(w)
+  w.block(1_700)
+  w.listeners!.onLongTask(1_700, w.now)
+  w.state({ sentAgo: 30 + 1_718 })
+  await settle(w)
+  const r = w.posts[0]
+  ok(r?.cls === 'js_block' && (r.sum.jsCorrMs ?? 0) >= 1_600, 'D2 блокиране в интервала на закъснението → js_block', r && { cls: r.cls, sum: r.sum })
+}
+{
+  // D3 — броячи за КОНКРЕТНИЯ ход: само докато ходът е мой и преди изпратено действие.
+  const w = createWorld({ turnMs: 5_000 })
+  await start(w)
+  w.listeners!.onPointerDown(LAG_TAP.bad) // не е моят ход → не се брои
+  w.state({ myTurn: true })
+  await w.advance(300)
+  w.listeners!.onPointerDown(LAG_TAP.bad); w.listeners!.onPointerDown(LAG_TAP.bad)
+  w.listeners!.onPointerDown(LAG_TAP.dialog)
+  w.listeners!.onPointerDown(LAG_TAP.other); w.listeners!.onPointerDown()
+  w.diag.onHandTapOutcome('retarget')
+  w.diag.onHandTapOutcome('blocked')
+  await w.advance(4_900)
+  w.state({ bot: true }) // таймаут → бот поема хода
+  await settle(w)
+  const r = w.posts[0]
+  ok(r?.trigger === 'missed_turn' && JSON.stringify(r.ext?.taps) === JSON.stringify([0, 2, 1, 2, 1, 1]), 'D3 пропуснат ход → taps за хода: ok0 bad2 dialog1 other2 retarget1 blocked1', r && { trigger: r.trigger, ext: r.ext, pointerDowns: r.sum.pointerDowns })
+  // Броячите са за всеки ход поотделно; след изпратено действие не се брои.
+  const w2 = createWorld({ turnMs: 5_000 })
+  await start(w2)
+  w2.state({ myTurn: true }); await w2.advance(200)
+  for (let i = 0; i < 3; i++) w2.listeners!.onPointerDown(LAG_TAP.bad)
+  await w2.advance(4_900); w2.state({ bot: true }); await w2.advance(500); w2.state() // ход A — пропуснат
+  await w2.advance(61_000)
+  w2.state({ myTurn: true }); await w2.advance(200) // ход B — изигран
+  w2.listeners!.onPointerDown(LAG_TAP.ok)
+  w2.diag.onSubmit('play'); w2.diag.onSubmitSent('play')
+  w2.listeners!.onPointerDown(LAG_TAP.bad); w2.diag.onHandTapOutcome('blocked') // след изпращане — не се броят
+  await w2.advance(60); w2.state(); await w2.advance(1_000)
+  w2.state({ myTurn: true }); await w2.advance(200) // ход C — пропуснат
+  w2.listeners!.onPointerDown(LAG_TAP.other)
+  await w2.advance(4_900); w2.state({ bot: true })
+  await settle(w2)
+  const taps = w2.posts.map((p) => JSON.stringify(p.ext?.taps))
+  ok(w2.posts.length === 2 && taps[0] === '[0,3,0,0,0,0]' && taps[1] === '[0,0,0,1,0,0]', 'D3 два пропуснати хода → броячи само за своя ход (без докосванията след изпратено действие)', { triggers: w2.posts.map((p) => p.trigger), taps })
+}
+{
+  // D4 — потиснати от 60-секундния лимит епизоди: броят се по тип и излизат в следващия отчет.
+  const w = createWorld({ turnMs: 5_000 })
+  await start(w)
+  w.state({ sentAgo: 30 + 2_000 }); await settle(w) // епизод 1 (late_state), приключен
+  ok(w.posts.length === 1 && w.posts[0]!.ext === undefined, 'D4 първият отчет — без потиснати', w.posts[0]?.ext)
+  for (let i = 0; i < 3; i++) { w.state({ sentAgo: 30 + 2_000 }); await w.advance(2_000) }
+  w.block(2_000); await w.advance(1_100) // закъснял heartbeat → js_stall (потиснат)
+  await w.advance(30_000)
+  w.state({ sentAgo: 30 + 2_000 }); await settle(w) // епизод 2
+  const sup = w.posts[1]?.ext?.sup
+  const at = (name: string): number => sup?.[LAG_TRIGGERS.indexOf(name as never)] ?? -1
+  ok(w.posts.length === 2 && at('late_state') === 3 && at('js_stall') === 1 && sup!.reduce((a, b) => a + b, 0) === 4, 'D4 вторият отчет носи потиснатите: late_state 3, js_stall 1', sup)
+  await w.advance(61_000)
+  w.state({ sentAgo: 30 + 2_000 }); await settle(w)
+  ok(w.posts.length === 3 && w.posts[2]!.ext?.sup === undefined, 'D4 броячите се нулират след изпращане', w.posts[2]?.ext)
+}
+{
+  // D5 — ограничена памет: броячите имат таван, без масиви, растящи с времето.
+  const w = createWorld({ turnMs: 5_000 })
+  await start(w)
+  w.state({ sentAgo: 30 + 2_000 }); await settle(w)
+  for (let i = 0; i < 2_000; i++) w.state({ sentAgo: 30 + 2_000 })
+  await w.advance(61_000)
+  w.state({ sentAgo: 30 + 2_000 }); await settle(w)
+  ok(w.posts[1]?.ext?.sup?.[LAG_TRIGGERS.indexOf('late_state')] === 999, 'D5 2000 потиснати → таван 999', w.posts[1]?.ext)
+  w.state({ myTurn: true }); for (let i = 0; i < 5_000; i++) w.listeners!.onPointerDown(LAG_TAP.bad)
+  await w.advance(5_100); w.state({ bot: true }); await w.advance(61_000); await settle(w)
+}
+{
+  // D6 — сървърът: незадължителни полета; стар отчет без тях остава валиден.
+  const base = { v: 1, build: 'b', roomId: 'room-1', connectionId: 'conn-1', trigger: 'missed_turn', cls: 'missed_turn', turnMs: 5000, thresholdMs: 1500, serverAt: null,
+    sum: { deliveryMs: 7, renderMs: 90, stallMs: 0, ackMs: 0, watchdog1LateMs: 0, watchdog2LateMs: 0, longTaskMs: 0, probe: 0, pointerDowns: 5, closed: false, hidden: false }, ev: [[0, 21, 5159, 5]] }
+  const fmt = (r: any): any => JSON.parse(server.formatBelotLagLogLine(server.parseBelotLagReport(r)!, { now: 1e12, currentConnectionId: 'conn-1', roomMatch: true, seat: 'bottom' }).slice(12))
+  const sup = new Array(LAG_TRIGGERS.length).fill(0); sup[LAG_TRIGGERS.indexOf('late_state')] = 3
+  const line = fmt({ ...base, sum: { ...base.sum, jsCorrMs: 12 }, ext: { taps: [0, 4, 0, 1, 0, 0], sup } })
+  ok(JSON.stringify(line.taps) === '{"bad":4,"other":1}' && JSON.stringify(line.sup) === '{"late_state":3}' && line.sum.jsCorrMs === 12, 'D6 редът показва taps, sup и jsCorrMs с имена', line)
+  ok(server.parseBelotLagReport(base) !== null && fmt(base).taps === undefined, 'D6 стар отчет (без ext/jsCorrMs) — валиден, без нови полета')
+  const bad = fmt({ ...base, sum: { ...base.sum, jsCorrMs: 1.5 }, ext: { taps: [1, 2], sup: [-1, 0, 0, 0, 0, 0, 0, 0] } })
+  ok(bad.taps === undefined && bad.sup === undefined && bad.sum.jsCorrMs === undefined && bad.trigger === 'missed_turn', 'D6 невалидни незадължителни полета се пропускат, отчетът остава', bad)
+  ok(fmt({ ...base, ext: { taps: [1000, 0, 0, 0, 0, 0] } }).taps === undefined, 'D6 брояч над тавана — отхвърлен')
+}
+{
+  // D7 — категория на докосването само по атрибутите на целта.
+  const el = (map: Record<string, any>) => ({ closest: (selector: string) => map[selector.startsWith('[data-declaration') ? 'dialog' : 'card'] ?? null })
+  const card = (active: boolean, disabled: boolean) => ({ classList: { contains: (n: string) => active && n === 'play-hand-card--active' }, hasAttribute: (n: string) => disabled && n === 'disabled' })
+  ok(classifyBelotTapTarget(null) === LAG_TAP.other && classifyBelotTapTarget({}) === LAG_TAP.other, 'D7 без елемент → other')
+  ok(classifyBelotTapTarget(el({ dialog: {} })) === LAG_TAP.dialog, 'D7 в прозорец → dialog')
+  ok(classifyBelotTapTarget(el({ card: card(true, false) })) === LAG_TAP.ok, 'D7 разрешена карта → ok')
+  ok(classifyBelotTapTarget(el({ card: card(false, true) })) === LAG_TAP.bad && classifyBelotTapTarget(el({ card: card(true, true) })) === LAG_TAP.bad, 'D7 затъмнена/забранена карта → bad')
+  ok(classifyBelotTapTarget(el({})) === LAG_TAP.other, 'D7 друга част на екрана → other')
+}
+
 console.log('\n[S] сървър')
 const sample = (): any => ({ v: 1, build: '20261201-abc', roomId: '537f4378-375a-4d06-b3cf-072ef3ae34c3', connectionId: 'conn-1', trigger: 'watchdog', cls: 'ws_stuck', turnMs: 5000, thresholdMs: 1500, serverAt: 1_000_000,
   sum: { deliveryMs: 0, renderMs: 10, stallMs: 0, ackMs: 0, watchdog1LateMs: 3, watchdog2LateMs: 4, longTaskMs: 0, probe: 1, pointerDowns: 0, closed: true, hidden: false }, ev: [[-1500, 4, 5, 1], [0, 7, 1500, 3]] })
@@ -430,6 +545,9 @@ console.log('\n[I] изолация')
   ok(num('BID_RESYNC_RESPONSE_TIMEOUT_MS') === LAG_WATCHDOG2_MS, 'вторият watchdog срок съвпада')
   ok(!/[bB]elotLag|lagDiagnostics/.test(controller), 'контролерът на масата не знае за диагностиката')
   ok(Object.entries(LAG_EVENT).every(([name, code]) => server.LAG_EVENT_NAMES[code] === name) && server.LAG_EVENT_NAMES.length === Object.keys(LAG_EVENT).length + 1, 'кодовете на клиента и имената на сървъра съвпадат')
+  ok(Object.entries(LAG_TAP).every(([name, i]) => server.BELOT_LAG_TAP_NAMES[i] === name) && server.BELOT_LAG_TAP_NAMES.length === Object.keys(LAG_TAP).length, 'видовете докосвания на клиента и сървъра съвпадат')
+  const playing = readFileSync('src/app/activeRoom/renderPlayingScreen.ts', 'utf8')
+  ok(!/[bB]elotLag|lagDiagnostics/.test(playing) && (playing.match(/reportBelotHandTapOutcome\(/g) ?? []).length === 5, 'ръката съобщава само изхода на click (5 места), без връзка с диагностиката')
   const serverSource = readFileSync('server/src/diagnostics/belotLagDiagnostics.ts', 'utf8')
   ok(!/sqlite|\.prepare\(|setInterval|writeFile|appendFile/i.test(serverSource), 'сървърната част е без SQLite, файлове и таймери')
 }

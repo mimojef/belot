@@ -25,6 +25,16 @@ export const LAG_EVENT = {
 } as const
 
 export const LAG_TRIGGERS = ['watchdog', 'late_ack', 'late_state', 'late_render', 'js_stall', 'missed_turn', 'late_action', 'connection_lost'] as const
+/**
+ * Докосвания по време на СОБСТВЕНИЯ ход (броячи за конкретния ход, 06.12.2026):
+ * ok — разрешена карта; bad — неразрешена (затъмнена) карта; dialog — в активен
+ * прозорец; other — друга част на екрана; retarget — click на карта, отпаднал
+ * заради retargeting; blocked — click, спрян от друго клиентско условие.
+ * Реда пази сървърът (BELOT_LAG_TAP_NAMES).
+ */
+export const LAG_TAP = { ok: 0, bad: 1, dialog: 2, other: 3, retarget: 4, blocked: 5 } as const
+const TAP_KINDS = 6
+const COUNTER_MAX = 999
 export type LagTrigger = (typeof LAG_TRIGGERS)[number]
 export const LAG_CLASSES = ['ws_stuck', 'network', 'ws_delay', 'js_block', 'mixed', 'render_delay', 'missed_turn', 'late_action', 'hidden_tab', 'other'] as const
 export type LagClass = (typeof LAG_CLASSES)[number]
@@ -65,6 +75,7 @@ export const LAG_PROBE_TIMEOUT_MS = 3_000
 const PROBE_MIN_INTERVAL_MS = 60_000
 const MAX_PROBES_PER_PAGE = 10
 const OFFSET_BUCKET_MS = 5 * 60_000
+const LONG_TASK_RING = 8
 const MAX_INT = 600_000
 /** Таб във фон: кадрите и таймерите са забавени нормално — не се броят. */
 const HIDDEN_FLAG = 4
@@ -117,12 +128,22 @@ export type LagSummary = {
   closed: boolean
   hidden: boolean
   pointerDowns: number
+  /**
+   * JavaScript блокиране, което се ЗАСТЪПВА по време с конкретното мрежово
+   * закъснение (състояние/ACK; 06.12.2026). Липсва (стар запис) -> както преди:
+   * максимумите за целия прозорец.
+   */
+  jsCorrMs?: number
 }
 
 /** Разграничаване по измереното — без предположения за първопричината. */
 export function classifyLagEpisode(trigger: LagTrigger, s: LagSummary, thresholdMs: number): LagClass {
   if (s.hidden) return 'hidden_tab'
-  const js = Math.max(s.stallMs, s.watchdog1LateMs, s.watchdog2LateMs, s.longTaskMs)
+  const jsWindow = Math.max(s.stallMs, s.watchdog1LateMs, s.watchdog2LateMs, s.longTaskMs)
+  // За мрежово закъснение се брои само блокиране, засечено в същото време (закъснял
+  // watchdog таймер е по дефиниция в интервала на чакането); тежък кадър секунди
+  // по-рано не е причина за закъсняло по-късно състояние.
+  const js = s.jsCorrMs === undefined ? jsWindow : Math.max(s.jsCorrMs, s.watchdog1LateMs, s.watchdog2LateMs)
   const net = Math.max(s.deliveryMs, s.ackMs)
   const jsBlocked = js >= thresholdMs * 0.6
   const netDelayed = net >= thresholdMs || s.closed || trigger === 'watchdog' || trigger === 'connection_lost'
@@ -130,7 +151,7 @@ export function classifyLagEpisode(trigger: LagTrigger, s: LagSummary, threshold
   if (jsBlocked && s.probe <= 1 && !s.closed && net <= js * 1.25 + 750) return 'js_block'
   if (jsBlocked && netDelayed) return 'mixed'
   if (netDelayed) return s.probe === 1 ? 'ws_stuck' : s.probe >= 2 ? 'network' : 'ws_delay'
-  if (jsBlocked) return 'js_block'
+  if (jsWindow >= thresholdMs * 0.6) return 'js_block'
   if (s.renderMs >= thresholdMs) return 'render_delay'
   if (trigger === 'missed_turn') return 'missed_turn'
   if (trigger === 'late_action') return 'late_action'
@@ -152,13 +173,20 @@ export type BelotLagReport = {
   sum: LagSummary
   /** [ms спрямо началото на епизода, код, a, b] */
   ev: number[][]
+  /**
+   * Незадължително (06.12.2026; стар сървър го игнорира):
+   * taps — докосванията в хода на епизода, по реда на LAG_TAP;
+   * sup — потиснати от 60-секундния лимит епизоди след предишния отчет, по реда на LAG_TRIGGERS.
+   */
+  ext?: { taps?: number[]; sup?: number[] }
 }
 
 export type BelotLagListeners = {
   onOnline: () => void
   onOffline: () => void
   onVisibility: (hidden: boolean) => void
-  onPointerDown: () => void
+  /** category — LAG_TAP.ok/bad/dialog/other (по целта на докосването); липсва -> other. */
+  onPointerDown: (category?: number) => void
   onLongTask: (durationMs: number, endedAt: number) => void
 }
 
@@ -229,6 +257,13 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
   let renderReported = false
   let longTaskMaxMs = 0
   let longTaskMaxAt = -Infinity
+  // Последните long task-ове (начало/край) — за времева корелация със закъснение.
+  const longTaskStarts = new Float64Array(LONG_TASK_RING)
+  const longTaskEnds = new Float64Array(LONG_TASK_RING)
+  let longTaskCount = 0
+  // Докосвания в текущия собствен ход (нулират се при нов ход) и потиснати епизоди.
+  const turnTaps: number[] = new Array(TAP_KINDS).fill(0)
+  const suppressed: number[] = new Array(LAG_TRIGGERS.length).fill(0)
 
   let probeCount = 0
   let lastProbeAt = -Infinity
@@ -240,6 +275,7 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
     thresholdMs: number
     turnMs: number
     pointerDowns: number
+    taps: number[]
     hidden: boolean
     timerId: number
   } | null = null
@@ -301,6 +337,17 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
     renderPendingAt = -1
     longTaskMaxMs = 0
     longTaskMaxAt = -Infinity
+    longTaskCount = 0
+    turnTaps.fill(0)
+    suppressed.fill(0)
+  }
+
+  /** Брояч за ТЕКУЩИЯ собствен ход, преди изпратено действие. */
+  function countTap(kind: number): void {
+    if (turnPhase === PHASE.none || turnSubmitted) return
+    // Картите в ръката се играят само в разиграването; при цепене/обявяване са „друго“.
+    const k = (kind === LAG_TAP.ok || kind === LAG_TAP.bad) && turnPhase !== PHASE.playing ? LAG_TAP.other : kind
+    if (turnTaps[k]! < COUNTER_MAX) turnTaps[k]! += 1
   }
 
   function startWatching(nextRoomId: string): void {
@@ -316,14 +363,19 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
         if (hidden && episode !== null) episode.hidden = true
         mark(LAG_EVENT.visibility, hidden ? 1 : 0)
       },
-      onPointerDown: () => {
+      onPointerDown: (category) => {
         if (turnPhase !== PHASE.none && !turnSubmitted) turnPointerDowns += 1
+        countTap(category === LAG_TAP.ok || category === LAG_TAP.bad || category === LAG_TAP.dialog ? category : LAG_TAP.other)
       },
       onLongTask: (durationMs, endedAt) => {
         if (durationMs >= longTaskMaxMs || endedAt - longTaskMaxAt > REPORT_WINDOW_MS) {
           longTaskMaxMs = durationMs
           longTaskMaxAt = endedAt
         }
+        const i = longTaskCount % LONG_TASK_RING
+        longTaskStarts[i] = endedAt - durationMs
+        longTaskEnds[i] = endedAt
+        longTaskCount += 1
       },
     })
     scheduleHeartbeat()
@@ -428,6 +480,7 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
       turnAt = now
       turnSubmitted = false
       turnPointerDowns = 0
+      turnTaps.fill(0)
       mark(LAG_EVENT.myTurn, deadline > 0 && Number.isFinite(currentOffset()) ? deadline - (now + currentOffset()) : 0, phase)
     }
   }
@@ -475,11 +528,44 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
   function openEpisode(trigger: LagTrigger): void {
     const now = deps.now()
     if (!watching || episode !== null) return
-    if (now - lastEpisodeAt < EPISODE_MIN_INTERVAL_MS || reportCount >= MAX_REPORTS_PER_PAGE) return
+    if (now - lastEpisodeAt < EPISODE_MIN_INTERVAL_MS || reportCount >= MAX_REPORTS_PER_PAGE) {
+      // Лимитът остава; само се брои колко епизода по тип не са отчетени (O(1), с таван).
+      const i = LAG_TRIGGERS.indexOf(trigger)
+      if (i >= 0 && suppressed[i]! < COUNTER_MAX) suppressed[i]! += 1
+      return
+    }
     lastEpisodeAt = now
     reportCount += 1
-    episode = { trigger, at: now, connectionId, thresholdMs: threshold(), turnMs, pointerDowns: turnPointerDowns, hidden: recentlyHidden(now), timerId: 0 }
+    episode = { trigger, at: now, connectionId, thresholdMs: threshold(), turnMs, pointerDowns: turnPointerDowns, taps: turnTaps.slice(), hidden: recentlyHidden(now), timerId: 0 }
     armSettle()
+  }
+
+  /**
+   * JS блокиране (heartbeat/watchdog закъснение, long task), застъпващо се по
+   * време с най-закъснелите сигнали (състояние, ACK) — колко ms от закъснението
+   * се покриват от блокирания JavaScript. 0 — няма времева връзка.
+   */
+  function correlatedJsMs(list: number[][], since: number, thresholdMs: number): number {
+    const blocks: number[][] = []
+    for (const [t, code, a, b] of list) {
+      if (code === LAG_EVENT.jsStall && a! > 0) blocks.push([t! - a!, t!])
+      else if ((code === LAG_EVENT.watchdog1 || code === LAG_EVENT.watchdog2) && b! > 0) blocks.push([t! - b!, t!])
+    }
+    for (let n = Math.max(0, longTaskCount - LONG_TASK_RING); n < longTaskCount; n += 1) {
+      const i = n % LONG_TASK_RING
+      if (longTaskEnds[i]! >= since) blocks.push([longTaskStarts[i]!, longTaskEnds[i]!])
+    }
+    if (blocks.length === 0) return 0
+    let best = 0
+    for (const [t, code, a, b] of list) {
+      const isState = code === LAG_EVENT.state && (b! & HIDDEN_FLAG) === 0
+      if (!(isState || code === LAG_EVENT.ack) || a! < thresholdMs * 0.6) continue
+      const from = t! - a!
+      let covered = 0
+      for (const [start, end] of blocks) covered += Math.max(0, Math.min(end!, t!) - Math.max(start!, from))
+      best = Math.max(best, Math.min(a!, covered))
+    }
+    return Math.round(best)
   }
 
   function armSettle(): void {
@@ -525,7 +611,11 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
       else if (code === LAG_EVENT.probe) sum.probe = b!
       else if (code === LAG_EVENT.closeCalled || code === LAG_EVENT.socketClosed) sum.closed = true
     }
+    sum.jsCorrMs = int(correlatedJsMs(list, since, current.thresholdMs))
     const offset = currentOffset()
+    const ext: NonNullable<BelotLagReport['ext']> = {}
+    if (current.taps.some((n) => n > 0)) ext.taps = current.taps
+    if (suppressed.some((n) => n > 0)) { ext.sup = suppressed.slice(); suppressed.fill(0) }
     pendingReports.push({
       attempts: 0,
       report: {
@@ -540,6 +630,7 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
         serverAt: Number.isFinite(offset) ? Math.round(current.at + offset) : null,
         sum,
         ev: list.slice(-REPORT_EVENTS_MAX).map(([t, code, a, b]) => [int(t! - current.at), code!, a!, b!]),
+        ...(ext.taps || ext.sup ? { ext } : {}),
       },
     })
     if (pendingReports.length > MAX_PENDING_REPORTS) pendingReports = pendingReports.slice(-MAX_PENDING_REPORTS)
@@ -691,6 +782,10 @@ export function createBelotLagDiagnostics(deps: BelotLagDeps) {
       outage = true
       pendingKind = 0
       openEpisode('connection_lost')
+    }),
+    /** Click на карта, отпаднал заради retargeting или спрян от друго клиентско условие. */
+    onHandTapOutcome: (kind: 'retarget' | 'blocked'): void => safe(() => {
+      if (watching) countTap(kind === 'retarget' ? LAG_TAP.retarget : LAG_TAP.blocked)
     }),
     onConnectStart: (): void => safe(() => { if (watching) mark(LAG_EVENT.connectStart) }),
     onOpen: (): void => safe(() => { if (watching) mark(LAG_EVENT.open) }),

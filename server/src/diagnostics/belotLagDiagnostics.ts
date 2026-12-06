@@ -48,6 +48,11 @@ const TRIGGERS = ['watchdog', 'late_ack', 'late_state', 'late_render', 'js_stall
 const CLASSES = ['ws_stuck', 'network', 'ws_delay', 'js_block', 'mixed', 'render_delay', 'missed_turn', 'late_action', 'hidden_tab', 'other'] as const
 const SUMMARY_NUMBERS = ['deliveryMs', 'renderMs', 'stallMs', 'ackMs', 'watchdog1LateMs', 'watchdog2LateMs', 'longTaskMs', 'probe', 'pointerDowns'] as const
 const SUMMARY_FLAGS = ['closed', 'hidden'] as const
+/** Незадължителни (06.12.2026): липсват при стар клиент; невалидна стойност се пропуска. */
+const SUMMARY_OPTIONAL_NUMBERS = ['jsCorrMs'] as const
+/** Огледало на LAG_TAP на клиента — по номер. */
+export const BELOT_LAG_TAP_NAMES = ['ok', 'bad', 'dialog', 'other', 'retarget', 'blocked'] as const
+const COUNTER_MAX = 999
 
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/
 const BUILD_PATTERN = /^[A-Za-z0-9_.:-]{1,48}$/
@@ -63,6 +68,13 @@ export type BelotLagServerReport = {
   serverAt: number | null
   sum: Record<string, number | boolean>
   ev: number[][]
+  /** Докосвания в хода на епизода (BELOT_LAG_TAP_NAMES) и потиснати епизоди по причина (TRIGGERS). */
+  taps: number[] | null
+  sup: number[] | null
+}
+
+function isCounterArray(value: unknown, length: number): value is number[] {
+  return Array.isArray(value) && value.length === length && value.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= COUNTER_MAX)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -93,6 +105,12 @@ export function parseBelotLagReport(value: unknown): BelotLagServerReport | null
     if (typeof sum[key] !== 'boolean') return null
     cleanSum[key] = sum[key] as boolean
   }
+  for (const key of SUMMARY_OPTIONAL_NUMBERS) {
+    if (isBoundedInt(sum[key])) cleanSum[key] = sum[key] as number
+  }
+  const ext = isRecord(value.ext) ? value.ext : null
+  const taps = ext && isCounterArray(ext.taps, BELOT_LAG_TAP_NAMES.length) ? [...ext.taps] : null
+  const sup = ext && isCounterArray(ext.sup, TRIGGERS.length) ? [...ext.sup] : null
   const cleanEvents: number[][] = []
   for (const item of ev as unknown[]) {
     if (!Array.isArray(item) || item.length !== 4 || !item.every(isBoundedInt)) return null
@@ -100,7 +118,15 @@ export function parseBelotLagReport(value: unknown): BelotLagServerReport | null
     if (code < 1 || code >= LAG_EVENT_NAMES.length) return null
     cleanEvents.push(item as number[])
   }
-  return { build, roomId, connectionId, trigger: trigger as string, cls: cls as string, turnMs, thresholdMs, serverAt: serverAt as number | null, sum: cleanSum, ev: cleanEvents }
+  return { build, roomId, connectionId, trigger: trigger as string, cls: cls as string, turnMs, thresholdMs, serverAt: serverAt as number | null, sum: cleanSum, ev: cleanEvents, taps, sup }
+}
+
+/** Само ненулевите броячи, с имена (кратко и четимо в реда). */
+function namedCounters(values: number[] | null, names: readonly string[]): Record<string, number> | undefined {
+  if (values === null) return undefined
+  const out: Record<string, number> = {}
+  values.forEach((n, i) => { if (n > 0) out[names[i]!] = n })
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 /** Един ред, най-много BELOT_LAG_MAX_LINE_LENGTH знака — при нужда отпадат най-старите събития. */
@@ -108,6 +134,8 @@ export function formatBelotLagLogLine(report: BelotLagServerReport, input: { now
   const sum: Record<string, number | boolean> = {}
   for (const [key, value] of Object.entries(report.sum)) if (value !== 0 && value !== false) sum[key] = value
   const from = report.serverAt !== null && Math.abs(input.now - report.serverAt) <= SERVER_AT_MAX_AGE_MS ? new Date(report.serverAt).toISOString() : null
+  const taps = namedCounters(report.taps ?? null, BELOT_LAG_TAP_NAMES)
+  const sup = namedCounters(report.sup ?? null, TRIGGERS)
   const build = (events: string[], dropped: number): string => `[belot-lag] ${JSON.stringify({
     at: new Date(input.now).toISOString(),
     from,
@@ -122,6 +150,8 @@ export function formatBelotLagLogLine(report: BelotLagServerReport, input: { now
     turnMs: report.turnMs,
     thr: report.thresholdMs,
     sum,
+    ...(taps ? { taps } : {}),
+    ...(sup ? { sup } : {}),
     ...(dropped > 0 ? { dropped } : {}),
     ev: events.join('|'),
   })}`
