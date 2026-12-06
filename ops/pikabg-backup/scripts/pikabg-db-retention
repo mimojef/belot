@@ -105,15 +105,21 @@ function computeKeepDelete(archives, now) {
   return { keep, delete: del }
 }
 
+// --drive-use-trash=false: окончателно изтриване в Google Drive. Без него
+// rclone мести файловете в кошчето на Drive, където продължават да заемат
+// квота — изтритите backup-и се трупаха там и запълниха диска (корекцията от
+// 18.10.2026, изгубена при пренаписването). Важи за трите вида файлове.
+const RCLONE_DELETE_PERMANENTLY = '--drive-use-trash=false'
+
 function deleteArchive(remoteRoot, path, sidecarSuffixes, extraPaths) {
   const remoteArchive = `${remoteRoot}/${path}`
   console.log(`[retention] deleting ${path}`)
-  run(['/usr/bin/rclone', 'deletefile', remoteArchive])
+  run(['/usr/bin/rclone', 'deletefile', RCLONE_DELETE_PERMANENTLY, remoteArchive])
   for (const suffix of sidecarSuffixes) {
-    run(['/usr/bin/rclone', 'deletefile', `${remoteArchive}${suffix}`], { check: false })
+    run(['/usr/bin/rclone', 'deletefile', RCLONE_DELETE_PERMANENTLY, `${remoteArchive}${suffix}`], { check: false })
   }
   for (const extra of extraPaths) {
-    run(['/usr/bin/rclone', 'deletefile', `${remoteRoot}/${extra}`], { check: false })
+    run(['/usr/bin/rclone', 'deletefile', RCLONE_DELETE_PERMANENTLY, `${remoteRoot}/${extra}`], { check: false })
   }
 }
 
