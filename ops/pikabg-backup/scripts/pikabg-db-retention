@@ -3,8 +3,8 @@
 //
 // Фаза 10.1 — разширен от "само database/ remote folder" да покрива и
 // uploads/ remote folder (uploads tar.zst + sha256 + manifest.json), СЪС
-// СЪЩАТА tiered retention логика (24ч всички, 24ч-14д по 1/час, 14д-90д по
-// 1/ден) — "Съвместимост със съществуващото retention поведение" (§3).
+// СЪЩАТА tiered retention логика за двете категории (24ч всички, 24ч-14д по
+// 1 на 6-часов UTC интервал — до 06.12.2026 беше 1/час, 14д-90д по 1/ден).
 // Систем timer/schedule (daily @ 03:20) остава НЕПРОМЕНЕН — тая разширена
 // логика тече в СЪЩОТО вече планирано изпълнение.
 //
@@ -63,10 +63,21 @@ function listRemoteArchives(remoteRoot, pattern) {
 const HOUR_MS = 60 * 60 * 1000
 const DAY_MS = 24 * HOUR_MS
 
+// Стабилен 6-часов UTC интервал на архива (по неговия stamp, не по възрастта):
+// 00–06, 06–12, 12–18, 18–24. Интервал без архив просто няма запис.
+function sixHourBucket(ts) {
+  return `${ts.toISOString().slice(0, 10)}/${Math.floor(ts.getUTCHours() / 6)}`
+}
+
+// Политика (еднаква за database и uploads; архивите са сортирани от най-новия):
+//   възраст <= 24 ч        → всички;
+//   24 ч < възраст <= 14 д → най-новият във всеки 6-часов UTC интервал;
+//   14 д < възраст <= 90 д → най-новият във всеки UTC ден;
+//   възраст > 90 д         → изтриване.
 function computeKeepDelete(archives, now) {
   const keep = new Set()
   const del = new Set()
-  const hourBucketSeen = new Set()
+  const sixHourBucketSeen = new Set()
   const dayBucketSeen = new Set()
 
   for (const { ts, path } of archives) {
@@ -78,9 +89,9 @@ function computeKeepDelete(archives, now) {
     }
 
     if (ageMs <= 14 * DAY_MS) {
-      const bucket = ts.toISOString().slice(0, 13) // YYYY-MM-DDTHH
-      if (!hourBucketSeen.has(bucket)) {
-        hourBucketSeen.add(bucket)
+      const bucket = sixHourBucket(ts) // YYYY-MM-DD/0..3 (00–06, 06–12, 12–18, 18–24 UTC)
+      if (!sixHourBucketSeen.has(bucket)) {
+        sixHourBucketSeen.add(bucket)
         keep.add(path)
       } else {
         del.add(path)
