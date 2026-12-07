@@ -3,10 +3,11 @@
  *
  * Regression coverage за /health CPU fix-а в tournamentAdmin.ts:
  *   - getHealthSnapshot() кешира САМО integrityErrorCount/recoverableWarningCount
- *     (sample query + до 100x analyzeTournamentIntegrity) за 30 сек;
+ *     (sample query + до 100x analyzeTournamentIntegrity) за HEALTH_INTEGRITY_CACHE_TTL_MS (5 мин);
  *   - activeTournamentCount/pendingSettlementCount и coordinator/scheduler
  *     полетата остават live при всяко извикване;
- *   - direct analyzeTournamentIntegrity() callers не са кеширани.
+ *   - direct analyzeTournamentIntegrity() callers не са кеширани;
+ *   - грешка при преизчислението се предава (както досега) и не „отравя“ кеша.
  *
  * Детерминиран clock: createTournamentAdminStore deps.now — без реално чакане.
  * "Recompute" се доказва наблюдаемо: между извикванията се добавя турнир с
@@ -19,7 +20,7 @@ import { tmpdir } from 'node:os'
 import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
-import { createTournamentAdminStore } from '../src/tournament/tournamentAdmin.js'
+import { createTournamentAdminStore, HEALTH_INTEGRITY_CACHE_TTL_MS } from '../src/tournament/tournamentAdmin.js'
 
 let passed = 0
 let failed = 0
@@ -146,11 +147,15 @@ try {
   insertOpenTournament(database, creatorIds[3]!)
   database.prepare(`UPDATE tournaments SET status = 'final_in_progress' WHERE tournament_id = ?`).run(firstBrokenId)
   coordinatorHealth = { state: 'running', lastSuccessAt: '2026-09-28T10:00:05.000Z', lastError: 'boom' }
-  clockMs += 29_999
+  await check('[0] срокът на кеша е 5 минути (300 000 ms)', () => {
+    assert(HEALTH_INTEGRITY_CACHE_TTL_MS === 300_000, `TTL=${HEALTH_INTEGRITY_CACHE_TTL_MS}`)
+  })
+
+  clockMs += HEALTH_INTEGRITY_CACHE_TTL_MS - 1
 
   const second = store.getHealthSnapshot()
 
-  await check('[1] второ извикване < 30s: integrity analysis НЕ се преизчислява (cached aggregates)', () => {
+  await check('[1] второ извикване точно преди изтичане (TTL−1 ms): integrity analysis НЕ се преизчислява (cached aggregates)', () => {
     assert(second.integrityErrorCount === first.integrityErrorCount, `errors се промениха в TTL: ${first.integrityErrorCount} -> ${second.integrityErrorCount}`)
     assert(second.recoverableWarningCount === first.recoverableWarningCount, 'warnings се промениха в TTL')
     assert(expectedAggregatesFresh().integrityErrorCount === 3, 'setup: fresh анализът трябваше да вижда 3 error турнира')
@@ -168,10 +173,10 @@ try {
     assert(report.state === 'error', `state=${report.state}`)
   })
 
-  clockMs += 1 // точно 30_000ms след изчислението -> изтекъл
+  clockMs += 1 // точно TTL след изчислението -> изтекъл
   const third = store.getHealthSnapshot()
 
-  await check('[2] след TTL (30s): recompute, резултатът == референтната формула', () => {
+  await check('[2] точно при изтичане (TTL): recompute, резултатът == референтната формула', () => {
     const expected = expectedAggregatesFresh()
     assert(third.integrityErrorCount === 3, `очаквах 3 след recompute, got ${third.integrityErrorCount}`)
     assert(third.integrityErrorCount === expected.integrityErrorCount, 'errors != fresh формула')
@@ -179,11 +184,26 @@ try {
   })
 
   insertBrokenStartedTournament(database, creatorIds[4]!, 'starting')
-  clockMs += 10_000
-  await check('[2b] новият кеш прозорец започва от recompute-а (t+10s -> все още cached)', () => {
+  clockMs += 30_000
+  await check('[2b] новият кеш прозорец започва от recompute-а (t+30s — старият срок — все още cached)', () => {
     assert(store.getHealthSnapshot().integrityErrorCount === 3, 'кешът не беше презареден от recompute момента')
-    clockMs += 20_000
+    clockMs += HEALTH_INTEGRITY_CACHE_TTL_MS - 30_000
     assert(store.getHealthSnapshot().integrityErrorCount === 4, 'recompute след втория TTL не се случи')
+  })
+
+  // Грешка при преизчислението: предава се към извикващия (както досега — /health
+  // не я поглъща), кешът не се обновява, следващото извикване опитва наново.
+  clockMs += HEALTH_INTEGRITY_CACHE_TTL_MS
+  database.exec('ALTER TABLE tournament_entries RENAME TO tournament_entries_hidden;')
+  let thrown: unknown = null
+  try { store.getHealthSnapshot() } catch (error) { thrown = error }
+  database.exec('ALTER TABLE tournament_entries_hidden RENAME TO tournament_entries;')
+  await check('[6] грешка при преизчислението се предава (без тихо „0 грешки“)', () => {
+    assert(thrown !== null, 'очаквах грешка от getHealthSnapshot()')
+  })
+  await check('[7] след грешката кешът не е „отровен“: следващото извикване преизчислява успешно', () => {
+    const recovered = store.getHealthSnapshot()
+    assert(recovered.integrityErrorCount === expectedAggregatesFresh().integrityErrorCount, `errors=${recovered.integrityErrorCount}`)
   })
 } finally {
   adminStore?.close()

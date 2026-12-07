@@ -226,8 +226,14 @@ type AdminDeps = {
 const ACTIVE_STATUSES = ['open', 'starting', 'semifinal_in_progress', 'final_in_progress']
 const TERMINAL_STATUSES = ['finished', 'cancelled', 'admin_cancelled', 'auto_cancelled', 'failed']
 const MAX_SEARCH_LENGTH = 80
-/** getHealthSnapshot(): TTL на кеширания integrity summary (integrityErrorCount/recoverableWarningCount). */
-const HEALTH_INTEGRITY_CACHE_TTL_MS = 30_000
+/**
+ * getHealthSnapshot(): TTL на кеширания integrity summary (integrityErrorCount/recoverableWarningCount).
+ * 5 мин (беше 30 s): преизчислението е синхронно (до 100× analyzeTournamentIntegrity)
+ * и блокираше главната нишка за 160–250 ms при всеки /health след изтичане
+ * (production диагностика 06.12.2026). Обобщението е само информативно поле
+ * в /health; админските проверки викат analyzeTournamentIntegrity() директно, без кеш.
+ */
+export const HEALTH_INTEGRITY_CACHE_TTL_MS = 300_000
 
 function asUtc(value: string | null): string | null {
   return value === null ? null : dbDateToUtc(value)
