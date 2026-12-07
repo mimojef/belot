@@ -502,7 +502,12 @@ export async function createTopicReadStateStore(databaseFilePath: string): Promi
       FROM topic_messages root
       JOIN topics t ON t.topic_id = root.topic_id AND t.status IN ('active', 'locked')
       JOIN topic_messages m
-        ON m.topic_id = root.topic_id
+        -- „+“ пред m.topic_id (същото условие, само без индекс по него): без
+        -- статистики (ANALYZE не се пуска) SQLite избираше idx_topic_messages_topic_seq
+        -- и обхождаше ЦЯЛАТА тема за всеки корен (~120 ms в production, 06.12.2026).
+        -- Така m се търси само по двата индекса на OR-а (MULTI-INDEX OR:
+        -- message_id + idx_topic_messages_parent), независимо от статистиките.
+        ON +m.topic_id = root.topic_id
         AND (m.message_id = root.message_id OR m.parent_message_id = root.message_id)
       LEFT JOIN topic_thread_read_state trs
         ON trs.profile_id = ? AND trs.root_message_id = root.message_id
