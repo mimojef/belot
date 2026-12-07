@@ -507,11 +507,38 @@ export function createSvaraLobby(deps: {
     } catch (cause) { deps.onError?.(cause); return undefined }
   }
 
-  function tableWithProfiles(table: SvaraPublicTable, fillViewerId: string | null = null, viewerId: string | null = null): SvaraPublicTable {
+  // ── Общите данни за представяне в рамките на ЕДНО publish() ──
+  // Името/аватарът на играч, наградата и изплащането на маса не зависят от
+  // получателя, а publish() ги изчисляваше наново за всеки абонат (SQL +
+  // JSON.parse; production 06.12.2026: create/leave/срок ~260–290 ms). Кешът
+  // живее само докато трае доставката на това публикуване (вложено publish()
+  // получава собствен празен кеш) — никога между две публикувания, затова не
+  // може да покаже остарели данни. Данните за самия получател (testBotFill,
+  // voiceTableId, voiceSpeak) НЕ се кешират и се изчисляват за всеки поотделно.
+  type PresentationMemo = {
+    players: Map<string, ReturnType<typeof presentPlayer>>
+    prize: Map<string, number | null>
+    payout: Map<string, SvaraPublicTable['payout'] | undefined>
+  }
+  let presentationMemo: PresentationMemo | null = null
+  const createPresentationMemo = (): PresentationMemo => ({ players: new Map(), prize: new Map(), payout: new Map() })
+  function memoized<V>(map: Map<string, V> | undefined, key: string, compute: () => V): V {
+    if (!map) return compute()
+    if (map.has(key)) return map.get(key) as V
+    const value = compute()
+    map.set(key, value)
+    return value
+  }
+  /** Ключът включва всичко, от което зависят наградата и изплащането (не само matchId). */
+  const tableMemoKey = (table: SvaraPublicTable) => `${table.matchId}|${table.phase}|${table.entryFee}|${table.capacity}`
+  const presentPlayerMemo = (playerId: string, memo: PresentationMemo | null) => memoized(memo?.players, playerId, () => presentPlayer(playerId))
+
+  function tableWithProfiles(table: SvaraPublicTable, fillViewerId: string | null = null, viewerId: string | null = null, memo: PresentationMemo | null = presentationMemo): SvaraPublicTable {
     const canFill = fillViewerId !== null && fillViewerId === table.creatorId && table.phase === 'lobby' && table.players.length < table.capacity
-    const payout = tablePayout(table)
+    const payout = memoized(memo?.payout, tableMemoKey(table), () => tablePayout(table))
     const voiceTableId = viewerVoiceTableId(table, viewerId)
-    return { ...table, ...(canFill ? { testBotFill: true } : {}), ...(payout ? { payout } : {}), ...(voiceTableId ? { voiceTableId } : {}), prizeAmount: tablePrize(table), paid: paidMode, players: table.players.map(({ playerId, status, seat }) => ({ playerId, status, seat, ...presentPlayer(playerId) })) }
+    const prizeAmount = memoized(memo?.prize, tableMemoKey(table), () => tablePrize(table))
+    return { ...table, ...(canFill ? { testBotFill: true } : {}), ...(payout ? { payout } : {}), ...(voiceTableId ? { voiceTableId } : {}), prizeAmount, paid: paidMode, players: table.players.map(({ playerId, status, seat }) => ({ playerId, status, seat, ...presentPlayerMemo(playerId, memo) })) }
   }
 
   /** Раздел „Приключили“: завършените мачове от последните часове (от записаните snapshot-и). */
@@ -532,9 +559,11 @@ export function createSvaraLobby(deps: {
         payload = { ...payload, table, ...(table.voiceTableId && transport.profileId ? { voiceSpeak: describeVoiceSpeak(table.voiceTableId, transport.profileId) } : {}) }
       } else if (typeof payload !== 'string' && payload.type === 'svara_tables_list') {
         const fillViewerId = testBotFillViewer(transport)
-        payload = { ...payload, tables: payload.tables.map((table) => tableWithProfiles(table, fillViewerId, transport.profileId)),
+        // Един списък повтаря играчи (напр. в приключилите) — общ кеш поне в рамките на тази доставка.
+        const memo = presentationMemo ?? createPresentationMemo()
+        payload = { ...payload, tables: payload.tables.map((table) => tableWithProfiles(table, fillViewerId, transport.profileId, memo)),
           ...(payload.finished ? { finished: payload.finished.map((match) => ({ ...match, players: match.players.map(({ playerId }) => {
-            const { displayName, avatarUrl, isBot } = presentPlayer(playerId)
+            const { displayName, avatarUrl, isBot } = presentPlayerMemo(playerId, memo)
             return { playerId, displayName, avatarUrl, ...(isBot ? { isBot } : {}) }
           }) })) } : {}) }
       }
@@ -665,26 +694,33 @@ export function createSvaraLobby(deps: {
     const tables = publicChanged ? publicTables() : []
     const finished = publicChanged ? finishedList() : []
     const recipients = new Set([...previousPlayers, ...table.players.map((p) => p.playerId)])
-    for (const [connectionId, transport] of connections) {
-      if (!subscribers.has(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
-      const session = transport.getSession()
-      if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
-      const access = evaluateSvaraAccess(session)
-      const playerId = session.profile.profileId
-      const player = table.players.find((p) => p.playerId === playerId)
-      // Без достъп → само участник в СОБСТВЕНИЯ си мач (довършване), без списъци.
-      if (!access.allowed && !(access.reason === 'forbidden_role' && player !== undefined)) continue
-      if (player && player.status !== 'exited' && !finishedDismissals.get(matchId)?.has(playerId)) {
-        if (publicChanged) deliver(transport, { type: 'svara_table_updated', table })
-        snapshot(transport, matchId, playerId)
-        if (event && !finishedDismissals.get(matchId)?.has(playerId)) deliver(transport, event)
-      } else if (previousPlayers.includes(playerId)) {
-        if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
+    // Общите данни за представяне — веднъж за това публикуване (виж PresentationMemo).
+    const outerMemo = presentationMemo
+    presentationMemo = createPresentationMemo()
+    try {
+      for (const [connectionId, transport] of connections) {
+        if (!subscribers.has(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
+        const session = transport.getSession()
+        if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
+        const access = evaluateSvaraAccess(session)
+        const playerId = session.profile.profileId
+        const player = table.players.find((p) => p.playerId === playerId)
+        // Без достъп → само участник в СОБСТВЕНИЯ си мач (довършване), без списъци.
+        if (!access.allowed && !(access.reason === 'forbidden_role' && player !== undefined)) continue
+        if (player && player.status !== 'exited' && !finishedDismissals.get(matchId)?.has(playerId)) {
+          if (publicChanged) deliver(transport, { type: 'svara_table_updated', table })
+          snapshot(transport, matchId, playerId)
+          if (event && !finishedDismissals.get(matchId)?.has(playerId)) deliver(transport, event)
+        } else if (previousPlayers.includes(playerId)) {
+          if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
+        }
+        if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished })
       }
-      if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished })
+      // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
+      publishSpectators(matchId, event)
+    } finally {
+      presentationMemo = outerMemo
     }
-    // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
-    publishSpectators(matchId, event)
     testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
     if (table.phase === 'finished') scheduleFinishedRelease(matchId)
   }
