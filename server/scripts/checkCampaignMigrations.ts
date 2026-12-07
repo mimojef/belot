@@ -268,12 +268,15 @@ assert(
 // „Свара“, общо правило и видове маси — 20261201_001 пресъздава
 // campaign_earn_rules/campaign_unit_ledger/campaign_credit_reconciliation_state
 // и добавя колони към campaigns/campaign_archive_summary — същата hard dependency.
+// Индексът за проверката „вече начислено“ — 20261207_001 създава индекс върху
+// campaign_unit_ledger — същата hard dependency.
 const DEPENDENT_MIGRATION_FILENAMES = [
   '20261018_001_add_campaign_archive_icon_and_rank_snapshot.sql',
   '20261022_001_add_credit_mode_to_campaign_earn_rules.sql',
   '20261027_001_preserve_ludo_and_campaign_financial_attribution.sql',
   '20261201_001_campaigns_svara_default_rule_table_kinds.sql',
   '20261201_002_campaign_rule_versions.sql',
+  '20261207_001_campaign_unit_ledger_profile_source_index.sql',
 ]
 {
   const beforeFileNames = realMigrationFileNames.filter(
