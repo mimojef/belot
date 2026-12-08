@@ -7878,6 +7878,7 @@ lobby = createLobbyFlowController({
   onWatchBelotRoom: (roomId) => { client.watchBelotRoom(roomId) },
   onUnwatchBelotRoom: (roomId) => { client.unwatchBelotRoom(roomId) },
   onSvaraTablesOpen: () => { client.requestSvaraTablesList() },
+  onSvaraWaitingTablesCountSubscribe: () => { client.subscribeSvaraWaitingTablesCount() },
   // Започнал мач на „Свара“ отваря екрана си сам — освен над активна Белот маса/зрител.
   canAutoOpenSvaraMatch: () => !activeRoom.hasActiveRoom() && !isBelotSpectatorSessionActive(),
   onSvaraReconnectResolved: () => {
@@ -11381,7 +11382,7 @@ void loadGuestTrialStatus().finally(() => {
         // полуотворения socket (ping → 5 s без отговор), после ново свързване.
         if (client.isConnected()) {
           svaraLivenessMonitor.check()
-          client.requestSvaraTablesList()
+          lobby.requestSvaraTablesList()
         } else scheduleServerReconnect()
       } else if (!shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext())) {
         // Spectator: мрежата е обратно — само махни overlay-я; socket
@@ -11495,7 +11496,7 @@ void loadGuestTrialStatus().finally(() => {
       if (client.isConnected()) {
         // OPEN не доказва жива връзка (виж handleHealthResult).
         svaraLivenessMonitor.check()
-        client.requestSvaraTablesList()
+        lobby.requestSvaraTablesList()
       } else {
         // Мрежата е обратно — свързване веднага (насрочените опити са без ефект след това).
         clearReconnectTimer()

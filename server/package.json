@@ -34,6 +34,8 @@
     "check:svara-active-snapshot-queries": "tsx scripts/checkSvaraActiveSnapshotQueries.ts",
     "check:svara-admission-commitment-reuse": "tsx scripts/checkSvaraAdmissionCommitmentReuse.ts",
     "check:svara-finished-list-public": "tsx scripts/checkSvaraFinishedListPublic.ts",
+    "check:svara-lobby-subscription-modes": "tsx scripts/checkSvaraLobbySubscriptionModes.ts",
+    "check:svara-lobby-subscription-modes-real": "tsx scripts/checkSvaraLobbySubscriptionModesReal.ts",
     "check:ad-campaigns-target-url-validation": "tsx scripts/checkAdCampaignTargetUrlValidation.ts",
     "check:ad-campaigns-client-queue": "tsx scripts/checkAdCampaignClientQueue.ts",
     "check:ad-campaigns-http-and-realtime": "tsx scripts/checkAdCampaignsHttpAndRealtime.ts",

@@ -125,7 +125,7 @@ try {
   {
     const path = await freshDb()
     const store = await createSvaraMatchSnapshotStore(path)
-    seedFinished(store, 6)
+    const seededIds = seedFinished(store, 6)
     const db = new DatabaseSync(path)
     const template = JSON.parse((db.prepare("SELECT snapshot_json FROM svara_match_snapshots WHERE match_status = 'finished' LIMIT 1").get() as { snapshot_json: string }).snapshot_json)
     // Фиксирано „сега“ за двата метода → детерминирана граница на прозореца.
@@ -133,6 +133,10 @@ try {
     Date.now = () => NOW
     const cutoffMs = NOW - SVARA_FINISHED_VISIBILITY_HOURS * 3_600_000
     db.exec('PRAGMA ignore_check_constraints = ON')
+    // Реалните мачове (шаблонът) получават finished_at = CURRENT_TIMESTAMP — закрепват
+    // се спрямо NOW (вътре в прозореца), за да не зависи тестът от датата на изпълнение.
+    const pin = db.prepare('UPDATE svara_match_snapshots SET finished_at = ? WHERE match_id = ?')
+    seededIds.forEach((id, i) => pin.run(sqlTime(NOW - 90 * 60_000 + i * 1000), id))
     const insert = db.prepare(`INSERT INTO svara_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, finished_at) VALUES (?, 1, 9, ?, ?, ?)`)
     let n = 0
     const at = (offsetSeconds: number) => sqlTime(NOW - 30 * 60_000 + offsetSeconds * 1000)
@@ -142,7 +146,7 @@ try {
       insert.run(id, opts.status ?? 'finished', json, opts.finishedAt === undefined ? at(n) : opts.finishedAt)
       return id
     }
-    const shownIds: string[] = []
+    const shownIds: string[] = [...seededIds]
     shownIds.push(add('valid', () => undefined))
     shownIds.push(add('capacity-4', (s) => { s.state.config.capacity = 4 }))
     shownIds.push(add('unicode', (s) => { s.state.seats = ['Иван', '😀 emoji', 'esc\ud800lone']; s.state.winnerId = 'Иван'; s.state.config.capacity = 3 }))

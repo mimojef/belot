@@ -1111,6 +1111,8 @@ export type CreateLobbyFlowControllerOptions = {
   // старт, индивидуалния snapshot/timing и реалните участнически команди
   // (bet/fold/look/all-in/request-return/...).
   onSvaraTablesOpen?: () => void
+  /** Етап 6Б6Б: само броячът на чакащите маси (subscribe_svara_waiting_tables_count). */
+  onSvaraWaitingTablesCountSubscribe?: () => void
   onSvaraReconnectResolved?: () => void
   /**
    * Може ли започнал мач на „Свара“ да отвори автоматично своя екран (няма
@@ -1791,6 +1793,8 @@ export type LobbyFlowController = {
   }
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
+  /** Пълният списък на „Свара“ (през режима на абонамента — Етап 6Б6Б). */
+  requestSvaraTablesList: () => void
   hasSvaraTableView: () => boolean
   /** Етап 6: собствената маса на „Свара“ (само на екрана „Свара“) — за гласовия контекст. */
   getSvaraMyTable: () => SvaraPublicTable | null
@@ -4252,13 +4256,94 @@ export function createLobbyFlowController(
   // достъпа при всяко изпращане. Сесията може да пристигне след 'connected'
   // → проверява се и при рендер на лобито.
   // Ключ = clientId от 'connected' (null — няма потвърдена връзка).
+  //
+  // Етап 6Б6Б — два режима на абонамента (по връзка; сървърът ги пази по connectionId):
+  //   'full'  — пълният svara_tables_list (страницата на Свара и всичко, което
+  //             разчита на списъка — виж svaraNeedsFullTablesList);
+  //   'count' — само svara_waiting_tables_count (значката в основното лоби).
+  // Режимът НЕ се води от компоненти (без броячи/токени, които закъсняло
+  // освобождаване би объркало) — изчислява се от текущото състояние в момента
+  // на решението. Преминаването към 'count' е отложено и се преизчислява при
+  // изтичането: бързо излизане/връщане или принудителен remount не отписват.
+  // Стар сървър (без connected.svaraWaitingTablesCount) → досегашното
+  // поведение: пълният списък веднъж на връзка, без отписване.
   let _svaraConnectionClientId: string | null = null
-  let _svaraTablesSubscribedClientId: string | null = null
-  function ensureSvaraTablesSubscription(): void {
-    if (_svaraConnectionClientId === null || _svaraTablesSubscribedClientId === _svaraConnectionClientId) return
-    if (!canShowSvaraEntry(options.getAuthSession?.() ?? null)) return
-    _svaraTablesSubscribedClientId = _svaraConnectionClientId
+  let _svaraWaitingCountSupported = false
+  /** Последният режим, заявен по ТЕКУЩАТА връзка (null — нищо не е заявено). */
+  let _svaraTablesMode: 'full' | 'count' | null = null
+  let _svaraTablesReleaseTimer: ReturnType<typeof setTimeout> | null = null
+  /**
+   * Последно видяният сървърен сигнал за достъп по ТЕКУЩАТА връзка (null — още
+   * не е проверен). Преход false → true (опреснена сесия: публичен достъп/роля)
+   * при вече заявен режим → режимът се заявява наново (актуален списък/брояч).
+   */
+  let _svaraEntryAccessSeen: boolean | null = null
+  const SVARA_TABLES_LIST_RELEASE_DELAY_MS = 2000
+  function cancelSvaraTablesRelease(): void {
+    if (_svaraTablesReleaseTimer === null) return
+    clearTimeout(_svaraTablesReleaseTimer)
+    _svaraTablesReleaseTimer = null
+  }
+  /**
+   * Кой ползва пълния списък: страницата на Свара (вкл. игровата рамка на
+   * собствения мач и монтирането ѝ), неприключеното възстановяване на масата
+   * (_svaraReconnect чака отговора за собствената маса) и известен собствен
+   * започнал мач (рамката/автоматичното отваряне — консервативно, макар
+   * участникът да получава масата си и по профил).
+   */
+  function svaraNeedsFullTablesList(): boolean {
+    return state.currentScreen === 'svara' || _svaraLobbyController !== null || _isOpeningSvaraLobbyOverlay
+      || _svaraReconnect !== null || state.svaraActiveGame
+  }
+  /** Единственият път за пълния списък (страницата, възстановяването, main.ts). */
+  function requestSvaraFullTablesList(): void {
+    cancelSvaraTablesRelease()
+    if (_svaraConnectionClientId !== null) _svaraTablesMode = 'full'
     options.onSvaraTablesOpen?.()
+    syncSvaraTablesSubscription()
+  }
+  function syncSvaraTablesSubscription(): void {
+    if (_svaraConnectionClientId === null) return
+    const access = canShowSvaraEntry(options.getAuthSession?.() ?? null)
+    const regained = _svaraEntryAccessSeen === false && access
+    _svaraEntryAccessSeen = access
+    if (!access) return
+    if (regained && _svaraTablesMode !== null) {
+      // Възстановен достъп: докато го нямаше, сървърът е пропускал доставките —
+      // същият режим наново (идемпотентно на сървъра; при стар сървър — списъкът).
+      if (_svaraTablesMode === 'full') { requestSvaraFullTablesList(); return }
+      options.onSvaraWaitingTablesCountSubscribe?.()
+    }
+    if (!_svaraWaitingCountSupported) {
+      // Стар сървър: както досега — пълният списък веднъж на връзка.
+      if (_svaraTablesMode === null) requestSvaraFullTablesList()
+      return
+    }
+    if (svaraNeedsFullTablesList()) {
+      cancelSvaraTablesRelease()
+      // Нова връзка: списъкът наново — освен ако страницата тепърва ще се
+      // монтира (тя сама го заявява с onRefresh; без двойна заявка).
+      const mountWillRequest = state.currentScreen === 'svara' && _svaraLobbyController === null
+      if (_svaraTablesMode === null && !mountWillRequest) requestSvaraFullTablesList()
+      return
+    }
+    if (_svaraTablesMode === null) {
+      // Първоначално свързване извън Свара — директно само броячът.
+      _svaraTablesMode = 'count'
+      options.onSvaraWaitingTablesCountSubscribe?.()
+      return
+    }
+    if (_svaraTablesMode === 'full' && _svaraTablesReleaseTimer === null) {
+      const clientId = _svaraConnectionClientId
+      _svaraTablesReleaseTimer = setTimeout(() => {
+        _svaraTablesReleaseTimer = null
+        // Решението е според състоянието СЕГА (не според стария компонент).
+        if (_svaraConnectionClientId !== clientId || _svaraTablesMode !== 'full' || !_svaraWaitingCountSupported) return
+        if (svaraNeedsFullTablesList() || !canShowSvaraEntry(options.getAuthSession?.() ?? null)) return
+        _svaraTablesMode = 'count'
+        options.onSvaraWaitingTablesCountSubscribe?.()
+      }, SVARA_TABLES_LIST_RELEASE_DELAY_MS)
+    }
   }
   // Back по време на собствен активен мач (игровата рамка): един предпазен
   // запис в историята със СЪЩИЯ адрес, за да е първото Back винаги в
@@ -4276,6 +4361,7 @@ export function createLobbyFlowController(
     state.svaraActiveGame = active
     writeSvaraActiveGameHint(active)
     ensureSvaraBackGuard()
+    syncSvaraTablesSubscription()
     // Игровата рамка (само масата, без хедър/навигация/футър) е на всички
     // устройства — смяната ѝ минава през обичайния remount на Свара, който
     // пренася масата и гледането (виж guard-а в render()).
@@ -4298,6 +4384,7 @@ export function createLobbyFlowController(
   }
   function finishSvaraReconnect(): void {
     _svaraReconnect = null
+    syncSvaraTablesSubscription()
     // Балансът от сървъра след всяко възстановяване (вкл. мач, започнал или
     // приключил по време на прекъсването, и отказ) — без смятане в клиента.
     options.onSvaraWalletRefresh?.()
@@ -4444,7 +4531,7 @@ export function createLobbyFlowController(
         createDialogState: svaraCreateDialogState,
         getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         onOpenProfile: (profileId, displayNameHint) => { void openProtectedProfileById(profileId, displayNameHint, 'other') },
-        onRefresh: () => options.onSvaraTablesOpen?.(),
+        onRefresh: () => requestSvaraFullTablesList(),
         onCreate: (capacity, entryFee, startMode, settings) => options.onSvaraTableCreate?.(capacity, entryFee, startMode, settings),
         loadVoiceCreateOption: options.loadVoiceCreateOption,
         onJoin: (matchId, seat) => options.onSvaraTableJoin?.(matchId, seat),
@@ -4551,6 +4638,8 @@ export function createLobbyFlowController(
     // remount (виж race-а, обяснен при svara_match_snapshot handler-а по-горе)
     // би бил грешно отхвърлен като "вече видяна" ревизия.
     _svaraLastSnapshotRevision = null
+    // Етап 6Б6Б: отложено (и преизчислено) преминаване към брояча.
+    syncSvaraTablesSubscription()
   }
 
   // Гарантиран fresh refresh на "Играещи"/"Приключили" при връщане към Ludo
@@ -21467,7 +21556,9 @@ export function createLobbyFlowController(
 
   function render(): void {
     options.onBeforeRender?.()
-    if (state.currentScreen === 'lobby') ensureSvaraTablesSubscription()
+    // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
+    // рендер (напускането на страницата на Свара минава оттук).
+    if (state.currentScreen === 'lobby' || _svaraWaitingCountSupported) syncSvaraTablesSubscription()
     // Известията за частната маса — изолирано от root-а (виж syncPrivateRoomNoticeHost).
     syncPrivateRoomNoticeHost()
     // „Теми“ — напусната нишка (назад, друга тема, друг екран, изтрит root):
@@ -22814,7 +22905,14 @@ export function createLobbyFlowController(
         matchmakingInterruptedNoticePending = false
         state.errorText = MATCHMAKING_INTERRUPTED_TEXT
       }
-      if (_svaraReconnect) options.onSvaraTablesOpen?.()
+      // Етап 6Б6Б: нова връзка — сървърът не помни абонамента; възможността
+      // се установява наново (връзка към стар/нов процес при обновяване).
+      cancelSvaraTablesRelease()
+      _svaraConnectionClientId = message.clientId || 'connected'
+      _svaraWaitingCountSupported = message.svaraWaitingTablesCount === true
+      _svaraTablesMode = null
+      _svaraEntryAccessSeen = null
+      if (_svaraReconnect) requestSvaraFullTablesList()
       // Наблюдение („Гледай“): сървърът забравя абонамента при прекъсване — заявява се наново.
       const svaraWatched = _svaraLobbyController?.getSpectatingMatchId() ?? null
       if (svaraWatched) options.onSvaraWatch?.(svaraWatched)
@@ -22828,10 +22926,8 @@ export function createLobbyFlowController(
         requestTableInviteState('svara')
         requestTableInviteState('ludo')
       }
-      // Нова връзка — сървърът е забравил абонамента за svara_tables_list.
-      _svaraConnectionClientId = message.clientId || 'connected'
-      _svaraTablesSubscribedClientId = null
-      ensureSvaraTablesSubscription()
+      // Нова връзка — сървърът е забравил абонамента (пълен списък или брояч).
+      syncSvaraTablesSubscription()
       // Виж _isExpectingLudoMatchRestore doc коментара при декларацията му —
       // тази проба е "blind" (никакво предварително известие от сървъра, че
       // за профила изобщо съществува Ludo match), затова резултантен
@@ -22971,6 +23067,14 @@ export function createLobbyFlowController(
       }
       return true
     }
+    if (message.type === 'svara_waiting_tables_count') {
+      // Етап 6Б6Б: значката в режим „брояч“ (същата стойност като от списъка).
+      if (Number.isSafeInteger(message.count) && message.count >= 0 && state.svaraWaitingTablesCount !== message.count) {
+        state.svaraWaitingTablesCount = message.count
+        if (state.currentScreen === 'lobby') scheduleRender()
+      }
+      return true
+    }
     if (message.type === 'svara_table_updated') {
       // A fresh server ACK of an explicit join may re-admit a previously
       // left waiting table. Passive stale snapshots cannot do so.
@@ -23001,7 +23105,7 @@ export function createLobbyFlowController(
       setSvaraActiveGame(false)
       _svaraWalletPhase = null
       options.onSvaraWalletRefresh?.()
-      if (state.currentScreen === 'svara') options.onSvaraTablesOpen?.()
+      if (state.currentScreen === 'svara') requestSvaraFullTablesList()
       return true
     }
     if (message.type.startsWith('table_invite_')) {
@@ -26388,6 +26492,7 @@ export function createLobbyFlowController(
     handleServerMessage,
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
+    requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
     getPwaUpdateSafetySnapshot: () => ({

@@ -137,7 +137,7 @@ import {
 } from './uploads/campaignThemeAssets.js'
 import { createCampaignScheduler } from './campaigns/campaignScheduler.js'
 import { isCampaignsFeatureEnabled } from './campaigns/campaignsFeatureFlag.js'
-import { canSessionAccessSvara, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
+import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
 import { createPrivateTableCreatedNotifier } from './notifications/privateTableCreatedNotice.js'
@@ -1087,6 +1087,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'respond_private_room_invite':
     case 'request_private_rooms_list':
     case 'request_svara_tables_list':
+    case 'subscribe_svara_waiting_tables_count':
     case 'create_svara_table':
     case 'join_svara_table':
     case 'leave_svara_table':
@@ -13310,6 +13311,19 @@ async function handleAdminProfileModerationRequest(
 }
 
 /**
+ * Етап 6Б6Б — смяна на ролята, която ВЪЗСТАНОВЯВА достъпа до „Свара“ (без достъп →
+ * с достъп по същите сървърни правила): актуалното състояние на лобито към вече
+ * абонираните връзки САМО на този профил (останалите не се пипат). Отнемането не
+ * изпраща нищо — доставките спират сами (проверката на сесията и правата е при
+ * всяка доставка). Без промяна на правилата за достъп.
+ */
+function resyncSvaraAfterRoleChange(profileId: string, roleBefore: string | null, roleAfter: string): void {
+  const access = (role: string | null) => role !== null && evaluateSvaraAccess({ account: { role }, profile: { profileId } }).allowed
+  if (access(roleBefore) || !access(roleAfter)) return
+  try { svaraLobby.resyncSubscribers({ profileIds: new Set([profileId]) }) } catch (error) { console.error(`[svara-access] resync after role change failed profile=${profileId}: ${formatErrorMessage(error)}`) }
+}
+
+/**
  * Управление и справка за субадмин роля:
  *   GET    = текуща роля на целевия профил (за "Субадмин" бадж в профилния
  *            попъп — единственото място, откъдето ролята изтича към клиента,
@@ -13354,6 +13368,7 @@ async function handleAdminSubadminRoleRequest(
     return true
   }
 
+  const svaraRoleBefore = authStore.getAccountRoleForProfile(targetProfileId)
   const result = authStore.setSubadminRole({
     actorAccountId: session.account.accountId,
     targetProfileId,
@@ -13375,6 +13390,7 @@ async function handleAdminSubadminRoleRequest(
     return true
   }
 
+  resyncSvaraAfterRoleChange(targetProfileId, svaraRoleBefore, result.role)
   sendJsonResponse(res, 200, { ok: true, role: result.role })
   return true
 }
@@ -13413,6 +13429,7 @@ async function handleAdminChatAdminRoleRequest(
     return true
   }
 
+  const svaraRoleBefore = authStore.getAccountRoleForProfile(targetProfileId)
   const result = authStore.setChatAdminRole({
     actorAccountId: session.account.accountId,
     targetProfileId,
@@ -13434,6 +13451,7 @@ async function handleAdminChatAdminRoleRequest(
     return true
   }
 
+  resyncSvaraAfterRoleChange(targetProfileId, svaraRoleBefore, result.role)
   sendJsonResponse(res, 200, { ok: true, role: result.role })
   return true
 }
@@ -13463,6 +13481,7 @@ async function handleAdminPikaTeamRoleRequest(
     return true
   }
 
+  const svaraRoleBefore = authStore.getAccountRoleForProfile(targetProfileId)
   const result = authStore.setPikaTeamRole({
     actorAccountId: session.account.accountId,
     targetProfileId,
@@ -13490,6 +13509,7 @@ async function handleAdminPikaTeamRoleRequest(
   for (const blockerProfileId of result.removedIncomingBlockerProfileIds ?? []) {
     invalidateLobbyChatBlockCache(blockerProfileId)
   }
+  resyncSvaraAfterRoleChange(targetProfileId, svaraRoleBefore, result.role)
   sendJsonResponse(res, 200, { ok: true, role: result.role })
   return true
 }
@@ -13519,6 +13539,7 @@ async function handleAdminTopChatAdminRoleRequest(
     return true
   }
 
+  const svaraRoleBefore = authStore.getAccountRoleForProfile(targetProfileId)
   const result = authStore.setTopChatAdminRole({
     actorAccountId: session.account.accountId,
     targetProfileId,
@@ -13540,6 +13561,7 @@ async function handleAdminTopChatAdminRoleRequest(
     return true
   }
 
+  resyncSvaraAfterRoleChange(targetProfileId, svaraRoleBefore, result.role)
   sendJsonResponse(res, 200, { ok: true, role: result.role })
   return true
 }
@@ -13575,6 +13597,7 @@ async function handleAdminMarketingRoleRequest(
     return true
   }
 
+  const svaraRoleBefore = authStore.getAccountRoleForProfile(targetProfileId)
   const result = authStore.setMarketingRole({
     actorAccountId: session.account.accountId,
     targetProfileId,
@@ -13602,6 +13625,7 @@ async function handleAdminMarketingRoleRequest(
   for (const blockerProfileId of result.removedIncomingBlockerProfileIds ?? []) {
     invalidateLobbyChatBlockCache(blockerProfileId)
   }
+  resyncSvaraAfterRoleChange(targetProfileId, svaraRoleBefore, result.role)
   sendJsonResponse(res, 200, { ok: true, role: result.role })
   return true
 }
@@ -21580,6 +21604,9 @@ async function handleAdminSettingsRequest(
     if (nextSvaraPublicAccessEnabled !== undefined && result.settings.svaraPublicAccessEnabled !== svaraPublicAccessEnabled) {
       svaraPublicAccessEnabled = result.settings.svaraPublicAccessEnabled
       console.log(`[svara-access] admin profile=${session.profile.profileId} set public access ${svaraPublicAccessEnabled ? 'ON' : 'OFF'}`)
+      // Етап 6Б6Б: възстановен достъп → актуалното състояние към абонатите, получили го
+      // току-що (без привилегирована роля). Изключване → нищо (доставките спират сами).
+      if (svaraPublicAccessEnabled) svaraLobby.resyncSubscribers({ gainedByPublicAccess: true })
     }
 
     if (nextAntiBadLuckThreshold !== undefined || nextPhysicalShuffleMode !== undefined) {
@@ -27702,6 +27729,8 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
     // Етап 4: доказателство за ТАЗИ връзка (само за удостоверени; null за гост).
     attemptProof: reconnectAttemptProofs.issue(connection.id, connection.profileId),
     lagDiagnostics: isBelotLagDiagnosticsEnabled(),
+    // Етап 6Б6Б: абонамент само за брояча на чакащите маси в „Свара“.
+    svaraWaitingTablesCount: true,
   })
 
   // Фаза 10 — bootstrap flush на всяко ново connection (login/reconnect/

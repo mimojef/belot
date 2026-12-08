@@ -9,7 +9,15 @@ export type { SvaraPublicTable } from './svaraSnapshotProtocol.js'
 
 export type SvaraLobbyClientMessage =
   | SvaraGameplayClientMessage
+  /** Пълен списък с маси (страницата на „Свара“): отговор веднага + при всяка публична промяна; връзката излиза от режима „брояч“. */
   | { type: 'request_svara_tables_list' }
+  /**
+   * Етап 6Б6Б: само броячът на чакащите маси (значката в основното лоби).
+   * Връзката излиза от режима „пълен списък“ (ако е била в него) и получава
+   * текущия брой веднага, после само при промяна. Идемпотентно. Стар сървър
+   * не го познава — клиентът го праща само ако connected.svaraWaitingTablesCount.
+   */
+  | { type: 'subscribe_svara_waiting_tables_count' }
   /**
    * locked (Етап 3А) — заключена маса: сяда само създателят и приелите покана.
    * waitMinutes (Етап 3Б) — време за изчакване 5/10/15/30 мин; липсва → без срок (досегашното поведение).
@@ -100,6 +108,12 @@ export type SvaraLobbyServerMessage =
    */
   | { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
   | { type: 'svara_table_left'; matchId: string; requestId?: string }
+  /**
+   * Етап 6Б6Б: броят чакащи маси (фаза „lobby“) — същото като броя на масите
+   * във фаза „lobby“ в svara_tables_list (общ за всички с достъп). Само към
+   * връзките в режим „брояч“: при абониране и при промяна на броя.
+   */
+  | { type: 'svara_waiting_tables_count'; count: number }
   | { type: 'svara_lobby_error'; code: SvaraLobbyErrorCode; message: string; requestId?: string }
   /**
    * Еднократно събитие: playerId успешно погледна СОБСТВЕНИТЕ си карти с „Виж“
@@ -143,7 +157,7 @@ export type SvaraLobbyServerMessage =
   | { type: 'svara_active_gifts'; matchId: string; gifts: SvaraActiveGift[] }
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
-  'request_svara_tables_list', 'create_svara_table', 'join_svara_table',
+  'request_svara_tables_list', 'subscribe_svara_waiting_tables_count', 'create_svara_table', 'join_svara_table',
   'leave_svara_table', 'start_svara_table', 'request_svara_table_state',
   'submit_svara_command',
   'watch_svara_table', 'unwatch_svara_table', // административно наблюдение
@@ -175,7 +189,7 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
     } else return null
     return { type: input.type, matchId: input.matchId, commandId: input.commandId, expectedRevision: input.expectedRevision as number, command: normalized }
   }
-  if (input.type === 'request_svara_tables_list') return { type: input.type }
+  if (input.type === 'request_svara_tables_list' || input.type === 'subscribe_svara_waiting_tables_count') return { type: input.type }
   if (input.type === 'request_svara_table_state') {
     return validId(input.matchId) ? { type: input.type, matchId: input.matchId } : null
   }

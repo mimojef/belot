@@ -1112,6 +1112,8 @@ export type ClientMessage =
   // SVARA_TEST_ENABLED + тестовите роли (виж svaraAccess.ts); сървърът е
   // единственият авторитет за маси/карти/банки — тук само транспортни типове.
   | { type: 'request_svara_tables_list' }
+  /** Етап 6Б6Б: само броячът на чакащите маси — само при connected.svaraWaitingTablesCount (стар сървър не го познава). */
+  | { type: 'subscribe_svara_waiting_tables_count' }
   | { type: 'create_svara_table'; requestId: string; capacity: 2 | 3 | 4; entryFee: number; entryPercent: SvaraEntryPercent; startMode: SvaraStartMode; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption; voiceEnabled?: true }
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table'; matchId: string; requestId: string }
@@ -1873,6 +1875,12 @@ export type ConnectedMessage = {
   attemptProof?: string | null
   /** Диагностика на лаг (само наблюдение): true — сървърът приема отчети. Липсва при стар сървър. */
   lagDiagnostics?: boolean
+  /**
+   * Етап 6Б6Б: true — сървърът поддържа subscribe_svara_waiting_tables_count
+   * (само броячът на чакащите маси в „Свара“). Липсва при стар сървър →
+   * клиентът запазва стария абонамент за пълния списък.
+   */
+  svaraWaitingTablesCount?: true
 }
 
 export type PongMessage = {
@@ -2487,6 +2495,8 @@ export type SvaraFinishedMatch = {
   players: Array<{ playerId: string; displayName?: string | null; avatarUrl?: string | null; isBot?: boolean }>
 }
 export type SvaraTablesListMessage = { type: 'svara_tables_list'; tables: SvaraPublicTable[]; finished?: SvaraFinishedMatch[] }
+/** Етап 6Б6Б: броят чакащи маси (същото като масите във фаза „lobby“ в svara_tables_list) — при абониране и при промяна. */
+export type SvaraWaitingTablesCountMessage = { type: 'svara_waiting_tables_count'; count: number }
 /** voiceSpeak (Етап 6) — решението за говорене преди включване; само към участник с право на глас. */
 export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
@@ -3818,6 +3828,7 @@ export type ServerMessage =
   | SvaraCommandResultMessage
   | SvaraCommandErrorMessage
   | SvaraTablesListMessage
+  | SvaraWaitingTablesCountMessage
   | SvaraTableUpdatedMessage
   | SvaraTableLeftMessage
   | SvaraSpectatorUpdateMessage
@@ -4107,6 +4118,8 @@ export type GameServerClient = {
   // другите send-and-forget convenience методи в тоя клиент; само
   // submitSvaraCommand приема commandId от caller-а (идемпотентност/retry).
   requestSvaraTablesList: () => void
+  /** Етап 6Б6Б: само броячът на чакащите маси (изход от режима „пълен списък“). Само към сървър с connected.svaraWaitingTablesCount. */
+  subscribeSvaraWaitingTablesCount: () => void
   /** Връща requestId на заявката (отказът svara_lobby_error носи същия). */
   createSvaraTable: (capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings) => string
   /** seat — избраното свободно място; без него сървърът дава първото свободно. */
@@ -4599,6 +4612,7 @@ export function createGameServerClient(
   function watchBelotRoom(roomId: string): void { send({ type: 'watch_belot_room', roomId }) }
   function unwatchBelotRoom(roomId: string): void { send({ type: 'unwatch_belot_room', roomId }) }
   function requestSvaraTablesList(): void { send({ type: 'request_svara_tables_list' }) }
+  function subscribeSvaraWaitingTablesCount(): void { send({ type: 'subscribe_svara_waiting_tables_count' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
     const requestId = crypto.randomUUID()
     send({ type: 'create_svara_table', requestId, capacity, entryFee, entryPercent, startMode, ...tableCreateSettingsFields(settings),
@@ -4844,6 +4858,7 @@ export function createGameServerClient(
     watchBelotRoom,
     unwatchBelotRoom,
     requestSvaraTablesList,
+    subscribeSvaraWaitingTablesCount,
     createSvaraTable,
     joinSvaraTable,
     leaveSvaraTable,

@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "check:ludo-track-geometry": "npx tsx scripts/checkLudoTrackGeometry.ts",
     "check:svara-client-lobby": "npx tsx scripts/checkSvaraClientLobby.ts",
+    "check:svara-tables-subscription-client": "npx tsx scripts/checkSvaraTablesSubscriptionClient.ts",
+    "check:svara-tables-subscription-real": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraTablesSubscriptionReal.ts",
     "check:svara-table-layout": "npx tsx scripts/checkSvaraTableLayout.ts",
     "check:svara-betting-actions": "npx tsx scripts/checkSvaraBettingActions.ts",
     "check:svara-client-real-integration": "npx tsx scripts/checkSvaraClientRealIntegration.ts",

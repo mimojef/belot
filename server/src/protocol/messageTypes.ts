@@ -990,6 +990,12 @@ export type ConnectedMessage = {
   attemptProof?: string | null
   /** Диагностика на лаг (само наблюдение): true — приемат се отчети (виж diagnostics/belotLagDiagnostics.ts). */
   lagDiagnostics?: boolean
+  /**
+   * Етап 6Б6Б: true — сървърът поддържа subscribe_svara_waiting_tables_count
+   * (абонамент само за брояча на чакащите маси в „Свара“). Липсва при стар
+   * сървър → клиентът запазва стария абонамент за пълния списък.
+   */
+  svaraWaitingTablesCount?: true
 }
 
 export type PongMessage = {

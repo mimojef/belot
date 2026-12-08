@@ -1,7 +1,7 @@
 // Single-owner adapter: checks + synchronous runtime mutations never yield to another request.
 // Deploy on one process; multi-process hosting requires affinity/shared coordination first.
 import { randomUUID } from 'node:crypto'
-import { evaluateSvaraAccess, type SvaraAccessSession } from './svaraAccess.js'
+import { evaluateSvaraAccess, isSvaraAllowedRole, type SvaraAccessSession } from './svaraAccess.js'
 import { SvaraMatchError } from './engine/svaraMatch.js'
 import { createSvaraMatchRuntime, SvaraRuntimeError, type SvaraMatchRuntime } from './runtime/svaraMatchRuntime.js'
 import { createSvaraCommandExecutor } from './runtime/createSvaraCommandExecutor.js'
@@ -152,7 +152,13 @@ export function createSvaraLobby(deps: {
   const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now })
   const commands = createSvaraCommandExecutor(runtime)
   const connections = new Map<string, Transport>()
+  // Етап 6Б6Б — два взаимно изключващи се режима на абонамент, по connectionId:
+  // subscribers — пълният списък (svara_tables_list); waitingCountSubscribers —
+  // само броячът на чакащите маси (svara_waiting_tables_count) → последният
+  // доставен брой на връзката (праща се отново само при промяна). Нито един от
+  // двата не влияе на съобщенията към участниците (те са по профил, виж publish).
   const subscribers = new Set<string>()
+  const waitingCountSubscribers = new Map<string, number>()
   // Подаръци в играта: активният подарък върху аватара на всеки получател
   // (по мач → получател) и таймерът за изтичането му. Само презентация —
   // плащането е вече извършено от общата услуга.
@@ -576,6 +582,8 @@ export function createSvaraLobby(deps: {
     } catch (cause) { deps.onError?.(cause) }
   }
 
+  /** Броят чакащи маси — същото като масите във фаза „lobby“ в svara_tables_list (общ за всички получатели). */
+  const waitingTablesCount = (tables: readonly SvaraPublicTable[]) => tables.reduce((count, table) => count + (table.phase === 'lobby' ? 1 : 0), 0)
   const publicTables = () => runtime.listMatchIds().map((id) => runtime.getPublicTable(id))
     .filter((table) => table.phase === 'lobby' || table.phase === 'in-progress')
   function findCommitment(profileId: string) {
@@ -733,12 +741,15 @@ export function createSvaraLobby(deps: {
     let finished: SvaraFinishedMatch[] | undefined
     const finishedForSubscribers = () => (finished ??= finishedList())
     const recipients = new Set([...previousPlayers, ...table.players.map((p) => p.playerId)])
+    // Етап 6Б6Б: броячът — веднъж за публикуването и само ако има абонати за него.
+    const waitingCount = publicChanged && waitingCountSubscribers.size > 0 ? waitingTablesCount(tables) : null
+    const countDue = (connectionId: string) => waitingCount !== null && waitingCountSubscribers.has(connectionId) && waitingCountSubscribers.get(connectionId) !== waitingCount
     // Общите данни за представяне — веднъж за това публикуване (виж PresentationMemo).
     const outerMemo = presentationMemo
     presentationMemo = createPresentationMemo()
     try {
       for (const [connectionId, transport] of connections) {
-        if (!subscribers.has(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
+        if (!subscribers.has(connectionId) && !countDue(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
         const session = transport.getSession()
         if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
         const access = evaluateSvaraAccess(session)
@@ -754,6 +765,11 @@ export function createSvaraLobby(deps: {
           if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
         }
         if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished: finishedForSubscribers() })
+        // Същата проверка на сесията на живо и на достъпа като за списъка; без промяна на броя — нищо.
+        if (access.allowed && countDue(connectionId)) {
+          waitingCountSubscribers.set(connectionId, waitingCount!)
+          deliver(transport, { type: 'svara_waiting_tables_count', count: waitingCount! })
+        }
       }
       // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
       publishSpectators(matchId, event)
@@ -1142,7 +1158,44 @@ export function createSvaraLobby(deps: {
       }
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
-    disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId); stopSpectating(connectionId) },
+    disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId); waitingCountSubscribers.delete(connectionId); stopSpectating(connectionId) },
+    /**
+     * Етап 6Б6Б — възстановен достъп (публичният достъп или ролята): актуалното
+     * състояние към вече абонираните връзки според режима им (пълен списък или
+     * брояч), дори без промяна на масите — докато нямаха достъп, публикуванията
+     * ги пропускаха. Обхват: { profileIds } — само връзките на тези профили (без
+     * сесия за останалите); { gainedByPublicAccess } — само абонатите, чиято роля
+     * сама по себе си не дава достъп. Сесията на живо и достъпът се проверяват
+     * непосредствено преди доставката; без достъп/с невалидна сесия — нищо.
+     */
+    resyncSubscribers(scope: { profileIds: ReadonlySet<string> } | { gainedByPublicAccess: true }) {
+      if (stopped || recoveryState !== 'ready') return
+      let tables: SvaraPublicTable[] | null = null
+      let finished: SvaraFinishedMatch[] | undefined
+      const outerMemo = presentationMemo
+      presentationMemo = createPresentationMemo()
+      try {
+        for (const [connectionId, transport] of connections) {
+          const full = subscribers.has(connectionId)
+          if (!full && !waitingCountSubscribers.has(connectionId)) continue
+          if (transport.profileId === null) continue
+          if ('profileIds' in scope && !scope.profileIds.has(transport.profileId)) continue
+          const session = transport.getSession()
+          if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
+          if ('gainedByPublicAccess' in scope && isSvaraAllowedRole(session.account.role)) continue
+          if (!evaluateSvaraAccess(session).allowed) continue
+          if (full) {
+            deliver(transport, { type: 'svara_tables_list', tables: tablesFor(transport.profileId), finished: (finished ??= finishedList()) })
+          } else {
+            const count = waitingTablesCount(tables ??= publicTables())
+            waitingCountSubscribers.set(connectionId, count)
+            deliver(transport, { type: 'svara_waiting_tables_count', count })
+          }
+        }
+      } catch (cause) { deps.onError?.(cause) } finally {
+        presentationMemo = outerMemo
+      }
+    },
     /**
      * Периодична проверка (index.ts): изтекъл/отнет VIP или отпаднал достъп →
      * край на наблюдението и без промяна на масата (сигурно и при мач без ходове).
@@ -1388,8 +1441,18 @@ export function createSvaraLobby(deps: {
           return
         }
         if (message.type === 'request_svara_tables_list') {
+          waitingCountSubscribers.delete(connectionId)
           subscribers.add(connectionId)
           deliver(transport, { type: 'svara_tables_list', tables: tablesFor(playerId), finished: finishedList() })
+          return
+        }
+        // Етап 6Б6Б: само броячът (значката) — без пълния списък и без „Приключили“.
+        // Връзката излиза от режима „пълен списък“ и получава текущия брой веднага.
+        if (message.type === 'subscribe_svara_waiting_tables_count') {
+          subscribers.delete(connectionId)
+          const count = waitingTablesCount(publicTables())
+          waitingCountSubscribers.set(connectionId, count)
+          deliver(transport, { type: 'svara_waiting_tables_count', count })
           return
         }
         if (message.type === 'fill_svara_table_with_bots') {
