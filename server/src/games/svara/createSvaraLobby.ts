@@ -544,7 +544,12 @@ export function createSvaraLobby(deps: {
   /** Раздел „Приключили“: завършените мачове от последните часове (от записаните snapshot-и). */
   function finishedList(): SvaraFinishedMatch[] {
     try {
-      return (deps.persistence?.listRecentFinished?.(SVARA_FINISHED_VISIBILITY_HOURS) ?? []).map((match) => ({
+      // Етап 6Б2: публичното обобщение (без пълното парсване на snapshot-ите), ако store-ът го има.
+      const persistence = deps.persistence
+      const summaries = persistence?.listRecentFinishedPublic
+        ? persistence.listRecentFinishedPublic(SVARA_FINISHED_VISIBILITY_HOURS)
+        : (persistence?.listRecentFinished?.(SVARA_FINISHED_VISIBILITY_HOURS) ?? [])
+      return summaries.map((match) => ({
         matchId: match.matchId, capacity: match.capacity, entryFee: match.entryFee, winnerId: match.winnerId, finishedAt: match.finishedAt,
         players: match.playerIds.map((playerId) => ({ playerId })),
       }))
@@ -692,7 +697,9 @@ export function createSvaraLobby(deps: {
       try { deps.onTableLeftLobby?.(matchId) } catch (cause) { deps.onError?.(cause) }
     }
     const tables = publicChanged ? publicTables() : []
-    const finished = publicChanged ? finishedList() : []
+    // Етап 6Б2: „Приключили“ — само ако има получател на списъка, най-много веднъж за публикуването.
+    let finished: SvaraFinishedMatch[] | undefined
+    const finishedForSubscribers = () => (finished ??= finishedList())
     const recipients = new Set([...previousPlayers, ...table.players.map((p) => p.playerId)])
     // Общите данни за представяне — веднъж за това публикуване (виж PresentationMemo).
     const outerMemo = presentationMemo
@@ -714,7 +721,7 @@ export function createSvaraLobby(deps: {
         } else if (previousPlayers.includes(playerId)) {
           if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
         }
-        if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished })
+        if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished: finishedForSubscribers() })
       }
       // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
       publishSpectators(matchId, event)

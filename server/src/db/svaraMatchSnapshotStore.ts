@@ -52,7 +52,24 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
       WHERE match_status IN ('lobby', 'in-progress') ORDER BY match_id`)
     const recentFinished = database.prepare(`SELECT match_id, snapshot_json, finished_at FROM svara_match_snapshots
       WHERE match_status = 'finished' AND finished_at >= ? ORDER BY finished_at DESC, match_id DESC`)
-    const metrics = { writes: 0, serializeMs: 0, sqliteMs: 0, lastBytes: 0 }
+    // Етап 6Б2: публичният списък „Приключили“ — същите редове/ред/прозорец като
+    // recentFinished, но SQLite връща само 6-те нужни полета (без processedCommands,
+    // ledger, history...). Проекцията е еквивалентна на JSON.parse само при валиден
+    // RFC JSON (json_valid; вкл. лимита за дълбочина) и без дублирани ключове в
+    // нивата $, $.state и $.state.config (SQLite взема първия, JSON.parse — последния).
+    // Иначе (само при външна намеса) редът минава по стария път — пълен JSON.parse.
+    // Текстът се парсва веднъж на ред (jsonb в подзаявката; OFFSET я пази от
+    // flattening); проверката за дубликати брои само ключовете по 6-те пътя.
+    const recentFinishedPublic = database.prepare(`SELECT match_id, finished_at,
+        json_extract(b, '$.matchId', '$.state.phase', '$.state.seats', '$.state.config.capacity', '$.state.config.entryFee', '$.state.winnerId') AS projection,
+        (SELECT COUNT(*) - COUNT(DISTINCT key) FROM json_each(b) WHERE key IN ('matchId', 'state'))
+          + (SELECT COUNT(*) - COUNT(DISTINCT key) FROM json_each(b, '$.state') WHERE key IN ('phase', 'seats', 'config', 'winnerId'))
+          + (SELECT COUNT(*) - COUNT(DISTINCT key) FROM json_each(json_extract(b, '$.state.config')) WHERE key IN ('capacity', 'entryFee')) AS duplicate_keys
+      FROM (SELECT match_id, finished_at, CASE WHEN json_valid(snapshot_json) THEN jsonb(snapshot_json) END AS b
+        FROM svara_match_snapshots
+        WHERE match_status = 'finished' AND finished_at >= ? ORDER BY finished_at DESC, match_id DESC LIMIT -1 OFFSET 0)
+      ORDER BY finished_at DESC, match_id DESC`)
+    const metrics ={ writes: 0, serializeMs: 0, sqliteMs: 0, lastBytes: 0 }
     const store: SvaraMatchSnapshotStore = {
       save(snapshot, expectedRevision) {
         const started = performance.now()
@@ -119,6 +136,38 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
               !Number.isSafeInteger(entryFee) || !Number.isFinite(finishedAt)) continue
             const winnerId = typeof state.winnerId === 'string' && seats.includes(state.winnerId) ? state.winnerId : null
             out.push({ matchId: row.match_id, capacity, entryFee, playerIds: [...seats], winnerId, finishedAt })
+          } catch { /* повреден запис — не се показва */ }
+        }
+        return out
+      },
+      listRecentFinishedPublic(withinHours) {
+        // Същите граница и проверки като listRecentFinished (който остава
+        // непроменен — ползва го и възстановяването на прогреса при старт).
+        const cutoff = new Date(Date.now() - withinHours * 3_600_000).toISOString().replace('T', ' ').slice(0, 19)
+        const out: SvaraFinishedMatchSummary[] = []
+        type Row = { match_id: string; finished_at: string; projection: string | null; duplicate_keys: number | null }
+        for (const row of recentFinishedPublic.all(cutoff) as Row[]) {
+          try {
+            let matchId: unknown, phase: unknown, seats: unknown, capacity: unknown, entryFee: unknown, winnerRaw: unknown
+            if (row.projection !== null && row.duplicate_keys === 0) {
+              [matchId, phase, seats, capacity, entryFee, winnerRaw] = JSON.parse(row.projection) as unknown[]
+            } else {
+              // Старият път (нечетим/дублиран/прекалено дълбок запис) — идентични изключения.
+              const full = read.get(row.match_id) as { snapshot_json: string } | undefined
+              if (!full) continue
+              const snapshot = JSON.parse(full.snapshot_json) as SvaraStoredMatch, state = snapshot.state
+              matchId = snapshot.matchId
+              phase = state.phase
+              seats = state?.seats; capacity = state?.config?.capacity; entryFee = state?.config?.entryFee
+              winnerRaw = state.winnerId
+            }
+            const finishedAt = Date.parse(`${row.finished_at.replace(' ', 'T')}Z`)
+            if (matchId !== row.match_id || phase !== 'finished' || !Array.isArray(seats) || seats.length < 1 || seats.length > 4 ||
+              seats.some((id) => typeof id !== 'string' || !id.trim()) || ![2, 3, 4].includes(capacity as number) ||
+              !Number.isSafeInteger(entryFee) || !Number.isFinite(finishedAt)) continue
+            const playerIds = seats as string[]
+            const winnerId = typeof winnerRaw === 'string' && playerIds.includes(winnerRaw) ? winnerRaw : null
+            out.push({ matchId: row.match_id, capacity: capacity as 2 | 3 | 4, entryFee: entryFee as number, playerIds: [...playerIds], winnerId, finishedAt })
           } catch { /* повреден запис — не се показва */ }
         }
         return out

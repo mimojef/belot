@@ -68,6 +68,12 @@ export interface SvaraMatchPersistence {
    */
   /** Всички приключили мачове от последните `withinHours` часа, най-новите първи (без лимит). */
   listRecentFinished?(withinHours: number): SvaraFinishedMatchSummary[]
+  /**
+   * Етап 6Б2: същият резултат като listRecentFinished (редове, ред, прозорец,
+   * пропускане на невалидните), но без пълното парсване на snapshot-ите — само
+   * за публичния списък „Приключили“. Без него лобито ползва listRecentFinished.
+   */
+  listRecentFinishedPublic?(withinHours: number): SvaraFinishedMatchSummary[]
 }
 
 export type SvaraFinishedMatchSummary = {
