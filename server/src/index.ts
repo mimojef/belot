@@ -271,6 +271,7 @@ import {
   type VisitorDeviceFilter,
   type VisitorOsFilter,
 } from './db/siteVisitStore.js'
+import { createSiteVisitStatsWorkerClient, SiteVisitStatsUnavailableError } from './db/createSiteVisitStatsWorkerClient.js'
 import { detectDeviceType } from './utils/detectDeviceType.js'
 import { detectOsType } from './utils/detectOsType.js'
 import { isPikaHostname } from './utils/isPikaHostname.js'
@@ -4407,6 +4408,13 @@ const supportStore = await createSupportStore(databaseBootstrap.databaseFilePath
 const guestContactStore = await createGuestContactStore(databaseBootstrap.databaseFilePath)
 const guestTrialStore = await createGuestTrialStore(databaseBootstrap.databaseFilePath)
 const siteVisitStore = await createSiteVisitStore(databaseBootstrap.databaseFilePath)
+// GET /api/admin/stats — статистиката за посещенията (COUNT DISTINCT върху
+// site_visit_events) се изчислява в отделен worker_thread с read-only връзка,
+// не в главната игрова нишка (production 07.12.2026: 0,7–0,8 s блокиране).
+// Един lazy worker, ограничена опашка; при отказ — 503, без синхронен fallback.
+const siteVisitStatsWorker = createSiteVisitStatsWorkerClient({
+  databaseFilePath: databaseBootstrap.databaseFilePath,
+})
 
 // Registration anti-evasion gate — ПРЕМАХНАТО (продуктово решение: нова
 // регистрация вече не се отказва заради ban/mute/delete history на друг
@@ -25115,6 +25123,24 @@ async function handleAdminStatsRequest(
     return true
   }
 
+  // Тежката част (посетители + версии) — в siteVisitStatsWorker, извън
+  // главната нишка, от един консистентен snapshot. При отказ (заето/timeout/
+  // worker error/shutdown) — 503 БЕЗ синхронен fallback. Нивото на достъп е
+  // част от ключа за обединяване на едновременни заявки.
+  let siteVisitStats: Awaited<ReturnType<typeof siteVisitStatsWorker.compute>>
+  try {
+    siteVisitStats = await siteVisitStatsWorker.compute({
+      now: new Date(),
+      accessScope: isFullAdminSession(session) ? 'admin' : 'subadmin',
+    })
+  } catch (error) {
+    const reason = error instanceof SiteVisitStatsUnavailableError ? error.reason : 'unexpected'
+    console.warn(`[admin-stats] site visit stats unavailable: ${reason}`)
+    sendJsonResponse(res, 503, { ok: false, message: 'Статистиката временно не е налична. Опитай отново.' })
+    return true
+  }
+  const { visitors, viewLayout } = siteVisitStats
+
   const onlineCount = Object.values(serverState.connections).filter(
     (c) => c.status === 'connected' && socketRegistry.get(c.id)?.readyState === WebSocket.OPEN,
   ).length
@@ -25127,9 +25153,6 @@ async function handleAdminStatsRequest(
     bundlePurchaseStore.getAdminPaymentStats(),
     profileCustomizationStore.getAdminPaymentStats(),
   )
-
-  const visitors = siteVisitStore.getVisitorSummary()
-  const viewLayout = siteVisitStore.getViewLayoutSummary()
 
   const userGamesPlayed = playerProgressStore.getUserGamesPlayedStats()
   const guestTrialGamesPlayed = guestTrialStore.getGamesPlayedStats()
@@ -33671,6 +33694,15 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
         console.error('[shutdown] Game worker shutdown error:', error)
         exitCode = 1
       }
+    }
+
+    // Статистическият worker (admin stats) — отказва чакащите заявки и
+    // затваря read-only връзката си преди затварянето на store-овете.
+    try {
+      await siteVisitStatsWorker.shutdown()
+    } catch (error) {
+      console.error('[shutdown] Site visit stats worker shutdown error:', error)
+      exitCode = 1
     }
 
     const storesClosedSuccessfully = closeActiveRoomSnapshotStore()

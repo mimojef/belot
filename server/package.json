@@ -211,6 +211,7 @@
     "check:view-layout-frontend": "tsx scripts/checkViewLayoutFrontend.ts --project-root=..",
     "check:public-pages-routing": "tsx scripts/checkPublicPagesRouting.ts --project-root=..",
     "check:visitor-summary": "tsx scripts/checkVisitorSummary.ts",
+    "check:site-visit-stats-worker": "tsx scripts/checkSiteVisitStatsWorker.ts",
     "check:device-type": "tsx scripts/checkDeviceType.ts",
     "check:device-migration": "tsx scripts/checkDeviceMigration.ts --server-root=.",
     "check:os-type": "tsx scripts/checkOsType.ts",

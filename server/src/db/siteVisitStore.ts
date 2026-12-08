@@ -1,5 +1,15 @@
 import { createProfileVisitLinkReader, createProfileVisitLinkWriter } from './profileVisitLinks.js'
 import { getSofiaDayBoundsUtc, toSqliteUtc } from './sofiaDayBounds.js'
+import {
+  computeSiteVisitStatsBounds,
+  computeViewLayoutSummary,
+  computeVisitorSummary,
+  prepareSiteVisitStatsStatements,
+  type ViewLayoutSummary,
+  type VisitorSummary,
+} from './siteVisitStatsQueries.js'
+
+export type { ViewLayoutPeriodCounts, ViewLayoutSummary, VisitorSummary } from './siteVisitStatsQueries.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -39,27 +49,6 @@ export type RecordSitePageViewInput = {
 export type RecordSitePageViewResult =
   | { ok: true; recorded: true }
   | { ok: true; recorded: false; duplicate: true }
-
-export type VisitorSummary = {
-  today: number
-  yesterday: number
-  last7days: number
-  last30days: number
-  newToday: number
-  newYesterday: number
-}
-
-export type ViewLayoutPeriodCounts = {
-  mobile: number
-  desktop: number
-}
-
-export type ViewLayoutSummary = {
-  today: ViewLayoutPeriodCounts
-  yesterday: ViewLayoutPeriodCounts
-  last7days: ViewLayoutPeriodCounts
-  last30days: ViewLayoutPeriodCounts
-}
 
 export type VisitorListPeriod = 'today' | 'yesterday' | '7d' | '30d'
 export type VisitorListType = 'all' | 'guest' | 'registered'
@@ -408,53 +397,9 @@ export async function createSiteVisitStore(databaseFilePath: string): Promise<Si
     WHERE anonymous_visitor_id = ?;
   `)
 
-  // Counts distinct visitors in a half-open UTC interval [since, until).
-  const countInRangeStmt = database.prepare(`
-    SELECT COUNT(DISTINCT anonymous_visitor_id) AS n
-    FROM site_visit_events
-    WHERE occurred_at >= ? AND occurred_at < ?;
-  `)
-
-  // Counts distinct visitors from a rolling UTC start to the present (no upper bound).
-  const countSinceStmt = database.prepare(`
-    SELECT COUNT(DISTINCT anonymous_visitor_id) AS n
-    FROM site_visit_events
-    WHERE occurred_at >= ?;
-  `)
-
-  // Counts visitor records first seen in a half-open UTC interval [since, until),
-  // based on site_visitors.first_seen_at (set once at INSERT, never updated on
-  // return visits). This is distinct from countInRange, which counts any event
-  // activity (including returning visitors) in the period.
-  const countNewInRangeStmt = database.prepare(`
-    SELECT COUNT(*) AS n
-    FROM site_visitors
-    WHERE first_seen_at >= ? AND first_seen_at < ?;
-  `)
-
-  // Counts app-entry page-views by view_layout in a half-open UTC interval.
-  // is_entry = 1 means the initial load (navigate/reload at startup, or
-  // back_forward as the very first event). SPA pushState and in-app popstate
-  // events are stored with is_entry = 0. Old rows default to 0 and are excluded.
-  const countLayoutInRangeStmt = database.prepare(`
-    SELECT view_layout, COUNT(*) AS n
-    FROM site_visit_events
-    WHERE view_layout IN ('mobile', 'desktop')
-      AND is_entry = 1
-      AND occurred_at >= ?
-      AND occurred_at < ?
-    GROUP BY view_layout;
-  `)
-
-  // Same as above but without an upper bound (for rolling 7d/30d periods).
-  const countLayoutSinceStmt = database.prepare(`
-    SELECT view_layout, COUNT(*) AS n
-    FROM site_visit_events
-    WHERE view_layout IN ('mobile', 'desktop')
-      AND is_entry = 1
-      AND occurred_at >= ?
-    GROUP BY view_layout;
-  `)
+  // Статистиката за Admin → Информация — общият SQL от siteVisitStatsQueries
+  // (същият текст ползва и worker-ът на GET /api/admin/stats).
+  const statsStatements = prepareSiteVisitStatsStatements(database)
 
   // Retention batch-ове (виж purgeOlderThanDays) — autocommit DELETE на най-
   // старите N реда. Subquery-то върви по idx_site_visit_events_occurred_at
@@ -617,58 +562,15 @@ export async function createSiteVisitStore(databaseFilePath: string): Promise<Si
     }
   }
 
-  function countInRange(since: string, until: string): number {
-    const row = countInRangeStmt.get(since, until) as { n: number } | undefined
-    return row?.n ?? 0
-  }
-
-  function countSince(since: string): number {
-    const row = countSinceStmt.get(since) as { n: number } | undefined
-    return row?.n ?? 0
-  }
-
-  function countNewInRange(since: string, until: string): number {
-    const row = countNewInRangeStmt.get(since, until) as { n: number } | undefined
-    return row?.n ?? 0
-  }
-
+  // Синхронни варианти (главната нишка) — ползват се от тестове и като
+  // референция. GET /api/admin/stats изпълнява СЪЩОТО изчисление в
+  // siteVisitStatsWorkerThread (createSiteVisitStatsWorkerClient).
   function getVisitorSummary(now: Date = new Date()): VisitorSummary {
-    const bounds = getSofiaDayBoundsUtc(now)
-    const last7Start  = toSqliteUtc(new Date(now.getTime() - 7  * 86_400_000))
-    const last30Start = toSqliteUtc(new Date(now.getTime() - 30 * 86_400_000))
-    return {
-      today:      countInRange(bounds.todayStart,     bounds.tomorrowStart),
-      yesterday:  countInRange(bounds.yesterdayStart, bounds.todayStart),
-      last7days:  countSince(last7Start),
-      last30days: countSince(last30Start),
-      newToday: countNewInRange(bounds.todayStart, bounds.tomorrowStart),
-      newYesterday: countNewInRange(bounds.yesterdayStart, bounds.todayStart),
-    }
+    return computeVisitorSummary(statsStatements, computeSiteVisitStatsBounds(now))
   }
 
   function getViewLayoutSummary(now: Date = new Date()): ViewLayoutSummary {
-    const bounds = getSofiaDayBoundsUtc(now)
-    const last7Start  = toSqliteUtc(new Date(now.getTime() - 7  * 86_400_000))
-    const last30Start = toSqliteUtc(new Date(now.getTime() - 30 * 86_400_000))
-
-    type LayoutRow = { view_layout: string; n: number }
-
-    function toCounts(rows: LayoutRow[]): ViewLayoutPeriodCounts {
-      let mobile = 0
-      let desktop = 0
-      for (const row of rows) {
-        if (row.view_layout === 'mobile') mobile = row.n
-        else if (row.view_layout === 'desktop') desktop = row.n
-      }
-      return { mobile, desktop }
-    }
-
-    return {
-      today:     toCounts(countLayoutInRangeStmt.all(bounds.todayStart,     bounds.tomorrowStart) as LayoutRow[]),
-      yesterday: toCounts(countLayoutInRangeStmt.all(bounds.yesterdayStart, bounds.todayStart)    as LayoutRow[]),
-      last7days:  toCounts(countLayoutSinceStmt.all(last7Start)  as LayoutRow[]),
-      last30days: toCounts(countLayoutSinceStmt.all(last30Start) as LayoutRow[]),
-    }
+    return computeViewLayoutSummary(statsStatements, computeSiteVisitStatsBounds(now))
   }
 
   function getVisitorList(params: {
