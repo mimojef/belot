@@ -346,20 +346,37 @@ export async function createTournamentAdminStore(deps: AdminDeps): Promise<Tourn
   // един entry_fee_debit ledger запис изобщо), скривайки реална missing-debit
   // корупция зад привидно вярна бройка. COUNT(tel.ledger_id) брои само
   // редовете, за които действително е намерен debit ledger запис.
+  //
+  // Етап 8Б: последният debit на профил се избира с ROW_NUMBER() върху
+  // debit редовете САМО на този турнир (idx (tournament_id, entry_type)),
+  // вместо корелирана подзаявка за всяко участие по idx (profile_id, ...),
+  // която обхождаше цялата финансова история на профила във всички турнири.
+  // Семантиката е същата като досегашното
+  //   tel.ledger_id = (SELECT … ORDER BY created_at DESC, ledger_id DESC LIMIT 1):
+  //   • същият ред за избор (created_at DESC, после ledger_id DESC);
+  //   • NULL profile_id никога не се свързва (= с NULL);
+  //   • `tel.ledger_id IS NOT NULL`: ledger_id е TEXT PRIMARY KEY без NOT NULL —
+  //     ако последният debit е с NULL ledger_id, старото `= (подзаявка)` не
+  //     намира ред (нито COUNT, нито SUM) — тук също.
+  // ?1 се използва два пъти; извикването остава .get(tournamentId).
   const netPaidEntryDebitsStatement = database.prepare(`
+    WITH latest_debit AS (
+      SELECT ledger_id, profile_id, amount,
+             ROW_NUMBER() OVER (
+               PARTITION BY profile_id
+               ORDER BY created_at DESC, ledger_id DESC
+             ) AS debit_rank
+      FROM tournament_economy_ledger
+      WHERE tournament_id = ?1
+        AND entry_type = 'entry_fee_debit'
+    )
     SELECT COUNT(tel.ledger_id) AS count, COALESCE(SUM(tel.amount), 0) AS sum
     FROM tournament_entries te
-    LEFT JOIN tournament_economy_ledger tel
-      ON tel.ledger_id = (
-        SELECT latest_tel.ledger_id
-        FROM tournament_economy_ledger latest_tel
-        WHERE latest_tel.tournament_id = te.tournament_id
-          AND latest_tel.profile_id = te.profile_id
-          AND latest_tel.entry_type = 'entry_fee_debit'
-        ORDER BY latest_tel.created_at DESC, latest_tel.ledger_id DESC
-        LIMIT 1
-      )
-    WHERE te.tournament_id = ?
+    LEFT JOIN latest_debit tel
+      ON tel.profile_id = te.profile_id
+      AND tel.debit_rank = 1
+      AND tel.ledger_id IS NOT NULL
+    WHERE te.tournament_id = ?1
       AND te.status IN ('confirmed', 'finalist', 'champion', 'eliminated');
   `)
 
