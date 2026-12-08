@@ -65,6 +65,7 @@ import {
   type ProfileDeletionCancellationOutcome,
 } from './core/profileDeletionCancellationFinalizer.js'
 import { createProfileDeletionWorker } from './core/profileDeletionWorker.js'
+import { runProfileDeletionCommitmentReconcile } from './core/profileDeletionCommitmentReconcile.js'
 import { removeProfileDeletionFile } from './uploads/profileDeletionFileRemoval.js'
 import {
   deletePublicUploadFile,
@@ -2025,16 +2026,24 @@ function assessProfileDeletionGameCommitment(profileId: string): PersistedActive
 
 function reconcileProfileDeletionRequestsWithGameCommitments(origin: 'startup' | 'periodic'): void {
   if (isServerShuttingDown) return
-  let candidates: Array<{ requestId: string; profileId: string }>
-  try {
-    candidates = profileDeletionRequestStore.listPendingRequestsWithoutCancellation(PROFILE_DELETION_COMMITMENT_RECONCILE_BATCH_SIZE)
-  } catch (error) {
-    console.error('[profile-deletion] commitment reconcile failed:', error instanceof Error ? error.message : String(error))
-    return
-  }
-  for (const candidate of candidates) {
-    try {
-      if (assessProfileDeletionGameCommitment(candidate.profileId) !== 'present') continue
+  // Етап 6Б3 — пакетно: snapshot-ите се четат/парсват веднъж за целия пакет;
+  // отмяната — само след повторна досегашна проверка за профила (assessFresh).
+  runProfileDeletionCommitmentReconcile({
+    listCandidates: () => profileDeletionRequestStore.listPendingRequestsWithoutCancellation(PROFILE_DELETION_COMMITMENT_RECONCILE_BATCH_SIZE),
+    createBatchSources: () => {
+      const persisted = profileDeletionRequestStore.createPersistedActiveGameBatch()
+      return {
+        hasLocalGameCommitment: (profileId) =>
+          isProfileInActiveGame(profileId) ||
+          findProfileInGameSession(profileId) !== null ||
+          findActiveBelotCommitment(profileId) !== null ||
+          findActiveLudoCommitment(profileId) !== null,
+        findSvaraCommitment: svaraLobby.createCommitmentLookup(),
+        assessPersistedActiveGame: (profileId) => persisted.assess(profileId),
+      }
+    },
+    assessFresh: assessProfileDeletionGameCommitment,
+    cancel: (candidate) => {
       const cancelled = profileDeletionRequestStore.cancelForActiveParticipation(candidate.requestId, {
         isDeletionProven: isProfileDeletionIrreversibleOrUnverifiable,
       })
@@ -2047,10 +2056,11 @@ function reconcileProfileDeletionRequestsWithGameCommitments(origin: 'startup' |
         reportedProfileDeletionCommitmentConflicts.add(candidate.requestId)
         console.error(`[profile-deletion] mode=commitment_conflict_irreversible requestId=${candidate.requestId} action=admin_review`)
       }
-    } catch (error) {
+    },
+    onError: (error) => {
       console.error('[profile-deletion] commitment reconcile failed:', error instanceof Error ? error.message : String(error))
-    }
-  }
+    },
+  })
 }
 
 // ─── Етап 4J1B — шлюз на историята след restore ────────────────────────────

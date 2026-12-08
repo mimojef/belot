@@ -63,6 +63,11 @@ export interface SvaraMatchPersistence {
   /** Durable admission guard, including initialization/quarantine. */
   findActiveMatchId(playerId: string): string | null
   /**
+   * Етап 6Б3: findActiveMatchId за всички играчи с едно четене (играч → първият
+   * мач по match_id). Хвърля точно когато findActiveMatchId би хвърлил.
+   */
+  listActiveMatchCommitments?(): ReadonlyMap<string, string>
+  /**
    * Раздел „Приключили“ в лобито: последните завършени мачове (само публични
    * полета — без карти и вътрешно състояние). Невалидните записи се пропускат.
    */

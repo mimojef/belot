@@ -35,6 +35,25 @@ export type ProfileDeletionParticipationChecks = {
   findActiveTournamentDependency: (profileId: string) => 'participant' | 'organizer' | null
   /** Чакаща покана за турнирен партньор от/към профила (независимо от изтичането — системата я затваря). */
   hasPendingTournamentInvite: (profileId: string) => boolean
+  /**
+   * Етап 6Б3 — assessPersistedActiveGame за много профили в ЕДНО синхронно
+   * изпълнение (reconcile): всяка таблица се чете най-много веднъж, всеки ред
+   * се парсва най-много веднъж. Само за текущото изпълнение (без кеш).
+   */
+  createPersistedActiveGameBatch: () => PersistedActiveGameBatch
+}
+
+export type PersistedActiveGameBatch = { assess: (profileId: string) => PersistedActiveGameEvidence }
+
+/**
+ * instr(snapshot_json, ?) > 0 ≡ snapshot_json.includes(id) за непразен, добре
+ * формиран (без самотни сурогати) идентификатор без U+FFFD: UTF-8 и UTF-16 са
+ * самосинхронизиращи се, а заменените при четене невалидни байтове не могат да
+ * участват в съвпадение. Всеки друг идентификатор минава по досегашния SQL път.
+ */
+function isBatchComparableId(profileId: string): boolean {
+  return typeof profileId === 'string' && profileId.length > 0 && !profileId.includes('�') &&
+    !/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(profileId)
 }
 
 type BelotSnapshotRoom = {
@@ -174,6 +193,127 @@ export function createProfileDeletionParticipationChecks(database: SqliteDatabas
     return all.includes('unknown') ? 'unknown' : 'absent'
   }
 
+  // ── Етап 6Б3: пакетна оценка ───────────────────────────────────────────────
+  // Същите редове като горните заявки без instr() филтъра; кандидатите за
+  // профила са редовете, съдържащи идентификатора (≡ instr > 0). Оценката на
+  // ред е дословно копие на assessBelotGame/assessLudoGame/assessSvaraGame.
+  const selectBelotRowsStatement = database.prepare(`
+    SELECT snapshot_json FROM active_room_snapshots
+    WHERE is_active = 1 AND room_status = 'playing';
+  `)
+  const selectLudoRowsStatement = database.prepare(`
+    SELECT snapshot_json FROM active_ludo_match_snapshots
+    WHERE is_active = 1 AND match_status = 'in_progress';
+  `)
+  const SELECT_SVARA_ROWS_SQL = `
+    SELECT match_status, snapshot_json FROM svara_match_snapshots
+    WHERE match_status IN ('lobby', 'in-progress');
+  `
+  let selectSvaraRowsStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+
+  type ParsedRow = { raw: string; parsed?: { ok: true; value: unknown } | { ok: false } }
+  const parseRow = (row: ParsedRow) => {
+    if (row.parsed === undefined) {
+      try { row.parsed = { ok: true, value: JSON.parse(row.raw) } } catch { row.parsed = { ok: false } }
+    }
+    return row.parsed
+  }
+
+  function belotRowEvidence(row: ParsedRow, profileId: string): PersistedActiveGameEvidence {
+    const parsed = parseRow(row)
+    if (!parsed.ok) return 'unknown'
+    try {
+      const room = parsed.value as BelotSnapshotRoom
+      if (room.status !== 'playing' || room.seats === undefined) return 'absent'
+      for (const seat of Object.values(room.seats)) {
+        const participant = seat?.participant
+        const participantProfileId = participant?.identity?.profileId ?? participant?.publicProfile?.profileId ?? null
+        if (participant?.kind === 'human' && participantProfileId === profileId && participant.permanentlyLeftAt == null) {
+          return 'present'
+        }
+      }
+      return 'absent'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  function ludoRowEvidence(row: ParsedRow, profileId: string): PersistedActiveGameEvidence {
+    const parsed = parseRow(row)
+    if (!parsed.ok) return 'unknown'
+    try {
+      const match = parsed.value as { players?: Array<{ profileId?: string }> }
+      if (!Array.isArray(match.players)) return 'unknown'
+      return match.players.some((player) => player?.profileId === profileId) ? 'present' : 'absent'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  function svaraRowEvidence(row: ParsedRow, profileId: string): PersistedActiveGameEvidence {
+    const parsed = parseRow(row)
+    if (!parsed.ok) return 'unknown'
+    try {
+      const snapshot = parsed.value as { state?: { seats?: unknown; status?: Record<string, unknown> } }
+      const seats = snapshot.state?.seats
+      const status = snapshot.state?.status
+      if (!Array.isArray(seats) || status === undefined || status === null || typeof status !== 'object') return 'unknown'
+      return seats.includes(profileId) && (status[profileId] === 'active' || status[profileId] === 'absent') ? 'present' : 'absent'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  /** present при първия present ред; иначе unknown при поне един unknown; иначе absent (като циклите горе). */
+  function combineRows(rows: ParsedRow[], profileId: string, evaluate: (row: ParsedRow, profileId: string) => PersistedActiveGameEvidence): PersistedActiveGameEvidence {
+    let evidence: PersistedActiveGameEvidence = 'absent'
+    for (const row of rows) {
+      if (!row.raw.includes(profileId)) continue
+      const result = evaluate(row, profileId)
+      if (result === 'present') return 'present'
+      if (result === 'unknown') evidence = 'unknown'
+    }
+    return evidence
+  }
+
+  function createPersistedActiveGameBatch(): PersistedActiveGameBatch {
+    type Read = { ok: true; rows: ParsedRow[] } | { ok: false }
+    let belot: Read | null = null
+    let ludo: Read | null = null
+    let svara: Read | null = null
+    const readRows = (statement: ReturnType<SqliteDatabase['prepare']>): Read => {
+      try {
+        return { ok: true, rows: (statement.all() as Array<{ snapshot_json: string }>).map((r) => ({ raw: r.snapshot_json })) }
+      } catch {
+        return { ok: false }
+      }
+    }
+    const readSvaraRows = (): Read => {
+      if (selectSvaraRowsStatement === null) {
+        try { selectSvaraRowsStatement = database.prepare(SELECT_SVARA_ROWS_SQL) } catch { return { ok: false } }
+      }
+      return readRows(selectSvaraRowsStatement)
+    }
+    return {
+      assess(profileId) {
+        if (!isBatchComparableId(profileId)) return assessPersistedActiveGame(profileId)
+        belot ??= readRows(selectBelotRowsStatement)
+        ludo ??= readRows(selectLudoRowsStatement)
+        // Грешка при четене на Белот/Човече: досегашният път (със същото изключение).
+        if (!belot.ok || !ludo.ok) return assessPersistedActiveGame(profileId)
+        svara ??= readSvaraRows()
+        const all = [
+          combineRows(belot.rows, profileId, belotRowEvidence),
+          combineRows(ludo.rows, profileId, ludoRowEvidence),
+          // Недостъпна схема/четене на Свара → 'unknown' (както assessSvaraGame).
+          svara.ok ? combineRows(svara.rows, profileId, svaraRowEvidence) : 'unknown' as const,
+        ]
+        if (all.includes('present')) return 'present'
+        return all.includes('unknown') ? 'unknown' : 'absent'
+      },
+    }
+  }
+
   return {
     hasPersistedActiveGame: (profileId) => assessPersistedActiveGame(profileId) !== 'absent',
     assessPersistedActiveGame,
@@ -185,5 +325,6 @@ export function createProfileDeletionParticipationChecks(database: SqliteDatabas
       return null
     },
     hasPendingTournamentInvite: (profileId) => selectPendingInviteStatement.get(profileId, profileId) !== undefined,
+    createPersistedActiveGameBatch,
   }
 }

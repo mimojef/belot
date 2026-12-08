@@ -590,6 +590,38 @@ export function createSvaraLobby(deps: {
       return { matchId: '' } // fail closed for cross-game admission if the store is unavailable
     }
   }
+  /**
+   * Етап 6Б3 — findCommitment за много профили в ЕДНО синхронно изпълнение
+   * (reconcile на заявките за изтриване): масите в паметта и трайният fallback
+   * се четат най-много веднъж. Резултатът за всеки профил е като от
+   * findCommitment (вкл. { matchId: '' } и onError при недостъпно хранилище).
+   * Само за текущото изпълнение — не се пази между извикванията.
+   */
+  function createCommitmentLookup() {
+    let tables: SvaraPublicTable[] | null = null
+    let durable: { ok: true; byPlayer: ReadonlyMap<string, string> } | { ok: false; cause: unknown } | null = null
+    return (profileId: string) => {
+      tables ??= publicTables()
+      const current = tables.find((table) => table.players.some((p) => p.playerId === profileId && (p.status === 'active' || p.status === 'absent')))
+      if (current) return current
+      try {
+        const persistence = deps.persistence
+        if (!persistence?.listActiveMatchCommitments) {
+          const matchId = persistence?.findActiveMatchId(profileId)
+          return matchId ? { matchId } : null
+        }
+        if (durable === null) {
+          try { durable = { ok: true, byPlayer: persistence.listActiveMatchCommitments() } } catch (cause) { durable = { ok: false, cause } }
+        }
+        if (!durable.ok) throw durable.cause
+        const matchId = durable.byPlayer.get(profileId) ?? null
+        return matchId ? { matchId } : null
+      } catch (cause) {
+        deps.onError?.(cause)
+        return { matchId: '' }
+      }
+    }
+  }
   function error(transport: Transport, code: SvaraLobbyErrorCode, requestId?: string, gameplay = false, commandId?: string) {
     // Fixed messages: never echo thrown engine errors, payloads, IDs or hidden state.
     const messages: Record<SvaraLobbyErrorCode, string> = {
@@ -1155,6 +1187,7 @@ export function createSvaraLobby(deps: {
       return false
     },
     findCommitment,
+    createCommitmentLookup,
     isContinuingParticipant,
     // ── Етап 6: адаптерите на общия текстов и гласов чат (index.ts) ──
     /** Текстовият чат: масата на връзката и получателите (живите връзки на участниците в същата маса). */

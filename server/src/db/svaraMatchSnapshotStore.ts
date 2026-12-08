@@ -192,6 +192,28 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
         }
         catch { throw new SvaraPersistenceError('invalid-snapshot') }
       },
+      listActiveMatchCommitments() {
+        // Етап 6Б3: findActiveMatchId за ВСИЧКИ играчи с едно четене — същите
+        // редове, ред, проверки и fail-closed (хвърля при всеки невалиден ред,
+        // независимо от играча); първият мач по match_id печели (както found ??=).
+        try {
+          const byPlayer = new Map<string, string>()
+          for (const row of commitments.all() as Array<{ match_id: string; match_status: string; snapshot_json: string }>) {
+            const snapshot = JSON.parse(row.snapshot_json) as SvaraStoredMatch, state = snapshot.state
+            const seats = state?.seats, status = state?.status
+            if (snapshot.formatVersion !== 1 || snapshot.matchId !== row.match_id || !['lobby', 'in-progress'].includes(row.match_status) || state?.phase !== row.match_status ||
+              !Array.isArray(seats) || seats.length < 1 || seats.length > 4 || new Set(seats).size !== seats.length ||
+              !status || typeof status !== 'object' || Array.isArray(status) || Object.keys(status).length !== seats.length ||
+              seats.some((id) => typeof id !== 'string' || !id.trim() || id.length > 128 || !Object.hasOwn(status, id) ||
+                !['active', 'absent', 'exited', 'eliminated'].includes(status[id]!))) throw new Error()
+            for (const playerId of seats) {
+              if (['active', 'absent'].includes(status[playerId]!) && !byPlayer.has(playerId)) byPlayer.set(playerId, row.match_id)
+            }
+          }
+          return byPlayer
+        }
+        catch { throw new SvaraPersistenceError('invalid-snapshot') }
+      },
       loadActiveMatches() {
         try {
           database.exec('BEGIN')

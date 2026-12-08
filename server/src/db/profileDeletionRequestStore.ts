@@ -13,7 +13,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { generateRawResetToken, hashResetToken, hmacRateLimitSubject, validateRateLimitSecret } from './authHelpers.js'
-import { createProfileDeletionParticipationChecks, type PersistedActiveGameEvidence } from './profileDeletionParticipationChecks.js'
+import { createProfileDeletionParticipationChecks, type PersistedActiveGameBatch, type PersistedActiveGameEvidence } from './profileDeletionParticipationChecks.js'
 import {
   computeProfileDeletionSchedule,
   PROFILE_DELETION_ACTIVE_REQUEST_STATUSES,
@@ -106,6 +106,8 @@ export type ProfileDeletionRequestStore = {
   hasActiveGameSnapshot: (profileId: string) => boolean
   /** Етап 4K2 — тристепенно: само 'present' е положително доказателство. */
   assessPersistedActiveGame: (profileId: string) => PersistedActiveGameEvidence
+  /** Етап 6Б3 — пакетна оценка за едно изпълнение на reconcile (виж createPersistedActiveGameBatch). */
+  createPersistedActiveGameBatch: () => PersistedActiveGameBatch
   findActiveTournamentDependency: (profileId: string) => 'participant' | 'organizer' | null
   listVisibilityEventsAfter: (afterEventSeq: number, limit: number) => ProfileDeletionVisibilityEvent[]
   getMaxEventSeq: () => number
@@ -551,6 +553,7 @@ export async function createProfileDeletionRequestStore(
     isRateLimited,
     hasActiveGameSnapshot,
     assessPersistedActiveGame: (profileId) => participationChecks.assessPersistedActiveGame(profileId),
+    createPersistedActiveGameBatch: () => participationChecks.createPersistedActiveGameBatch(),
     findActiveTournamentDependency: (profileId) => participationChecks.findActiveTournamentDependency(profileId),
     listVisibilityEventsAfter,
     getMaxEventSeq,
