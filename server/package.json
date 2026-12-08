@@ -31,6 +31,7 @@
     "check:svara-test-bots": "tsx scripts/checkSvaraTestBots.ts",
     "check:svara-test-bot-abort": "tsx scripts/checkSvaraTestBotAbort.ts",
     "check:svara-finished-release": "tsx scripts/checkSvaraFinishedRelease.ts",
+    "check:svara-active-snapshot-queries": "tsx scripts/checkSvaraActiveSnapshotQueries.ts",
     "check:ad-campaigns-target-url-validation": "tsx scripts/checkAdCampaignTargetUrlValidation.ts",
     "check:ad-campaigns-client-queue": "tsx scripts/checkAdCampaignClientQueue.ts",
     "check:ad-campaigns-http-and-realtime": "tsx scripts/checkAdCampaignsHttpAndRealtime.ts",

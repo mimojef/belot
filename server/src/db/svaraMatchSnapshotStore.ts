@@ -44,9 +44,12 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
     const updateAccess = database.prepare(`UPDATE svara_match_snapshots SET snapshot_json = ?, updated_at = CURRENT_TIMESTAMP
       WHERE match_id = ? AND revision = ? AND format_version = 1 AND match_status = 'lobby'`)
     const read = database.prepare('SELECT format_version, revision, match_status, snapshot_json FROM svara_match_snapshots WHERE match_id = ?')
-    const active = database.prepare("SELECT match_id FROM svara_match_snapshots WHERE match_status NOT IN ('finished', 'closed') ORDER BY match_id")
+    // Етап 6Б1: IN (а не NOT IN) — същото множество (CHECK допуска само 4
+    // статуса, NOT NULL), но планировчикът ползва частичния индекс
+    // idx_svara_match_snapshots_active вместо SCAN на цялата история.
+    const active = database.prepare("SELECT match_id FROM svara_match_snapshots WHERE match_status IN ('lobby', 'in-progress') ORDER BY match_id")
     const commitments = database.prepare(`SELECT match_id, match_status, snapshot_json FROM svara_match_snapshots
-      WHERE match_status NOT IN ('finished', 'closed') ORDER BY match_id`)
+      WHERE match_status IN ('lobby', 'in-progress') ORDER BY match_id`)
     const recentFinished = database.prepare(`SELECT match_id, snapshot_json, finished_at FROM svara_match_snapshots
       WHERE match_status = 'finished' AND finished_at >= ? ORDER BY finished_at DESC, match_id DESC`)
     const metrics = { writes: 0, serializeMs: 0, sqliteMs: 0, lastBytes: 0 }
