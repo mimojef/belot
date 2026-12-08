@@ -116,6 +116,26 @@ function timeSync<T>(onTiming: MainThreadTimingHook | undefined, label: string, 
   }
 }
 
+// Различните дни в журнала (възходящо) — същият резултат като
+// `SELECT DISTINCT day FROM belot_hand_journal_events ORDER BY day ASC`, но
+// чрез skip-scan по idx_bhj_events_day: по едно търсене (day > предишния) на
+// ден вместо обхождане на целия индекс (O(дни·log N) вместо O(редове) —
+// при ~1M реда ≈ 100 ms → < 1 ms; виж Етап 7А). `day` е TEXT NOT NULL от
+// създаването на схемата, затова `day IS NOT NULL` само спира рекурсията
+// (MIN върху празно множество е NULL) и не изпуска реални стойности.
+// Сравненията (MIN, >, ORDER BY) ползват същото BINARY подреждане като
+// DISTINCT/ORDER BY. ORDER BY в крайния SELECT е изрично гарантираният ред.
+export const BELOT_HAND_JOURNAL_LIST_DAYS_SQL = `
+  WITH RECURSIVE days(day) AS (
+    SELECT MIN(day) FROM belot_hand_journal_events
+    UNION ALL
+    SELECT (SELECT MIN(day) FROM belot_hand_journal_events WHERE day > days.day)
+    FROM days
+    WHERE days.day IS NOT NULL
+  )
+  SELECT day FROM days WHERE day IS NOT NULL ORDER BY day ASC
+`
+
 export const BELOT_HAND_JOURNAL_DB_FILE_NAME = 'belot-hand-journal.sqlite'
 
 export function getDefaultBelotHandJournalDirectory(): string {
@@ -518,10 +538,11 @@ export async function createBelotHandJournalStore(options: {
     return (database.prepare(sql).all(...params) as EventRow[]).map(rowToEvent)
   }
 
+  let listDaysStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+
   function listDays(): string[] {
-    return (database.prepare('SELECT DISTINCT day FROM belot_hand_journal_events ORDER BY day ASC').all() as { day: string }[]).map(
-      (row) => row.day,
-    )
+    listDaysStatement ??= database.prepare(BELOT_HAND_JOURNAL_LIST_DAYS_SQL)
+    return (listDaysStatement.all() as { day: string }[]).map((row) => row.day)
   }
 
   function getDayStats(day: string): BelotHandJournalDayStats | null {

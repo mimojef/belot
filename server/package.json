@@ -352,6 +352,7 @@
     "check:belot-hand-journal-archive": "tsx scripts/checkBelotHandJournalArchive.ts",
     "bench:belot-hand-journal-compression": "tsx scripts/benchBelotHandJournalCompression.ts",
     "check:belot-hand-journal-chunked-delete": "tsx scripts/checkBelotHandJournalChunkedDelete.ts",
+    "check:belot-hand-journal-list-days": "tsx scripts/checkBelotHandJournalListDays.ts",
     "bench:belot-hand-journal-chunked-delete": "tsx scripts/benchBelotHandJournalChunkedDelete.ts",
     "bench:belot-hand-journal-checkpoint": "tsx scripts/benchBelotHandJournalCheckpoint.ts",
     "diagnostics:belot-hands": "tsx src/diagnostics/belotHandJournal/belotHandJournalCli.ts",
