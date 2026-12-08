@@ -32,6 +32,7 @@
     "check:svara-test-bot-abort": "tsx scripts/checkSvaraTestBotAbort.ts",
     "check:svara-finished-release": "tsx scripts/checkSvaraFinishedRelease.ts",
     "check:svara-active-snapshot-queries": "tsx scripts/checkSvaraActiveSnapshotQueries.ts",
+    "check:svara-commitment-projection": "tsx scripts/checkSvaraCommitmentProjection.ts",
     "check:svara-admission-commitment-reuse": "tsx scripts/checkSvaraAdmissionCommitmentReuse.ts",
     "check:svara-finished-list-public": "tsx scripts/checkSvaraFinishedListPublic.ts",
     "check:svara-lobby-subscription-modes": "tsx scripts/checkSvaraLobbySubscriptionModes.ts",

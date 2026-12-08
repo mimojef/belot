@@ -1,11 +1,14 @@
 import { performance } from 'node:perf_hooks'
 import { validateSvaraStoredMatch } from '../games/svara/runtime/svaraStoredMatchValidation.js'
 import { SvaraPersistenceError, type SvaraFinishedMatchSummary, type SvaraMatchPersistence, type SvaraStoredMatch } from '../games/svara/runtime/svaraPersistence.js'
+import { createSvaraActiveCommitmentScan, detectSvaraCommitmentProjectionSupport, type SvaraCommitmentScanMode } from './svaraActiveCommitmentScan.js'
 
 type Database = InstanceType<typeof import('node:sqlite').DatabaseSync>
 export type SvaraMatchSnapshotStore = SvaraMatchPersistence & {
   close(): void
   getWriteMetricsForServer(): { writes: number; serializeMs: number; sqliteMs: number; lastBytes: number }
+  /** Етап 6Б7Б: как се проверява ангажиментът ('projection' — SQL проекцията; 'legacy' — пълен JSON.parse). */
+  getCommitmentScanModeForServer(): SvaraCommitmentScanMode
 }
 
 /** Reject lossy JSON values instead of silently dropping hidden game data. */
@@ -28,7 +31,14 @@ export function serializeSvaraStoredMatch(snapshot: SvaraStoredMatch): string {
 /** The existing project database, independent synchronous connection, WAL + FULL durability.
  * No upsert: insertion is unique, updates compare revision inside one transaction.
  * Every error is sanitized here; SQL/corrupt JSON can contain private cards. */
-export async function createSvaraMatchSnapshotStore(databaseFilePath: string): Promise<SvaraMatchSnapshotStore> {
+export async function createSvaraMatchSnapshotStore(databaseFilePath: string, options: {
+  /**
+   * Етап 6Б7Б: 'auto' (по подразбиране) — SQL проекцията, ако самопроверката на
+   * вградения SQLite мине, иначе стария алгоритъм; 'legacy' — винаги стария
+   * (само за тестове/сравнение). Резултатите са еднакви.
+   */
+  commitmentScan?: 'auto' | 'legacy'
+} = {}): Promise<SvaraMatchSnapshotStore> {
   const { DatabaseSync } = await import('node:sqlite')
   const database: Database = new DatabaseSync(databaseFilePath, { enableForeignKeyConstraints: true })
   try {
@@ -48,8 +58,11 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
     // статуса, NOT NULL), но планировчикът ползва частичния индекс
     // idx_svara_match_snapshots_active вместо SCAN на цялата история.
     const active = database.prepare("SELECT match_id FROM svara_match_snapshots WHERE match_status IN ('lobby', 'in-progress') ORDER BY match_id")
-    const commitments = database.prepare(`SELECT match_id, match_status, snapshot_json FROM svara_match_snapshots
-      WHERE match_status IN ('lobby', 'in-progress') ORDER BY match_id`)
+    // Етап 6Б7Б: проверката за ангажимент — обща за findActiveMatchId и
+    // listActiveMatchCommitments (виж svaraActiveCommitmentScan.ts). Режимът се
+    // избира веднъж, от самопроверката на SQLite; не се сменя при грешки.
+    const commitmentScanMode: SvaraCommitmentScanMode = options.commitmentScan !== 'legacy' && detectSvaraCommitmentProjectionSupport(database) ? 'projection' : 'legacy'
+    const forEachActiveMembership = createSvaraActiveCommitmentScan(database, commitmentScanMode)
     const recentFinished = database.prepare(`SELECT match_id, snapshot_json, finished_at FROM svara_match_snapshots
       WHERE match_status = 'finished' AND finished_at >= ? ORDER BY finished_at DESC, match_id DESC`)
     // Етап 6Б2: публичният списък „Приключили“ — същите редове/ред/прозорец като
@@ -178,16 +191,10 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
           // A malformed membership must never silently look like "no seat".
           // Validate this small projection separately so bad cards/balances can
           // quarantine Svara without blocking unrelated profiles' other games.
-          for (const row of commitments.all() as Array<{ match_id: string; match_status: string; snapshot_json: string }>) {
-            const snapshot = JSON.parse(row.snapshot_json) as SvaraStoredMatch, state = snapshot.state
-            const seats = state?.seats, status = state?.status
-            if (snapshot.formatVersion !== 1 || snapshot.matchId !== row.match_id || !['lobby', 'in-progress'].includes(row.match_status) || state?.phase !== row.match_status ||
-              !Array.isArray(seats) || seats.length < 1 || seats.length > 4 || new Set(seats).size !== seats.length ||
-              !status || typeof status !== 'object' || Array.isArray(status) || Object.keys(status).length !== seats.length ||
-              seats.some((id) => typeof id !== 'string' || !id.trim() || id.length > 128 || !Object.hasOwn(status, id) ||
-                !['active', 'absent', 'exited', 'eliminated'].includes(status[id]!))) throw new Error()
-            if (seats.includes(playerId) && ['active', 'absent'].includes(status[playerId]!)) found ??= row.match_id
-          }
+          // Every active row is checked (no early exit); the first match by match_id wins.
+          forEachActiveMembership((matchId, seats, status) => {
+            if (seats.includes(playerId) && ['active', 'absent'].includes(status[playerId]!)) found ??= matchId
+          })
           return found
         }
         catch { throw new SvaraPersistenceError('invalid-snapshot') }
@@ -198,18 +205,11 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
         // независимо от играча); първият мач по match_id печели (както found ??=).
         try {
           const byPlayer = new Map<string, string>()
-          for (const row of commitments.all() as Array<{ match_id: string; match_status: string; snapshot_json: string }>) {
-            const snapshot = JSON.parse(row.snapshot_json) as SvaraStoredMatch, state = snapshot.state
-            const seats = state?.seats, status = state?.status
-            if (snapshot.formatVersion !== 1 || snapshot.matchId !== row.match_id || !['lobby', 'in-progress'].includes(row.match_status) || state?.phase !== row.match_status ||
-              !Array.isArray(seats) || seats.length < 1 || seats.length > 4 || new Set(seats).size !== seats.length ||
-              !status || typeof status !== 'object' || Array.isArray(status) || Object.keys(status).length !== seats.length ||
-              seats.some((id) => typeof id !== 'string' || !id.trim() || id.length > 128 || !Object.hasOwn(status, id) ||
-                !['active', 'absent', 'exited', 'eliminated'].includes(status[id]!))) throw new Error()
+          forEachActiveMembership((matchId, seats, status) => {
             for (const playerId of seats) {
-              if (['active', 'absent'].includes(status[playerId]!) && !byPlayer.has(playerId)) byPlayer.set(playerId, row.match_id)
+              if (['active', 'absent'].includes(status[playerId]!) && !byPlayer.has(playerId)) byPlayer.set(playerId, matchId)
             }
-          }
+          })
           return byPlayer
         }
         catch { throw new SvaraPersistenceError('invalid-snapshot') }
@@ -231,6 +231,7 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string): P
       },
       close: () => database.close(),
       getWriteMetricsForServer: () => ({ ...metrics }),
+      getCommitmentScanModeForServer: () => commitmentScanMode,
     }
     return store
   } catch (cause) {

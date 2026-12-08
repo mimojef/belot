@@ -24,6 +24,8 @@ import { createSvaraMatchRuntime } from '../src/games/svara/runtime/svaraMatchRu
 import { SvaraPersistenceError, type SvaraStoredMatch } from '../src/games/svara/runtime/svaraPersistence.js'
 
 const STORE_SOURCE_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../src/db/svaraMatchSnapshotStore.ts')
+// Етап 6Б7Б: SQL-ът за ангажиментите е в общия модул на проверката (store-ът го ползва).
+const SCAN_SOURCE_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../src/db/svaraActiveCommitmentScan.ts')
 
 // Старото условие — само за сравнение; новото — буквално както е в store-а.
 const OLD_ACTIVE = "SELECT match_id FROM svara_match_snapshots WHERE match_status NOT IN ('finished', 'closed') ORDER BY match_id"
@@ -124,7 +126,7 @@ try {
     }
     for (const sql of [OLD_ACTIVE, OLD_COMMIT]) assert.match(plan(db, sql), /SCAN svara_match_snapshots/)
     db.close()
-    const source = readFileSync(STORE_SOURCE_PATH, 'utf8').split('\r\n').join('\n')
+    const source = [STORE_SOURCE_PATH, SCAN_SOURCE_PATH].map((file) => readFileSync(file, 'utf8').split('\r\n').join('\n')).join('\n')
     assert(source.includes(NEW_ACTIVE) && source.includes(NEW_COMMIT), 'store uses the partial-index SQL verbatim')
     assert(!source.includes(OLD_ACTIVE) && !source.includes(OLD_COMMIT), 'old full-scan SQL is gone')
     // Само PK update-ът запазва своето NOT IN (извън обхвата).
