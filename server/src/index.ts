@@ -66,6 +66,13 @@ import {
 } from './core/profileDeletionCancellationFinalizer.js'
 import { createProfileDeletionWorker } from './core/profileDeletionWorker.js'
 import { runProfileDeletionCommitmentReconcile } from './core/profileDeletionCommitmentReconcile.js'
+import {
+  findSvaraCommitmentInMessage,
+  recordSvaraAdmissionCheck,
+  toSvaraCommitmentLocation,
+  type SvaraAdmissionCheck,
+  type SvaraCommitmentResult,
+} from './core/svaraAdmissionCommitmentCheck.js'
 import { removeProfileDeletionFile } from './uploads/profileDeletionFileRemoval.js'
 import {
   deletePublicUploadFile,
@@ -8945,9 +8952,11 @@ function findActiveLudoCommitment(profileId: string): CrossGameCommitmentLocatio
  * местоположение → null; извикващите пазят отделния fail-closed отказ.
  */
 function findActiveSvaraCommitment(profileId: string): CrossGameCommitmentLocation | null {
-  const commitment = svaraLobby.findCommitment(profileId) as { matchId?: unknown; phase?: unknown } | null
-  if (commitment === null || typeof commitment.matchId !== 'string' || commitment.matchId === '') return null
-  return { gameType: 'svara', kind: commitment.phase === 'lobby' ? 'waiting_room' : 'active_match', matchId: commitment.matchId }
+  return toSvaraCommitmentLocation(findSvaraCommitmentResult(profileId))
+}
+
+function findSvaraCommitmentResult(profileId: string): SvaraCommitmentResult {
+  return svaraLobby.findCommitment(profileId) as SvaraCommitmentResult
 }
 
 /**
@@ -27977,18 +27986,26 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
         return
       }
 
+      // Етап 6Б4Б — проверката за „Свара“ се прави ВЕДНЪЖ за това съобщение.
+      // Само тази локална променлива (синхронен callback, без кеш между
+      // съобщения); null = проверката не е извършена → по-късно пълна проверка.
+      let svaraAdmissionCheck: SvaraAdmissionCheck | null = null
       if (SVARA_OTHER_GAME_ADMISSION_TYPES.has(message.type) &&
           !(message.type === 'respond_private_room_invite' && !message.accept)) {
         const profileId = getConnectionById(serverState, connection.id)?.profileId
-        // Маса/мач в „Свара“ → общият попъп с „Виж“ (както Белот/Човече).
-        if (profileId && sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveSvaraCommitment(profileId))) return
-        // Недостъпно хранилище (без местоположение) → досегашният fail-closed отказ.
-        if (profileId && svaraLobby.findCommitment(profileId) !== null) {
-          safeSendToConnection(connection.id, {
-            type: 'error', code: 'svara_commitment_active',
-            message: 'Вече участваш на маса за Свара. Напусни я, преди да започнеш друга игра.',
-          })
-          return
+        if (profileId) {
+          const svaraCommitment = findSvaraCommitmentResult(profileId)
+          svaraAdmissionCheck = recordSvaraAdmissionCheck(profileId, svaraCommitment)
+          // Маса/мач в „Свара“ → общият попъп с „Виж“ (както Белот/Човече).
+          if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, toSvaraCommitmentLocation(svaraCommitment))) return
+          // Недостъпно хранилище (без местоположение) → досегашният fail-closed отказ.
+          if (svaraCommitment !== null) {
+            safeSendToConnection(connection.id, {
+              type: 'error', code: 'svara_commitment_active',
+              message: 'Вече участваш на маса за Свара. Напусни я, преди да започнеш друга игра.',
+            })
+            return
+          }
         }
       }
 
@@ -29189,7 +29206,10 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
             tokenOwnerProfileId !== null &&
             (pendingProfileModerationStore.getPending(tokenOwnerProfileId) !== null ||
               profileBanStore.getActiveBan(tokenOwnerProfileId) !== null ||
-              svaraLobby.findCommitment(tokenOwnerProfileId) !== null)
+              // Етап 6Б4Б — повторно само ако guard-ът на ТОВА съобщение е
+              // проверил СЪЩИЯ профил (синхронно, без промяна в „Свара“ между
+              // двете места); гост/чужд токен → пълна проверка.
+              findSvaraCommitmentInMessage(svaraAdmissionCheck, tokenOwnerProfileId, findSvaraCommitmentResult) !== null)
           ) {
             safeSendToConnection(connection.id, {
               type: 'room_resume_failed',
