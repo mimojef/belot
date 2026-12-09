@@ -98,6 +98,7 @@ export type SqliteGuardedOperation =
   | 'ludo.settlementCompletion'
   | 'belot.persistRoomSnapshot'
   | 'belot.settlementCompletion'
+  | 'topics.muteExpirySweep'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -115,6 +116,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'ludo.settlementCompletion',
   'belot.persistRoomSnapshot',
   'belot.settlementCompletion',
+  'topics.muteExpirySweep',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -151,6 +153,10 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   'belot.persistRoomSnapshot': TRANSIENT_LOCK,
   // Етап 9Д.4В: довършване на неуредените финали — пропуск до следващия цикъл.
   'belot.settlementCompletion': LOCK_FULL_IO,
+  // Етап 9Д.5: sweep на изтеклите мютове — идемпотентен (UNIQUE end_key, точен
+  // DELETE), транзакцията се затваря от sqliteTransactionGuard, неясен COMMIT се
+  // проверява; при допустима грешка се пропуска с неблокиращ backoff.
+  'topics.muteExpirySweep': LOCK_FULL_IO,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */

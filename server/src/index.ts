@@ -31,8 +31,10 @@ import {
   formatWsHandlerErrorLogLine,
   type ResumeRoomDiagnostic,
 } from './diagnostics/reconnectDiagnostics.js'
+import { createSkipBackoff } from './db/sqliteSkipBackoff.js'
+import { SqliteBusyTimeoutRestoreError } from './db/sqliteBusyTimeout.js'
 import { classifySqliteError, createSqliteErrorDiagnostics, type SqliteGuardedOperation } from './diagnostics/sqliteErrorDiagnostics.js'
-import { failStopProcess } from './db/sqliteTransactionGuard.js'
+import { failStopProcess, SqliteTransactionStillOpenError } from './db/sqliteTransactionGuard.js'
 import { evaluateSilentActiveRoomReconnect, type SilentReconnectDecision } from './game/evaluateSilentActiveRoomReconnect.js'
 import { createConnectedAuthRefFactory } from './core/connectedAuthRef.js'
 import { createReconnectAttemptProofStore } from './core/reconnectAttemptProofs.js'
@@ -3638,14 +3640,31 @@ function deliverPendingMuteEndNotices(profileId: string, targetSocket?: WebSocke
 // старт, за да хване мютове, изтекли докато сървърът е бил спрян.
 const MUTE_EXPIRY_SWEEP_INTERVAL_MS = 5_000
 
+// Етап 9Д.5: sweep-ът НЕ чака синхронно за чужд write lock. Pre-check без
+// транзакция; при BUSY/LOCKED/FULL/IOERR (allowlist от 9Д.2) тикът се пропуска
+// с неблокиращ backoff 5→10→20→30 s. Всичко извън allowlist-а се третира както
+// досега (лог), САМО повредена база и отворена транзакция след ROLLBACK са
+// фатални (не се прикриват).
+const muteExpirySweepBackoff = createSkipBackoff({ baseMs: MUTE_EXPIRY_SWEEP_INTERVAL_MS, maxMs: 30_000 })
+
 function runMuteExpirySweep(): void {
+  if (muteExpirySweepBackoff.shouldSkip()) return
   let notices: TopicMuteEndNotice[]
   try {
-    notices = topicModerationStore.sweepExpiredSectionMutes()
+    const outcome = topicModerationStore.sweepExpiredSectionMutesBounded()
+    notices = outcome.status === 'swept' ? outcome.notices : []
   } catch (error) {
+    if (error instanceof SqliteTransactionStillOpenError || error instanceof SqliteBusyTimeoutRestoreError) throw error
+    if (classifySqliteError(error)?.kind === 'corrupt') throw error
+    if (sqliteErrorDiagnostics.tolerate('topics.muteExpirySweep', error, 'skipped_until_next_cycle')) {
+      muteExpirySweepBackoff.onFailure()
+      return
+    }
     console.error('[mute-expiry-sweep] failed', error instanceof Error ? error.message : String(error))
     return
   }
+  muteExpirySweepBackoff.onSuccess()
+  sqliteErrorDiagnostics.recordSuccess('topics.muteExpirySweep')
   const profileIds = new Set(notices.map((notice) => notice.profileId))
   for (const profileId of profileIds) {
     try {

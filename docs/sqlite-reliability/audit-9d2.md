@@ -40,7 +40,7 @@
 - `heldPayoutRegistrationRetry` — `tryRecord` има catch.
 
 **Модерация и изтриване на профили:**
-- `muteExpirySweep` — catch; 5-секундното синхронно чакане остава за 9Д.5;
+- `muteExpirySweep` — catch; 5-секундното синхронно чакане е премахнато в 9Д.5 (`stage-9d5-busy-timeout.md`);
 - `profileDeletionWorker`, `adminProfileDeletionRunner`, `profileDeletionCancellationFinalizer`, `profileDeletionCommitmentReconcile`.
 
 **Почистване и пазене на данни:** чат, теми, поддръжка, прикачени файлове, приятелства, подаръци, посещения.
@@ -66,7 +66,7 @@
 | `processMatchmaking` (ранно удържане на залога) | Catch-all логва и продължава. Не е проверено дали всеки път на удържането затваря транзакцията си при изключение по средата. | финансово | бъдещо разследване (одит), преди или в 9Д.4 |
 | Човече, `runDeadline` / `runFinishedCleanup` | `try/finally` без catch; записът е fail-open | критично, игрово, финансово | 9Д.3 |
 | Свара, таймер след неуспешна системна команда | не се пренасрочва | игрово | 9Д.6 |
-| `muteExpirySweep` (`busy_timeout 5000`) | Синхронно чакане до 5 s на всеки 5 s при чужд lock. Измерено отново в 9Д.2: ping до 5,5 s. | наличност | 9Д.5 |
+| `muteExpirySweep` (`busy_timeout 5000`) | ~~Синхронно чакане до 5 s на всеки 5 s при чужд lock (ping до 5,5 s).~~ **Решено в 9Д.5:** ping 95 ms при 6 s lock. | наличност | 9Д.5 (готово) |
 | `profileDeletionHistoryGuard` (60 s) → `authStore.revokeAllSessionsForProfile` | Записът е извън catch. Профилът се добавя в множеството преди отнемането на сесиите, затова при оцелял процес няма нов опит. Сега грешката спира процеса, а рестартът изпълнява проверката отново. | сигурност | бъдещо разследване (отделно решение) |
 | `lobbyChatPoll` / `topicMessagePoll` (1 s) | `try/finally` без catch, само четене. SQLITE_BUSY не е приложим; IOERR/CORRUPT спират процеса. | непроверено (не е доказано некритично) | бъдещо разследване |
 | `runDeletedGiftItemImageReconciliation` (старт), `runCampaignArchivalJobTick` (1 h) | Четене извън catch в async функция → unhandled rejection при IOERR. | непроверено (не е доказано некритично) | бъдещо разследване |

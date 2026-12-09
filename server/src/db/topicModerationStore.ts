@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { dbDateToUtc } from './dbDate.js'
+import { withBusyTimeout } from './sqliteBusyTimeout.js'
+import { commitTransaction, failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -221,6 +223,15 @@ export type TopicModerationStore = {
    * създадените известия.
    */
   sweepExpiredSectionMutes: (now?: number) => TopicMuteEndNotice[]
+  /**
+   * Етап 9Д.5 — sweep за периодичния таймер, БЕЗ блокиращо чакане: четене без
+   * транзакция (няма изтекли → 'idle', write lock не се докосва); иначе
+   * BEGIN IMMEDIATE с busy_timeout 0 само за тази синхронна операция
+   * (възстановява се във finally). BUSY/LOCKED/… се хвърлят към викащия
+   * (той решава допустимост/backoff); неясен COMMIT се проверява по end_key
+   * (без изгубени и без дублирани известия). Срокът на мюта не се променя.
+   */
+  sweepExpiredSectionMutesBounded: (now?: number) => { status: 'idle' } | { status: 'swept'; notices: TopicMuteEndNotice[] }
   listPendingMuteEndNotices: (profileId: string) => TopicMuteEndNotice[]
   /** Маркира всички pending известия на профила като 'superseded' (има нов активен мют). Връща noticeId-тата. */
   supersedePendingMuteEndNotices: (profileId: string) => string[]
@@ -441,6 +452,10 @@ function toAuditEntry(row: AuditRow): TopicModerationAuditEntry {
 // chat спам) — минути, не секунди.
 const TOPIC_REPORT_DUPLICATE_WINDOW_MS = 10 * 60 * 1000
 
+// Обичайният busy_timeout на връзката (непроменен). Етап 9Д.5 го понижава до 0
+// САМО вътре в sweepExpiredSectionMutesBounded и го връща във finally.
+const TOPIC_MODERATION_BUSY_TIMEOUT_MS = 5000
+
 export async function createTopicModerationStore(databaseFilePath: string): Promise<TopicModerationStore> {
   const sqliteModule = await import('node:sqlite')
   const database: SqliteDatabase = new sqliteModule.DatabaseSync(databaseFilePath, {
@@ -450,7 +465,7 @@ export async function createTopicModerationStore(databaseFilePath: string): Prom
 
   database.exec('PRAGMA foreign_keys = ON;')
   database.exec('PRAGMA journal_mode = WAL;')
-  database.exec('PRAGMA busy_timeout = 5000;')
+  database.exec(`PRAGMA busy_timeout = ${TOPIC_MODERATION_BUSY_TIMEOUT_MS};`)
 
   // ─── Lock/Unlock ──────────────────────────────────────────────────────────
 
@@ -912,6 +927,9 @@ export async function createTopicModerationStore(databaseFilePath: string): Prom
       notice_id, profile_id, end_key, mute_history_id, kind, muted_until, ended_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?);
   `)
+  const selectNoticeByEndKeyStatement = database.prepare(`
+    SELECT notice_id, profile_id, kind, muted_until, ended_at FROM topic_mute_end_notices WHERE end_key = ?;
+  `)
   const supersedePendingNoticesStatement = database.prepare(`
     UPDATE topic_mute_end_notices SET status = 'superseded'
     WHERE profile_id = ? AND status = 'pending';
@@ -1049,6 +1067,78 @@ export async function createTopicModerationStore(databaseFilePath: string): Prom
     }
 
     return created
+  }
+
+  // Етап 9Д.5: ключовете на известията от последния COMMIT с НЕЯСЕН резултат.
+  // Докато не са проверени, нов sweep не се изпълнява — иначе при записан
+  // COMMIT изтеклите редове вече ги няма и онлайн доставката би се изгубила.
+  let unverifiedSweepEndKeys: string[] | null = null
+
+  function noticeFromRow(row: { notice_id: string; profile_id: string; kind: TopicMuteEndNoticeKind; muted_until: string | null; ended_at: string }): TopicMuteEndNotice {
+    return {
+      noticeId: row.notice_id,
+      profileId: row.profile_id,
+      kind: row.kind,
+      mutedUntil: row.muted_until !== null ? dbDateToUtc(row.muted_until) : null,
+      endedAt: dbDateToUtc(row.ended_at),
+    }
+  }
+
+  function sweepExpiredSectionMutesBounded(now: number = Date.now()): { status: 'idle' } | { status: 'swept'; notices: TopicMuteEndNotice[] } {
+    return withBusyTimeout(database, 0, TOPIC_MODERATION_BUSY_TIMEOUT_MS, 'topicModeration.muteExpirySweep', failStopProcess, () => {
+      // 1) Неразрешен неясен COMMIT от предишен опит: четене по end_key.
+      if (unverifiedSweepEndKeys !== null) {
+        const found: TopicMuteEndNotice[] = []
+        for (const endKey of unverifiedSweepEndKeys) {
+          const row = selectNoticeByEndKeyStatement.get(endKey) as Parameters<typeof noticeFromRow>[0] | undefined
+          if (row !== undefined) found.push(noticeFromRow(row))
+        }
+        // Транзакцията е атомарна: поне едно известие → COMMIT е минал (доставяме
+        // ги сега); нито едно → върнато е (изтеклите редове са пак там).
+        unverifiedSweepEndKeys = null
+        if (found.length > 0) return { status: 'swept' as const, notices: found }
+      }
+
+      // 2) Четене без транзакция: в WAL не взема write lock и не получава BUSY.
+      const nowSql = toSqliteDateTimeString(new Date(now))
+      if ((selectExpiredSectionMutesStatement.all(nowSql) as unknown[]).length === 0) return { status: 'idle' as const }
+
+      // 3) Има работа → write lock (timeout 0: BUSY веднага, без чакане).
+      database.exec('BEGIN IMMEDIATE;')
+      const created: TopicMuteEndNotice[] = []
+      const createdEndKeys: string[] = []
+      try {
+        const expiredRows = selectExpiredSectionMutesStatement.all(nowSql) as Array<{ profile_id: string; muted_until: string }>
+        for (const row of expiredRows) {
+          const latestEvidence = selectLatestActiveMuteEvidenceIdStatement.get(row.profile_id) as
+            | { mute_history_id: string }
+            | undefined
+          const deleted = deleteExpiredSectionMuteStatement.run(row.profile_id, row.muted_until)
+          if (Number(deleted.changes) === 0) continue
+          markExpiredActiveEvidenceStatement.run(row.profile_id, nowSql)
+          const endKey = latestEvidence?.mute_history_id ?? `section:${row.profile_id}:${row.muted_until}`
+          const notice = insertMuteEndNotice({
+            profileId: row.profile_id,
+            endKey,
+            muteHistoryId: latestEvidence?.mute_history_id ?? null,
+            kind: 'expired',
+            mutedUntil: row.muted_until,
+            endedAt: row.muted_until,
+          })
+          if (notice !== null) {
+            created.push(notice)
+            createdEndKeys.push(endKey)
+          }
+        }
+      } catch (error) {
+        rollbackAfterFailure(database, 'topicModeration.muteExpirySweep', failStopProcess)
+        throw error
+      }
+      const commit = commitTransaction(database, 'topicModeration.muteExpirySweep', failStopProcess)
+      if (commit.status === 'committed') return { status: 'swept' as const, notices: created }
+      if (commit.status === 'unknown' && createdEndKeys.length > 0) unverifiedSweepEndKeys = createdEndKeys
+      throw commit.error
+    })
   }
 
   type MuteEndNoticeRow = {
@@ -1566,6 +1656,7 @@ export async function createTopicModerationStore(databaseFilePath: string): Prom
     muteProfileInTopicsIfNotMuted,
     unmuteProfileInTopics,
     sweepExpiredSectionMutes,
+    sweepExpiredSectionMutesBounded,
     listPendingMuteEndNotices,
     supersedePendingMuteEndNotices,
     acknowledgeMuteEndNotice,

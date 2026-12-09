@@ -343,9 +343,9 @@ try {
 
   let botSeatClient: Client
   await check('[B7] worker write fails (simulated SQLITE_BUSY on the worker write; bot takeover, then scoring → next round): nothing published until durable, then applied', async () => {
-    // Реален lock тук не упражнява worker пътя: store-овете с busy_timeout 5000
-    // (mute sweep, турнирен scheduler) задържат event loop-а за цялото време на
-    // lock-а и tick-ът изобщо не стига до запис (9Д.1 находка 2 → 9Д.5).
+    // Тук грешката е СИМУЛИРАНА (както преди 9Д.5). След 9Д.5 mute sweep-ът вече не
+    // блокира event loop-а при реален lock (stage-9d5-busy-timeout.md), т.е. реален
+    // lock за worker пътя вече е възможен — не е добавян в тази стъпка.
     // човек изпуска хода → поемане от бот (worker кандидат); ботът играе за него
     botSeatClient = await until('turn', () => turnClient(clients))
     heldClients.add(botSeatClient.tag)

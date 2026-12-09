@@ -166,6 +166,8 @@
     "check:tournament-auto-pair-solo": "tsx scripts/checkTournamentAutoPairSolo.ts",
     "check:sqlite-error-resilience": "tsx scripts/checkSqliteErrorResilience.ts",
     "check:sqlite-error-resilience-real": "tsx scripts/checkSqliteErrorResilienceReal.ts",
+    "check:mute-sweep-busy": "tsx scripts/checkMuteSweepBusyTimeout.ts",
+    "check:mute-sweep-busy-real": "tsx scripts/checkMuteSweepBusyReal.ts",
     "check:ludo-financial-guards": "tsx scripts/checkLudoFinancialGuards.ts",
     "check:ludo-start-guards-real": "tsx scripts/checkLudoStartGuardsReal.ts",
     "check:ludo-fail-closed-runtime": "tsx scripts/checkLudoFailClosedRuntime.ts",
