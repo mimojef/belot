@@ -65,15 +65,20 @@ function isValidBetaPasswordShape(password: string): boolean {
 
 export async function createTournamentBetaAccessStore(
   databaseFilePath: string,
+  // readOnly (Етап 9Д.7) — само за `tournament:beta-status`: нито един запис и
+  // нито един PRAGMA, който променя базата; писащите методи не бива да се викат.
+  options: { readOnly?: boolean } = {},
 ): Promise<TournamentBetaAccessStore> {
   const sqliteModule = await import('node:sqlite')
+  const readOnly = options.readOnly === true
   const database: SqliteDatabase = new sqliteModule.DatabaseSync(databaseFilePath, {
     open: true,
+    readOnly,
     enableForeignKeyConstraints: true,
   })
 
   database.exec('PRAGMA foreign_keys = ON;')
-  database.exec('PRAGMA journal_mode = WAL;')
+  if (!readOnly) database.exec('PRAGMA journal_mode = WAL;')
 
   const selectConfigStatement = database.prepare(`
     SELECT enabled, password_hash, password_version, updated_at

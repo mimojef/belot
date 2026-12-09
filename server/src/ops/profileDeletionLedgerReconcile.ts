@@ -81,7 +81,8 @@ import {
   type ProfileDeletionLedgerEntry,
   type ProfileDeletionRequestCancelledRecord,
 } from '../db/profileDeletionLedger.js'
-import { listPendingMigrationsForDatabase } from './profileDeletionRestoredDbMigrations.js'
+import { assertNotLiveDatabase, listPendingMigrationsForDatabase, RestoredDbMigrationError } from './profileDeletionRestoredDbMigrations.js'
+import { acquireDatabaseCoordinationLock, DatabaseCoordinationLockError } from '../db/databaseCoordinationLock.js'
 import {
   removeProfileDeletionFile,
   type ProfileDeletionFileKind,
@@ -140,7 +141,42 @@ function appendJournal(journalPath: string, record: JournalRecord): void {
   }
 }
 
+/**
+ * Етап 9Д.7: --apply (единственият режим, който пише в базата) отказва живата
+ * база (live_db_refused, както `migrate`) и изисква координационното
+ * заключване на съответната база преди какъвто и да е достъп до нея. Другите
+ * режими (report-only, --verify-only) са само за четене и не се заключват.
+ */
 export async function runProfileDeletionLedgerReconcile(argv: readonly string[], io: ReconcileIo): Promise<number> {
+  const dbArgForGuard = readArg(argv, 'db')
+  if (!argv.includes('--apply') || argv.includes('--verify-only') || dbArgForGuard === null || !existsSync(resolve(dbArgForGuard))) {
+    return runProfileDeletionLedgerReconcileUnlocked(argv, io)
+  }
+  const guardFail = (code: string, message: string): number => {
+    io.error(`[reconcile] ERROR ${code}: ${message}`)
+    return 2
+  }
+  try {
+    assertNotLiveDatabase(resolve(dbArgForGuard))
+  } catch (error) {
+    if (error instanceof RestoredDbMigrationError) return guardFail(error.code, error.message)
+    throw error
+  }
+  let lock: Awaited<ReturnType<typeof acquireDatabaseCoordinationLock>>
+  try {
+    lock = await acquireDatabaseCoordinationLock(resolve(dbArgForGuard), { waitMs: 0 })
+  } catch (error) {
+    if (error instanceof DatabaseCoordinationLockError) return guardFail(error.code, error.message)
+    throw error
+  }
+  try {
+    return await runProfileDeletionLedgerReconcileUnlocked(argv, io)
+  } finally {
+    lock.release()
+  }
+}
+
+async function runProfileDeletionLedgerReconcileUnlocked(argv: readonly string[], io: ReconcileIo): Promise<number> {
   const dbArg = readArg(argv, 'db')
   const ledgerArg = readArg(argv, 'ledger')
   const uploadsRoot = readArg(argv, 'uploads-root')

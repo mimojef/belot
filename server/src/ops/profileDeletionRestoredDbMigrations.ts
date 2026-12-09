@@ -56,6 +56,19 @@ export class RestoredDbMigrationError extends Error {
 }
 
 /**
+ * Етап 9Д.7: отказ за операции върху възстановено копие, когато --db е самата жива
+ * база. liveDbPath — само за тестове (по подразбиране PROFILE_DELETION_LIVE_DB_PATH
+ * или живата база на сървъра).
+ */
+export function assertNotLiveDatabase(dbPath: string, options: { liveDbPath?: string } = {}): void {
+  const target = resolve(dbPath)
+  const livePath = options.liveDbPath ?? process.env.PROFILE_DELETION_LIVE_DB_PATH ?? getServerDatabaseFilePath()
+  if (existsSync(livePath) && existsSync(target) && canonicalPath(livePath) === canonicalPath(target)) {
+    throw new RestoredDbMigrationError('live_db_refused', 'това е живата база — тя се мигрира от сървъра при старт, а reconcile --apply работи само върху възстановено копие')
+  }
+}
+
+/**
  * Прилага миграциите на текущата версия към възстановено копие.
  * liveDbPath — само за тестове (по подразбиране живата база на сървъра).
  */

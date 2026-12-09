@@ -289,7 +289,8 @@ import { createSiteVisitStatsWorkerClient, SiteVisitStatsUnavailableError } from
 import { detectDeviceType } from './utils/detectDeviceType.js'
 import { detectOsType } from './utils/detectOsType.js'
 import { isPikaHostname } from './utils/isPikaHostname.js'
-import { ensureServerDatabaseReady } from './db/ensureServerDatabaseReady.js'
+import { ensureServerDatabaseReady, getServerDatabaseFilePath } from './db/ensureServerDatabaseReady.js'
+import { acquireServerDatabaseCoordinationLock, type DatabaseCoordinationLockHandle } from './db/databaseCoordinationLock.js'
 import { createFriendshipStore } from './db/friendshipStore.js'
 import { createTournamentStore } from './db/tournamentStore.js'
 import { createTournamentEconomyStore } from './db/tournamentEconomyStore.js'
@@ -1217,6 +1218,21 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
 if (isLocalTournamentTestModeEnabled()) {
   console.log('[local-tournament-test] enabled')
 }
+
+// Етап 9Д.7: координационно заключване ПРЕДИ миграциите и първия достъп до
+// основната база. Държи се до излизането на процеса (ОС го освобождава при
+// срив); при BUSY чака до 20 s, при друга грешка старт не се позволява.
+const serverDatabaseCoordinationLock: DatabaseCoordinationLockHandle = await (async () => {
+  try {
+    const handle = await acquireServerDatabaseCoordinationLock(getServerDatabaseFilePath())
+    console.log(`[db-coordination] заключването е придобито: ${handle.lockFilePath}`)
+    return handle
+  } catch (error) {
+    console.error(`[db-coordination] СТАРТЪТ СЕ ОТКАЗВА: ${error instanceof Error ? error.message : String(error)}`)
+    process.exit(1)
+  }
+})()
+void serverDatabaseCoordinationLock
 
 const databaseBootstrap = await ensureServerDatabaseReady()
 if (isLocalTournamentTestModeEnabled()) {

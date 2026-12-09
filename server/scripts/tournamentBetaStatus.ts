@@ -2,7 +2,8 @@ import 'dotenv/config'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
 import { createTournamentBetaAccessStore } from '../src/db/tournamentBetaAccessStore.js'
 
-const store = await createTournamentBetaAccessStore(getServerDatabaseFilePath())
+// Етап 9Д.7: само четене — работи и при работещ сървър, без заключване.
+const store = await createTournamentBetaAccessStore(getServerDatabaseFilePath(), { readOnly: true })
 
 try {
   const status = store.getStatus()

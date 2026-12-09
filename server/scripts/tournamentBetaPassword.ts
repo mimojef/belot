@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
 import { createTournamentBetaAccessStore } from '../src/db/tournamentBetaAccessStore.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 // Hidden/no-echo password prompt — не приема паролата като positional CLI
 // argument (виж task spec "НЕ приемай паролата като positional CLI
@@ -57,6 +58,8 @@ function promptHiddenPassword(promptText: string): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  // Етап 9Д.7: заключване ПРЕДИ въпроса за паролата и преди достъп до базата.
+  await acquireAdminWriterLockOrExit(getServerDatabaseFilePath(), 'tournamentBetaPassword')
   const first = await promptHiddenPassword('Нова beta парола: ')
   const second = await promptHiddenPassword('Повтори паролата: ')
 

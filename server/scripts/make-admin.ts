@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import { DatabaseSync } from 'node:sqlite'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 const args = process.argv.slice(2)
 const emailArg = args.find((a) => a.startsWith('--email='))
@@ -42,7 +43,10 @@ type AccountRow = {
 let db: InstanceType<typeof DatabaseSync> | null = null
 
 try {
-  db = new DatabaseSync(dbPath, { open: true })
+  // Етап 9Д.7: прегледът (без --confirm) е само четене; промяната изисква
+  // координационно заключване преди каквото и да е отваряне на базата.
+  if (hasConfirm) await acquireAdminWriterLockOrExit(dbPath, 'make-admin')
+  db = new DatabaseSync(dbPath, { open: true, readOnly: !hasConfirm })
 
   const row = db
     .prepare(

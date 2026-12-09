@@ -40,6 +40,7 @@ import 'dotenv/config'
 import { resolve } from 'node:path'
 import Stripe from 'stripe'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -70,6 +71,10 @@ async function main(): Promise<void> {
   if (sessionIdFilter)  console.log(`  Session ID:  ${sessionIdFilter}`)
   console.log()
 
+  // Етап 9Д.7: --apply изисква координационно заключване (отказ при работещ сървър);
+  // dry-run отваря базата само за четене.
+  if (applyMode) await acquireAdminWriterLockOrExit(dbFilePath, 'backfillPaymentMethodSnapshot')
+
   const stripeKey = process.env.STRIPE_SECRET_KEY
   if (!stripeKey) {
     console.error('ERROR: STRIPE_SECRET_KEY env var is not set.')
@@ -81,9 +86,10 @@ async function main(): Promise<void> {
   const sqliteModule = await import('node:sqlite')
   const db: SqliteDatabase = new sqliteModule.DatabaseSync(dbFilePath, {
     open: true,
+    readOnly: !applyMode,
     enableForeignKeyConstraints: true,
   })
-  db.exec('PRAGMA journal_mode = WAL;')
+  if (applyMode) db.exec('PRAGMA journal_mode = WAL;')
 
   // Build WHERE clause based on filters.
   // Always: provider='stripe', session ID present, snapshot incomplete.

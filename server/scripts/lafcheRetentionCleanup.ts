@@ -43,6 +43,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
 import { createTopicMessageStore, type TopicMessageStore } from '../src/db/topicMessageStore.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 import { createTopicModerationStore, type TopicModerationStore } from '../src/db/topicModerationStore.js'
 import {
   IMAGE_ATTACHMENT_FILENAME_PATTERN,
@@ -499,6 +500,10 @@ async function main(): Promise<void> {
 
   const root = serverRoot()
   const databaseFilePath = getServerDatabaseFilePath(root)
+  // Етап 9Д.7: и dry-run, и apply ползват RW store-ове (не могат да са readOnly
+  // с минимална промяна) — затова двата режима изискват координационното
+  // заключване и отказват при работещ сървър.
+  await acquireAdminWriterLockOrExit(databaseFilePath, 'lafcheRetentionCleanup')
   const topicAttachmentUploadsPath = join(root, 'uploads', 'topic-attachments')
   const evidenceAttachmentUploadsPath = join(root, 'uploads', 'topic-mute-evidence-attachments')
 

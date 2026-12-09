@@ -38,6 +38,7 @@
 import { resolve } from 'node:path'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
 import { renameCatalogBotDisplayNames } from '../src/db/renameBotCatalogDisplayNames.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 type SqliteModule = typeof import('node:sqlite')
 
@@ -52,9 +53,12 @@ async function main(): Promise<void> {
   console.log(`  Mode: ${applyMode ? '⚡ APPLY (writes to DB)' : '🔍 DRY-RUN (no writes)'}`)
   console.log(`  DB:   ${dbFilePath}\n`)
 
+  // Етап 9Д.7: --apply изисква координационно заключване; dry-run е readOnly.
+  if (applyMode) await acquireAdminWriterLockOrExit(dbFilePath, 'renameCatalogBotDisplayNames')
   const sqliteModule: SqliteModule = await import('node:sqlite')
   const database = new sqliteModule.DatabaseSync(dbFilePath, {
     open: true,
+    readOnly: !applyMode,
     enableForeignKeyConstraints: true,
   })
   database.exec('PRAGMA foreign_keys = ON;')

@@ -28,6 +28,7 @@ import {
   toLudoMatchWinReconciliationPreview,
   type LudoMatchWinReconciliationPreview,
 } from '../src/db/playerProgressStore.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 const args = process.argv.slice(2)
 const dbArg = args.find((arg) => arg.startsWith('--db='))?.slice('--db='.length)
@@ -79,6 +80,10 @@ function readPreviewReadOnly(): LudoMatchWinReconciliationPreview {
     database.close()
   }
 }
+
+// Етап 9Д.7: --apply изисква координационно заключване преди всякакъв достъп
+// до базата; прегледът (без --apply) остава readOnly.
+if (shouldApply) await acquireAdminWriterLockOrExit(databaseFilePath, 'reconcileLudoMatchWins')
 
 const preview = readPreviewReadOnly()
 printPreview(`Ludo win reconciliation preview (${databaseFilePath})`, preview)

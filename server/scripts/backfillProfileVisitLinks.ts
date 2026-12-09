@@ -22,10 +22,9 @@
  *   * merge правилото min/max/max(count) прави повторното пускане безопасно
  *     и не удвоява вече dual-written събития (виж backfillProfileVisitLinks);
  *   * нищо не се трие — нито raw, нито compact;
- *   * connection-ът на скрипта има busy_timeout, за да изчаква write-ите на
- *     живия сървър. Сървърният siteVisitStore НЯМА busy_timeout (Фаза 2), така
- *     че page-view write, съвпаднал с batch lock, може да получи SQLITE_BUSY —
- *     дръж batch-овете малки и пускай при нисък трафик.
+ *   * Етап 9Д.7: --execute изисква координационното заключване на базата и
+ *     ОТКАЗВА при работещ сървър (спри го с pm2 stop) — без bypass. Dry-run е
+ *     readOnly и работи навсякъде.
  */
 
 import { existsSync } from 'node:fs'
@@ -34,6 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { getServerDatabaseFilePath } from '../src/db/ensureServerDatabaseReady.js'
 import { backfillProfileVisitLinks } from '../src/db/profileVisitLinks.js'
+import { acquireAdminWriterLockOrExit } from '../src/db/databaseCoordinationLock.js'
 
 function readArg(name: string): string | null {
   const prefix = `--${name}=`
@@ -54,6 +54,9 @@ if (!Number.isInteger(batchSize) || batchSize <= 0) {
   process.exit(1)
 }
 
+// Етап 9Д.7: реалният backfill вече НЕ се пуска при работещ сървър — отказва
+// се преди отварянето на базата (dry-run остава readOnly и работи навсякъде).
+if (execute) await acquireAdminWriterLockOrExit(databasePath, 'backfillProfileVisitLinks')
 const database = new DatabaseSync(databasePath, { readOnly: !execute })
 database.exec('PRAGMA busy_timeout = 5000;')
 
