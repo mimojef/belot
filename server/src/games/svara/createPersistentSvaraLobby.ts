@@ -14,6 +14,7 @@ export async function createPersistentSvaraLobby(deps: {
   hasOtherGameCommitment: (profileId: string, purpose?: 'admission' | 'recovery') => boolean
   getPublicProfile?: (profileId: string) => { displayName: string; avatarUrl: string | null; gender?: 'male' | 'female' | null } | null
   onError?: (error: unknown) => void
+  onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
   onAdmission?: (profileId: string) => void
   /** Ролята по profileId — достъпът на всички участници при старт на нов мач. */
   getProfileRole?: (profileId: string) => string | null

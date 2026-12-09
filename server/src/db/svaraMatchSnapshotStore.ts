@@ -1,9 +1,13 @@
 import { performance } from 'node:perf_hooks'
 import { validateSvaraStoredMatch } from '../games/svara/runtime/svaraStoredMatchValidation.js'
 import { SvaraPersistenceError, type SvaraFinishedMatchSummary, type SvaraMatchPersistence, type SvaraStoredMatch } from '../games/svara/runtime/svaraPersistence.js'
+import { withBusyTimeout } from './sqliteBusyTimeout.js'
+import { commitTransaction, failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.js'
 import { createSvaraActiveCommitmentScan, detectSvaraCommitmentProjectionSupport, type SvaraCommitmentScanMode } from './svaraActiveCommitmentScan.js'
 
 type Database = InstanceType<typeof import('node:sqlite').DatabaseSync>
+/** Обичайният busy_timeout на връзката (непроменен). 9Д.6 го понижава до 0 САМО за системни записи (scoped, възстановява се). */
+const SVARA_BUSY_TIMEOUT_MS = 5000
 export type SvaraMatchSnapshotStore = SvaraMatchPersistence & {
   close(): void
   getWriteMetricsForServer(): { writes: number; serializeMs: number; sqliteMs: number; lastBytes: number }
@@ -42,7 +46,7 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string, op
   const { DatabaseSync } = await import('node:sqlite')
   const database: Database = new DatabaseSync(databaseFilePath, { enableForeignKeyConstraints: true })
   try {
-    database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;')
+    database.exec(`PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = ${SVARA_BUSY_TIMEOUT_MS};`)
     if (!database.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'svara_match_snapshots'").get()) throw new SvaraPersistenceError('schema-missing')
     const insert = database.prepare(`INSERT OR IGNORE INTO svara_match_snapshots
       (match_id, format_version, revision, match_status, snapshot_json, finished_at)
@@ -84,27 +88,46 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string, op
       ORDER BY finished_at DESC, match_id DESC`)
     const metrics ={ writes: 0, serializeMs: 0, sqliteMs: 0, lastBytes: 0 }
     const store: SvaraMatchSnapshotStore = {
-      save(snapshot, expectedRevision) {
+      save(snapshot, expectedRevision, saveOptions) {
         const started = performance.now()
         const json = serializeSvaraStoredMatch(snapshot) // before BEGIN: serialization failure cannot write anything
         const serialized = performance.now()
         if (snapshot.revision !== (expectedRevision === null ? 0 : expectedRevision + 1)) throw new SvaraPersistenceError('revision-conflict')
-        try {
-          database.exec('BEGIN IMMEDIATE')
-          const status = snapshot.state.phase
-          const result = expectedRevision === null
-            ? insert.run(snapshot.matchId, snapshot.formatVersion, snapshot.revision, status, json, status)
-            : update.run(snapshot.formatVersion, snapshot.revision, status, json, status, snapshot.matchId, expectedRevision)
-          if (result.changes !== 1) throw new SvaraPersistenceError(expectedRevision === null ? 'match-exists' : 'revision-conflict')
-          database.exec('COMMIT')
-          metrics.writes++
-          metrics.serializeMs += serialized - started
-          metrics.sqliteMs += performance.now() - serialized
-          metrics.lastBytes = Buffer.byteLength(json, 'utf8')
-        } catch (cause) {
-          try { database.exec('ROLLBACK') } catch { /* failed BEGIN has no transaction */ }
-          throw cause instanceof SvaraPersistenceError ? cause : new SvaraPersistenceError('write-failed')
+        // Етап 9Д.6: nonBlocking → busy_timeout 0 САМО за този синхронен запис (връща се
+        // на 5000 във finally); настройката на връзката не се променя.
+        const write = (): void => {
+          try {
+            database.exec('BEGIN IMMEDIATE')
+            const status = snapshot.state.phase
+            const result = expectedRevision === null
+              ? insert.run(snapshot.matchId, snapshot.formatVersion, snapshot.revision, status, json, status)
+              : update.run(snapshot.formatVersion, snapshot.revision, status, json, status, snapshot.matchId, expectedRevision)
+            if (result.changes !== 1) throw new SvaraPersistenceError(expectedRevision === null ? 'match-exists' : 'revision-conflict')
+          } catch (cause) {
+            // ROLLBACK само при отворена транзакция; незатворена след това → fail-stop (9Д.3Б).
+            rollbackAfterFailure(database, 'svara.save', failStopProcess)
+            throw cause instanceof SvaraPersistenceError ? cause : new SvaraPersistenceError('write-failed', 'not-written')
+          }
+          const commit = commitTransaction(database, 'svara.save', failStopProcess)
+          // not_committed: транзакцията е била жива и е върната → сигурно не е записано.
+          // unknown: COMMIT е изпълнен, транзакцията е затворена → може да е записано.
+          if (commit.status !== 'committed') throw new SvaraPersistenceError('write-failed', commit.status === 'unknown' ? 'unknown' : 'not-written')
         }
+        if (saveOptions?.nonBlocking === true) withBusyTimeout(database, 0, SVARA_BUSY_TIMEOUT_MS, 'svara.save', failStopProcess, write)
+        else write()
+        metrics.writes++
+        metrics.serializeMs += serialized - started
+        metrics.sqliteMs += performance.now() - serialized
+        metrics.lastBytes = Buffer.byteLength(json, 'utf8')
+      },
+      verifyWrite(snapshot, expectedRevision) {
+        try {
+          const row = read.get(snapshot.matchId) as { revision: number; snapshot_json: string } | undefined
+          if (!row) return 'unknown'
+          if (row.revision === snapshot.revision && row.snapshot_json === serializeSvaraStoredMatch(snapshot)) return 'written'
+          if (row.revision === expectedRevision) return 'not-written'
+          return 'unknown'
+        } catch { return 'unknown' }
       },
       saveTableAccess(snapshot) {
         const started = performance.now()

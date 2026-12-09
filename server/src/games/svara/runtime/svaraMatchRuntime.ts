@@ -38,7 +38,7 @@
 import { performance } from 'node:perf_hooks'
 import { planSvaraDeadlines, svaraEpochNow, type SvaraDeadline } from './svaraDeadlines.js'
 import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
-import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraSaveOptions, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
@@ -209,8 +209,8 @@ export type SvaraMatchRuntime = {
   getPublicTable(matchId: string): SvaraPublicTable
   isParticipant(matchId: string, playerId: string): boolean
   isMatchFinished(matchId: string): boolean
-  executeParticipantCommand(matchId: string, actor: SvaraTrustedActor, clientCommandId: string, command: unknown, expectedRevision?: number): SvaraRuntimeCommandResult
-  executeSystemCommand(matchId: string, systemCommandId: string, command: SvaraSystemCommand): SvaraRuntimeCommandResult
+  executeParticipantCommand(matchId: string, actor: SvaraTrustedActor, clientCommandId: string, command: unknown, expectedRevision?: number, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult
+  executeSystemCommand(matchId: string, systemCommandId: string, command: SvaraSystemCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult
   getMatchRevision(matchId: string): number
   getDeadlinesForServer(matchId: string): SvaraDeadline[]
   exportStoredMatchForServer(matchId: string): SvaraStoredMatch
@@ -348,6 +348,11 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   const env: SvaraMatchEnv = { ...(options.random ? { random: options.random } : {}), ...(options.seatOrder ? { seatOrder: options.seatOrder } : {}) }
   const now = options.now ?? svaraEpochNow
   const writing = new Set<string>()
+  // Етап 9Д.6: запис с НЕЯСЕН резултат (COMMIT изпълнен, транзакцията затворена). Докато
+  // не се потвърди по реда в базата, мачът не приема нови записи (иначе DB може да е на
+  // revision+1 с друго съдържание → вечен revision-conflict). Потвърдено 'written' →
+  // кандидатът се приема (както при успешен запис); 'not-written' → забравя се.
+  const unconfirmed = new Map<string, { snapshot: SvaraStoredMatch; expectedRevision: number }>()
   const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access' | 'waitingDeadline'>): SvaraStoredMatch =>
     ({ formatVersion: 1, matchId, state: entry.state, revision: entry.revision, deadlines: entry.deadlines, deadlineSequence: entry.deadlineSequence,
       ...(entry.access ? { access: entry.access } : {}),
@@ -359,8 +364,24 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     return entry as MatchEntry
   }
 
+  /** Етап 9Д.6: проверка на предишен запис с неясен резултат; хвърля write-failed/unknown, ако не може да се потвърди. */
+  const resolveUnconfirmed = (entry: MatchEntry, matchId: string): void => {
+    const pending = unconfirmed.get(matchId)
+    if (!pending) return
+    let outcome: 'written' | 'not-written' | 'unknown' = 'unknown'
+    try { outcome = options.persistence?.verifyWrite?.(pending.snapshot, pending.expectedRevision) ?? 'unknown' } catch { outcome = 'unknown' }
+    if (outcome === 'written') {
+      entry.state = pending.snapshot.state
+      entry.revision = pending.snapshot.revision
+      entry.deadlines = pending.snapshot.deadlines
+      entry.deadlineSequence = pending.snapshot.deadlineSequence
+      unconfirmed.delete(matchId)
+    } else if (outcome === 'not-written') unconfirmed.delete(matchId)
+    else throw new SvaraPersistenceError('write-failed', 'unknown')
+  }
+
   /** Атомарно: новото състояние се приема само при успех; иначе остава старото. */
-  const apply = (entry: MatchEntry, command: SvaraMatchCommand): SvaraRuntimeCommandResult => {
+  const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult => {
     const matchId = entry.state.config.tableId
     if (writing.has(matchId)) throw new SvaraPersistenceError('revision-conflict')
     writing.add(matchId)
@@ -376,7 +397,11 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at)
         // The candidate remains private until the synchronous SQLite COMMIT returns.
         // Failure leaves state, revision, IDs and absolute deadlines untouched.
-        options.persistence?.save(stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline }), entry.revision)
+        const candidate = stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline })
+        try { options.persistence?.save(candidate, entry.revision, writeOptions) } catch (error) {
+          if (error instanceof SvaraPersistenceError && error.outcome === 'unknown') unconfirmed.set(matchId, { snapshot: candidate, expectedRevision: entry.revision })
+          throw error
+        }
         entry.state = result.state
         entry.revision = revision
         entry.deadlines = planned.deadlines
@@ -472,8 +497,9 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       return isTerminal(entryOf(matchId).state)
     },
 
-    executeParticipantCommand(matchId, actor, clientCommandId, command, expectedRevision) {
+    executeParticipantCommand(matchId, actor, clientCommandId, command, expectedRevision, writeOptions) {
       const entry = entryOf(matchId)
+      resolveUnconfirmed(entry, matchId) // 9Д.6: преди проверките по revision/идемпотентност
       const playerId = requireId(actor?.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'actor.playerId')
       const clientId = requireId(clientCommandId, SVARA_RUNTIME_LIMITS.maxClientCommandIdLength, 'clientCommandId')
       const normalized = normalizeParticipantCommand(command, svaraParticipantCommandKey(playerId, clientId), playerId)
@@ -498,7 +524,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       if (!alreadyProcessed && normalized.type === 'join-seat' && entry.access && !entry.access.authorizedProfileIds.includes(playerId)) {
         fail('table-locked', 'the table is locked')
       }
-      return apply(entry, normalized)
+      return apply(entry, normalized, writeOptions)
     },
 
     getWaitingDeadline(matchId) {
@@ -566,14 +592,15 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       return view.joining?.holdersReady && (!view.joining.open || view.joining.undecided.length === 0) ? { type: 'svara-start' } : null
     },
 
-    executeSystemCommand(matchId, systemCommandId, command) {
+    executeSystemCommand(matchId, systemCommandId, command, writeOptions) {
       const entry = entryOf(matchId)
+      resolveUnconfirmed(entry, matchId)
       const systemId = requireId(systemCommandId, SVARA_RUNTIME_LIMITS.maxSystemCommandIdLength, 'systemCommandId')
       const normalized = normalizeSystemCommand(command, svaraSystemCommandKey(systemId))
       if ('playerId' in normalized && !entry.state.seats.includes(normalized.playerId)) {
         fail('not-a-participant', `${normalized.playerId} is not a participant of ${matchId}`)
       }
-      return apply(entry, normalized)
+      return apply(entry, normalized, writeOptions)
     },
 
     getPlayerView(matchId, actor) {
@@ -640,6 +667,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         fail('match-not-finished', `match ${matchId} is ${entry.state.phase}; pass allowUnfinished to discard it`)
       }
       matches.delete(matchId)
+      unconfirmed.delete(matchId)
       return { phase: entry.state.phase }
     },
   }

@@ -6133,6 +6133,7 @@ const svaraService = await createPersistentSvaraLobby({
       })
   },
   onError: (error) => console.error('[svara-lobby] request failed', error),
+  onSystemRetryRecovered: ({ matchId, failures, durationMs }) => console.warn(`[svara-lobby] system command recovered after ${failures} failed write(s) in ${durationMs} ms match=${matchId}`),
   onAdmission: (profileId) => endBelotSpectatingForProfile(profileId, 'game_commitment'),
   clock: createSvaraRealClock((label, durationMs) => mainThreadTimings.record('timer', label, durationMs)),
   // ВРЕМЕННО — тестови ботове за Свара. Активни само при изрично включен

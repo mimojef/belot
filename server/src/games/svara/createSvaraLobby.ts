@@ -5,7 +5,7 @@ import { evaluateSvaraAccess, isSvaraAllowedRole, type SvaraAccessSession } from
 import { SvaraMatchError } from './engine/svaraMatch.js'
 import { createSvaraMatchRuntime, SvaraRuntimeError, type SvaraMatchRuntime } from './runtime/svaraMatchRuntime.js'
 import { createSvaraCommandExecutor } from './runtime/createSvaraCommandExecutor.js'
-import { createSvaraLifecycle, createSvaraRealClock, type SvaraClock } from './runtime/createSvaraLifecycle.js'
+import { createSvaraLifecycle, createSvaraRealClock, svaraSystemRetryDelayMs, type SvaraClock } from './runtime/createSvaraLifecycle.js'
 import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' // ВРЕМЕННО — тестови ботове
 import { exitAndAbortTestBotMatch, isLastHumanLeavingTestBotMatch } from './testBots/abortSvaraTestBotMatch.js' // ВРЕМЕННО — тестови ботове
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
@@ -86,6 +86,8 @@ export function createSvaraLobby(deps: {
   runtime?: SvaraMatchRuntime
   persistence?: SvaraMatchPersistence
   onError?: (error: unknown) => void
+  /** Етап 9Д.6: мачът е продължил след серия неуспешни системни записи (един ред при възстановяване). */
+  onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
   onAdmission?: (profileId: string) => void
   /**
    * Ролята на профил по profileId (без сесия) — при старт на мач се проверява
@@ -167,7 +169,7 @@ export function createSvaraLobby(deps: {
   const finishedDismissals = new Map<string, Set<string>>()
   const currentViews = new WeakMap<Transport, string>()
   const lifecycle = createSvaraLifecycle(runtime, {
-    clock: deps.clock, onError: deps.onError,
+    clock: deps.clock, onError: deps.onError, onSystemRetryRecovered: deps.onSystemRetryRecovered,
     onChange: (matchId, before) => publish(matchId, before.players.map((p) => p.playerId), JSON.stringify(before) !== JSON.stringify(runtime.getPublicTable(matchId))),
   })
   let stopped = false
@@ -337,18 +339,29 @@ export function createSvaraLobby(deps: {
     waitingExpiries.get(matchId)?.()
     waitingExpiries.delete(matchId)
   }
-  function scheduleWaitingExpiry(matchId: string): void {
+  // Етап 9Д.6: неуспешен запис при изтичането → ЕДИН чакащ retry на маса (същият
+  // backoff като системните команди), вместо масата да чака следващо съобщение.
+  const waitingExpiryFailures = new Map<string, number>()
+  function scheduleWaitingExpiry(matchId: string, minDelayMs = 0): void {
     if (stopped || waitingExpiries.has(matchId) || !runtime.hasMatch(matchId)) return
     const deadline = runtime.getWaitingDeadline(matchId)
-    if (!deadline || runtime.getPublicTable(matchId).phase !== 'lobby') return
+    if (!deadline || runtime.getPublicTable(matchId).phase !== 'lobby') { waitingExpiryFailures.delete(matchId); return }
     waitingExpiries.set(matchId, clock.schedule(() => {
       waitingExpiries.delete(matchId)
       if (stopped || recoveryState !== 'ready') return
       try {
         // Ранно задействан таймер (разлика в часовниците) → нов опит до срока.
         if (!expireWaitingIfDue(matchId)) scheduleWaitingExpiry(matchId)
-      } catch (cause) { deps.onError?.(cause) }
-    }, Math.max(0, deadline.expiresAt - clock.now())))
+        else waitingExpiryFailures.delete(matchId)
+      } catch (cause) {
+        if (cause instanceof SvaraPersistenceError && cause.code === 'write-failed') {
+          const failures = (waitingExpiryFailures.get(matchId) ?? 0) + 1
+          waitingExpiryFailures.set(matchId, failures)
+          if (failures === 1 || failures % 20 === 0) deps.onError?.(cause) // ограничено логване
+          scheduleWaitingExpiry(matchId, svaraSystemRetryDelayMs(failures))
+        } else deps.onError?.(cause)
+      }
+    }, Math.max(minDelayMs, deadline.expiresAt - clock.now())))
   }
   /** true — срокът е изтекъл и чакащата маса е закрита сега. */
   function expireWaitingIfDue(matchId: string): boolean {
@@ -359,8 +372,11 @@ export function createSvaraLobby(deps: {
     cancelWaitingExpiry(matchId)
     const seated = table.players.map((p) => p.playerId)
     const comm = communication.get(matchId)
-    if (comm) comm.expired = true // Етап 6: гласът се освобождава с причина „изтекло чакане“
-    runtime.executeParticipantCommand(matchId, { playerId: table.creatorId }, `waiting-expired:${randomUUID()}`, { type: 'leave-seat' })
+    // Етап 9Д.6: нов commandId при всеки опит е безопасен — командата е leave-seat на създателя
+    // (вторият опит след записан първи вижда масата вече затворена: фазата не е 'lobby').
+    // Не чака синхронно за чужд lock; грешката → retry с backoff (виж scheduleWaitingExpiry).
+    runtime.executeParticipantCommand(matchId, { playerId: table.creatorId }, `waiting-expired:${randomUUID()}`, { type: 'leave-seat' }, undefined, { nonBlocking: true })
+    if (comm) comm.expired = true // Етап 6: гласът се освобождава с причина „изтекло чакане“ (след успешния запис)
     lifecycle.refresh(matchId)
     for (const transport of connections.values()) {
       if (transport.profileId !== null && seated.includes(transport.profileId)) deliver(transport, { type: 'svara_table_expired', matchId })

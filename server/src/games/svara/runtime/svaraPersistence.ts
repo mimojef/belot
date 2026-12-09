@@ -41,8 +41,24 @@ export type SvaraStoredMatch = {
   waitingDeadline?: SvaraWaitingDeadline
 }
 
+/**
+ * Етап 9Д.6: резултат на неуспешен запис (само за 'write-failed'):
+ *  - 'not-written' — СИГУРНО нищо не е записано (грешка преди COMMIT или COMMIT върнат);
+ *  - 'unknown'     — COMMIT е бил изпълнен, но резултатът е неясен (транзакцията е
+ *    затворена) → редът може да е записан; изисква проверка преди нов запис.
+ * Липсва → друга причина (конфликт и т.н.).
+ */
+export type SvaraWriteOutcome = 'not-written' | 'unknown'
+/** Етап 9Д.6: 'written' | 'not-written' | 'unknown' — резултат на verifyWrite. */
+export type SvaraWriteVerification = 'written' | 'not-written' | 'unknown'
+export type SvaraSaveOptions = {
+  /** Етап 9Д.6: системни записи не чакат синхронно за чужд lock (timeout 0 само за този запис). */
+  nonBlocking?: boolean
+}
+
 export class SvaraPersistenceError extends Error {
-  constructor(readonly code: 'write-failed' | 'revision-conflict' | 'match-exists' | 'invalid-snapshot' | 'recovery-failed' | 'commitment-conflict' | 'schema-missing') {
+  constructor(readonly code: 'write-failed' | 'revision-conflict' | 'match-exists' | 'invalid-snapshot' | 'recovery-failed' | 'commitment-conflict' | 'schema-missing',
+    readonly outcome?: SvaraWriteOutcome) {
     super(`Svara persistence ${code}`) // No SQL, hidden state or underlying exception in logs/clients.
     this.name = 'SvaraPersistenceError'
   }
@@ -50,7 +66,14 @@ export class SvaraPersistenceError extends Error {
 
 export interface SvaraMatchPersistence {
   /** Synchronous commit. null inserts only; a revision replaces exactly that revision. */
-  save(snapshot: SvaraStoredMatch, expectedRevision: number | null): void
+  save(snapshot: SvaraStoredMatch, expectedRevision: number | null, options?: SvaraSaveOptions): void
+  /**
+   * Етап 9Д.6: само четене след запис с неясен резултат. 'written' — редът е точно
+   * кандидатът (revision + пълен JSON); 'not-written' — редът още е на очакваната
+   * revision; всичко друго → 'unknown'. Без него неясният запис не може да се
+   * потвърди (мачът остава замразен).
+   */
+  verifyWrite?(snapshot: SvaraStoredMatch, expectedRevision: number): SvaraWriteVerification
   /**
    * Етап 3А: записва новото право за сядане на ЧАКАЩА заключена маса на място —
    * същата revision (не е игрова команда). Отказ при друга revision/фаза.
