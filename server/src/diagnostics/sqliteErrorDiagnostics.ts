@@ -94,6 +94,7 @@ export type SqliteGuardedOperation =
   | 'playerProgress.refillCatalogBotWallets'
   | 'missions.midnightRotation'
   | 'support.cleanupInactiveConversations'
+  | 'ludo.persistMatchSnapshot'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -107,6 +108,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'playerProgress.refillCatalogBotWallets',
   'missions.midnightRotation',
   'support.cleanupInactiveConversations',
+  'ludo.persistMatchSnapshot',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -133,6 +135,9 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   'playerProgress.refillCatalogBotWallets': LOCK_FULL_IO,
   'missions.midnightRotation': LOCK_FULL_IO,
   'support.cleanupInactiveConversations': LOCK_FULL_IO,
+  // Етап 9Д.3В: само за броячи/логове — запис на „Човече“ не се „толерира“,
+  // а се класифицира (виж persistLudoMatchCandidate в index.ts).
+  'ludo.persistMatchSnapshot': TRANSIENT_LOCK,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */
@@ -149,6 +154,8 @@ export type SqliteFailureAction =
   | 'degraded_read_only'
   | 'delivery_retried_on_next_connect'
   | 'connection_refused'
+  | 'action_rejected'
+  | 'match_frozen'
 
 type KindCounters = Record<SqliteErrorKind, number>
 

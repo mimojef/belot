@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { LudoRoom, LudoRoomStartHold, LudoRoomsStore } from './ludoRoomsStore.js'
 import type { LudoEconomyStore } from '../db/ludoEconomyStore.js'
+import { classifySqliteError } from '../diagnostics/sqliteErrorDiagnostics.js'
 import { ludoRoomAccessForRoom, ludoTurnSecondsForRoom, type LudoInitialMatchData, type LudoMatchSnapshot } from './ludoMatchRuntime.js'
 
 // Canonical единствена точка, през която ВСЕКИ реален Ludo start path минава
@@ -62,7 +63,7 @@ export type AttemptLudoRoomStartDeps = {
   onPlayerEjectedForInsufficientBalance: (connectionId: string, ludoRoomId: string) => void
   onRoomUpdated: (room: LudoRoom) => void
   /** Етап 9Д.3Б: потвърдено незаписан старт — уведомяване на участниците (без изваждане). */
-  onStartFailed?: (room: LudoRoom) => void
+  onStartFailed?: (room: LudoRoom, info: { autoRetry: boolean }) => void
   /** Етап 9Д.3Б: стартът е задържан (неясен COMMIT) — уведомяване на участниците. */
   onStartPending?: (room: LudoRoom, matchId: string) => void
   /** Етап 9Д.3Б: отложена проверка на задържан старт (само четене). */
@@ -73,6 +74,10 @@ export type AttemptLudoRoomStartDeps = {
 // Етап 9Д.3Б: интервал между проверките на задържан старт (само четене на
 // базата, не финансова операция) — нараства до таван.
 const START_HOLD_RECHECK_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000] as const
+// Етап 9Д.3В: ограничен повторен опит за стая с АВТОМАТИЧЕН старт след
+// потвърдено незаписан старт (нищо не е удържано) — най-много 4 опита, един
+// таймер на стая, само докато условията за автоматичен старт са изпълнени.
+const AUTO_START_RETRY_DELAYS_MS = [2_000, 5_000, 10_000, 15_000] as const
 
 export function createAttemptLudoRoomStart(
   deps: AttemptLudoRoomStartDeps,
@@ -80,6 +85,41 @@ export function createAttemptLudoRoomStart(
   const schedule = deps.schedule ?? ((callback: () => void, delayMs: number) => { setTimeout(callback, delayMs).unref?.() })
   const log = deps.log ?? ((line: string) => console.error(line))
   const recheckAttempts = new Map<string, number>()
+  const autoStartRetries = new Map<string, { attempts: number; scheduled: boolean }>()
+
+  function autoStartConditionsHold(roomId: string): boolean {
+    const room = deps.ludoRoomsStore.getRoomById(roomId)
+    return room !== null && !room.manualStart && room.players.length === room.playerCount && !deps.ludoRoomsStore.isRoomStartHeld(roomId)
+  }
+
+  function scheduleAutoStartRetry(roomId: string): boolean {
+    const state = autoStartRetries.get(roomId) ?? { attempts: 0, scheduled: false }
+    if (state.scheduled) return true // без паралелни опити
+    if (state.attempts >= AUTO_START_RETRY_DELAYS_MS.length) {
+      autoStartRetries.delete(roomId)
+      return false
+    }
+    const delay = AUTO_START_RETRY_DELAYS_MS[state.attempts]!
+    state.attempts += 1
+    state.scheduled = true
+    autoStartRetries.set(roomId, state)
+    schedule(() => {
+      state.scheduled = false
+      if (!autoStartConditionsHold(roomId)) {
+        autoStartRetries.delete(roomId)
+        return
+      }
+      attemptLudoRoomStart(roomId)
+    }, delay)
+    return true
+  }
+
+  /** Етап 9Д.3В: потвърдено незаписан старт — без изваждане; автоматичен старт → ограничен повторен опит. */
+  function startFailed(room: LudoRoom): AttemptLudoRoomStartResult {
+    const autoRetry = !room.manualStart && scheduleAutoStartRetry(room.id)
+    deps.onStartFailed?.(room, { autoRetry })
+    return { outcome: 'start_failed', room }
+  }
 
   function scheduleHoldRecheck(roomId: string): void {
     const attempt = recheckAttempts.get(roomId) ?? 0
@@ -105,8 +145,7 @@ export function createAttemptLudoRoomStart(
       deps.ludoRoomsStore.releaseRoomStartHold(roomId)
       recheckAttempts.delete(roomId)
       log(`[ludo-start] held start resolved as not committed match=${hold.matchId} room=${roomId}`)
-      deps.onStartFailed?.(room)
-      return { outcome: 'start_failed', room }
+      return startFailed(room)
     }
     // Противоречиво или нечетимо — НЕ продължаваме в неизвестно финансово
     // състояние: стаята остава задържана, нова проверка по-късно (без лог storm:
@@ -121,6 +160,12 @@ export function createAttemptLudoRoomStart(
   return attemptLudoRoomStart
 
   function attemptLudoRoomStart(roomId: string): AttemptLudoRoomStartResult {
+    const result = attemptLudoRoomStartOnce(roomId)
+    if (result.outcome !== 'start_failed') autoStartRetries.delete(roomId)
+    return result
+  }
+
+  function attemptLudoRoomStartOnce(roomId: string): AttemptLudoRoomStartResult {
     const heldStart = deps.ludoRoomsStore.getRoomStartHold(roomId)
     if (heldStart !== null) return resolveHeldStart(roomId, heldStart)
     // Етап 3Б: срокът за изчакване печели преди всяко удържане. Функцията е
@@ -135,9 +180,21 @@ export function createAttemptLudoRoomStart(
     // дори при duplicate/racing извиквания.
     if (room.players.length !== room.playerCount) return { outcome: 'not_found' }
 
-    const insufficientPlayers = room.players.filter(
-      (player) => !deps.hasEnoughBalance(player.profileId, room.stake),
-    )
+    // Етап 9Д.3В: SQLite грешка в предварителната проверка (тя пише —
+    // ensureWallet) НЕ е недостатъчен баланс и не стига до клиента като сурова
+    // диагностика — контролиран неуспешен старт. Повредена база и не-SQLite
+    // грешки продължават нагоре, както досега.
+    let insufficientPlayers: typeof room.players
+    try {
+      insufficientPlayers = room.players.filter(
+        (player) => !deps.hasEnoughBalance(player.profileId, room.stake),
+      )
+    } catch (error) {
+      const classification = classifySqliteError(error)
+      if (classification === null || classification.kind === 'corrupt') throw error
+      log(`[ludo-start] balance check failed (${classification.codeName ?? 'sqlite'}) room=${roomId}`)
+      return startFailed(room)
+    }
 
     if (insufficientPlayers.length > 0) {
       return ejectInsufficientPlayers(deps, roomId, insufficientPlayers.map((p) => p.profileId))
@@ -186,8 +243,7 @@ export function createAttemptLudoRoomStart(
       // Потвърдено незаписано: нищо не е удържано, стаята и участниците остават.
       if (reason === 'storage_failed') {
         log(`[ludo-start] start not committed (storage) room=${roomId} match=${matchId}: ${debitResult.message}`)
-        deps.onStartFailed?.(room)
-        return { outcome: 'start_failed', room }
+        return startFailed(room)
       }
       // Неясен резултат: стаята се задържа със СЪЩИЯ matchId (участниците
       // остават заети — ангажиментът в „Човече“ е в паметта), само проверки.

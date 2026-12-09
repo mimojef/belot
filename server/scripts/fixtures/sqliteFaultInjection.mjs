@@ -25,12 +25,15 @@ export function makeSimulatedSqliteError(errcode, errstr) {
 // { autoRollback: true } (само за DatabaseSync.exec): преди грешката връзката
 // изпълнява РЕАЛЕН ROLLBACK — симулира транзакция, която SQLite сам е
 // прекратил (напр. при IOERR/FULL по време на COMMIT).
-function check(sql, method, phase, database) {
+function check(sql, method, phase, database, args) {
   for (const rule of rules) {
     if (rule.remaining === 0) continue
     if ((rule.after === true) !== (phase === 'after')) continue
     if (rule.methods && !rule.methods.includes(method)) continue
     if (!rule.sql.test(sql)) continue
+    // { args: RegExp } — и параметрите на заявката трябва да съвпаднат (напр.
+    // само записът на приключил мач: '"status":"finished"').
+    if (rule.args && !rule.args.test(JSON.stringify(args ?? []))) continue
     // { skip: N } — първите N съвпадения минават нормално (напр. „провали само
     // проверката СЛЕД транзакцията, не същата заявка вътре в нея“).
     if (rule.skip > 0) { rule.skip -= 1; continue }
@@ -51,9 +54,9 @@ export function installSqliteFaultInjection() {
   for (const method of ['run', 'get', 'all', 'iterate']) {
     const original = StatementSync.prototype[method]
     StatementSync.prototype[method] = function (...args) {
-      check(this.sourceSQL, method, 'before')
+      check(this.sourceSQL, method, 'before', undefined, args)
       const result = original.apply(this, args)
-      check(this.sourceSQL, method, 'after')
+      check(this.sourceSQL, method, 'after', undefined, args)
       return result
     }
   }
@@ -84,7 +87,7 @@ if (process.env.SQLITE_FAULT_INJECTION_IPC === '1' && typeof process.send === 'f
   process.on('message', (message) => {
     if (message === null || typeof message !== 'object' || message.kind !== 'sqlite-fault') return
     if (message.action === 'add') {
-      addSqliteFault({ ...message.rule, sql: new RegExp(message.rule.sql, message.rule.flags ?? '') })
+      addSqliteFault({ ...message.rule, sql: new RegExp(message.rule.sql, message.rule.flags ?? ''), ...(message.rule.args ? { args: new RegExp(message.rule.args) } : {}) })
       process.send({ kind: 'sqlite-fault-ack', id: message.id })
     } else if (message.action === 'clear') {
       process.send({ kind: 'sqlite-fault-ack', id: message.id, summary: clearSqliteFaults() })

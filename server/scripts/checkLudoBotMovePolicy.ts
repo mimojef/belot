@@ -382,7 +382,8 @@ check('[P16] без legal moves -> null; изборът винаги е от sta
 check('[P17] ludoMatchRuntime.ts вика pickLudoBotMoveForState(match.state) и изпраща slot-а през applyMove', () => {
   const runtimeSrc = readFileSync(resolve(serverRoot, 'src/game/ludoMatchRuntime.ts'), 'utf8')
   assert.match(runtimeSrc, /const move = pickLudoBotMoveForState\(match\.state\)/)
-  assert.match(runtimeSrc, /applyMove\(match, move\.slot, takeoverEvents\)/)
+  // Етап 9Д.3В: ходът на бота минава през кандидата (траен запис преди RAM).
+  assert.match(runtimeSrc, /moveCandidate\(match, move\.slot, takeoverEvents, bots\)/)
   assert.ok(!/pickLudoBotMove\(match\.state\.legalMoves\)/.test(runtimeSrc), 'старият legal-moves-only избор не бива да се ползва в runtime-а')
 })
 

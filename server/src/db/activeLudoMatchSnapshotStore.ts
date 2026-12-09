@@ -20,6 +20,8 @@ export type ActiveLudoMatchSnapshotStore = {
   // COALESCE(...,CURRENT_TIMESTAMP) — записан точно ВЕДНЪЖ, оцелява boot
   // restart непроменен, за разлика от "now" по време на recovery-то.
   getFinishedAt: (matchId: string) => string | null
+  /** Етап 9Д.3В: трайният ред на мача (проверка след неясен запис). */
+  readMatchRow: (matchId: string) => { matchStatus: string; revision: number; snapshotJson: string } | null
   close: () => void
 }
 
@@ -256,6 +258,10 @@ export async function createActiveLudoMatchSnapshotStore(
     upsertMatch,
     markMatchRemoved,
     getFinishedAt,
+    readMatchRow: (matchId: string) => {
+      const row = selectExistingStatement.get(matchId) as { match_status: string; revision: number; snapshot_json: string } | undefined
+      return row ? { matchStatus: row.match_status, revision: row.revision, snapshotJson: row.snapshot_json } : null
+    },
     close,
   }
 }

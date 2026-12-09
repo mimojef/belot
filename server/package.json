@@ -168,6 +168,8 @@
     "check:sqlite-error-resilience-real": "tsx scripts/checkSqliteErrorResilienceReal.ts",
     "check:ludo-financial-guards": "tsx scripts/checkLudoFinancialGuards.ts",
     "check:ludo-start-guards-real": "tsx scripts/checkLudoStartGuardsReal.ts",
+    "check:ludo-fail-closed-runtime": "tsx scripts/checkLudoFailClosedRuntime.ts",
+    "check:ludo-fail-closed-real": "tsx scripts/checkLudoFailClosedReal.ts",
     "check:tournament-scheduled-start-edit": "tsx scripts/checkTournamentScheduledStartEdit.ts --project-root=..",
     "check:tournament-solo-lifecycle-reconciliation": "tsx scripts/checkTournamentSoloLifecycleReconciliation.ts",
     "check:tournament-refund-logout-session-guard": "tsx scripts/checkTournamentRefundLogoutSessionGuard.ts --server-root=.",

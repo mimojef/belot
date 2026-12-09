@@ -214,9 +214,31 @@ export function normalizePersistedLudoRoomAccess(value: unknown): LudoMatchRoomA
 
 export type LudoMatchFailure = {
   ok: false
-  code: 'ludo_match_not_found' | 'ludo_match_not_participant' | 'ludo_match_not_turn' | 'ludo_match_stale_action' | 'ludo_match_action_rejected' | 'ludo_match_finished' | 'ludo_match_leave_unsupported'
+  code: 'ludo_match_not_found' | 'ludo_match_not_participant' | 'ludo_match_not_turn' | 'ludo_match_stale_action' | 'ludo_match_action_rejected' | 'ludo_match_finished' | 'ludo_match_leave_unsupported' | 'ludo_match_unavailable'
   message: string
 }
+
+/**
+ * Етап 9Д.3В — трайният запис на кандидат-състоянието (index.ts):
+ *  'written'     — записан (или идентичен вече записан);
+ *  'not_written' — ДОКАЗАНО незаписан (кандидатът се отхвърля);
+ *  'unknown'     — неясен резултат (мачът се замразява до проверка).
+ */
+export type LudoPersistOutcome = 'written' | 'not_written' | 'unknown'
+/** Проверка на трайното състояние за конкретния кандидат (само четене). */
+export type LudoVerifyOutcome = 'written' | 'absent' | 'unknown'
+export type LudoPersistenceEvent =
+  | { kind: 'action_rejected'; matchId: string; action: string }
+  | { kind: 'match_frozen'; matchId: string; action: string }
+  | { kind: 'recovered'; matchId: string }
+/** Таймери на runtime-а (тестовете подават собствен часовник). */
+export type LudoRuntimeTimers = {
+  set: (callback: () => void, delayMs: number) => unknown
+  clear: (handle: unknown) => void
+}
+const UNAVAILABLE: LudoMatchFailure = { ok: false, code: 'ludo_match_unavailable', message: 'Действието не можа да бъде записано. Опитай отново след малко.' }
+/** Етап 9Д.3В: интервали на системния повторен опит (един на мач), таван 15 s. */
+export const LUDO_PERSIST_RETRY_DELAYS_MS: readonly number[] = [500, 1_000, 2_000, 4_000, 8_000, 15_000]
 
 // Резултат от computeInitialMatchData — цвят assignment (2-player рандом
 // избор чрез randomTwoPlayerCreatorColor) + initial engine state, изчислени
@@ -232,10 +254,33 @@ export type LudoInitialMatchData = {
   state: LudoGameState
 }
 
+type DeadlineToken = { at: number; color: LudoColor; turnPhase: LudoGameState['turnPhase']; turnVersion: number; botDelay: boolean }
+
+/**
+ * Етап 9Д.3В — кандидат-състояние: всичко, което едно действие променя.
+ * Изчислява се БЕЗ да пипа активния мач (собствени Set-ове; state/events от
+ * чистия reducer; diceLuckByColor се подменя, никога не се мени на място).
+ */
+type Candidate = {
+  state: LudoGameState
+  events: readonly LudoEngineEvent[]
+  revision: number
+  diceLuckByColor: LudoDiceLuckByColor
+  botControlledColors: Set<LudoColor>
+  pendingReclaims: Set<LudoColor>
+  deadlineAt: number | null
+  deadlineTurn: LudoMatchDeadlineTurn | undefined
+  /** commit (нов срок) или публикуване без промяна на течащия срок. */
+  resetDeadline: boolean
+  /** Бъдещото членство: профил, чийто ангажимент се освобождава при приемане. */
+  removeMembership?: string
+}
+type CandidateOrigin = 'user' | 'system' | 'control'
+
 type Match = Omit<LudoMatchSnapshot, 'serverNow' | 'players' | 'events' | 'botControlledColors'> & {
   players: LudoMatchPlayer[]
   lastEvents: readonly LudoEngineEvent[]
-  deadlineTimer: ReturnType<typeof setTimeout> | null
+  deadlineTimer: unknown | null
   finishedCleanupTimer: ReturnType<typeof setTimeout> | null
   botControlledColors: Set<LudoColor>
   pendingReclaims: Set<LudoColor>
@@ -246,6 +291,17 @@ type Match = Omit<LudoMatchSnapshot, 'serverNow' | 'players' | 'events' | 'botCo
    * Изпълнява се и синхронно, ако ход пристигне в/след срока, преди таймерът.
    */
   runDueDeadline: (() => void) | null
+  /** Етап 9Д.3В: срокът, за който е зареден таймерът (проверка за приложимост). */
+  deadlineToken: DeadlineToken | null
+  /** Етап 9Д.3В: кандидат с НЕЯСЕН запис — мачът е замразен до проверка. */
+  pending: { candidate: Candidate; snapshot: LudoMatchSnapshot; origin: CandidateOrigin; action: string } | null
+  /** Етап 9Д.3В: изтекъл срок, чието системно действие още не е записано. */
+  systemDue: boolean
+  /** Етап 9Д.3В: незаписани намерения за контрол (прекъсване/връщане) — последното печели. */
+  controlIntents: Map<LudoColor, 'bot' | 'human'>
+  /** Етап 9Д.3В: единственият отложен опит на мача и поредният му номер. */
+  retryTimer: unknown | null
+  retryAttempt: number
 }
 
 type Options = {
@@ -261,13 +317,24 @@ type Options = {
   now?: () => number
   initialStateFactory?: (turnOrder: readonly LudoColor[]) => LudoGameState
   finishedMatchRetentionMs?: number
+  /**
+   * Публикуване на ВЕЧЕ ТРАЙНО ЗАПИСАНО и приложено състояние (broadcast,
+   * уреждане на финала, прогрес и др.). Етап 9Д.3В: не пише snapshot-а.
+   */
   onSnapshot: (match: LudoMatchSnapshot) => void
+  /**
+   * Етап 9Д.3В: трайният запис на кандидата — ЗАДЪЛЖИТЕЛНО условие за приемане
+   * на всяко действие. Липсва → само в паметта (тестове/mock harness).
+   */
+  persist?: (snapshot: LudoMatchSnapshot) => LudoPersistOutcome
+  /** Етап 9Д.3В: проверка на кандидат с неясен запис (само четене). */
+  verify?: (snapshot: LudoMatchSnapshot) => LudoVerifyOutcome
+  onPersistenceEvent?: (event: LudoPersistenceEvent) => void
+  timers?: LudoRuntimeTimers
+  retryDelaysMs?: readonly number[]
   // Optional diagnostic-only observer — извиква се ТОЧНО в момента, в който
   // scheduleFinishedCleanup() реално премахва match-а от runtime matches
   // Map-а (виж task-а "temporary 24h Ludo diagnostics" §1 OBSERVED CLEANUP).
-  // Чист side-effect notification СЛЕД delete-а, не участва в
-  // timing/control flow решение — премахването на callback-а (или липсата
-  // му, optional) не променя кога/дали cleanup-ът реално се случва.
   onMatchRemoved?: (match: Pick<LudoMatchSnapshot, 'matchId' | 'ludoRoomId' | 'revision' | 'state'>) => void
   // Phase 0B — monitoring-only: продължителност на main-thread timer
   // callback-ите (label: ludoDeadline | ludoFinishedCleanup).
@@ -283,6 +350,11 @@ const OPPOSITE_COLOR: Readonly<Record<LudoColor, LudoColor>> = {
   green: 'blue',
 }
 
+const realTimers: LudoRuntimeTimers = {
+  set: (callback, delayMs) => { const handle = setTimeout(callback, delayMs); handle.unref?.(); return handle },
+  clear: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+}
+
 export function createLudoMatchRuntime(options: Options) {
   const matches = new Map<string, Match>()
   const profileToMatch = new Map<string, string>()
@@ -291,95 +363,101 @@ export function createLudoMatchRuntime(options: Options) {
   const randomDie = options.randomDie ?? (() => (Math.floor(Math.random() * 6) + 1) as LudoDiceValue)
   const randomAntiLuckTarget = options.randomAntiLuckTarget ?? (() => LUDO_ANTI_LUCK_TARGETS[randomInt(LUDO_ANTI_LUCK_TARGETS.length)]!)
   const randomTwoPlayerCreatorColor = options.randomTwoPlayerCreatorColor ?? (() => ROOM_COLORS[randomInt(ROOM_COLORS.length)]!)
+  const persist = options.persist ?? ((): LudoPersistOutcome => 'written')
+  const verify = options.verify ?? ((): LudoVerifyOutcome => 'unknown')
+  const timers = options.timers ?? realTimers
+  const retryDelays = options.retryDelaysMs && options.retryDelaysMs.length > 0 ? options.retryDelaysMs : LUDO_PERSIST_RETRY_DELAYS_MS
+  const emit = (event: LudoPersistenceEvent) => { try { options.onPersistenceEvent?.(event) } catch { /* диагностика */ } }
 
-  const snapshot = (match: Match, includeEvents = true): LudoMatchSnapshot => ({
-    matchId: match.matchId,
-    ludoRoomId: match.ludoRoomId,
-    stake: match.stake,
-    revision: match.revision,
-    serverNow: now(),
-    deadlineAt: match.deadlineAt,
-    players: match.players.map(({ connectionId: _connectionId, ...player }) => player),
-    state: match.state,
-    events: includeEvents ? match.lastEvents : [],
-    botControlledColors: [...match.botControlledColors],
-    diceLuckByColor: match.diceLuckByColor,
-    ...(match.roomAccess ? { roomAccess: { locked: true as const, authorizedProfileIds: [...match.roomAccess.authorizedProfileIds] } } : {}),
-    ...(match.turnSeconds !== undefined ? { turnSeconds: match.turnSeconds } : {}),
-    ...(match.deadlineAt !== null && match.deadlineTurn ? { deadlineTurn: { ...match.deadlineTurn } } : {}),
-    ...(match.voiceTableId !== undefined ? { voiceTableId: match.voiceTableId } : {}),
-  })
+  type SnapshotSource = Pick<Match, 'revision' | 'deadlineAt' | 'deadlineTurn' | 'state' | 'diceLuckByColor'> & {
+    botControlledColors: ReadonlySet<LudoColor>
+    lastEvents: readonly LudoEngineEvent[]
+  }
+  function buildSnapshot(match: Match, source: SnapshotSource, includeEvents: boolean): LudoMatchSnapshot {
+    return {
+      matchId: match.matchId,
+      ludoRoomId: match.ludoRoomId,
+      stake: match.stake,
+      revision: source.revision,
+      serverNow: now(),
+      deadlineAt: source.deadlineAt,
+      players: match.players.map(({ connectionId: _connectionId, ...player }) => player),
+      state: source.state,
+      events: includeEvents ? source.lastEvents : [],
+      botControlledColors: [...source.botControlledColors],
+      diceLuckByColor: source.diceLuckByColor,
+      ...(match.roomAccess ? { roomAccess: { locked: true as const, authorizedProfileIds: [...match.roomAccess.authorizedProfileIds] } } : {}),
+      ...(match.turnSeconds !== undefined ? { turnSeconds: match.turnSeconds } : {}),
+      ...(source.deadlineAt !== null && source.deadlineTurn ? { deadlineTurn: { ...source.deadlineTurn } } : {}),
+      ...(match.voiceTableId !== undefined ? { voiceTableId: match.voiceTableId } : {}),
+    }
+  }
+  const snapshot = (match: Match, includeEvents = true): LudoMatchSnapshot => buildSnapshot(match, match, includeEvents)
+  const candidateSnapshot = (match: Match, candidate: Candidate): LudoMatchSnapshot => buildSnapshot(match, {
+    revision: candidate.revision, deadlineAt: candidate.deadlineAt, deadlineTurn: candidate.deadlineTurn, state: candidate.state,
+    diceLuckByColor: candidate.diceLuckByColor, botControlledColors: candidate.botControlledColors, lastEvents: candidate.events,
+  }, true)
 
   /**
-   * resumeAt (Етап 3В) — записан абсолютен срок на СЪЩИЯ човешки ход след
-   * рестарт (вече проверен с readPersistedLudoMoveDeadline); ползва се само за
-   * човешки избор на ход, никога за зара или бота (там — досегашното поведение).
+   * Срокът за дадено състояние — ЧИСТО изчисление (досегашната логика на
+   * scheduleDeadline). resumeAt (Етап 3В) — записан абсолютен срок на СЪЩИЯ
+   * човешки ход след рестарт; само за човешки избор на ход.
    */
-  function scheduleDeadline(match: Match, resumeAt: number | null = null): void {
-    if (match.deadlineTimer) clearTimeout(match.deadlineTimer)
-    match.deadlineTimer = null
-    match.runDueDeadline = null
-    match.deadlineTurn = undefined
-    if (match.state.status === 'finished') {
-      match.deadlineAt = null
-      return
+  function planDeadline(match: Match, state: LudoGameState, botsIn: ReadonlySet<LudoColor>, reclaimsIn: ReadonlySet<LudoColor>, resumeAt: number | null = null) {
+    const bots = new Set(botsIn)
+    const reclaims = new Set(reclaimsIn)
+    if (state.status === 'finished') return { deadlineAt: null, deadlineTurn: undefined, bots, reclaims }
+    if (state.turnPhase === 'waiting_for_roll' && reclaims.has(state.activeColor)) {
+      reclaims.delete(state.activeColor)
+      bots.delete(state.activeColor)
     }
-    if (match.state.turnPhase === 'waiting_for_roll' && match.pendingReclaims.has(match.state.activeColor)) {
-      match.pendingReclaims.delete(match.state.activeColor)
-      match.botControlledColors.delete(match.state.activeColor)
-    }
-    const isBotControlled = match.botControlledColors.has(match.state.activeColor)
-    const delay = isBotControlled && (match.state.turnPhase === 'waiting_for_roll' || match.state.turnPhase === 'awaiting_move_selection')
+    const isBotControlled = bots.has(state.activeColor)
+    const delay = isBotControlled && (state.turnPhase === 'waiting_for_roll' || state.turnPhase === 'awaiting_move_selection')
       ? LUDO_SERVER_BOT_THINK_DELAY_MS
-      : match.state.turnPhase === 'waiting_for_roll'
+      : state.turnPhase === 'waiting_for_roll'
         ? LUDO_SERVER_ROLL_TIMEOUT_MS
-        : match.state.turnPhase === 'awaiting_move_selection'
+        : state.turnPhase === 'awaiting_move_selection'
           ? ludoMoveTimeoutMs(match)
           : null
-    const isHumanMoveSelection = !isBotControlled && match.state.turnPhase === 'awaiting_move_selection'
-    // Етап 3В: след рестарт — оставащото време на същия ход (най-много пълния срок).
-    match.deadlineAt = delay === null
+    const isHumanMoveSelection = !isBotControlled && state.turnPhase === 'awaiting_move_selection'
+    const deadlineAt = delay === null
       ? null
       : isHumanMoveSelection && resumeAt !== null ? Math.min(resumeAt, now() + delay) : now() + delay
-    if (delay === null || match.deadlineAt === null) return
-    if (isHumanMoveSelection) {
-      match.deadlineTurn = { color: match.state.activeColor, turnPhase: 'awaiting_move_selection', turnVersion: match.state.turnVersion }
+    const deadlineTurn: LudoMatchDeadlineTurn | undefined = deadlineAt !== null && isHumanMoveSelection
+      ? { color: state.activeColor, turnPhase: 'awaiting_move_selection', turnVersion: state.turnVersion }
+      : undefined
+    return { deadlineAt, deadlineTurn, bots, reclaims }
+  }
+
+  function tokenIsCurrent(match: Match): boolean {
+    const token = match.deadlineToken
+    if (!token || match.state.status === 'finished') return false
+    if (match.deadlineAt !== token.at || match.state.activeColor !== token.color || match.state.turnPhase !== token.turnPhase || match.state.turnVersion !== token.turnVersion) return false
+    return !(token.botDelay && !match.botControlledColors.has(match.state.activeColor))
+  }
+
+  /** Зарежда таймера за ВЕЧЕ ПРИЛОЖЕНИЯ срок на мача. */
+  function armDeadline(match: Match): void {
+    if (match.deadlineTimer !== null) timers.clear(match.deadlineTimer)
+    match.deadlineTimer = null
+    match.runDueDeadline = null
+    match.deadlineToken = null
+    if (match.state.status === 'finished' || match.deadlineAt === null) return
+    const phase = match.state.turnPhase
+    match.deadlineToken = {
+      at: match.deadlineAt, color: match.state.activeColor, turnPhase: phase, turnVersion: match.state.turnVersion,
+      botDelay: match.botControlledColors.has(match.state.activeColor) && (phase === 'waiting_for_roll' || phase === 'awaiting_move_selection'),
     }
-    const expectedDeadlineAt = match.deadlineAt
-    const expectedActiveColor = match.state.activeColor
-    const expectedTurnPhase = match.state.turnPhase
-    match.deadlineTimer = setTimeout(() => {
+    match.deadlineTimer = timers.set(() => {
+      match.deadlineTimer = null
       const timerStartedAt = performance.now()
       try {
-        runDeadline()
+        if (matches.get(match.matchId) === match && tokenIsCurrent(match)) runSystemTurn(match)
       } finally {
         safeInvokeTimingHook(options.onTimerTiming, 'ludoDeadline', performance.now() - timerStartedAt)
       }
     }, Math.max(0, match.deadlineAt - now()))
-    match.deadlineTimer.unref()
-    match.runDueDeadline = runDeadline
-
-    function runDeadline(): void {
-      if (
-        match.state.status === 'finished' ||
-        match.deadlineAt !== expectedDeadlineAt ||
-        match.state.activeColor !== expectedActiveColor ||
-        match.state.turnPhase !== expectedTurnPhase
-      ) return
-      if (isBotControlled && !match.botControlledColors.has(match.state.activeColor)) return
-      if (match.state.turnPhase === 'waiting_for_roll') applyRoll(match)
-      else if (match.state.turnPhase === 'awaiting_move_selection') {
-        const move = pickLudoBotMoveForState(match.state)
-        if (move) {
-          const takeoverEvents: LudoEngineEvent[] = []
-          if (!isBotControlled) {
-            match.botControlledColors.add(match.state.activeColor)
-            takeoverEvents.push({ type: 'bot_takeover_started', color: match.state.activeColor })
-          }
-          applyMove(match, move.slot, takeoverEvents)
-        }
-      }
-    }
+    match.runDueDeadline = () => { runSystemTurn(match) }
   }
 
   function scheduleFinishedCleanup(match: Match): void {
@@ -401,10 +479,10 @@ export function createLudoMatchRuntime(options: Options) {
         if (profileToMatch.get(player.profileId) === match.matchId) profileToMatch.delete(player.profileId)
       })
       match.finishedCleanupTimer = null
+      if (match.retryTimer !== null) { timers.clear(match.retryTimer); match.retryTimer = null }
       // Diagnostic-only, СЛЕД реалния delete — виж onMatchRemoved doc
-      // коментара в Options. try/catch defense-in-depth (същия принцип като
-      // onSnapshot call site-овете в index.ts) — observer failure никога не
-      // бива да остави match-а в неопределено runtime състояние тук.
+      // коментара в Options. try/catch defense-in-depth — observer failure
+      // никога не бива да остави match-а в неопределено runtime състояние тук.
       try {
         options.onMatchRemoved?.({
           matchId: match.matchId,
@@ -413,26 +491,80 @@ export function createLudoMatchRuntime(options: Options) {
           state: match.state,
         })
       } catch {
-        // Diagnostic observer failure е напълно изолирано — cleanup-ът
-        // (delete-ът, profileToMatch release-а) вече е приключил преди
-        // този блок, gameplay/runtime state е недокоснато.
+        // изолирано
       }
     }
   }
 
-  function commit(match: Match, state: LudoGameState, events: readonly LudoEngineEvent[]): void {
-    match.state = state
-    match.lastEvents = events
-    match.revision += 1
-    scheduleDeadline(match)
+  // ─── Етап 9Д.3В: кандидат → траен запис → RAM → публикуване ───────────────
+
+  function commitCandidate(
+    match: Match, state: LudoGameState, events: readonly LudoEngineEvent[],
+    overrides: { diceLuckByColor?: LudoDiceLuckByColor; bots?: ReadonlySet<LudoColor>; reclaims?: ReadonlySet<LudoColor>; removeMembership?: string } = {},
+  ): Candidate {
+    const plan = planDeadline(match, state, overrides.bots ?? match.botControlledColors, overrides.reclaims ?? match.pendingReclaims)
+    return {
+      state, events, revision: match.revision + 1,
+      diceLuckByColor: overrides.diceLuckByColor ?? match.diceLuckByColor,
+      botControlledColors: plan.bots, pendingReclaims: plan.reclaims,
+      deadlineAt: plan.deadlineAt, deadlineTurn: plan.deadlineTurn, resetDeadline: true,
+      ...(overrides.removeMembership !== undefined ? { removeMembership: overrides.removeMembership } : {}),
+    }
+  }
+
+  /** Без промяна на течащия срок (огледало на досегашния publishOrchestrationChange). */
+  function publishCandidate(
+    match: Match, state: LudoGameState, events: readonly LudoEngineEvent[],
+    overrides: { bots?: ReadonlySet<LudoColor>; reclaims?: ReadonlySet<LudoColor>; removeMembership?: string } = {},
+  ): Candidate {
+    return {
+      state, events, revision: match.revision + 1, diceLuckByColor: match.diceLuckByColor,
+      botControlledColors: new Set(overrides.bots ?? match.botControlledColors),
+      pendingReclaims: new Set(overrides.reclaims ?? match.pendingReclaims),
+      deadlineAt: match.deadlineAt, deadlineTurn: match.deadlineTurn, resetDeadline: false,
+      ...(overrides.removeMembership !== undefined ? { removeMembership: overrides.removeMembership } : {}),
+    }
+  }
+
+  /** Прилага ВЕЧЕ ТРАЙНО ЗАПИСАН кандидат: RAM, revision, таймери, членство, публикуване. */
+  function applyCandidate(match: Match, candidate: Candidate): void {
+    match.state = candidate.state
+    match.lastEvents = candidate.events
+    match.revision = candidate.revision
+    match.diceLuckByColor = candidate.diceLuckByColor
+    match.botControlledColors = new Set(candidate.botControlledColors)
+    match.pendingReclaims = new Set(candidate.pendingReclaims)
+    if (candidate.removeMembership !== undefined && profileToMatch.get(candidate.removeMembership) === match.matchId) {
+      profileToMatch.delete(candidate.removeMembership)
+    }
+    if (candidate.resetDeadline) {
+      match.deadlineAt = candidate.deadlineAt
+      match.deadlineTurn = candidate.deadlineTurn
+      armDeadline(match)
+    }
     options.onSnapshot(snapshot(match))
     scheduleFinishedCleanup(match)
   }
 
-  function publishOrchestrationChange(match: Match, events: readonly LudoEngineEvent[]): void {
-    match.lastEvents = events
-    match.revision += 1
-    options.onSnapshot(snapshot(match))
+  type ApplyResult = 'applied' | 'rejected' | 'frozen'
+  function tryApply(match: Match, candidate: Candidate, origin: CandidateOrigin, action: string): ApplyResult {
+    if (match.pending !== null) return 'frozen'
+    const persisted = candidateSnapshot(match, candidate)
+    const outcome = persist(persisted)
+    if (outcome === 'written') {
+      applyCandidate(match, candidate)
+      return 'applied'
+    }
+    if (outcome === 'not_written') {
+      emit({ kind: 'action_rejected', matchId: match.matchId, action })
+      return 'rejected'
+    }
+    // Неясен резултат: СЪЩИЯТ кандидат се пази за проверка; нищо не се
+    // прилага и не се публикува; нови игрови мутации се отказват.
+    match.pending = { candidate, snapshot: persisted, origin, action }
+    emit({ kind: 'match_frozen', matchId: match.matchId, action })
+    scheduleRetry(match)
+    return 'frozen'
   }
 
   function advanceCompletedTurn(state: LudoGameState, events: readonly LudoEngineEvent[]): { state: LudoGameState; events: readonly LudoEngineEvent[] } {
@@ -441,24 +573,19 @@ export function createLudoMatchRuntime(options: Options) {
     return { state: advanced.state, events: [...events, ...advanced.events] }
   }
 
-  function applyRoll(match: Match): boolean {
+  function rollCandidate(match: Match): Candidate | null {
     const started = reduceLudoGame(match.state, {
       type: 'ROLL_STARTED', color: match.state.activeColor, expectedTurnVersion: match.state.turnVersion,
     })
-    if (started.state === match.state) return false
+    if (started.state === match.state) return null
     // Anti-bad-luck (виж doc коментара на LudoColorDiceLuckState в началото
-    // на файла) — четем/обновяваме серията на ТОЧНО този цвят, ЕДИНСТВЕНОТО
-    // call site, което произвежда реален dice roll (включително bot-
-    // triggered rolls през scheduleDeadline()'s timeout callback по-долу,
-    // и extra rolls след 6/capture — TURN_ADVANCED просто връща turnPhase
-    // към waiting_for_roll за СЪЩИЯ цвят, следващият applyRoll() тук вижда
-    // вече-обновеното state от предишното хвърляне, т.е. extra roll-ът
-    // естествено е "roll №1 от новата серия" ако предишният резултат е
-    // бил 6).
+    // на файла) — единственото място, което произвежда реален dice roll.
+    // Етап 9Д.3В: серията се обновява в КАНДИДАТА; активният мач се променя
+    // едва след трайния запис (отхвърлен кандидат не оставя следа).
     const rollingColor = started.state.activeColor
     const luckBeforeRoll = readLudoDiceLuckState(match.diceLuckByColor, rollingColor)
     const dieValue = resolveLudoDieValue(luckBeforeRoll, randomDie)
-    match.diceLuckByColor = {
+    const diceLuckByColor = {
       ...match.diceLuckByColor,
       [rollingColor]: advanceLudoDiceLuckState(luckBeforeRoll, dieValue, randomAntiLuckTarget),
     }
@@ -466,18 +593,130 @@ export function createLudoMatchRuntime(options: Options) {
       type: 'ROLL_RESOLVED', color: rollingColor, expectedTurnVersion: started.state.turnVersion, value: dieValue,
     })
     const final = advanceCompletedTurn(resolved.state, resolved.events)
-    commit(match, final.state, final.events)
-    return true
+    return commitCandidate(match, final.state, final.events, { diceLuckByColor })
   }
 
-  function applyMove(match: Match, slot: LudoPieceSlot, precedingEvents: readonly LudoEngineEvent[] = []): boolean {
+  function moveCandidate(match: Match, slot: LudoPieceSlot, precedingEvents: readonly LudoEngineEvent[] = [], bots?: ReadonlySet<LudoColor>): Candidate | null {
     const moved = reduceLudoGame(match.state, {
       type: 'MOVE_REQUESTED', color: match.state.activeColor, expectedTurnVersion: match.state.turnVersion, slot,
     })
-    if (moved.state === match.state) return false
+    if (moved.state === match.state) return null
     const final = advanceCompletedTurn(moved.state, [...precedingEvents, ...moved.events])
-    commit(match, final.state, final.events)
-    return true
+    return commitCandidate(match, final.state, final.events, bots ? { bots } : {})
+  }
+
+  /**
+   * Системно действие за текущия срок (таймер, бот, автоматичен ход). true —
+   * няма какво да се прави или е приложено; false — не е записано (мачът
+   * чака повторен опит, а човешките ходове се отказват — „срокът печели“).
+   */
+  function runSystemTurn(match: Match): boolean {
+    if (match.pending !== null) {
+      match.systemDue = true
+      scheduleRetry(match)
+      return false
+    }
+    if (!tokenIsCurrent(match) || now() < match.deadlineToken!.at) {
+      match.systemDue = false
+      return true
+    }
+    const token = match.deadlineToken!
+    let candidate: Candidate | null = null
+    if (match.state.turnPhase === 'waiting_for_roll') candidate = rollCandidate(match)
+    else if (match.state.turnPhase === 'awaiting_move_selection') {
+      const move = pickLudoBotMoveForState(match.state)
+      if (move) {
+        const takeoverEvents: LudoEngineEvent[] = []
+        const bots = new Set(match.botControlledColors)
+        if (!token.botDelay) {
+          bots.add(match.state.activeColor)
+          takeoverEvents.push({ type: 'bot_takeover_started', color: match.state.activeColor })
+        }
+        candidate = moveCandidate(match, move.slot, takeoverEvents, bots)
+      }
+    }
+    if (candidate === null) {
+      match.systemDue = false
+      return true
+    }
+    const result = tryApply(match, candidate, 'system', `system:${token.turnPhase}`)
+    if (result === 'applied') {
+      match.systemDue = false
+      return true
+    }
+    match.systemDue = true
+    scheduleRetry(match)
+    return false
+  }
+
+  /** Незаписаните намерения за контрол → един кандидат (последното намерение печели). */
+  function applyControlIntents(match: Match): ApplyResult | 'noop' {
+    if (match.pending !== null) return 'frozen'
+    const bots = new Set(match.botControlledColors)
+    const reclaims = new Set(match.pendingReclaims)
+    const events: LudoEngineEvent[] = []
+    for (const [color, intent] of match.controlIntents) {
+      if (intent === 'bot' && !bots.has(color) && match.state.status !== 'finished' && !match.state.leftColors.includes(color)) {
+        bots.add(color)
+        events.push({ type: 'bot_takeover_started', color })
+      } else if (intent === 'human' && bots.has(color)) {
+        reclaims.delete(color)
+        bots.delete(color)
+        events.push({ type: 'human_control_resumed', color })
+      }
+    }
+    if (events.length === 0) {
+      match.controlIntents.clear()
+      return 'noop'
+    }
+    const affectsActive = events.some((event) => 'color' in event && event.color === match.state.activeColor)
+    const candidate = affectsActive
+      ? commitCandidate(match, match.state, events, { bots, reclaims })
+      : publishCandidate(match, match.state, events, { bots, reclaims })
+    const result = tryApply(match, candidate, 'control', 'control')
+    if (result === 'applied') match.controlIntents.clear()
+    return result
+  }
+
+  function scheduleRetry(match: Match): void {
+    if (match.retryTimer !== null) return // най-много един чакащ опит на мач
+    const delay = retryDelays[Math.min(match.retryAttempt, retryDelays.length - 1)]!
+    match.retryAttempt += 1
+    match.retryTimer = timers.set(() => {
+      match.retryTimer = null
+      if (matches.get(match.matchId) === match) retryTick(match)
+    }, delay)
+  }
+
+  function retryTick(match: Match): void {
+    if (match.pending !== null) {
+      const pending = match.pending
+      const outcome = verify(pending.snapshot)
+      if (outcome === 'written') {
+        // Записан — прилага се ТОЧНО веднъж (същият кандидат, без нов зар/ход).
+        match.pending = null
+        applyCandidate(match, pending.candidate)
+        if (pending.origin === 'system') match.systemDue = false
+      } else if (outcome === 'absent') {
+        // Доказано незаписан — действието е отказано (системното ще се повтори).
+        match.pending = null
+        emit({ kind: 'action_rejected', matchId: match.matchId, action: pending.action })
+      } else {
+        scheduleRetry(match)
+        return
+      }
+    }
+    if (match.systemDue) runSystemTurn(match)
+    if (match.pending === null && !match.systemDue && match.controlIntents.size > 0) {
+      const result = applyControlIntents(match)
+      if (result === 'rejected' || result === 'frozen') scheduleRetry(match)
+    }
+    if (match.pending === null && !match.systemDue && match.controlIntents.size === 0) {
+      if (match.retryAttempt > 0) emit({ kind: 'recovered', matchId: match.matchId })
+      match.retryAttempt = 0
+    } else {
+      scheduleRetry(match)
+    }
   }
 
   function validate(matchId: string, profileId: string, expectedRevision: number): { match: Match; player: LudoMatchPlayer } | LudoMatchFailure {
@@ -486,17 +725,22 @@ export function createLudoMatchRuntime(options: Options) {
     if (match.state.status === 'finished') return { ok: false, code: 'ludo_match_finished', message: 'Ludo играта вече е приключила.' }
     const player = match.players.find((item) => item.profileId === profileId)
     if (!player) return { ok: false, code: 'ludo_match_not_participant', message: 'Не участваш в тази Ludo игра.' }
-    // Етап 3В: срокът печели. Ход в/след крайния момент (таймерът още не е
-    // изпълнен) първо прилага изтичането — същото действие като таймера, а
-    // новият commit спира стария таймер (без двойно изпълнение) — после
-    // заявката се отказва като остаряла.
-    if (match.runDueDeadline && match.deadlineAt !== null && now() >= match.deadlineAt) {
-      match.runDueDeadline()
+    // Етап 9Д.3В: неясен запис — никакви нови мутации до проверката.
+    if (match.pending !== null) return UNAVAILABLE
+    // Етап 3В + 9Д.3В: срокът печели. Изтекъл срок (или вече изтекъл, чието
+    // системно действие още не е записано) първо прилага системното действие;
+    // ако то не може да се запише — човешкият ход се отказва.
+    if (match.systemDue || (match.runDueDeadline && match.deadlineAt !== null && now() >= match.deadlineAt)) {
+      if (!runSystemTurn(match)) return UNAVAILABLE
       if ((match.state.status as string) === 'finished') return { ok: false, code: 'ludo_match_finished', message: 'Ludo играта вече е приключила.' }
     }
     if (expectedRevision !== match.revision) return { ok: false, code: 'ludo_match_stale_action', message: 'Играта вече е обновена.' }
     if (player.color !== match.state.activeColor) return { ok: false, code: 'ludo_match_not_turn', message: 'Не е твоят ред.' }
     return { match, player }
+  }
+
+  function userResult(result: ApplyResult): { ok: true } | LudoMatchFailure {
+    return result === 'applied' ? { ok: true } : UNAVAILABLE
   }
 
   // Чисто изчисление (виж LudoInitialMatchData doc коментара по-горе) — НЕ
@@ -521,132 +765,81 @@ export function createLudoMatchRuntime(options: Options) {
     return { players, state }
   }
 
+  function newMatch(base: Pick<Match, 'matchId' | 'ludoRoomId' | 'stake' | 'revision' | 'players' | 'state' | 'diceLuckByColor' | 'botControlledColors'>): Match {
+    return {
+      ...base,
+      deadlineAt: null, lastEvents: [], deadlineTimer: null, finishedCleanupTimer: null,
+      pendingReclaims: new Set(), runDueDeadline: null, deadlineToken: null,
+      pending: null, systemDue: false, controlIntents: new Map(), retryTimer: null, retryAttempt: 0,
+    }
+  }
+
   function createMatch(room: LudoRoom, matchId: string, precomputed?: LudoInitialMatchData): LudoMatchSnapshot {
-    // precomputed (виж task spec §3) идва от attemptLudoRoomStart.ts, вече
-    // извикало buildInitialMatch() ВЕДНЪЖ и persisted-нало резултата атомарно
-    // с debit-а — тук НЕ бива да се преизчислява (втори randomTwoPlayer-
-    // CreatorColor() call би дал ДРУГ цвят от persisted snapshot-а). Ако
-    // липсва (директен createMatch извикване без atomic-start — тестове/
-    // mock harness), fallback-ва към старото поведение — computeInitialMatchData
-    // тук за първи път.
+    // precomputed идва от attemptLudoRoomStart.ts, вече persisted-нат
+    // атомарно с debit-а — тук НЕ бива да се преизчислява.
     const data = precomputed ?? computeInitialMatchData(room, matchId)
-    // room.players носи ЖИВИЯ connectionId (стаята е fresh/active) — цветът
-    // идва от data.players (precomputed или току-що computed), merge-нати по
-    // profileId. За restored matches (restoreMatch по-долу) няма room обект
-    // изобщо, затова тази merge логика е специфична за createMatch пътя.
     const assigned: LudoMatchPlayer[] = room.players.map((roomPlayer) => {
       const colorInfo = data.players.find((player) => player.profileId === roomPlayer.profileId)!
       return { ...roomPlayer, color: colorInfo.color }
     })
-    const match: Match = {
-      // matchId се генерира и предава ОТВЪН (attemptLudoRoomStart.ts) —
-      // НЕ тук с randomUUID() — защото същият id вече служи като
-      // ludo_match_economy_ledger scope за atomic stake debit-а, извършен
-      // ПРЕДИ това извикване (виж task spec §"ATOMIC DEBIT ПРИ УСПЕШЕН
-      // START"). Двата трябва да са СЪЩИЯТ id, иначе payoutLudoMatchWinner
-      // не би намерил pot-а по-късно.
-      matchId, ludoRoomId: room.id, stake: room.stake, revision: 0,
-      deadlineAt: null, players: assigned, state: data.state,
-      lastEvents: [], deadlineTimer: null, finishedCleanupTimer: null,
-      botControlledColors: new Set(), pendingReclaims: new Set(),
-      diceLuckByColor: {}, runDueDeadline: null,
-    }
-    // Етап 3А: заключена стая → правата ѝ тръгват с мача (и в записа му).
+    // matchId се генерира отвън (attemptLudoRoomStart.ts) — същият id е scope
+    // на атомарното удържане на входовете.
+    const match = newMatch({ matchId, ludoRoomId: room.id, stake: room.stake, revision: 0, players: assigned, state: data.state, diceLuckByColor: {}, botControlledColors: new Set() })
     const roomAccess = ludoRoomAccessForRoom(room)
     if (roomAccess !== null) match.roomAccess = roomAccess
-    // Етап 3В: времето за ход тръгва с мача (и в записа му).
     const turnSeconds = ludoTurnSecondsForRoom(room)
     if (turnSeconds !== null) match.turnSeconds = turnSeconds
-    // Етап 7: гласовата маса на стаята продължава в мача (и в записа му).
     if (room.voiceTableId !== undefined) match.voiceTableId = room.voiceTableId
+    const plan = planDeadline(match, match.state, match.botControlledColors, match.pendingReclaims)
+    match.deadlineAt = plan.deadlineAt
+    match.deadlineTurn = plan.deadlineTurn
+    // Етап 9Д.3В: мачът ВЕЧЕ е траен (revision 0 от стартовата транзакция);
+    // тук се допълват само метаданните на срока (същата revision) — грешка не
+    // спира мача (срокът на зара не се възстановява от записа).
+    try { persist(snapshot(match, false)) } catch { /* метаданни на срока */ }
     matches.set(match.matchId, match)
     assigned.forEach((player) => profileToMatch.set(player.profileId, match.matchId))
-    scheduleDeadline(match)
+    armDeadline(match)
     const initial = snapshot(match, false)
     options.onSnapshot(initial)
     return initial
   }
 
-  // Boot recovery (виж task spec §4) — reconstruct-ва match-а от persisted
-  // snapshot без НИКАКВА нова randomness/debit (matchId/players/state/
-  // botControlledColors идват директно от DB-то). НЕ вика options.onSnapshot
-  // (тих boot-time insert — никой не е свързан още, а и не искаме излишен
-  // re-persist веднага след като точно това е бил load-натия ред). Timer
-  // rebase (виж task spec §6, mirror-нато Belot rebaseServerStateToEventAt
-  // semantics — ФРЕШ пълен timeout прозорец спрямо restore момента, НЕ
-  // "остатъчно време" replay): scheduleDeadline() винаги смята delay-а
-  // наново спрямо now() и текущата turnPhase/botControlled статус, никога от
-  // стар persisted deadlineAt — затова просто извикването ѝ тук вече дава
-  // точно исканото поведение, без допълнителна "remaining time" логика.
-  // ИЗКЛЮЧЕНИЕ (Етап 3В, решение на собственика): човешкият избор на ход
-  // продължава с ОСТАВАЩОТО време — записаният deadlineAt + deadlineTurn за
-  // същия ход (readPersistedLudoMoveDeadline). Зарът, ботът и стари записи
-  // без deadlineTurn — непроменени (пълен прозорец, както по-горе).
+  // Boot recovery — възстановява мача от persisted snapshot без нова
+  // случайност/удържане и без запис (точно това е заредено от базата).
+  // Човешкият избор на ход продължава с ОСТАВАЩОТО време (Етап 3В).
   function restoreMatch(persisted: LudoMatchSnapshot): void {
-    if (matches.has(persisted.matchId)) return // defensive — не би трябвало да се случи (boot-only извикване, преди connections)
+    if (matches.has(persisted.matchId)) return
     const players: LudoMatchPlayer[] = persisted.players.map((player) => ({
       ...player,
-      // Никога не наследявай stale WebSocket connection id след restart (виж
-      // task spec §1/§5) — реалният production connection-id формат никога
-      // не е празен низ, затова е безопасен sentinel. reconnect()
-      // презаписва connectionId безусловно при следващия ludo_game_state_
-      // request от играча (виж reconnect() по-долу) — не сравнява със
-      // старата стойност, затова този sentinel никога не се използва за
-      // route-ване на съобщения.
+      // Никога не наследявай stale WebSocket connection id след restart —
+      // reconnect() го презаписва при следващия ludo_game_state_request.
       connectionId: '',
     }))
-    const match: Match = {
-      matchId: persisted.matchId,
-      ludoRoomId: persisted.ludoRoomId,
-      stake: persisted.stake,
-      revision: persisted.revision,
-      deadlineAt: null,
-      players,
-      state: persisted.state,
-      lastEvents: [],
-      deadlineTimer: null,
-      finishedCleanupTimer: null,
-      // Canonical bot/human ownership запазено ТОЧНО както е било persisted
-      // (виж task spec §5: "Ако seat е бил botControlled ПРЕДИ crash: запази
-      // това canonical състояние. Ако е бил human-controlled: не го
-      // превръщай произволно веднага в permanent bot") — pendingReclaims
-      // нарочно НЕ се персистира/възстановява: тесен presentation-timing
-      // флаг (виж декларацията му по-долу), безсмислен след restart, защото
-      // никое mid-flight bot действие не преживява process kill.
-      botControlledColors: new Set(persisted.botControlledColors),
-      pendingReclaims: new Set(),
-      // Backward compatibility (виж task-а §"backward compatibility случай")
-      // — snapshot, persisted ПРЕДИ тази промяна, няма това поле изобщо
-      // (JSON.parse дава undefined, не throw). Безопасен default: празна
-      // серия за всеки цвят, идентично на съвсем нов match — никаква
-      // migration, никакво чупене на restore.
+    const match = newMatch({
+      matchId: persisted.matchId, ludoRoomId: persisted.ludoRoomId, stake: persisted.stake, revision: persisted.revision,
+      players, state: persisted.state,
+      // Backward compatibility — стар snapshot без поле → празна серия.
       diceLuckByColor: persisted.diceLuckByColor ?? {},
-      runDueDeadline: null,
-    }
-    // Етап 3А: заключеният мач остава заключен след рестарт; стар запис без
-    // полето — без промяна; повреден запис — заключен само за участниците.
+      botControlledColors: new Set(persisted.botControlledColors),
+    })
     const roomAccess = normalizePersistedLudoRoomAccess((persisted as { roomAccess?: unknown }).roomAccess)
     if (roomAccess !== null) match.roomAccess = roomAccess
-    // Етап 3В: изборът оцелява рестарт; стар запис без полето → 15 s.
     const turnSeconds = normalizePersistedLudoTurnSeconds((persisted as { turnSeconds?: unknown }).turnSeconds)
     if (turnSeconds !== null) match.turnSeconds = turnSeconds
-    // Етап 7: гласовата маса оцелява рестарт; стар запис без полето → без глас.
     const voiceTableId = normalizePersistedLudoVoiceTableId((persisted as { voiceTableId?: unknown }).voiceTableId)
     if (voiceTableId !== null) match.voiceTableId = voiceTableId
     matches.set(match.matchId, match)
-    // Виж task spec §9 "SERVER RESTART PERSISTENCE": explicit-forfeit-нал
-    // profile НЕ влиза в profileToMatch след restore — той вече освободи
-    // active membership-а си ПРЕДИ crash-а (виж leave()), restart-ът не
-    // бива да го "върне" обратно в commitment-а. Display roster (match.
-    // players, точно над тук) остава пълен независимо — display roster !=
-    // active membership, огледално на живия (non-restart) forfeit път.
+    // Explicit-forfeit-нал profile НЕ влиза в profileToMatch след restore.
     players
       .filter((player) => !persisted.state.leftColors.includes(player.color))
       .forEach((player) => profileToMatch.set(player.profileId, match.matchId))
-    // Етап 3В: човешкият избор на ход продължава със записания абсолютен срок
-    // (оставащото време, вкл. времето на рестарта; изтекъл → веднага). Всичко
-    // друго (зар, бот, стар запис без deadlineTurn) — досегашният пълен прозорец.
-    scheduleDeadline(match, readPersistedLudoMoveDeadline(persisted, match.state))
+    const plan = planDeadline(match, match.state, match.botControlledColors, match.pendingReclaims, readPersistedLudoMoveDeadline(persisted, match.state))
+    match.deadlineAt = plan.deadlineAt
+    match.deadlineTurn = plan.deadlineTurn
+    match.botControlledColors = plan.bots
+    match.pendingReclaims = plan.reclaims
+    armDeadline(match)
     scheduleFinishedCleanup(match)
   }
 
@@ -672,53 +865,56 @@ export function createLudoMatchRuntime(options: Options) {
       const match = matchId ? matches.get(matchId) : null
       const player = match?.players.find((item) => item.profileId === profileId)
       if (!match || !player || player.connectionId !== connectionId || match.state.status === 'finished') return
-      if (match.botControlledColors.has(player.color)) return
-      match.botControlledColors.add(player.color)
-      const events: LudoEngineEvent[] = [{ type: 'bot_takeover_started', color: player.color }]
-      if (match.state.activeColor === player.color) commit(match, match.state, events)
-      else publishOrchestrationChange(match, events)
+      if (match.botControlledColors.has(player.color) && match.controlIntents.get(player.color) !== 'human') return
+      // Етап 9Д.3В: намерение → кандидат → запис; при неуспех — отложен опит
+      // (най-новото намерение печели: по-късно връщане на контрола го отменя).
+      match.controlIntents.set(player.color, 'bot')
+      const result = applyControlIntents(match)
+      if (result === 'rejected' || result === 'frozen') scheduleRetry(match)
     },
     roll(matchId: string, profileId: string, expectedRevision: number): { ok: true } | LudoMatchFailure {
       const validated = validate(matchId, profileId, expectedRevision)
       if ('ok' in validated) return validated
-      return applyRoll(validated.match) ? { ok: true } : { ok: false, code: 'ludo_match_action_rejected', message: 'Зарът не може да бъде хвърлен сега.' }
+      const candidate = rollCandidate(validated.match)
+      if (candidate === null) return { ok: false, code: 'ludo_match_action_rejected', message: 'Зарът не може да бъде хвърлен сега.' }
+      return userResult(tryApply(validated.match, candidate, 'user', 'roll'))
     },
     move(matchId: string, profileId: string, expectedRevision: number, slot: LudoPieceSlot): { ok: true } | LudoMatchFailure {
       const validated = validate(matchId, profileId, expectedRevision)
       if ('ok' in validated) return validated
-      return applyMove(validated.match, slot) ? { ok: true } : { ok: false, code: 'ludo_match_action_rejected', message: 'Тази пионка няма валиден ход.' }
+      const candidate = moveCandidate(validated.match, slot)
+      if (candidate === null) return { ok: false, code: 'ludo_match_action_rejected', message: 'Тази пионка няма валиден ход.' }
+      return userResult(tryApply(validated.match, candidate, 'user', 'move'))
     },
     reclaim(matchId: string, profileId: string, expectedRevision: number): { ok: true } | LudoMatchFailure {
       const match = matches.get(matchId)
       if (!match) return { ok: false, code: 'ludo_match_not_found', message: 'Ludo играта не беше намерена.' }
       const player = match.players.find((item) => item.profileId === profileId)
       if (!player) return { ok: false, code: 'ludo_match_not_participant', message: 'Не участваш в тази Ludo игра.' }
-      if (!match.botControlledColors.has(player.color)) return { ok: true }
       void expectedRevision
-      match.pendingReclaims.delete(player.color)
-      match.botControlledColors.delete(player.color)
-      const events: LudoEngineEvent[] = [{ type: 'human_control_resumed', color: player.color }]
-      if (match.state.activeColor === player.color) commit(match, match.state, events)
-      else publishOrchestrationChange(match, events)
-      return { ok: true }
+      // Етап 9Д.3В: след трайния финал контролът няма значение — без нов запис.
+      if (match.state.status === 'finished') return { ok: true }
+      if (!match.botControlledColors.has(player.color) && match.controlIntents.get(player.color) !== 'bot') {
+        match.controlIntents.delete(player.color)
+        return { ok: true }
+      }
+      match.controlIntents.set(player.color, 'human')
+      const result = applyControlIntents(match)
+      if (result === 'applied' || result === 'noop') return { ok: true }
+      // Намерението остава за отложения опит; действието не е потвърдено.
+      scheduleRetry(match)
+      return UNAVAILABLE
     },
-    // Explicit "Изход" forfeit (виж task-а "Explicit Изход от STARTED
-    // match") — canonical за ВСЕКИ playerCount (вече НЕ 2-player-only,
-    // ludo_match_leave_unsupported за 4p е премахнат). Temporary disconnect/
-    // reconnect/reclaim (botControlledColors/pendingReclaims) остава
-    // СЪВСЕМ отделен lifecycle, недокоснат тук.
+    // Explicit "Изход" forfeit — за всеки playerCount. Temporary disconnect/
+    // reconnect/reclaim е отделен lifecycle.
     leave(matchId: string, profileId: string): { ok: true } | LudoMatchFailure {
       const match = matches.get(matchId)
       if (!match) return { ok: false, code: 'ludo_match_not_found', message: 'Ludo играта не беше намерена.' }
       const leavingPlayer = match.players.find((player) => player.profileId === profileId)
       if (!leavingPlayer) return { ok: false, code: 'ludo_match_not_participant', message: 'Не участваш в тази Ludo игра.' }
 
-      // Пост-финал acknowledgment (напр. end-game OK click) — напълно
-      // отделен от explicit-forfeit пътя долу: тук match-ът вече е
-      // 'finished' (естествен win ИЛИ по-ранен forfeit), играчът просто
-      // потвърждава изход от UI-а. match.players СЕ филтрира тук (за
-      // разлика от forfeit клона долу) — веднъж match-ът приключил и всички
-      // потвърдили, display roster вече не е нужен на никого.
+      // Пост-финал потвърждение — финалът вече е ТРАЕН (прилага се само след
+      // запис), затова освобождаването тук е само в паметта.
       if (match.state.status === 'finished') {
         profileToMatch.delete(profileId)
         match.players = match.players.filter((player) => player.profileId !== profileId)
@@ -726,57 +922,44 @@ export function createLudoMatchRuntime(options: Options) {
         match.botControlledColors.delete(leavingPlayer.color)
         if (match.players.length === 0) {
           if (match.finishedCleanupTimer) clearTimeout(match.finishedCleanupTimer)
+          if (match.retryTimer !== null) { timers.clear(match.retryTimer); match.retryTimer = null }
           matches.delete(matchId)
         }
         return { ok: true }
       }
 
-      // Идемпотентност — вече forfeit-нал (напр. duplicate leave_ludo_match
-      // network retry). Активното membership release-ване е безопасно да се
-      // повтори; НЕ bump-ваме revision/broadcast-ваме отново за нищо ново.
+      // Идемпотентност — вече отказан (трайно записан): освобождаването е безопасно.
       if (match.state.leftColors.includes(leavingPlayer.color)) {
         profileToMatch.delete(profileId)
         return { ok: true }
       }
+      if (match.pending !== null) return UNAVAILABLE
 
-      // Canonical forfeit dispatch — pieces->home, leftColors, last-player-
-      // standing win check, turn-order skip: ВСИЧКО централизирано в
-      // ludoEngineReducer.ts::handlePlayerForfeited (валидно за 2 и 4
-      // playerCount еднакво), НЕ дублирано тук.
+      // Canonical forfeit в reducer-а. Етап 9Д.3В: бъдещото членство е в
+      // кандидата — ангажиментът се освобождава САМО след трайния запис.
       const result = reduceLudoGame(match.state, { type: 'PLAYER_FORFEITED', color: leavingPlayer.color })
-
-      // Release active membership/cross-game commitment ВЕДНАГА (виж task-а
-      // §10 "CROSS-GAME MEMBERSHIP") — НЕ филтрираме от match.players
-      // (display roster остава пълен за целия оставащ match, виж §3 "не
-      // премахвай визуално целия player panel" — "display roster != active
-      // membership"), само от profileToMatch (единственият source of truth
-      // за reconnect()/requestState()/cross-game commitment guard).
-      profileToMatch.delete(profileId)
-      match.pendingReclaims.delete(leavingPlayer.color)
-      match.botControlledColors.delete(leavingPlayer.color)
-
-      // commit() (не publishOrchestrationChange()) само когато turn/deadline
-      // семантиката реално се променя — активен цвят се смени (forfeit-налият
-      // беше на ход) ИЛИ match-ът приключи (last-player-standing). Иначе
-      // (inactive player напуска) НЕ ресетваме вече течащия countdown на
-      // текущия активен играч — публикуваме новия state (pieces->home,
-      // leftColors) без да пипаме deadline-а, огледално на disconnect()/
-      // reclaim()'s established commit-vs-publishOrchestrationChange избор.
+      const bots = new Set(match.botControlledColors)
+      const reclaims = new Set(match.pendingReclaims)
+      bots.delete(leavingPlayer.color)
+      reclaims.delete(leavingPlayer.color)
       const affectsActiveTurnOrDeadline =
         result.state.activeColor !== match.state.activeColor || result.state.status === 'finished'
-      if (affectsActiveTurnOrDeadline) {
-        commit(match, result.state, result.events)
-      } else {
-        match.state = result.state
-        publishOrchestrationChange(match, result.events)
-      }
-
-      return { ok: true }
+      const candidate = affectsActiveTurnOrDeadline
+        ? commitCandidate(match, result.state, result.events, { bots, reclaims, removeMembership: profileId })
+        : publishCandidate(match, result.state, result.events, { bots, reclaims, removeMembership: profileId })
+      const applied = tryApply(match, candidate, 'user', 'leave')
+      if (applied === 'applied') match.controlIntents.delete(leavingPlayer.color)
+      return userResult(applied)
     },
     getMatch: (matchId: string) => matches.get(matchId),
     snapshotForMatch: (matchId: string, includeEvents = false) => {
       const match = matches.get(matchId)
       return match ? snapshot(match, includeEvents) : null
+    },
+    /** Етап 9Д.3В: състояние на трайността (за наблюдение/тестове). */
+    getPersistenceState: (matchId: string) => {
+      const match = matches.get(matchId)
+      return match ? { frozen: match.pending !== null, systemDue: match.systemDue, pendingControl: match.controlIntents.size, retryScheduled: match.retryTimer !== null, retryAttempt: match.retryAttempt } : null
     },
     /**
      * Етап 3А: правоимащите на заключената стая + сървърно потвърдените
@@ -789,13 +972,12 @@ export function createLudoMatchRuntime(options: Options) {
     },
     destroy() {
       matches.forEach((match) => {
-        if (match.deadlineTimer) clearTimeout(match.deadlineTimer)
+        if (match.deadlineTimer !== null) timers.clear(match.deadlineTimer)
         if (match.finishedCleanupTimer) clearTimeout(match.finishedCleanupTimer)
+        if (match.retryTimer !== null) timers.clear(match.retryTimer)
       })
       matches.clear()
       profileToMatch.clear()
     },
   }
 }
-
-export type LudoMatchRuntime = ReturnType<typeof createLudoMatchRuntime>

@@ -29,7 +29,8 @@ import {
   formatWsHandlerErrorLogLine,
   type ResumeRoomDiagnostic,
 } from './diagnostics/reconnectDiagnostics.js'
-import { createSqliteErrorDiagnostics, type SqliteGuardedOperation } from './diagnostics/sqliteErrorDiagnostics.js'
+import { classifySqliteError, createSqliteErrorDiagnostics, type SqliteGuardedOperation } from './diagnostics/sqliteErrorDiagnostics.js'
+import { failStopProcess } from './db/sqliteTransactionGuard.js'
 import { evaluateSilentActiveRoomReconnect, type SilentReconnectDecision } from './game/evaluateSilentActiveRoomReconnect.js'
 import { createConnectedAuthRefFactory } from './core/connectedAuthRef.js'
 import { createReconnectAttemptProofStore } from './core/reconnectAttemptProofs.js'
@@ -341,7 +342,7 @@ import { importBotProfilesCatalog } from './db/importBotProfilesCatalog.js'
 import { createMatchEconomyStore, setMatchPrizeResolver, type HeldPayoutRecord } from './db/matchEconomyStore.js'
 import { computeLudoFormulaPrize, createLudoEconomyStore } from './db/ludoEconomyStore.js'
 import { checkEntryFeePolicy, parseCommissionPercent } from './economy/entryLevelPolicy.js'
-import { createActiveLudoMatchSnapshotStore } from './db/activeLudoMatchSnapshotStore.js'
+import { buildLudoMatchSnapshotRow, createActiveLudoMatchSnapshotStore, LudoSnapshotWriteRejectedError } from './db/activeLudoMatchSnapshotStore.js'
 import { createAttemptLudoRoomStart } from './game/attemptLudoRoomStart.js'
 import { createLudoTableCommunication, type LudoCommunicationMatch } from './game/ludoTableCommunication.js'
 import { createMatchRoomsStore } from './db/matchRoomsStore.js'
@@ -520,7 +521,7 @@ import {
   PRIVATE_ROOM_CO_PLAY_REJECTION,
 } from './game/privateRoomsStore.js'
 import { createLudoRoomsStore, type LudoRoom } from './game/ludoRoomsStore.js'
-import { createLudoMatchRuntime, type LudoMatchSnapshot } from './game/ludoMatchRuntime.js'
+import { createLudoMatchRuntime, type LudoMatchSnapshot, type LudoPersistOutcome, type LudoVerifyOutcome } from './game/ludoMatchRuntime.js'
 import type {
   PrivateRoom,
   PrivateRoomHumanOccupant,
@@ -7432,16 +7433,58 @@ function settleLudoMatchIfNeeded(
   return { profileId: winner.profileId, prizeAmount: payoutResult.prizeAmount }
 }
 
-// Persist BEFORE settlement/broadcast (виж task spec §2: "runtime state
-// mutation -> persist authoritative snapshot -> broadcast snapshot към
-// клиентите... клиентът не бива да получи state, който още не е durable").
-// try/catch defense-in-depth, огледало на persistRoomSnapshot() за Белот —
-// DB failure тук не бива да чупи gameplay-а, само да се log-не.
-function persistLudoMatchSnapshot(snapshot: LudoMatchSnapshot): void {
+// Етап 9Д.3В — fail-closed: трайният запис на КАНДИДАТА е задължително условие
+// за приемане на всяко игрово действие (runtime-ът прилага RAM, таймерите и
+// публикува едва след 'written'). Класификация:
+//  - отказ от монотонния UPSERT (9Д.3Б) → базата не съвпада с паметта →
+//    'unknown' (мачът се замразява; кандидатът НЕ се приема за записан);
+//  - повредена база → fail-stop (никога не се поглъща);
+//  - сигурно незаписано САМО при allowlisted BUSY/LOCKED/FULL (autocommit
+//    заявката е върната от SQLite) → 'not_written';
+//  - всичко друго (IOERR, SQLITE_ERROR, непознат код, без errcode, не-SQLite)
+//    → задължителна проверка на трайния ред (записан / незаписан / неясно).
+const loggedLudoSnapshotConflicts = new Set<string>()
+function persistLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoPersistOutcome {
   try {
     activeLudoMatchSnapshotStore.upsertMatch(snapshot)
+    sqliteErrorDiagnostics.recordSuccess('ludo.persistMatchSnapshot')
+    return 'written'
   } catch (error) {
-    console.error(`[ludo-match-snapshot] failed to persist match=${snapshot.matchId}`, error)
+    if (error instanceof LudoSnapshotWriteRejectedError) {
+      if (!loggedLudoSnapshotConflicts.has(snapshot.matchId) && loggedLudoSnapshotConflicts.size < 1000) {
+        loggedLudoSnapshotConflicts.add(snapshot.matchId)
+        console.error(`[ludo-match-snapshot] write rejected (${error.reason}) match=${snapshot.matchId} — match frozen`)
+      }
+      return 'unknown'
+    }
+    const classification = classifySqliteError(error)
+    // Повредена база (CORRUPT, NOTADB, IOERR_DATA, IOERR_CORRUPTFS) → fail-stop.
+    if (classification?.kind === 'corrupt') failStopProcess(error instanceof Error ? error : new Error(String(error)))
+    // СИГУРЕН неуспех само за allowlisted BUSY / LOCKED / FULL (9Д.2): SQLite
+    // връща autocommit заявката цялата — нищо не е записано.
+    if (classification !== null && classification.allowlisted
+      && (classification.kind === 'busy' || classification.kind === 'locked' || classification.kind === 'full')) {
+      sqliteErrorDiagnostics.recordFailure('ludo.persistMatchSnapshot', error, 'action_rejected')
+      return 'not_written'
+    }
+    // Всичко останало (IOERR, SQLITE_ERROR, непознат код, без errcode, не-SQLite
+    // грешка) НЕ се приема за незаписано — задължителна проверка на трайния ред.
+    const verified = verifyLudoMatchCandidate(snapshot)
+    sqliteErrorDiagnostics.recordFailure('ludo.persistMatchSnapshot', error, verified === 'absent' ? 'action_rejected' : 'match_frozen')
+    return verified === 'written' ? 'written' : verified === 'absent' ? 'not_written' : 'unknown'
+  }
+}
+
+/** Етап 9Д.3В: само четене — записан ли е ТОЧНО този кандидат. */
+function verifyLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoVerifyOutcome {
+  try {
+    const row = activeLudoMatchSnapshotStore.readMatchRow(snapshot.matchId)
+    if (row === null) return 'unknown'
+    if (row.revision === snapshot.revision && row.snapshotJson === buildLudoMatchSnapshotRow(snapshot).snapshotJson) return 'written'
+    if (row.revision < snapshot.revision) return 'absent'
+    return 'unknown'
+  } catch {
+    return 'unknown'
   }
 }
 
@@ -7506,7 +7549,6 @@ function resolveLudoDurableFinishedAt(matchId: string): string | null {
 
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
-    persistLudoMatchSnapshot(snapshot)
     const winnerPayout = snapshot.state.status === 'finished' ? settleLudoMatchIfNeeded(snapshot) : null
     // Progression ПРЕДИ snapshot cleanup-а по-долу: ако процесът падне между
     // persist и progression записа, finished snapshot-ът още е в
@@ -7517,7 +7559,7 @@ const ludoMatchRuntime = createLudoMatchRuntime({
     const durableFinishedAt = snapshot.state.status === 'finished' ? resolveLudoDurableFinishedAt(snapshot.matchId) : null
     // Кампании (Фаза 3, КОРИГИРАНО след одит §1/§2) — fast-path начисление,
     // извиква се ТУК за незабавен credit при успех. eventAt идва от durable
-    // finished_at колоната (записана ТОЧНО сега от persistLudoMatchSnapshot
+    // finished_at колоната (записана при трайния финален запис (9Д.3В: преди onSnapshot)
     // по-горе), не от "now". ВАЖНО: резултатът НЕ гейтва markMatchRemoved
     // по-долу (за разлика от progressionRecorded) — виж campaignGameHooks.ts
     // doc коментара: гейтването на cleanup с campaign резултата би оставило
@@ -7628,6 +7670,14 @@ const ludoMatchRuntime = createLudoMatchRuntime({
     // prizeAmount (виж buildLudoSpectatorGameStateMessage/
     // LudoSpectatorGameStateMessage doc коментарите).
     broadcastLudoSpectatorSnapshot(snapshot)
+  },
+  // Етап 9Д.3В: записът е отделен от публикуването — onSnapshot получава само
+  // трайно записано и приложено състояние (вкл. финала → уреждане).
+  persist: (snapshot) => persistLudoMatchCandidate(snapshot),
+  verify: (snapshot) => verifyLudoMatchCandidate(snapshot),
+  onPersistenceEvent: (event) => {
+    if (event.kind === 'match_frozen') console.error(`[ludo-match-snapshot] uncertain write — match frozen until verified match=${event.matchId} action=${event.action}`)
+    else if (event.kind === 'recovered') console.log(`[ludo-match-snapshot] persistence recovered match=${event.matchId}`)
   },
   // Diagnostic-only observed removal — извиква се точно СЛЕД реалния
   // matches.delete() в ludoMatchRuntime.ts::scheduleFinishedCleanup (виж
@@ -7755,9 +7805,13 @@ const attemptLudoRoomStart = createAttemptLudoRoomStart({
   onRoomUpdated: (room) => sendLudoRoomUpdate(room),
   // Етап 9Д.3Б: SQLite неуспех при старта — стаята и участниците остават, без
   // „недостатъчен баланс“. Задържан старт (неясен COMMIT) — участниците чакат.
-  onStartFailed: (room) => {
+  onStartFailed: (room, info) => {
+    // Етап 9Д.3В: контролирано съобщение (без вътрешна SQLite диагностика).
+    const message = info.autoRetry
+      ? 'Играта не можа да започне поради временен проблем. Ще опитаме отново автоматично след малко.'
+      : 'Играта не можа да започне поради временен проблем. Опитайте отново.'
     for (const player of room.players) {
-      safeSendToConnection(player.connectionId, { type: 'error', code: 'ludo_room_start_failed', message: 'Играта не можа да започне поради временен проблем. Опитайте отново.' })
+      safeSendToConnection(player.connectionId, { type: 'error', code: 'ludo_room_start_failed', message })
     }
     sendLudoRoomUpdate(room)
   },
