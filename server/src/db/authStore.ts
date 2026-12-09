@@ -849,6 +849,13 @@ type CreateAuthStoreOptions = {
    */
   isProfileScheduledForAdminDeletion?: (profileId: string) => boolean
   /**
+   * Етап 9Д.8 — профил, който регистърът на изтриванията доказва като изтрит
+   * (reconcile още не е приключил): ВСЯКА сесия се отказва веднага (HTTP,
+   * нови WS връзки, подновяване), независимо дали редовете в account_sessions
+   * вече са отнети. Само проверка в паметта — без заявка към базата.
+   */
+  isProfileBlockedByDeletionHistory?: (profileId: string) => boolean
+  /**
    * Email verification pending-registration flow — HMAC secret за
    * verification-code hashing (hashVerificationCode/verifyVerificationCode
    * в authHelpers.ts) И registration_rate_limit_events subject hashing
@@ -2905,6 +2912,11 @@ export async function createAuthStore(
     // getSession()). Сесийните редове НЕ се пипат тук — при отмяна на
     // заявката достъпът се връща чрез нов вход.
     if (playerProgressStore.isProfileHiddenForDeletion(row.profile_id)) {
+      return null
+    }
+
+    // Етап 9Д.8 — блок по историята на изтриванията (памет, веднага).
+    if (options.isProfileBlockedByDeletionHistory?.(row.profile_id) === true) {
       return null
     }
 

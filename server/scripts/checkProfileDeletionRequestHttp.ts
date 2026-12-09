@@ -92,7 +92,7 @@ await symlink(join(originalServerRoot, '..', 'node_modules'), join(isolatedRoot,
 
 type RunningServer = { child: ChildProcessByStdio<null, Readable, Readable>; output(): string }
 
-function startServer(port: number, flagEnabled: boolean): RunningServer {
+function startServer(port: number, flagEnabled: boolean, extraEnv: Record<string, string> = {}): RunningServer {
   const chunks: string[] = []
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -102,6 +102,7 @@ function startServer(port: number, flagEnabled: boolean): RunningServer {
     PASSWORD_RESET_RATE_LIMIT_SECRET: SECRET,
     PROFILE_DELETION_LEDGER_PATH: ledgerPath,
     PROFILE_DELETION_CANCELLATION_FINALIZER_INTERVAL_MS: '300',
+    ...extraEnv,
   }
   delete env.PROFILE_SELF_DELETION_ENABLED
   if (flagEnabled) env.PROFILE_SELF_DELETION_ENABLED = '1'
@@ -714,40 +715,52 @@ try {
     assert(after.status === 403 && after.json.code === 'PROFILE_BANNED', `${after.status} ${JSON.stringify(after.json)}`)
   })
 
-  console.log('\n[M] Два сървърни процеса върху една база (PM2 multi-instance)')
+  // Един сървърен процес на SQLite база (координационното заключване от 9Д.7).
+  // Секцията проверяваше разпространение между ДВА процеса (poll на журнала);
+  // сега втори процес се отказва, а бизнес правилата (затваряне на WS,
+  // скриване/възстановяване към приятел, отказ на отнетата сесия) се проверяват
+  // в единствения процес.
+  console.log('\n[M] Един сървърен процес на база: втори процес се отказва; правилата в единствения процес')
 
-  const portB = await getFreePort()
-  serverB = startServer(portB, true)
-  await waitForHealth(portB, serverB)
+  await check('[M0] Втори сървърен процес върху същата база отказва старта (координационно заключване); първият не е засегнат', async () => {
+    const portB = await getFreePort()
+    const second = startServer(portB, true, { DATABASE_COORDINATION_WAIT_MS: '1500' })
+    serverB = second
+    const exitCode = await new Promise<number | null>((done) => { second.child.once('exit', (code) => done(code)) })
+    const output = second.output()
+    serverB = null
+    assert(exitCode !== 0 && exitCode !== null, `изход ${exitCode}`)
+    assert(output.includes('СТАРТЪТ СЕ ОТКАЗВА') && output.includes('coordination_lock_busy'), output.slice(-600))
+    assert((await fetch(`http://127.0.0.1:${port}/health`)).ok, 'първият сървър е засегнат')
+  })
+
   const remoteHidden = await register('RemoteHidden')
   const remoteFriend = await register('RemoteFriend')
   const [rLower, rHigher] = [remoteHidden.profileId, remoteFriend.profileId].sort()
   db.prepare(`INSERT INTO profile_friendships (friendship_id, requester_profile_id, addressee_profile_id, lower_profile_id, higher_profile_id, status, responded_at) VALUES (?, ?, ?, ?, ?, 'accepted', CURRENT_TIMESTAMP);`)
     .run(randomUUID(), remoteHidden.profileId, remoteFriend.profileId, rLower, rHigher)
-  const remoteHiddenSocket = await openSocket(remoteHidden.cookie, portB)
-  const remoteFriendSocket = await openSocket(remoteFriend.cookie, portB)
+  const remoteHiddenSocket = await openSocket(remoteHidden.cookie)
+  const remoteFriendSocket = await openSocket(remoteFriend.cookie)
 
-  await check('[M1] Подаване през процес A затваря WS връзката на профила в процес B (poll на журнала)', async () => {
-    assert((await submit(remoteHidden)).status === 200, 'подаване през A')
-    await waitFor(() => remoteHiddenSocket.messages.some((m) => m.type === 'session_deletion_requested'), 'session_deletion_requested в B')
-    await Promise.race([remoteHiddenSocket.closed, new Promise((_, j) => setTimeout(() => j(new Error('socket в B не е затворен')), 5000))])
+  await check('[M1] Подаването затваря WS връзката на профила (session_deletion_requested)', async () => {
+    assert((await submit(remoteHidden)).status === 200, 'подаване')
+    await waitFor(() => remoteHiddenSocket.messages.some((m) => m.type === 'session_deletion_requested'), 'session_deletion_requested')
+    await Promise.race([remoteHiddenSocket.closed, new Promise((_, j) => setTimeout(() => j(new Error('socket не е затворен')), 5000))])
   })
 
-  await check('[M2] Приятелят, свързан към процес B, получава скриване и (след отмяна през A) възстановяване', async () => {
-    await waitFor(() => remoteFriendSocket.messages.some((m) => m.type === 'profile_visibility_changed' && m.profileId === remoteHidden.profileId && m.hidden === true), 'hidden в B')
+  await check('[M2] Приятелят получава скриване и (след отмяна) възстановяване', async () => {
+    await waitFor(() => remoteFriendSocket.messages.some((m) => m.type === 'profile_visibility_changed' && m.profileId === remoteHidden.profileId && m.hidden === true), 'hidden')
     const pending = await login(remoteHidden.email)
     const cancel = await api('/api/account/deletion-request/cancel', { method: 'POST', body: { restoreToken: pending.json.restoreToken } })
     assert(cancel.status === 200, `отмяна ${cancel.status}`)
     writeTestLedgerAck(ledgerPath)
-    await waitFor(() => remoteFriendSocket.messages.some((m) => m.type === 'profile_visibility_changed' && m.profileId === remoteHidden.profileId && m.hidden === false), 'restored в B')
+    await waitFor(() => remoteFriendSocket.messages.some((m) => m.type === 'profile_visibility_changed' && m.profileId === remoteHidden.profileId && m.hidden === false), 'restored')
   })
 
-  await check('[M3] Процес B отказва HTTP на отнетата сесия веднага (споделена база)', async () => {
-    const res = await fetch(`http://127.0.0.1:${portB}/api/friends`, { headers: { Cookie: remoteHidden.cookie } })
+  await check('[M3] HTTP на отнетата сесия се отказва веднага', async () => {
+    const res = await fetch(`http://127.0.0.1:${port}/api/friends`, { headers: { Cookie: remoteHidden.cookie } })
     assert(res.status === 401, String(res.status))
   })
-  await stopServer(serverB)
-  serverB = null
 
   console.log('\n[X] Исторически изключения')
 

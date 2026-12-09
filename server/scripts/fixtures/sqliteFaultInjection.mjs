@@ -80,6 +80,13 @@ export function clearSqliteFaults() {
   return summary
 }
 
+// Сървърно копие, начални правила за СТУДЕН СТАРТ (преди IPC е възможен): само за теста.
+// SQLITE_FAULT_INITIAL_RULES = JSON [{ sql, flags?, errcode, errstr, remaining?, methods? }]
+if (process.env.SQLITE_FAULT_INITIAL_RULES) {
+  installSqliteFaultInjection()
+  for (const rule of JSON.parse(process.env.SQLITE_FAULT_INITIAL_RULES)) addSqliteFault({ id: rule.id ?? 'initial', ...rule, sql: new RegExp(rule.sql, rule.flags ?? '') })
+}
+
 // Сървърно копие: управление по IPC (само ако процесът е стартиран с IPC канал
 // и SQLITE_FAULT_INJECTION_IPC=1 — задава се единствено от теста).
 if (process.env.SQLITE_FAULT_INJECTION_IPC === '1' && typeof process.send === 'function') {

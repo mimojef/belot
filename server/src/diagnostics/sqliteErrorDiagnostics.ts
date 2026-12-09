@@ -99,6 +99,7 @@ export type SqliteGuardedOperation =
   | 'belot.persistRoomSnapshot'
   | 'belot.settlementCompletion'
   | 'topics.muteExpirySweep'
+  | 'profileDeletionHistory.revokeSessions'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -117,6 +118,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'belot.persistRoomSnapshot',
   'belot.settlementCompletion',
   'topics.muteExpirySweep',
+  'profileDeletionHistory.revokeSessions',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -157,6 +159,10 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   // DELETE), транзакцията се затваря от sqliteTransactionGuard, неясен COMMIT се
   // проверява; при допустима грешка се пропуска с неблокиращ backoff.
   'topics.muteExpirySweep': LOCK_FULL_IO,
+  // Етап 9Д.8: отнемане на сесиите на блокиран профил — един идемпотентен UPDATE
+  // (autocommit). Достъпът е блокиран в паметта ВЕДНАГА, а отнемането се
+  // повтаря всеки цикъл, докато успее.
+  'profileDeletionHistory.revokeSessions': LOCK_FULL_IO,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */

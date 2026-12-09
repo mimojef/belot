@@ -168,6 +168,8 @@
     "check:sqlite-error-resilience": "tsx scripts/checkSqliteErrorResilience.ts",
     "check:sqlite-error-resilience-real": "tsx scripts/checkSqliteErrorResilienceReal.ts",
     "check:database-coordination-lock-real": "tsx scripts/checkDatabaseCoordinationLockReal.ts",
+    "check:profile-deletion-session-revocation-real": "tsx scripts/checkProfileDeletionSessionRevocationReal.ts",
+    "check:profile-deletion-history-cold-start-real": "tsx scripts/checkProfileDeletionHistoryColdStartReal.ts",
     "check:mute-sweep-busy": "tsx scripts/checkMuteSweepBusyTimeout.ts",
     "check:mute-sweep-busy-real": "tsx scripts/checkMuteSweepBusyReal.ts",
     "check:ludo-financial-guards": "tsx scripts/checkLudoFinancialGuards.ts",

@@ -67,6 +67,13 @@ import {
 import { createProfileDeletionCancellationStore } from './db/profileDeletionCancellationStore.js'
 import { createProfileDeletionHistoryGuard, type ProfileDeletionHistoryAssessment } from './core/profileDeletionHistoryGuard.js'
 import {
+  awaitReliableProfileDeletionHistoryAssessment,
+  createProfileDeletionHistoryEnforcer,
+  PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS,
+  ProfileDeletionHistoryStartupError,
+  type ProfileDeletionHistoryEnforcer,
+} from './core/profileDeletionHistoryEnforcement.js'
+import {
   createProfileDeletionCancellationFinalizer,
   type ProfileDeletionCancellationOutcome,
 } from './core/profileDeletionCancellationFinalizer.js'
@@ -1504,6 +1511,9 @@ if (registrationVerificationCodeSecret.length < 32) {
 // (само кода, старото поведение) — регистрацията си остава напълно
 // функционална без него.
 const registrationVerificationPageUrl = process.env.REGISTRATION_VERIFICATION_URL?.trim() || ''
+// Етап 9Д.8 — блок по историята на изтриванията; задава се по-долу (преди
+// listen), а дотогава authStore не блокира нищо допълнително.
+let profileDeletionHistoryEnforcer: ProfileDeletionHistoryEnforcer | null = null
 const authStore = await createAuthStore(
   databaseBootstrap.databaseFilePath,
   playerProgressStore,
@@ -1532,7 +1542,9 @@ const authStore = await createAuthStore(
     isProfileScheduledForAdminDeletion: (profileId) =>
       pendingProfileModerationStore.listPendingDeletes().some((pending) => pending.targetProfileId === profileId) ||
       // Етап 4J1B — регистърът доказва изтриване, а профилът е във възстановената база.
-      profileDeletionHistoryBlockedProfileIds.has(profileId),
+      profileDeletionHistoryEnforcer?.isBlocked(profileId) === true,
+    // Етап 9Д.8 — и всяка СЪЩЕСТВУВАЩА сесия (HTTP/WS/подновяване) се отказва веднага.
+    isProfileBlockedByDeletionHistory: (profileId) => profileDeletionHistoryEnforcer?.isBlocked(profileId) === true,
     registrationVerificationCodeSecret,
   },
 )
@@ -2145,7 +2157,16 @@ const profileDeletionHistoryGuard = await createProfileDeletionHistoryGuard({
   offsiteRequired: PROFILE_DELETION_LEDGER_OFFSITE_REQUIRED,
   log: (line) => console.log(line),
 })
-const profileDeletionHistoryBlockedProfileIds = new Set<string>()
+// Етап 9Д.8: блокът важи веднага (памет), а отнемането на сесиите се повтаря
+// всеки цикъл, докато успее (виж core/profileDeletionHistoryEnforcement.ts).
+const profileDeletionHistoryEnforcerInstance = createProfileDeletionHistoryEnforcer({
+  revokeSessions: (profileId) => authStore.revokeAllSessionsForProfile(profileId),
+  // При старт още няма WS връзки (и регистърът им може да не е създаден).
+  closeConnections: (profileId) => closeAllProfileConnections(profileId, { type: 'session_deletion_requested' }),
+  tolerateRevokeError: (error) => sqliteErrorDiagnostics.tolerate('profileDeletionHistory.revokeSessions', error, 'skipped_until_next_cycle'),
+  onRevokeSucceeded: () => sqliteErrorDiagnostics.recordSuccess('profileDeletionHistory.revokeSessions'),
+})
+profileDeletionHistoryEnforcer = profileDeletionHistoryEnforcerInstance
 let lastProfileDeletionHistorySignature = ''
 
 function refreshProfileDeletionHistory(): ProfileDeletionHistoryAssessment {
@@ -2155,16 +2176,7 @@ function refreshProfileDeletionHistory(): ProfileDeletionHistoryAssessment {
   } catch (error) {
     assessment = { verified: false, restoreHold: true, reasons: [`assess_failed:${error instanceof Error ? error.message : String(error)}`], blockedProfileIds: [], unreleasedRestoreIds: [] }
   }
-  for (const profileId of assessment.blockedProfileIds) {
-    if (profileDeletionHistoryBlockedProfileIds.has(profileId)) continue
-    profileDeletionHistoryBlockedProfileIds.add(profileId)
-    authStore.revokeAllSessionsForProfile(profileId)
-    // При старт още няма WS връзки (и регистърът им може да не е създаден).
-    try { closeAllProfileConnections(profileId, { type: 'session_deletion_requested' }) } catch { /* няма връзки */ }
-  }
-  for (const profileId of [...profileDeletionHistoryBlockedProfileIds]) {
-    if (!assessment.blockedProfileIds.includes(profileId)) profileDeletionHistoryBlockedProfileIds.delete(profileId)
-  }
+  profileDeletionHistoryEnforcerInstance.apply(assessment)
   const signature = JSON.stringify([assessment.verified, assessment.restoreHold, assessment.reasons.slice(0, 20)])
   if (signature !== lastProfileDeletionHistorySignature) {
     lastProfileDeletionHistorySignature = signature
@@ -2189,7 +2201,28 @@ function initializeProfileDeletionHistory(): void {
   }
 }
 initializeProfileDeletionHistory()
-refreshProfileDeletionHistory()
+// Етап 9Д.8 (fail-closed студен старт): сървърът не слуша, докато няма първа
+// НАДЕЖДНА оценка (не assess_failed / ledger_unreadable). Оценка с установени
+// блокирани профили е надеждна — блокът се прилага и стартът продължава без
+// забавяне. При ненадеждна оценка: асинхронно повторение с ограничен backoff, до
+// 20 s (PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS — само за тестове, ≤ 20 s), после отказ.
+try {
+  await awaitReliableProfileDeletionHistoryAssessment({
+    assess: refreshProfileDeletionHistory,
+    waitMs: Math.min(
+      PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS,
+      parsePositiveIntegerEnv('PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS', process.env.PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS, PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS),
+    ),
+    beforeRetry: () => { if (profileDeletionHistoryBinding === 'refused') initializeProfileDeletionHistory() },
+    onRetry: ({ attempt, elapsedMs, waitMs, reasons }) => {
+      console.warn(`[profile-deletion-history] първата оценка не е надеждна (${reasons.slice(0, 3).join(', ')}) — опит ${attempt}, повтарям след ${waitMs} ms (изминали ${elapsedMs} ms)`)
+    },
+  })
+} catch (error) {
+  if (!(error instanceof ProfileDeletionHistoryStartupError)) throw error
+  console.error(`[profile-deletion-history] СТАРТЪТ СЕ ОТКАЗВА: ${error.message}. Защитата на регистъра на изтриванията не може да се провери — профил, доказан като изтрит, не бива да получава достъп. Провери регистъра (${PROFILE_DELETION_LEDGER_PATH}) и базата; при restore изпълни reconcile преди старт.`)
+  process.exit(1)
+}
 
 let profileDeletionHistoryInterval: ReturnType<typeof setInterval> | null = timedSetInterval(
   'profileDeletionHistoryGuard',
@@ -2200,7 +2233,8 @@ let profileDeletionHistoryInterval: ReturnType<typeof setInterval> | null = time
     if (profileDeletionHistoryBinding === 'refused') initializeProfileDeletionHistory()
     refreshProfileDeletionHistory()
   },
-  60 * 1000,
+  // Само за тестове: PROFILE_DELETION_HISTORY_INTERVAL_MS (по подразбиране 60 s).
+  parsePositiveIntegerEnv('PROFILE_DELETION_HISTORY_INTERVAL_MS', process.env.PROFILE_DELETION_HISTORY_INTERVAL_MS, 60 * 1000),
 )
 const profileDeletionExecutor = isProfileSelfDeletionWorkerEnabled()
   ? await createProfileDeletionExecutor(databaseBootstrap.databaseFilePath, {
