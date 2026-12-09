@@ -11,6 +11,8 @@ export type RoomVerifyOutcome = 'written' | 'absent' | 'unknown'
 export type StoredRoomRow = {
   stateVersion: number
   snapshotJson: string
+  /** Етап 9Д.4В: 'finished' = траен маркер за финала на мача. */
+  roomStatus?: string
 }
 
 /**
@@ -38,8 +40,11 @@ export function classifyStoredRoomRow(
   // onApplied). Ред, който още носи предишното състояние → изтриването не е
   // станало (сигурно незаписан). Всичко друго → неясно.
   if (candidate.status === 'finished' && previous.status !== 'finished') {
+    // Етап 9Д.4В: финалът е траен маркер (ред с room_status='finished' и
+    // ТОЧНО кандидата) — единственото доказателство за записан финал.
+    if (row !== null && row.roomStatus === 'finished' && row.stateVersion === candidateVersion && row.snapshotJson === candidateJson) return 'written'
     if (row === null) return 'unknown'
-    return row.stateVersion === previous.game.stateVersion ? 'absent' : 'unknown'
+    return row.roomStatus !== 'finished' && row.stateVersion === previous.game.stateVersion ? 'absent' : 'unknown'
   }
   // Действие в вече приключил мач (глас, изход): финалът е доказан по-рано,
   // редът вече е изтрит — няма какво да се запише.

@@ -7287,6 +7287,22 @@ export function createActiveRoomFlowController(
         showCoPlayRestrictedNotice(message.message, 'replay', 'Преиграването е временно спряно')
         return true
       }
+      // Етап 9Д.4В: отказан повторен мач — недостатъчен баланс или временно
+      // недостъпна база (отделни кодове). Същият информационен прозорец, защото
+      // крайният екран не рисува errorText. „Временно недостъпно“ е за реванша
+      // само ако е отговор на request_replay или известие без команда на крайния
+      // екран (другите гласували) — не за изход от масата.
+      if (message.code === 'replay_insufficient_balance') {
+        showCoPlayRestrictedNotice(message.message, 'replay', 'Преиграването не започна')
+        return true
+      }
+      if (
+        message.code === 'room_action_unavailable'
+        && (message.requestType === 'request_replay' || (message.requestType == null && isMatchEndedState()))
+      ) {
+        showCoPlayRestrictedNotice(message.message, 'replay', 'Преиграването е временно спряно')
+        return true
+      }
       // Етап 1: грешка от друга игра (напр. Ludo) не принадлежи на масата —
       // не пипа нито чакащите действия, нито съобщенията (main.ts вече не я
       // подава насам; това е втора защита).

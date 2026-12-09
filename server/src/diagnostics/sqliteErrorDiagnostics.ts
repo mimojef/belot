@@ -97,6 +97,7 @@ export type SqliteGuardedOperation =
   | 'ludo.persistMatchSnapshot'
   | 'ludo.settlementCompletion'
   | 'belot.persistRoomSnapshot'
+  | 'belot.settlementCompletion'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -113,6 +114,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'ludo.persistMatchSnapshot',
   'ludo.settlementCompletion',
   'belot.persistRoomSnapshot',
+  'belot.settlementCompletion',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -147,6 +149,8 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   // Етап 9Д.4Б: само за броячи/логове — строгият запис на стаята при Белот се
   // класифицира (виж persistRoomCandidateStrict в index.ts), не се „толерира“.
   'belot.persistRoomSnapshot': TRANSIENT_LOCK,
+  // Етап 9Д.4В: довършване на неуредените финали — пропуск до следващия цикъл.
+  'belot.settlementCompletion': LOCK_FULL_IO,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */

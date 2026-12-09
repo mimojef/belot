@@ -8,7 +8,7 @@
  *           противоречие със същата версия; реванш (нов мач); остарял snapshot
  *           не връща приключил мач; неактивен ред; премахване;
  *  [V1–V8]  classifyStoredRoomRow — записан / незаписан / неясен (финал: липсващ ред = неясно);
- *  [F1]     условно изтриване при финал — само очакваната стая, state_version и мач;
+ *  [F1]     траен маркер за финала (9Д.4В) — само очакваната стая, state_version и мач;
  *  [G1–G4]  mergeConfirmedRoomCandidate — игрово състояние от кандидата,
  *           присъствие и турнирни банери от RAM.
  */
@@ -160,9 +160,11 @@ try {
     assert.equal(classifyStoredRoomRow({ stateVersion: 10, snapshotJson: JSON.stringify(prev) }, vote, JSON.stringify(vote), prev), 'absent')
   })
 
-  await check('[V7] match final (→ finished) with an unclear result: MISSING row → unknown (not proof); row still at the previous version → absent; other row → unknown', () => {
+  await check('[V7] match final (→ finished) with an unclear result: MISSING row → unknown (not proof); row still at the previous version → absent; other row → unknown; the exact finished marker → written', () => {
     const fin = { ...cand, status: 'finished' } as ServerRoom
     const finJson = JSON.stringify(fin)
+    assert.equal(classifyStoredRoomRow({ stateVersion: 11, snapshotJson: finJson, roomStatus: 'finished' }, fin, finJson, prev), 'written')
+    assert.equal(classifyStoredRoomRow({ stateVersion: 11, snapshotJson: finJson, roomStatus: 'playing' }, fin, finJson, prev), 'unknown')
     assert.equal(classifyStoredRoomRow(null, fin, finJson, prev), 'unknown')
     assert.equal(classifyStoredRoomRow({ stateVersion: 10, snapshotJson: JSON.stringify(prev) }, fin, finJson, prev), 'absent')
     assert.equal(classifyStoredRoomRow({ stateVersion: 9, snapshotJson: '{}' }, fin, finJson, prev), 'unknown')
@@ -173,20 +175,20 @@ try {
     const vote = { ...ended, replayVotes: ['bottom'] } as ServerRoom
     assert.equal(classifyStoredRoomRow(null, vote, JSON.stringify(vote), ended), 'written')
   })
-  await check('[F1] conditional final delete: missing row → 0; other state_version → 0; other match (startedAt) → 0, row kept; exact → 1', () => {
-    assert.equal(store.removeFinishedRoom('f1-missing', 5, 111), 0)
-    const r = { ...makeRoom('f1', 5, auth(['7c'])) }
+  await check('[F1] final marker (9Д.4В): exact candidate stored as finished → written; mismatching state_version/match → 0 rows, row kept', () => {
+    const r = makeRoom('f1', 5, auth(['7c']))
     const room = { ...r, game: { ...r.game, startedAt: 111 } } as ServerRoom
     store.upsertRoom(room)
-    assert.equal(store.removeFinishedRoom('f1', 4, 111), 0)
-    assert.equal(store.removeFinishedRoom('f1', 5, 222), 0)
-    assert.equal(store.removeFinishedRoom('f1', 5, null), 0)
-    assert(raw('f1') !== undefined, 'row removed by a non-matching delete')
-    assert.equal(store.removeFinishedRoom('f1', 5, 111), 1)
-    assert.equal(raw('f1'), undefined)
-    assert.equal(store.removeFinishedRoom('f1', 5, 111), 0, 'a repeated delete is not a confirmed final')
+    const fin = { ...room, status: 'finished', game: { ...room.game, stateVersion: 6 } } as ServerRoom
+    const finJson = JSON.stringify(fin)
+    assert.equal(store.finalizeMatch(fin, finJson, 4, 111), 0)
+    assert.equal(store.finalizeMatch(fin, finJson, 5, 222), 0)
+    assert.equal(raw('f1')!.state_version, 5)
+    assert.equal(store.finalizeMatch(fin, finJson, 5, 111), 1)
+    const row = store.readRoomRow('f1')!
+    assert.equal(classifyStoredRoomRow(row, fin, finJson, room), 'written')
+    assert.equal(store.finalizeMatch(fin, finJson, 5, 111), 0, 'a repeated final is not a second confirmation')
   })
-
   await check('[G1] unchanged RAM → the candidate itself (same reference)', () => {
     assert.equal(mergeConfirmedRoomCandidate(cand, prev, prev), cand)
   })

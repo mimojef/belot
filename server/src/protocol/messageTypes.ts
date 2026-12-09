@@ -1067,6 +1067,9 @@ export type ErrorMessage = {
     // Етап 3Б.2: „Преиграй“ е отказан — задържаното изплащане на мача още не
     // е записано в регистъра (snapshot-ът на мача се пази).
     | 'replay_blocked_held_payout'
+    // Етап 9Д.4В: отказан повторен мач — недостатъчен баланс / временно недостъпна база.
+    | 'replay_insufficient_balance'
+    | 'room_action_unavailable'
     | PrivateRoomActionErrorCode
   // Гласов чат (Етап 2б) — само при code 'voice_chat_capacity_reached'.
   voiceActiveTables?: number

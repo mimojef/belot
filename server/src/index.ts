@@ -17,8 +17,9 @@ sharp.block({
 
 import Stripe from 'stripe'
 import { WebSocketServer, WebSocket, type RawData } from 'ws'
-import { createActiveRoomSnapshotStore, RoomSnapshotWriteRejectedError } from './db/activeRoomSnapshotStore.js'
+import { createActiveRoomSnapshotStore, RoomSnapshotWriteRejectedError, type PendingRoomFinal } from './db/activeRoomSnapshotStore.js'
 import { classifyStoredRoomRow, mergeConfirmedRoomCandidate, type RoomVerifyOutcome } from './game/belotRoomWriteGuard.js'
+import { createBelotSettlementScanner } from './game/belotSettlementScan.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
@@ -371,7 +372,7 @@ import { createYellowCoinGiftStore, type YellowCoinGiftSnapshot } from './db/yel
 import { createGiftItemStore } from './db/giftItemStore.js'
 import { attachConnectionToRoomSeat } from './core/attachConnectionToRoomSeat.js'
 import {
-  broadcastRoomSnapshots,
+  broadcastRoomSnapshots as broadcastRoomSnapshotsBase,
   setBroadcastRoomSnapshotsMonitoringHook,
   setBroadcastRoomSnapshotsTimingHook,
   setBroadcastRoomSnapshotsSpectatorHook,
@@ -5337,7 +5338,9 @@ function ensureHeldPayoutRegistrationRetryTimer(): void {
   if (heldPayoutRegistrationRetryTimer !== null) return
   heldPayoutRegistrationRetryTimer = setInterval(() => {
     heldPayoutRegistrationGuard.retryNow()
-    if (heldPayoutRegistrationGuard.isIdle() && heldPayoutRegistrationRetryTimer !== null) {
+    // Етап 9Д.4В: същият таймер довършва и неуредените финали (изплащане без рестарт).
+    const finalsPending = isServerShuttingDown ? false : runBelotFinalSettlementCycle()
+    if (heldPayoutRegistrationGuard.isIdle() && !finalsPending && heldPayoutRegistrationRetryTimer !== null) {
       clearInterval(heldPayoutRegistrationRetryTimer)
       heldPayoutRegistrationRetryTimer = null
     }
@@ -5433,6 +5436,10 @@ function registerHeldPayoutsForRestoredRoomsOnBoot(state: ServerState): void {
     }
   }
   if (recorded > 0) console.warn(`[match-economy] held payouts registered on boot=${recorded}`)
+
+  // Етап 9Д.4В: неуредени финали от предишния процес — първи ограничен цикъл
+  // веднага; останалите — от таймера (без нови таймери).
+  if (runBelotFinalSettlementCycle()) ensureHeldPayoutRegistrationRetryTimer()
 
   // Диагностика: завършени платени мачове (belot_match_completion_ledger)
   // без winner_payout и без ред в регистъра — напр. срив между края на мача
@@ -5548,7 +5555,7 @@ const loggedRoomSnapshotRejections = new Set<string>()
 
 type FrozenRoomWrite = {
   roomId: string
-  origin: 'direct' | 'worker'
+  origin: 'direct' | 'worker' | 'start'
   action: string
   candidate: ServerRoom
   candidateJson: string
@@ -5558,9 +5565,38 @@ type FrozenRoomWrite = {
   nextCheckAt: number
   /** Прилага потвърдения кандидат (RAM, revision, worker sync, broadcast, ефекти). */
   applyConfirmed: () => void
+  /** Етап 9Д.4В: собствена проверка (атомарен старт / изход със санкция). */
+  verify?: () => RoomVerifyOutcome
+  /** Етап 9Д.4В: доказано незаписан (напр. отказан старт → освобождаване). */
+  onAbsent?: () => void
 }
 
 const frozenRoomWrites = new Map<string, FrozenRoomWrite>()
+
+// Етап 9Д.4В: стартове с неясен финансов резултат — стаята е в RAM (участниците
+// са задържани), но нищо не се изпраща, докато проверката не реши.
+const pendingRoomStarts = new Set<string>()
+
+/** Етап 9Д.4В: стая с неясен старт не се изпраща (непотвърдено състояние). */
+function broadcastRoomSnapshots(room: ServerRoom, registry: Map<ConnectionId, WebSocket>): void {
+  if (pendingRoomStarts.has(room.id)) return
+  broadcastRoomSnapshotsBase(room, registry)
+}
+
+/** Доказано незаписан старт: стаята и връзките се освобождават (без удържане). */
+function releaseUnstartedRoom(roomId: string): void {
+  const room = serverState.rooms[roomId] ?? null
+  if (room === null) return
+  for (const seat of SERVER_SEAT_ORDER) {
+    const participant = room.seats[seat].participant
+    if (participant?.kind !== 'human' || participant.connectionId === null) continue
+    const connection = getConnectionById(serverState, participant.connectionId)
+    if (connection !== null && connection.currentRoomId === roomId) {
+      serverState = updateServerConnectionInState(serverState, connection.id, detachConnectionFromRoomSeat(connection, connection.id))
+    }
+  }
+  serverState = removeCommittedServerRoom(roomId)
+}
 
 function isRoomWriteFrozen(roomId: string): boolean {
   return frozenRoomWrites.has(roomId)
@@ -5607,16 +5643,18 @@ function persistRoomCandidateStrict(candidate: ServerRoom, previous: ServerRoom,
       return 'written'
     }
   }
-  // Финал на мача (преход към finished): условно изтриване на реда с
-  // очакваната стая, state_version и мач. Точно 1 изтрит ред = потвърден траен
-  // финал. 0 реда = няма доказателство → замразяване (без payout и onApplied).
+  // Финал на мача (преход към finished): траен маркер — условно UPDATE на реда
+  // до приключилото състояние (очакваната стая, state_version и мач). Точно 1
+  // ред = потвърден траен финал; маркерът остава до уреждането (completion
+  // ledger + изплащане/задържане). 0 реда = няма доказателство → замразяване
+  // (без payout и onApplied).
   const isMatchFinalTransition = candidate.status === 'finished' && previous.status !== 'finished'
   try {
     if (isMatchFinalTransition) {
-      const removed = activeRoomSnapshotStore.removeFinishedRoom(candidate.id, previous.game.stateVersion, previous.game.startedAt ?? null)
-      if (removed !== 1) {
-        console.error(`[room-snapshot] match final NOT confirmed (rows=${removed}) room=${candidate.id} expected_state_version=${previous.game.stateVersion} — room frozen, no payout`)
-        sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', new Error(`final delete affected ${removed} rows`), 'room_frozen')
+      const finalized = activeRoomSnapshotStore.finalizeMatch(candidate, JSON.stringify(candidate), previous.game.stateVersion, previous.game.startedAt ?? null)
+      if (finalized !== 1) {
+        console.error(`[room-snapshot] match final NOT confirmed (rows=${finalized}) room=${candidate.id} expected_state_version=${previous.game.stateVersion} — room frozen, no payout`)
+        sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', new Error(`final marker affected ${finalized} rows`), 'room_frozen')
         return 'unknown'
       }
     } else {
@@ -5682,6 +5720,9 @@ function commitDirectRoomAction(input: {
   action: string
   connectionId: ConnectionId | null
   onConfirmed: (applied: ServerRoom, deferred: boolean) => void
+  /** Етап 9Д.4В: атомарен запис с финансов ефект (изход със санкция). */
+  persist?: (candidate: ServerRoom, previous: ServerRoom) => RoomPersistOutcome
+  verify?: () => RoomVerifyOutcome
 }): 'applied' | 'refused' | 'frozen' {
   const { candidate, action, connectionId, onConfirmed } = input
   const previous = serverState.rooms[candidate.id] ?? null
@@ -5690,7 +5731,7 @@ function commitDirectRoomAction(input: {
     return 'refused'
   }
   const persistStartedAt = performance.now()
-  const outcome = persistRoomCandidateStrict(candidate, previous, true)
+  const outcome = input.persist !== undefined ? input.persist(candidate, previous) : persistRoomCandidateStrict(candidate, previous, true)
   mainThreadTimings.record('commit', 'persist', performance.now() - persistStartedAt)
   if (outcome === 'written') {
     onConfirmed(applyConfirmedDirectRoomCandidate(candidate, previous), false)
@@ -5708,9 +5749,114 @@ function commitDirectRoomAction(input: {
     candidate,
     previous,
     applyConfirmed: () => onConfirmed(applyConfirmedDirectRoomCandidate(candidate, previous), true),
+    ...(input.verify !== undefined ? { verify: input.verify } : {}),
   })
   sendRoomActionUnavailable(connectionId)
   return 'frozen'
+}
+
+/**
+ * Етап 9Д.4В: класификация на грешка при атомарен запис с финансов ефект —
+ * същите правила като persistRoomCandidateStrict (повреда → fail-stop;
+ * allowlisted BUSY/LOCKED/FULL → сигурен отказ; иначе — проверка).
+ */
+function classifyAtomicWriteError(error: unknown, verify: () => RoomVerifyOutcome): RoomPersistOutcome {
+  const classification = classifySqliteError(error)
+  if (classification?.kind === 'corrupt') failStopProcess(error instanceof Error ? error : new Error(String(error)))
+  if (classification !== null && classification.allowlisted
+    && (classification.kind === 'busy' || classification.kind === 'locked' || classification.kind === 'full')) {
+    sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', error, 'action_rejected')
+    return 'not_written'
+  }
+  const verified = verify()
+  sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', error, verified === 'absent' ? 'action_rejected' : 'room_frozen')
+  return verified === 'written' ? 'written' : verified === 'absent' ? 'not_written' : 'unknown'
+}
+
+/** Етап 9Д.4В: трайният изход и санкцията — в една транзакция. */
+function persistLeaveWithPenalty(candidate: ServerRoom, profileId: string, stakeAmount: number): RoomPersistOutcome {
+  const snapshotJson = JSON.stringify(candidate)
+  const verify = () => tableExitPenaltyStore.verifyPenaltyWithRoomSnapshot(profileId, candidate.id, candidate, snapshotJson)
+  try {
+    const result = tableExitPenaltyStore.applyPenaltyWithRoomSnapshot(profileId, candidate.id, stakeAmount, candidate, snapshotJson)
+    if (result === 'committed') {
+      sqliteErrorDiagnostics.recordSuccess('belot.persistRoomSnapshot')
+      return 'written'
+    }
+    if (result === 'commit_failed') return 'not_written'
+    if (result === 'snapshot_rejected') {
+      console.error(`[room-snapshot] leave write rejected by the monotonic guard room=${candidate.id} — room frozen, no penalty`)
+      return 'unknown'
+    }
+    const verified = verify()
+    return verified === 'written' ? 'written' : verified === 'absent' ? 'not_written' : 'unknown'
+  } catch (error) {
+    return classifyAtomicWriteError(error, verify)
+  }
+}
+
+// ─── Етап 9Д.4В: уреждане на трайния финал на Белот мач ──────────────────
+// Финалът е траен маркер (room_status='finished'). Задължението (completion
+// ledger + изплащане или задържане) не се губи при рестарт: маркерът се маха
+// само след като и двете са трайно записани; дотогава скенерът го довършва
+// (ограничено, с backoff) от съществуващия таймер за задържаните изплащания и
+// при boot.
+function completeBelotFinalSettlement(
+  room: ServerRoom,
+  completionLedger: 'written' | 'skipped' | 'failed',
+  payoutSettled: boolean,
+  source: 'live' | 'recovery',
+): 'settled' | 'pending' {
+  if (completionLedger !== 'failed' && payoutSettled) {
+    try {
+      activeRoomSnapshotStore.removeSettledFinal(room.id, room.game.stateVersion)
+      if (source === 'recovery') console.warn(`[belot-settlement] final settled without restart scope=${room.id}:v${room.game.stateVersion}`)
+      return 'settled'
+    } catch (error) {
+      console.error(`[belot-settlement] settled final marker not removed scope=${room.id}:v${room.game.stateVersion} — retried later`, error)
+    }
+  }
+  if (source === 'live') {
+    console.error(`[belot-settlement] final NOT settled scope=${room.id}:v${room.game.stateVersion} completionLedger=${completionLedger} payoutSettled=${payoutSettled} — kept for completion without restart`)
+  }
+  ensureHeldPayoutRegistrationRetryTimer()
+  return 'pending'
+}
+
+/** Довършване от маркера (без рестарт или при boot): само финансовата част. */
+function completeBelotFinalFromMarker(final: PendingRoomFinal): 'settled' | 'pending' {
+  const room = final.room
+  if (room === null || room.game.stateVersion !== final.stateVersion) {
+    console.error(`[belot-settlement] final marker NEEDS REVIEW (unreadable snapshot) scope=${final.roomId}:v${final.stateVersion}`)
+    return 'pending'
+  }
+  let completionLedger: 'written' | 'skipped' | 'failed' = 'failed'
+  try {
+    completionLedger = playerProgressStore.recordCompletedMatch(room)
+  } catch (error) {
+    console.error(`[belot-settlement] completion ledger failed scope=${final.roomId}:v${final.stateVersion}`, error)
+  }
+  let payoutSettled = room.config.isGuestTrial === true || isTournamentMatchRoom(room)
+  if (!payoutSettled && completionLedger !== 'failed') {
+    const payoutResult = matchEconomyStore.payoutMatchWinners(room)
+    payoutSettled = payoutResult.ok || payoutResult.settled === true
+    if (!payoutResult.ok && payoutResult.held !== undefined && !payoutResult.held.recorded) {
+      enqueueHeldPayoutRegistrationRetry(payoutResult.held.record, payoutResult.held.error)
+    }
+  }
+  return completeBelotFinalSettlement(room, completionLedger, payoutSettled, 'recovery')
+}
+
+const belotSettlementScanner = createBelotSettlementScanner({
+  list: (limit, after) => activeRoomSnapshotStore.listPendingFinals(limit, after),
+  complete: completeBelotFinalFromMarker,
+})
+
+/** Един ограничен цикъл; true = има неуредени финали (таймерът остава). */
+function runBelotFinalSettlementCycle(): boolean {
+  let read = 0
+  const completed = runNonCriticalSqliteJob('belot.settlementCompletion', () => { read = belotSettlementScanner.runCycle().read })
+  return !completed || read > 0
 }
 
 /** Повторна проверка на замразените стаи — от съществуващия game tick. */
@@ -5721,7 +5867,7 @@ function recheckFrozenRoomWrites(now: number): void {
     if (checked >= ROOM_WRITE_RECHECKS_PER_TICK) break
     if (entry.nextCheckAt > now) continue
     checked += 1
-    const verified = verifyRoomCandidate(entry.candidate, entry.candidateJson, entry.previous)
+    const verified = entry.verify !== undefined ? entry.verify() : verifyRoomCandidate(entry.candidate, entry.candidateJson, entry.previous)
     if (verified === 'unknown') {
       entry.attempts += 1
       entry.nextCheckAt = now + ROOM_WRITE_RECHECK_DELAYS_MS[Math.min(entry.attempts, ROOM_WRITE_RECHECK_DELAYS_MS.length - 1)]
@@ -5740,6 +5886,14 @@ function recheckFrozenRoomWrites(now: number): void {
     }
     // Доказано незаписан: RAM е непроменената стая (+ присъствие, отложено
     // докато беше замразена) — best-effort запис на присъствието.
+    if (entry.onAbsent !== undefined) {
+      try {
+        entry.onAbsent()
+      } catch (error) {
+        console.error(`[room-write] onAbsent failed room=${entry.roomId}`, error)
+      }
+      continue
+    }
     const current = serverState.rooms[entry.roomId] ?? null
     if (current !== null && current !== entry.previous) persistRoomSnapshot(current)
   }
@@ -6816,27 +6970,59 @@ function handlePrivateRoomReady(privateRoom: PrivateRoom): void {
     return
   }
 
-  if (privateRoom.stake > 0) {
-    const stakeResult = matchEconomyStore.collectRoomStakes(initializedRoom, privateRoom.stake)
-    if (!stakeResult.ok) {
-      console.error(`[private-room] stake collection failed room=${initializedRoom.id}: ${stakeResult.message}`)
-      activeRoomRuntime.removeRoom(initializedRoom.id)
-      notifyMembersExpired()
-      tableChat.clearTable('belot', privateRoom.id)
-      if (privateRoom.voiceTableId !== null) voiceChatService.onGameStartFailed(privateRoom.voiceTableId)
-      return
-    }
-
-    if (hasBotOccupant) {
-      const botStakeResult = matchEconomyStore.collectBotStakes(initializedRoom, privateRoom.stake)
-      if (!botStakeResult.ok) {
-        console.error(`[private-room] bot-stake collection failed room=${initializedRoom.id}: ${botStakeResult.message}`)
-      }
-    }
+  function failPrivateRoomStart(): void {
+    activeRoomRuntime.removeRoom(initializedRoom.id)
+    notifyMembersExpired()
+    tableChat.clearTable('belot', privateRoom.id)
+    if (privateRoom.voiceTableId !== null) voiceChatService.onGameStartFailed(privateRoom.voiceTableId)
   }
 
-  nextServerState = commitServerRoomWithSnapshot(initializedRoom, nextServerState)
-  serverState = nextServerState
+  if (privateRoom.stake > 0) {
+    // Етап 9Д.4В: атомарен финансов старт — залозите (хора + ботове) и
+    // началният snapshot в ЕДНА транзакция. Отказ → нищо не е удържано.
+    const start = matchEconomyStore.startRoomMatchAtomically(initializedRoom, privateRoom.stake, { collectBots: hasBotOccupant })
+    if (start.status === 'rejected') {
+      console.error(`[private-room] match start refused (${start.reason}) room=${initializedRoom.id}: ${start.message}`)
+      failPrivateRoomStart()
+      return
+    }
+    if (start.status === 'committed' && start.botStakesSkipped) {
+      console.error(`[private-room] bot-stake collection skipped (insufficient bot balance) room=${initializedRoom.id}`)
+    }
+    // Стаята и закачените връзки — в RAM (snapshot-ът вече е записан или чака проверка).
+    serverState = commitServerRoomReplacement(initializedRoom, nextServerState)
+    if (start.status === 'unknown') {
+      // Неясен резултат: участниците НЕ се освобождават (закачени за стаята),
+      // без broadcast и без игра, докато проверката не реши. Повторно удържане
+      // няма (идемпотентно по scope).
+      console.error(`[private-room] match start UNKNOWN room=${initializedRoom.id}: ${start.message} — participants held, verifying`)
+      pendingRoomStarts.add(initializedRoom.id)
+      freezeRoomWrite({
+        roomId: initializedRoom.id,
+        origin: 'start',
+        action: 'private_room_start',
+        candidate: initializedRoom,
+        previous: initializedRoom,
+        verify: () => matchEconomyStore.verifyRoomMatchStart(initializedRoom, start.snapshotJson),
+        applyConfirmed: () => {
+          pendingRoomStarts.delete(initializedRoom.id)
+          finishPrivateRoomStart()
+        },
+        onAbsent: () => {
+          pendingRoomStarts.delete(initializedRoom.id)
+          releaseUnstartedRoom(initializedRoom.id)
+          failPrivateRoomStart()
+        },
+      })
+      return
+    }
+  } else {
+    nextServerState = commitServerRoomWithSnapshot(initializedRoom, nextServerState)
+    serverState = nextServerState
+  }
+  finishPrivateRoomStart()
+
+  function finishPrivateRoomStart(): void {
   // Гласов чат: waiting -> in_game на СЪЩИЯ слот (без второ резервиране).
   if (privateRoom.voiceTableId !== null) voiceChatService.onGameStarted(privateRoom.voiceTableId, initializedRoom.id)
 
@@ -6869,6 +7055,7 @@ function handlePrivateRoomReady(privateRoom: PrivateRoom): void {
         inviteId: invite.inviteId,
       })
     }
+  }
   }
 }
 
@@ -8790,11 +8977,14 @@ async function tickRoomGameRuntimes(): Promise<void> {
             return
           }
 
+          // Етап 9Д.4В: статусите на финансовата част — за махане на маркера.
+          let completionLedgerStatus = 'failed' as 'written' | 'skipped' | 'failed'
+          let payoutSettled = room.config.isGuestTrial === true || isTournamentMatchRoom(room)
           runMatchCompletionSideEffect(
             'record-completed-match',
             room.id,
             () => {
-              playerProgressStore.recordCompletedMatch(room)
+              completionLedgerStatus = playerProgressStore.recordCompletedMatch(room)
             },
           )
           runMatchCompletionSideEffect(
@@ -8836,6 +9026,7 @@ async function tickRoomGameRuntimes(): Promise<void> {
               room.id,
               () => {
                 const payoutResult = matchEconomyStore.payoutMatchWinners(room)
+                payoutSettled = payoutResult.ok || payoutResult.settled === true
 
                 if (!payoutResult.ok) {
                   console.error(
@@ -8907,6 +9098,9 @@ async function tickRoomGameRuntimes(): Promise<void> {
               applyPendingModerationForRoomParticipants(room)
             },
           )
+          // Етап 9Д.4В: маркерът на финала се маха САМО след completion ledger
+          // + изплащане/задържане; иначе остава за довършване без рестарт.
+          completeBelotFinalSettlement(room, completionLedgerStatus, payoutSettled, 'live')
       }
 
       if (applyResult.kind === 'persist_failed' && workerPersistOutcome === 'unknown') {
@@ -29338,19 +29532,101 @@ function handleWsConnectionAuthenticated(
           }
           const restartedRoom = initializeRoomAuthoritativeGameState(resetRoom)
           const stakeAmount = restartedRoom.config.stakeAmount ?? 0
-          if (stakeAmount > 0) {
-            const stakeResult = matchEconomyStore.collectRoomStakes(restartedRoom, stakeAmount)
-            if (!stakeResult.ok) {
-              console.error(`[match-economy] replay stake collection failed room=${restartedRoom.id}: ${stakeResult.message}`)
+          if (stakeAmount <= 0) {
+            // Етап 9Д.4В: безплатният реванш също е fail-closed — новият мач
+            // започва в RAM едва след трайния запис на началния snapshot.
+            // Неуреден финал на предишния мач (маркер) → същият отказ като при
+            // реванш със залог; правилата за безплатния реванш не се променят.
+            let pendingFinal = false
+            try {
+              pendingFinal = activeRoomSnapshotStore.readRoomRow(room.id)?.roomStatus === 'finished'
+            } catch {
+              refuseReplay(ROOM_ACTION_UNAVAILABLE_MESSAGE, ROOM_ACTION_UNAVAILABLE_CODE)
+              return
             }
-            const botReplayStakeResult = matchEconomyStore.collectBotStakes(restartedRoom, stakeAmount)
-            if (!botReplayStakeResult.ok) {
-              console.error(`[match-economy] replay bot stake collection failed room=${restartedRoom.id}: ${botReplayStakeResult.message}`)
+            if (pendingFinal) {
+              refuseReplay(HELD_PAYOUT_REPLAY_BLOCKED_MESSAGE, 'replay_blocked_held_payout')
+              return
+            }
+            const freeOutcome = persistRoomCandidateStrict(restartedRoom, room, true)
+            const startFreeReplay = () => {
+              serverState = commitServerRoomReplacement(mergeConfirmedRoomCandidate(restartedRoom, room, serverState.rooms[room.id] ?? room))
+              activeRoomRuntime.ensureRoom(restartedRoom)
+              broadcastRoomSnapshots(serverState.rooms[room.id] ?? restartedRoom, socketRegistry)
+            }
+            if (freeOutcome === 'written') {
+              startFreeReplay()
+            } else if (freeOutcome === 'not_written') {
+              console.warn(`[room-write] free replay refused (not written) room=${room.id}`)
+              refuseReplay(ROOM_ACTION_UNAVAILABLE_MESSAGE, ROOM_ACTION_UNAVAILABLE_CODE)
+            } else {
+              freezeRoomWrite({
+                roomId: room.id,
+                origin: 'start',
+                action: 'free_replay_start',
+                candidate: restartedRoom,
+                previous: room,
+                applyConfirmed: startFreeReplay,
+                onAbsent: () => refuseReplay(ROOM_ACTION_UNAVAILABLE_MESSAGE, ROOM_ACTION_UNAVAILABLE_CODE),
+              })
+              for (const seat of SERVER_SEAT_ORDER) {
+                const participant = room.seats[seat].participant
+                if (participant?.kind === 'human' && participant.connectionId !== null) sendRoomActionUnavailable(participant.connectionId)
+              }
+            }
+            return
+          }
+          // Етап 9Д.4В: атомарен финансов старт на реванша — залозите (хора +
+          // ботове) и snapshot-ът на новия мач в ЕДНА транзакция. Отказ → нищо не
+          // е удържано и мачът не започва (гласовете се нулират).
+          const start = matchEconomyStore.startRoomMatchAtomically(restartedRoom, stakeAmount, { collectBots: true })
+          const startReplay = () => {
+            serverState = commitServerRoomReplacement(mergeConfirmedRoomCandidate(restartedRoom, room, serverState.rooms[room.id] ?? room))
+            activeRoomRuntime.ensureRoom(restartedRoom)
+            broadcastRoomSnapshots(serverState.rooms[room.id] ?? restartedRoom, socketRegistry)
+          }
+          function refuseReplay(message: string, code: string): void {
+            const current = serverState.rooms[room.id] ?? room
+            const resetVotesRoom: ServerRoom = { ...current, replayVotes: [] }
+            serverState = commitServerRoomReplacement(resetVotesRoom)
+            broadcastRoomSnapshots(resetVotesRoom, socketRegistry)
+            for (const seat of SERVER_SEAT_ORDER) {
+              const participant = current.seats[seat].participant
+              if (participant?.kind === 'human' && participant.connectionId !== null) {
+                safeSendToConnection(participant.connectionId, { type: 'error', message, code })
+              }
             }
           }
-          serverState = commitServerRoomWithSnapshot(restartedRoom)
-          activeRoomRuntime.ensureRoom(restartedRoom)
-          broadcastRoomSnapshots(restartedRoom, socketRegistry)
+          if (start.status === 'committed') {
+            if (start.botStakesSkipped) console.error(`[match-economy] replay bot stake collection skipped (insufficient bot balance) room=${restartedRoom.id}`)
+            startReplay()
+            return
+          }
+          if (start.status === 'rejected') {
+            console.error(`[match-economy] replay start refused (${start.reason}) room=${restartedRoom.id}: ${start.message}`)
+            if (start.reason === 'snapshot_conflict') refuseReplay(HELD_PAYOUT_REPLAY_BLOCKED_MESSAGE, 'replay_blocked_held_payout')
+            else if (start.reason === 'insufficient_balance') refuseReplay(start.message, 'replay_insufficient_balance')
+            else refuseReplay(ROOM_ACTION_UNAVAILABLE_MESSAGE, ROOM_ACTION_UNAVAILABLE_CODE)
+            return
+          }
+          // Неясен резултат: стаята остава приключилият мач (потвърденото
+          // състояние) и се замразява; записан → същият старт веднъж; незаписан
+          // → гласовете се нулират. Повторно удържане няма.
+          console.error(`[match-economy] replay start UNKNOWN room=${restartedRoom.id}: ${start.message} — room frozen, verifying`)
+          freezeRoomWrite({
+            roomId: room.id,
+            origin: 'start',
+            action: 'replay_start',
+            candidate: restartedRoom,
+            previous: room,
+            verify: () => matchEconomyStore.verifyRoomMatchStart(restartedRoom, start.snapshotJson),
+            applyConfirmed: startReplay,
+            onAbsent: () => refuseReplay(ROOM_ACTION_UNAVAILABLE_MESSAGE, ROOM_ACTION_UNAVAILABLE_CODE),
+          })
+          for (const seat of SERVER_SEAT_ORDER) {
+            const participant = room.seats[seat].participant
+            if (participant?.kind === 'human' && participant.connectionId !== null) sendRoomActionUnavailable(participant.connectionId)
+          }
         }
 
         // Едно Белот участие — непосредствено преди повторния мач: участник с
@@ -30477,10 +30753,21 @@ function handleWsConnectionAuthenticated(
 
         // Етап 9Д.4Б: строг commit — участникът се освобождава и санкцията се
         // начислява едва след трайния запис на изхода.
+        // Етап 9Д.4В: санкцията и трайният изход — в ЕДНА транзакция (точно
+        // еднократно; правилата на санкцията — непроменени). Приключил мач
+        // (status=finished) не минава оттук: неговият ред е маркер за финала.
+        const atomicPenaltyProfileId = penaltyProfileId !== null && nextRoom.status !== 'finished' ? penaltyProfileId : null
+        const leaveSnapshotJson = atomicPenaltyProfileId !== null ? JSON.stringify(nextRoom) : ''
         commitDirectRoomAction({
           candidate: nextRoom,
           action: 'leave_active_room',
           connectionId: connection.id,
+          ...(atomicPenaltyProfileId !== null
+            ? {
+                persist: (candidate: ServerRoom) => persistLeaveWithPenalty(candidate, atomicPenaltyProfileId, penaltyStakeAmount),
+                verify: () => tableExitPenaltyStore.verifyPenaltyWithRoomSnapshot(atomicPenaltyProfileId, nextRoom.id, nextRoom, leaveSnapshotJson),
+              }
+            : {}),
           onConfirmed: (appliedRoom) => {
         let exitPenalty:
           | {
@@ -30490,7 +30777,17 @@ function handleWsConnectionAuthenticated(
             }
           | undefined
 
-        if (penaltyProfileId !== null) {
+        if (atomicPenaltyProfileId !== null) {
+          // Санкцията вече е записана атомарно с изхода — само се прочита.
+          try {
+            const charged = tableExitPenaltyStore.getPenalty(room.id, atomicPenaltyProfileId)
+            if (charged !== null) {
+              exitPenalty = { penaltyAmount: charged.penaltyAmount, chargedAmount: charged.chargedAmount, balanceAfter: charged.balanceAfter }
+            }
+          } catch (error) {
+            console.error(`[leave-active-room] exit penalty read failed room=${room.id} profile=${atomicPenaltyProfileId}`, error)
+          }
+        } else if (penaltyProfileId !== null) {
           try {
             const penaltyResult = tableExitPenaltyStore.applyPenalty(
               penaltyProfileId,

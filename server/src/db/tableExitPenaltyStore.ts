@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto'
 import type { PlayerPublicProfileSnapshot, ProfileId } from '../core/serverTypes.js'
 import type { PlayerProgressStore } from './playerProgressStore.js'
 import { dbDateToUtc } from './dbDate.js'
+import type { ServerRoom } from '../core/serverTypes.js'
+import { ROOM_SNAPSHOT_UPSERT_SQL, buildRoomSnapshotUpsertParams } from './activeRoomSnapshotStore.js'
+import { commitTransaction, failStopProcess, rollbackAfterFailure, type FailStop } from './sqliteTransactionGuard.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -28,6 +31,21 @@ export type TableExitPenaltyStore = {
         profile: PlayerPublicProfileSnapshot | null
       }
     | { ok: false; message: string }
+  /**
+   * Етап 9Д.4В: изход със санкция — санкцията (идемпотентна по стая и профил,
+   * същите правила) и трайният snapshot на изхода в ЕДНА транзакция.
+   * Грешка преди COMMIT се хвърля (след ROLLBACK) за класификация.
+   */
+  applyPenaltyWithRoomSnapshot: (
+    profileId: ProfileId,
+    roomId: string,
+    stakeAmount: number,
+    room: ServerRoom,
+    snapshotJson: string,
+  ) => 'committed' | 'snapshot_rejected' | 'commit_failed' | 'commit_unknown'
+  /** Само четене: записани ли са изходът (snapshot = кандидата) и санкцията. */
+  verifyPenaltyWithRoomSnapshot: (profileId: ProfileId, roomId: string, room: ServerRoom, snapshotJson: string) => 'written' | 'absent' | 'unknown'
+  getPenalty: (roomId: string, profileId: ProfileId) => TableExitPenaltySnapshot | null
   close: () => void
 }
 
@@ -248,12 +266,76 @@ export async function createTableExitPenaltyStore(
     }
   }
 
+  const upsertRoomSnapshotStatement = database.prepare(ROOM_SNAPSHOT_UPSERT_SQL)
+  const selectRoomSnapshotStatement = database.prepare(`
+    SELECT state_version, snapshot_json FROM active_room_snapshots WHERE room_id = ?;
+  `)
+  const failStop: FailStop = failStopProcess
+
+  function applyPenaltyWithRoomSnapshot(
+    profileId: ProfileId,
+    roomId: string,
+    stakeAmountRaw: number,
+    room: ServerRoom,
+    snapshotJson: string,
+  ): 'committed' | 'snapshot_rejected' | 'commit_failed' | 'commit_unknown' {
+    if (!Number.isInteger(stakeAmountRaw) || stakeAmountRaw <= 0) {
+      throw new Error('Невалиден залог за санкция при напускане.')
+    }
+    const penaltyAmount = stakeAmountRaw
+    try {
+      database.exec('BEGIN IMMEDIATE;')
+      ensureWalletStatement.run(profileId)
+      const existingPenalty = selectPenaltyStatement.get(roomId, profileId) as PenaltyRow | undefined
+      if (!existingPenalty) {
+        const chargedAmount = Math.min(getWalletBalance(profileId), penaltyAmount)
+        if (chargedAmount > 0) {
+          const debitResult = debitWalletStatement.run(chargedAmount, profileId, chargedAmount) as { changes?: number }
+          if ((debitResult.changes ?? 0) === 0) throw new Error('Санкцията при напускане не беше начислена.')
+        }
+        insertPenaltyStatement.run(randomUUID(), roomId, profileId, stakeAmountRaw, penaltyAmount, chargedAmount, getWalletBalance(profileId))
+      }
+      const upsert = upsertRoomSnapshotStatement.run(...buildRoomSnapshotUpsertParams(room, snapshotJson)) as { changes?: number | bigint }
+      if (Number(upsert.changes ?? 0) !== 1) {
+        rollbackAfterFailure(database, 'belot leave penalty', failStop)
+        return 'snapshot_rejected'
+      }
+    } catch (error) {
+      rollbackAfterFailure(database, 'belot leave penalty', failStop)
+      throw error
+    }
+    const commit = commitTransaction(database, 'belot leave penalty', failStop)
+    if (commit.status === 'committed') return 'committed'
+    return commit.status === 'not_committed' ? 'commit_failed' : 'commit_unknown'
+  }
+
+  function verifyPenaltyWithRoomSnapshot(profileId: ProfileId, roomId: string, room: ServerRoom, snapshotJson: string): 'written' | 'absent' | 'unknown' {
+    try {
+      const row = selectRoomSnapshotStatement.get(room.id) as { state_version: number; snapshot_json: string } | undefined
+      const penalty = selectPenaltyStatement.get(roomId, profileId) as PenaltyRow | undefined
+      const snapshotIsCandidate = row !== undefined && Number(row.state_version) === room.game.stateVersion && row.snapshot_json === snapshotJson
+      if (snapshotIsCandidate && penalty !== undefined) return 'written'
+      if (!snapshotIsCandidate && penalty === undefined) return 'absent'
+      return 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  function getPenalty(roomId: string, profileId: ProfileId): TableExitPenaltySnapshot | null {
+    const row = selectPenaltyStatement.get(roomId, profileId) as PenaltyRow | undefined
+    return row === undefined ? null : toPenaltySnapshot(row)
+  }
+
   function close(): void {
     database.close()
   }
 
   return {
     applyPenalty,
+    applyPenaltyWithRoomSnapshot,
+    verifyPenaltyWithRoomSnapshot,
+    getPenalty,
     close,
   }
 }

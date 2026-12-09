@@ -7,6 +7,9 @@ import {
 import { escapeSqlLikePattern } from './normalizeProfileIdentityText.js'
 import { resolvePinnedBelotPrize } from '../economy/belotFinancialTerms.js'
 import type { HeldPayoutJournal } from '../economy/heldPayoutJournal.js'
+import { commitTransaction, failStopProcess, rollbackAfterFailure, type FailStop } from './sqliteTransactionGuard.js'
+import { classifySqliteError } from '../diagnostics/sqliteErrorDiagnostics.js'
+import { ROOM_SNAPSHOT_UPSERT_SQL, buildRoomSnapshotUpsertParams } from './activeRoomSnapshotStore.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -53,7 +56,19 @@ export function classifyRefundThrowAsRetryKind(error: unknown): 'transient' | 'p
 const BOT_WALLET_REFILL_THRESHOLD = 5_000
 const BOT_WALLET_REFILL_AMOUNT = 50_000
 
+export type RoomMatchStartResult =
+  | { status: 'committed'; botStakesSkipped: boolean; snapshotJson: string }
+  | { status: 'rejected'; reason: 'insufficient_balance' | 'snapshot_conflict' | 'storage' | 'invalid_stake'; message: string }
+  | { status: 'unknown'; message: string; snapshotJson: string }
+
 export type MatchEconomyStore = {
+  /**
+   * Етап 9Д.4В: атомарен финансов старт — залози (хора + ботове) и началният
+   * snapshot в една транзакция; неясен COMMIT → проверка на трайното състояние.
+   */
+  startRoomMatchAtomically: (room: ServerRoom, stakeAmount: number, options: { collectBots: boolean }) => RoomMatchStartResult
+  /** Етап 9Д.4В: само четене — записан ли е стартът (snapshot + удържания). */
+  verifyRoomMatchStart: (room: ServerRoom, snapshotJson: string) => 'written' | 'absent' | 'unknown'
   hasEnoughBalance: (profileId: ProfileId, amount: number) => boolean
   topUpDepletedBotWallets: (room: ServerRoom) => void
   collectQueueStake: (
@@ -78,7 +93,7 @@ export type MatchEconomyStore = {
     room: ServerRoom,
   ) =>
     | { ok: true; awardedPerSeat: Partial<Record<import('../core/serverTypes.js').Seat, number>> }
-    | { ok: false; message: string; held?: HeldPayoutNotice }
+    | { ok: false; message: string; held?: HeldPayoutNotice; settled?: boolean }
   /**
    * Етап 3Б.2: записва (идемпотентно) задържано изплащане в
    * belot_held_payouts. Ползва се за повторен опит, когато първоначалният
@@ -409,8 +424,11 @@ export async function createMatchEconomyStore(
     getPrize?: (stakeAmount: number) => number | null
     /** Етап 3Б.2: резервен файлов журнал (write-ahead) за задържаните изплащания. */
     heldPayoutJournal?: HeldPayoutJournal | null
+    /** Етап 9Д.4В: fail-stop при незатворена транзакция (тестовете подават свой). */
+    failStop?: FailStop
   } = {},
 ): Promise<MatchEconomyStore> {
+  const failStop: FailStop = options.failStop ?? failStopProcess
   if (options.getPrize) {
     setMatchPrizeResolver(options.getPrize)
   }
@@ -558,7 +576,7 @@ export async function createMatchEconomyStore(
       ) as { changes?: number }
 
       if ((debitResult.changes ?? 0) === 0) {
-        database.exec('ROLLBACK;')
+        rollbackEconomy('belot economy')
         return {
           ok: false,
           message: 'Нямаш достатъчно жълтици за този залог.',
@@ -576,10 +594,12 @@ export async function createMatchEconomyStore(
 
       database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
+      // Етап 9Д.4В: неясен COMMIT (транзакцията вече не е отворена) → трайното
+      // състояние решава; повторно удържане няма (идемпотентно по scope).
+      const unclearCommit = !database.isTransaction
+      rollbackEconomy('belot economy')
+      if (unclearCommit) {
+        try { if (hasLedgerEntry(ledgerScopeId, profileId, 'stake_debit')) return { ok: true } } catch { /* неуспешна проверка → отказ */ }
       }
 
       return {
@@ -628,10 +648,11 @@ export async function createMatchEconomyStore(
       )
       database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
+      // Етап 9Д.4В: неясен COMMIT → трайното състояние решава (без второ връщане).
+      const unclearCommit = !database.isTransaction
+      rollbackEconomy('belot economy')
+      if (unclearCommit) {
+        try { if (hasLedgerEntry(ledgerScopeId, profileId, 'stake_refund')) return { ok: true } } catch { /* неуспешна проверка → отказ */ }
       }
 
       return {
@@ -675,7 +696,7 @@ export async function createMatchEconomyStore(
         ) as { changes?: number }
 
         if ((debitResult.changes ?? 0) === 0) {
-          database.exec('ROLLBACK;')
+          rollbackEconomy('belot economy')
           return {
             ok: false,
             message: 'Някой от играчите няма достатъчно жълтици за залога.',
@@ -694,11 +715,7 @@ export async function createMatchEconomyStore(
 
       database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
+      rollbackEconomy('belot economy')
 
       return {
         ok: false,
@@ -708,6 +725,100 @@ export async function createMatchEconomyStore(
     }
 
     return { ok: true }
+  }
+
+  // Етап 9Д.4В: атомарен финансов старт (частна маса, реванш) — удържането на
+  // залозите (хора + ботове) и началният snapshot на мача в ЕДНА транзакция на
+  // тази връзка. Неясен COMMIT → проверка на трайното състояние (snapshot +
+  // stake_debit редовете); повторен опит не удържа втори път (идемпотентно по
+  // (scope, профил)).
+  const upsertRoomSnapshotOnEconomyStatement = database.prepare(ROOM_SNAPSHOT_UPSERT_SQL)
+  const selectRoomSnapshotRowStatement = database.prepare(`
+    SELECT state_version, snapshot_json, room_status
+    FROM active_room_snapshots
+    WHERE room_id = ?;
+  `)
+
+  function verifyRoomMatchStart(room: ServerRoom, snapshotJson: string): 'written' | 'absent' | 'unknown' {
+    try {
+      const scope = getRoomStakeLedgerScope(room)
+      const humans = getHumanProfileIds(room)
+      const row = selectRoomSnapshotRowStatement.get(room.id) as { state_version: number; snapshot_json: string; room_status: string } | undefined
+      const debits = humans.filter((profileId) => hasLedgerEntry(scope, profileId, 'stake_debit')).length
+      if (row !== undefined && Number(row.state_version) === room.game.stateVersion && row.snapshot_json === snapshotJson && debits === humans.length) return 'written'
+      const snapshotAbsent = row === undefined || (row.room_status !== 'finished' && Number(row.state_version) < room.game.stateVersion)
+      if (snapshotAbsent && debits === 0) return 'absent'
+      return 'unknown'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  function startRoomMatchAtomically(
+    room: ServerRoom,
+    stakeAmount: number,
+    options: { collectBots: boolean },
+  ): RoomMatchStartResult {
+    if (!Number.isInteger(stakeAmount) || stakeAmount <= 0) {
+      return { status: 'rejected', reason: 'invalid_stake', message: 'Невалиден залог за игра.' }
+    }
+    const scope = getRoomStakeLedgerScope(room)
+    const humans = getHumanProfileIds(room)
+    const bots = options.collectBots ? getBotProfileIds(room) : []
+    const snapshotJson = JSON.stringify(room)
+    let botStakesSkipped = false
+    try {
+      database.exec('BEGIN IMMEDIATE;')
+      for (const profileId of humans) {
+        ensureWalletStatement.run(profileId)
+        if (hasLedgerEntry(scope, profileId, 'stake_debit')) continue
+        const debitResult = debitWalletStatement.run(stakeAmount, profileId, stakeAmount) as { changes?: number }
+        if ((debitResult.changes ?? 0) === 0) {
+          rollbackAfterFailure(database, 'belot match start', failStop)
+          return { status: 'rejected', reason: 'insufficient_balance', message: 'Някой от играчите няма достатъчно жълтици за залога.' }
+        }
+        insertLedgerStatement.run(randomUUID(), scope, profileId, 'stake_debit', stakeAmount, getWalletBalance(profileId))
+      }
+      // Ботове — както досега (collectBotStakes): всички или никой; липсващ
+      // баланс на бот не спира старта.
+      if (bots.length > 0) {
+        for (const profileId of bots) ensureWalletStatement.run(profileId)
+        const allCanPay = bots.every((profileId) => hasLedgerEntry(scope, profileId, 'stake_debit') || getWalletBalance(profileId) >= stakeAmount)
+        if (!allCanPay) {
+          botStakesSkipped = true
+        } else {
+          for (const profileId of bots) {
+            if (hasLedgerEntry(scope, profileId, 'stake_debit')) continue
+            debitWalletStatement.run(stakeAmount, profileId, stakeAmount)
+            insertLedgerStatement.run(randomUUID(), scope, profileId, 'stake_debit', stakeAmount, getWalletBalance(profileId))
+          }
+        }
+      }
+      const upsert = upsertRoomSnapshotOnEconomyStatement.run(...buildRoomSnapshotUpsertParams(room, snapshotJson)) as { changes?: number | bigint }
+      if (Number(upsert.changes ?? 0) !== 1) {
+        rollbackAfterFailure(database, 'belot match start', failStop)
+        return { status: 'rejected', reason: 'snapshot_conflict', message: 'Началното състояние на мача не беше записано (съществуващ запис за масата).' }
+      }
+    } catch (error) {
+      rollbackAfterFailure(database, 'belot match start', failStop)
+      if (classifySqliteError(error)?.kind === 'corrupt') failStop(error instanceof Error ? error : new Error(String(error)))
+      return { status: 'rejected', reason: 'storage', message: error instanceof Error ? error.message : 'Стартът не беше записан.' }
+    }
+    const commit = commitTransaction(database, 'belot match start', failStop)
+    if (commit.status === 'committed') return { status: 'committed', botStakesSkipped, snapshotJson }
+    if (commit.status === 'not_committed') {
+      return { status: 'rejected', reason: 'storage', message: commit.error instanceof Error ? commit.error.message : 'Стартът не беше записан.' }
+    }
+    const verified = verifyRoomMatchStart(room, snapshotJson)
+    if (verified === 'written') return { status: 'committed', botStakesSkipped, snapshotJson }
+    if (verified === 'absent') return { status: 'rejected', reason: 'storage', message: 'Неясен COMMIT при старта — проверката показа, че не е записан.' }
+    return { status: 'unknown', message: 'Неясен COMMIT при старта — трайното състояние не беше потвърдено.', snapshotJson }
+  }
+
+  // Етап 9Д.4В: транзакционна безопасност на останалите финансови записи —
+  // неуспешен ROLLBACK не оставя отворена транзакция (fail-stop).
+  function rollbackEconomy(context: string): void {
+    rollbackAfterFailure(database, context, failStop)
   }
 
   function topUpDepletedBotWallets(room: ServerRoom): void {
@@ -725,7 +836,7 @@ export async function createMatchEconomyStore(
       }
       database.exec('COMMIT;')
     } catch (error) {
-      try { database.exec('ROLLBACK;') } catch {}
+      rollbackEconomy('belot economy')
       console.error('[match-economy] bot wallet top-up failed:', error)
     }
   }
@@ -762,7 +873,7 @@ export async function createMatchEconomyStore(
         ) as { changes?: number }
 
         if ((debitResult.changes ?? 0) === 0) {
-          database.exec('ROLLBACK;')
+          rollbackEconomy('belot economy')
           return { ok: false, message: 'Бот няма достатъчно баланс за залога.' }
         }
 
@@ -778,7 +889,7 @@ export async function createMatchEconomyStore(
 
       database.exec('COMMIT;')
     } catch (error) {
-      try { database.exec('ROLLBACK;') } catch {}
+      rollbackEconomy('belot economy')
       return {
         ok: false,
         message: error instanceof Error ? error.message : 'Залозите за ботовете не бяха начислени.',
@@ -788,11 +899,82 @@ export async function createMatchEconomyStore(
     return { ok: true }
   }
 
+  // Етап 9Д.4В: задържане (без плащане) — файлов журнал (write-ahead) →
+  // регистър → изтриване на файла само след потвърден запис. Общо за
+  // невалидни финансови условия и противоречив ledger.
+  function holdMatchPayout(
+    room: ServerRoom,
+    stakeAmount: number,
+    winnerTeam: Team,
+    winningSeatEntries: WinningSeatEntry[],
+    holdReason: HeldPayoutReason,
+    extraContext: Record<string, unknown>,
+  ): HeldPayoutNotice {
+    const matchScope = getRoomStakeLedgerScope(room)
+    let record: HeldPayoutRecord
+    try {
+      record = buildHeldPayoutRecord(room, stakeAmount, winnerTeam, winningSeatEntries, holdReason)
+    } catch (error) {
+      const minimal = buildMinimalHeldPayoutRecord(room, stakeAmount, winnerTeam, winningSeatEntries, holdReason)
+      record = { ...minimal, context: { ...minimal.context, stakeDebitsReadError: error instanceof Error ? error.message : String(error) } }
+    }
+    record = { ...record, context: { ...record.context, ...extraContext } }
+    const journaled = heldPayoutJournal !== null
+      ? heldPayoutJournal.write(record)
+      : { ok: false as const, message: 'файловият журнал не е конфигуриран' }
+    const recorded = recordHeldPayout(record)
+    if (recorded.ok) {
+      if (journaled.ok) {
+        const removed = heldPayoutJournal!.remove(matchScope)
+        if (!removed.ok) {
+          console.error(`[match-economy] held payout journal file kept (will be re-applied idempotently on boot) scope=${matchScope}: ${removed.message}`)
+        }
+      }
+      return { matchScope, recorded: true, journaled: journaled.ok }
+    }
+    if (!journaled.ok) {
+      console.error(
+        `[match-economy] HELD PAYOUT UNPROTECTED scope=${matchScope} — registry: ${recorded.message}; journal: ${journaled.message};`
+          + ` record=${JSON.stringify(record)}`,
+      )
+    }
+    return { matchScope, recorded: false, record, error: recorded.message, journaled: journaled.ok }
+  }
+
+  const selectScopeWinnerPayoutsStatement = database.prepare(`
+    SELECT profile_id, amount
+    FROM match_economy_ledger
+    WHERE room_id = ?
+      AND entry_type = 'winner_payout';
+  `)
+
+  /**
+   * Етап 9Д.4В: защита на ниво мач и печеливш отбор — съществуващите
+   * winner_payout редове за мача спрямо очакваните победители и суми.
+   */
+  function classifyExistingWinnerPayouts(
+    scope: string,
+    expected: WinningSeatEntry[],
+    prizeAmount: number,
+  ):
+    | { kind: 'none' }
+    | { kind: 'complete'; amounts: Map<ProfileId, number> }
+    | { kind: 'conflict'; reason: 'different_winner' | 'amount_mismatch' | 'partial'; existing: Array<{ profileId: ProfileId; amount: number }> } {
+    const rows = selectScopeWinnerPayoutsStatement.all(scope) as Array<{ profile_id: ProfileId; amount: number }>
+    if (rows.length === 0) return { kind: 'none' }
+    const existing = rows.map((row) => ({ profileId: row.profile_id, amount: Number(row.amount) }))
+    const expectedIds = new Set(expected.map((entry) => entry.profileId))
+    if (existing.some((row) => !expectedIds.has(row.profileId))) return { kind: 'conflict', reason: 'different_winner', existing }
+    if (existing.some((row) => row.amount !== prizeAmount)) return { kind: 'conflict', reason: 'amount_mismatch', existing }
+    if (existing.length !== expectedIds.size) return { kind: 'conflict', reason: 'partial', existing }
+    return { kind: 'complete', amounts: new Map(existing.map((row) => [row.profileId, row.amount])) }
+  }
+
   function payoutMatchWinners(
     room: ServerRoom,
   ):
     | { ok: true; awardedPerSeat: Partial<Record<(typeof SERVER_SEAT_ORDER)[number], number>> }
-    | { ok: false; message: string; held?: HeldPayoutNotice } {
+    | { ok: false; message: string; held?: HeldPayoutNotice; settled?: boolean } {
     const stakeAmount = room.config.stakeAmount ?? null
     const winnerTeam = getMatchWinnerTeam(room)
 
@@ -820,43 +1002,12 @@ export async function createMatchEconomyStore(
           + ` stake=${stakeAmount} winners=${winningSeatEntries.map((entry) => entry.profileId).join(',')}`
           + ` financialTerms=${JSON.stringify(room.config.financialTerms ?? null)}`,
       )
-      // Записът се изгражда изцяло в паметта; ако четенето на входовете от
-      // базата не успее — минимален запис (без входове), никога без случай.
-      let record: HeldPayoutRecord
-      try {
-        record = buildHeldPayoutRecord(room, stakeAmount, winnerTeam, winningSeatEntries, prizeResolution.reason)
-      } catch (error) {
-        const minimal = buildMinimalHeldPayoutRecord(room, stakeAmount, winnerTeam, winningSeatEntries, prizeResolution.reason)
-        record = { ...minimal, context: { ...minimal.context, stakeDebitsReadError: error instanceof Error ? error.message : String(error) } }
-      }
-      // Write-ahead: 1) файлов журнал (fsync) → 2) регистър → 3) изтриване на
-      // файла САМО след потвърден запис в регистъра.
-      const journaled = heldPayoutJournal !== null
-        ? heldPayoutJournal.write(record)
-        : { ok: false as const, message: 'файловият журнал не е конфигуриран' }
-      const recorded = recordHeldPayout(record)
-      let held: HeldPayoutNotice
-      if (recorded.ok) {
-        if (journaled.ok) {
-          const removed = heldPayoutJournal!.remove(matchScope)
-          if (!removed.ok) {
-            console.error(`[match-economy] held payout journal file kept (will be re-applied idempotently on boot) scope=${matchScope}: ${removed.message}`)
-          }
-        }
-        held = { matchScope, recorded: true, journaled: journaled.ok }
-      } else {
-        if (!journaled.ok) {
-          console.error(
-            `[match-economy] HELD PAYOUT UNPROTECTED scope=${matchScope} — registry: ${recorded.message}; journal: ${journaled.message};`
-              + ` record=${JSON.stringify(record)}`,
-          )
-        }
-        held = { matchScope, recorded: false, record, error: recorded.message, journaled: journaled.ok }
-      }
+      const held = holdMatchPayout(room, stakeAmount, winnerTeam, winningSeatEntries, prizeResolution.reason, {})
       return {
         ok: false,
         message: `Изплащането е задържано: невалидни финансови условия на масата (${prizeResolution.reason}).`,
         held,
+        settled: held.recorded,
       }
     }
 
@@ -866,7 +1017,7 @@ export async function createMatchEconomyStore(
     try {
       const heldRow = selectHeldPayoutStatusStatement().get(getRoomStakeLedgerScope(room)) as { status: string } | undefined
       if (heldRow !== undefined) {
-        return { ok: false, message: `Мачът е в регистъра на задържаните изплащания (status=${heldRow.status}) — урежда се ръчно.` }
+        return { ok: false, message: `Мачът е в регистъра на задържаните изплащания (status=${heldRow.status}) — урежда се ръчно.`, settled: true }
       }
     } catch (error) {
       return { ok: false, message: error instanceof Error ? error.message : 'Регистърът на задържаните изплащания не беше прочетен.' }
@@ -874,27 +1025,36 @@ export async function createMatchEconomyStore(
 
     const prizeAmount = prizeResolution.prize
     const scope = getRoomStakeLedgerScope(room)
-    const awardedPerSeat: Partial<Record<(typeof SERVER_SEAT_ORDER)[number], number>> = {}
 
-    try {
-      database.exec('BEGIN;')
-
+    function awardedFrom(amounts: Map<ProfileId, number>): Partial<Record<(typeof SERVER_SEAT_ORDER)[number], number>> {
+      const awarded: Partial<Record<(typeof SERVER_SEAT_ORDER)[number], number>> = {}
       for (const { seat, profileId } of winningSeatEntries) {
+        const amount = amounts.get(profileId)
+        if (amount !== undefined) awarded[seat] = amount
+      }
+      return awarded
+    }
+
+    // Етап 9Д.4В: противоречив ledger → съществуващият held механизъм (без
+    // плащане; историческите плащания не се пипат).
+    function holdForConflict(conflict: { reason: string; existing: Array<{ profileId: ProfileId; amount: number }> }) {
+      console.error(`[match-economy] PAYOUT CONFLICT room=${room.id} scope=${scope} reason=${conflict.reason} existing=${JSON.stringify(conflict.existing)} — held for review, nothing paid`)
+      const held = holdMatchPayout(room, stakeAmount!, winnerTeam!, winningSeatEntries, 'payout-missing', { payoutConflict: conflict.reason, existingWinnerPayouts: conflict.existing, expectedPrizePerWinner: prizeAmount })
+      return { ok: false as const, message: `Противоречиви изплащания за мача (${conflict.reason}) — задържано за проверка.`, held, settled: held.recorded }
+    }
+
+    // Етап 9Д.4В: BEGIN IMMEDIATE; проверка по мач и отбор вътре в
+    // транзакцията; COMMIT през sqliteTransactionGuard; неясен COMMIT → проверка.
+    try {
+      database.exec('BEGIN IMMEDIATE;')
+      const existing = classifyExistingWinnerPayouts(scope, winningSeatEntries, prizeAmount)
+      if (existing.kind !== 'none') {
+        rollbackAfterFailure(database, 'belot payout (read-only)', failStop)
+        if (existing.kind === 'complete') return { ok: true, awardedPerSeat: awardedFrom(existing.amounts) }
+        return holdForConflict(existing)
+      }
+      for (const { profileId } of winningSeatEntries) {
         ensureWalletStatement.run(profileId)
-
-        if (hasLedgerEntry(scope, profileId, 'winner_payout')) {
-          // Already credited — read the historical amount from the ledger, not the current admin prize
-          const historicalAmount = getLedgerAmount(scope, profileId, 'winner_payout')
-          if (historicalAmount !== null) {
-            awardedPerSeat[seat] = historicalAmount
-          } else {
-            console.error(
-              `[match-economy] winner_payout ledger entry exists but amount unreadable room=${scope} profile=${profileId}`,
-            )
-          }
-          continue
-        }
-
         creditWalletStatement.run(prizeAmount, profileId)
         insertLedgerStatement.run(
           randomUUID(),
@@ -904,25 +1064,29 @@ export async function createMatchEconomyStore(
           prizeAmount,
           getWalletBalance(profileId),
         )
-        awardedPerSeat[seat] = prizeAmount
       }
-
-      database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
-
-      return {
-        ok: false,
-        message:
-          error instanceof Error ? error.message : 'Наградите не бяха изплатени.',
-      }
+      rollbackAfterFailure(database, 'belot payout', failStop)
+      if (classifySqliteError(error)?.kind === 'corrupt') failStop(error instanceof Error ? error : new Error(String(error)))
+      return { ok: false, message: error instanceof Error ? error.message : 'Наградите не бяха изплатени.' }
     }
 
-    return { ok: true, awardedPerSeat }
+    const commit = commitTransaction(database, 'belot payout', failStop)
+    if (commit.status === 'committed') {
+      return { ok: true, awardedPerSeat: awardedFrom(new Map(winningSeatEntries.map((entry) => [entry.profileId, prizeAmount]))) }
+    }
+    if (commit.status === 'not_committed') {
+      return { ok: false, message: commit.error instanceof Error ? commit.error.message : 'Наградите не бяха изплатени.' }
+    }
+    // Неясен COMMIT: действителното трайно състояние решава — без ново плащане.
+    try {
+      const verified = classifyExistingWinnerPayouts(scope, winningSeatEntries, prizeAmount)
+      if (verified.kind === 'complete') return { ok: true, awardedPerSeat: awardedFrom(verified.amounts) }
+      if (verified.kind === 'none') return { ok: false, message: 'Неясен COMMIT при изплащането — проверката показа, че не е записано.' }
+      return holdForConflict(verified)
+    } catch (error) {
+      return { ok: false, message: `Неясен COMMIT при изплащането — проверката не успя: ${error instanceof Error ? error.message : String(error)}` }
+    }
   }
 
   // §1/§2 technical-abort refund (root-cause audit, economy-safety
@@ -987,11 +1151,7 @@ export async function createMatchEconomyStore(
 
       database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
+      rollbackEconomy('belot economy')
 
       return {
         ok: false,
@@ -1049,11 +1209,7 @@ export async function createMatchEconomyStore(
       )
       database.exec('COMMIT;')
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
+      rollbackEconomy('belot economy')
 
       return {
         ok: false,
@@ -1086,11 +1242,7 @@ export async function createMatchEconomyStore(
       database.exec('COMMIT;')
       return { ok: true }
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
+      rollbackEconomy('belot economy')
       return { ok: false, message: error instanceof Error ? error.message : 'Връзката вход → маса не беше записана.' }
     }
   }
@@ -1233,7 +1385,7 @@ export async function createMatchEconomyStore(
     stakeAmount: number,
     winnerTeam: Team,
     winningSeatEntries: WinningSeatEntry[],
-    holdReason: 'invalid' | 'stake-mismatch',
+    holdReason: HeldPayoutReason,
   ): HeldPayoutRecord {
     const terms = room.config.financialTerms as unknown
     const rulesVersion = typeof terms === 'object' && terms !== null && typeof (terms as { rulesVersion?: unknown }).rulesVersion === 'string'
@@ -1299,7 +1451,7 @@ export async function createMatchEconomyStore(
     stakeAmount: number,
     winnerTeam: Team,
     winningSeatEntries: WinningSeatEntry[],
-    holdReason: 'invalid' | 'stake-mismatch',
+    holdReason: HeldPayoutReason,
   ): HeldPayoutRecord {
     const record = buildMinimalHeldPayoutRecord(room, stakeAmount, winnerTeam, winningSeatEntries, holdReason)
     return { ...record, stakeDebits: findMatchStakeDebits(room, record.participants) }
@@ -1406,6 +1558,13 @@ export async function createMatchEconomyStore(
         AND NOT EXISTS (
           SELECT 1 FROM belot_held_payouts AS held WHERE held.match_scope = completion.match_scope
         )
+        -- Етап 9Д.4В: мач с неуреден траен маркер за финала се довършва
+        -- автоматично (изплащане), не се регистрира за ръчна проверка.
+        AND NOT EXISTS (
+          SELECT 1 FROM active_room_snapshots AS pending
+          WHERE pending.room_status = 'finished'
+            AND pending.room_id || ':v' || pending.state_version = completion.match_scope
+        )
       ORDER BY completion.match_scope;
     `).all() as Array<{ match_scope: string }>
     report.found = matches.length
@@ -1504,7 +1663,7 @@ export async function createMatchEconomyStore(
       database.exec('BEGIN IMMEDIATE;')
       const row = database.prepare(`SELECT * FROM belot_held_payouts WHERE match_scope = ? LIMIT 1;`).get(input.matchScope) as HeldPayoutDbRow | undefined
       const abort = (code: SettleHeldPayoutErrorCode, message: string): SettleHeldPayoutResult => {
-        database.exec('ROLLBACK;')
+        rollbackEconomy('belot economy')
         return fail(code, message)
       }
       if (row === undefined) return abort('not-found', 'Няма такъв задържан случай.')
@@ -1568,11 +1727,7 @@ export async function createMatchEconomyStore(
       database.exec('COMMIT;')
       return { ok: true, status: nextStatus, movements }
     } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
+      rollbackEconomy('belot economy')
       return fail('db-error', error instanceof Error ? error.message : 'Уреждането не беше записано.')
     }
   }
@@ -1589,6 +1744,8 @@ export async function createMatchEconomyStore(
     collectRoomStakes,
     collectBotStakes,
     payoutMatchWinners,
+    startRoomMatchAtomically,
+    verifyRoomMatchStart,
     refundUnsettledRoomScopedStakes,
     refundParticipantScopedStake,
     bindQueueStakesToRoom,

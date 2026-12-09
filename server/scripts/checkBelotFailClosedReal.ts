@@ -198,9 +198,9 @@ function assertControlledRefusal(err: any, requestType: string) {
 }
 const turnClient = (clients: Client[]) => clients.find((c) => { const f = lastRoom(c); return f?.game?.playing?.currentTurnSeat === f?.yourSeat && f?.game?.playing?.validCardIds?.length })
 const UPSERT = 'INSERT INTO active_room_snapshots'
-const DELETE_ROOM = 'DELETE FROM active_room_snapshots\\s+WHERE room_id' // финал = условно изтриване
+const DELETE_ROOM = 'UPDATE active_room_snapshots\\s+SET snapshot_version' // 9Д.4В: финал = траен маркер (условно UPDATE до finished)
 const completionRows = () => db((d) => d.prepare('SELECT match_scope, profile_id FROM belot_match_completion_ledger WHERE room_id = ?').all(roomId) as Array<{ match_scope: string; profile_id: string }>)
-const VERIFY_READ = 'SELECT state_version, snapshot_json\\s+FROM active_room_snapshots'
+const VERIFY_READ = 'SELECT state_version, snapshot_json, room_status\\s+FROM active_room_snapshots'
 const payoutRows = (scopePrefix: string) => db((d) => d.prepare("SELECT profile_id, room_id FROM match_economy_ledger WHERE room_id LIKE ? AND entry_type = 'winner_payout'").all(`${scopePrefix}:%`) as Array<{ profile_id: string; room_id: string }>)
 
 try {

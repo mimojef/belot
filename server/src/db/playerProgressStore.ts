@@ -24,6 +24,7 @@ import { getSofiaDayBoundsUtc } from './sofiaDayBounds.js'
 // за real-money stake/payout ledger-а (виж matchEconomyStore.ts doc
 // коментара) — belot_match_completion_ledger's PRIMARY KEY компонент.
 import { getRoomStakeLedgerScope } from './matchEconomyStore.js'
+import { failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.js'
 import { resolveBelotRoomTableKind } from '../campaigns/campaignTableKind.js'
 import { createProfileDeletionVisibilityReader, sqlProfileVisibleForDeletion } from './profileDeletionVisibility.js'
 import { buildProfileGalleryImageApiUrl } from '../uploads/profileGalleryImageAccess.js'
@@ -197,7 +198,12 @@ export type PlayerProgressStore = {
   getUserGamesPlayedStats: (now?: Date) => { today: number; yesterday: number }
   seedCatalogBotsIfNeeded: () => void
   refillCatalogBotWallets: () => void
-  recordCompletedMatch: (room: ServerRoom) => void
+  /**
+   * Етап 9Д.4В: връща резултата за belot_match_completion_ledger —
+   * 'written' (записан или вече наличен; идемпотентно), 'skipped' (умишлено
+   * без ledger: невалиден залог / без участници), 'failed' (за нов опит).
+   */
+  recordCompletedMatch: (room: ServerRoom) => 'written' | 'skipped' | 'failed'
   /**
    * Минимален, game-agnostic idempotent completed/won game helper (виж
    * task-а "Ludo -> level/rank progression" + "Ludo wins"). За разлика от
@@ -2005,12 +2011,15 @@ export async function createPlayerProgressStore(
     return row?.skill_rating ?? 1000
   }
 
-  function recordCompletedMatch(room: ServerRoom): void {
+  const countCompletionRowsStatement = database.prepare('SELECT COUNT(*) AS n FROM belot_match_completion_ledger WHERE match_scope = ?;')
+
+  function recordCompletedMatch(room: ServerRoom): 'written' | 'skipped' | 'failed' {
     const matchEnded = getRuntimeMatchEnded(room)
 
     if (matchEnded === null) {
-      return
+      return 'skipped'
     }
+    let completionLedger: 'written' | 'skipped' | 'failed' = 'skipped'
 
     // Collect ratings per team for ELO — exclude temporary bots (fake rating)
     const teamRatings: Record<'A' | 'B', number[]> = { A: [], B: [] }
@@ -2095,11 +2104,18 @@ export async function createPlayerProgressStore(
           )
         }
         database.exec('COMMIT;')
+        completionLedger = 'written'
       } catch (error) {
-        try {
-          database.exec('ROLLBACK;')
-        } catch {
-          // surface the original failure
+        // Етап 9Д.4В: неуспешен ROLLBACK не оставя отворена транзакция;
+        // неясен COMMIT → проверка на действителните редове.
+        const unclearCommit = !database.isTransaction
+        rollbackAfterFailure(database, 'belot completion ledger', failStopProcess)
+        completionLedger = 'failed'
+        if (unclearCommit) {
+          try {
+            const stored = (countCompletionRowsStatement.get(matchScope) as { n: number }).n
+            if (stored >= seatOutcomes.length) completionLedger = 'written'
+          } catch { /* проверката не успя → нов опит */ }
         }
         console.error(
           `[player-progress] belot_match_completion_ledger: whole-match atomic insert failed, rolled back ENTIRE match room=${room.id} scope=${matchScope}`,
@@ -2137,6 +2153,7 @@ export async function createPlayerProgressStore(
         }
       }
     }
+    return completionLedger
   }
 
   function refreshRatingAggregate(profileId: ProfileId): void {

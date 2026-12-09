@@ -1926,6 +1926,9 @@ export type ErrorMessage = {
     | 'private_room_level_required'
     // Етап 3Б.2: „Преиграй“ временно отказан (задържано изплащане, още незаписано).
     | 'replay_blocked_held_payout'
+    // Етап 9Д.4В: отказан повторен мач — недостатъчен баланс / временно недостъпна база.
+    | 'replay_insufficient_balance'
+    | 'room_action_unavailable'
     | 'ludo_room_not_found'
     | 'ludo_room_full'
     | 'ludo_room_duplicate_member'

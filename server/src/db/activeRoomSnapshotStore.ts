@@ -25,9 +25,82 @@ export class RoomSnapshotWriteRejectedError extends Error {
   }
 }
 
+/**
+ * Етап 9Д.4Б/9Д.4В: монотонният UPSERT на стаята. Споделен, за да може
+ * финансовите store-ове да го изпълнят в СЪЩАТА транзакция като удържането
+ * (атомарен старт) или санкцията (изход). Приключил мач (room_status =
+ * 'finished') е траен маркер за финала и НЕ се презаписва оттук.
+ */
+export const ROOM_SNAPSHOT_UPSERT_SQL = `
+    INSERT INTO active_room_snapshots (
+      room_id,
+      snapshot_version,
+      room_status,
+      game_phase,
+      state_version,
+      snapshot_json,
+      is_active,
+      finished_at,
+      removed_at
+    ) VALUES (
+      ?,
+      ?,
+      ?,
+      ?,
+      ?,
+      ?,
+      CASE WHEN ? = 'finished' THEN 0 ELSE 1 END,
+      CASE WHEN ? = 'finished' THEN CURRENT_TIMESTAMP ELSE NULL END,
+      NULL
+    )
+    ON CONFLICT(room_id) DO UPDATE SET
+      snapshot_version = excluded.snapshot_version,
+      room_status = excluded.room_status,
+      game_phase = excluded.game_phase,
+      state_version = excluded.state_version,
+      snapshot_json = excluded.snapshot_json,
+      is_active = CASE
+        WHEN excluded.room_status = 'finished' THEN 0
+        ELSE 1
+      END,
+      updated_at = CURRENT_TIMESTAMP,
+      finished_at = CASE
+        WHEN excluded.room_status = 'finished' THEN COALESCE(active_room_snapshots.finished_at, CURRENT_TIMESTAMP)
+        ELSE NULL
+      END,
+      removed_at = NULL
+    WHERE active_room_snapshots.room_status != 'finished'
+      AND (
+        excluded.state_version > active_room_snapshots.state_version
+        OR active_room_snapshots.is_active = 0
+        OR active_room_snapshots.snapshot_version != excluded.snapshot_version
+        OR (
+          excluded.state_version = active_room_snapshots.state_version
+          AND json_remove(json_extract(active_room_snapshots.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
+            IS json_remove(json_extract(excluded.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
+        )
+      );
+  `
+
+/** Параметрите на ROOM_SNAPSHOT_UPSERT_SQL за дадената стая (JSON — подаден). */
+export function buildRoomSnapshotUpsertParams(room: ServerRoom, snapshotJson: string): [string, number, string, string | null, number, string, string, string] {
+  return [room.id, ACTIVE_ROOM_SNAPSHOT_VERSION, room.status, room.game.phase ?? null, room.game.stateVersion, snapshotJson, room.status, room.status]
+}
+
+/** Неуреден финал на мач (траен маркер room_status='finished'). */
+export type PendingRoomFinal = {
+  roomId: string
+  stateVersion: number
+  updatedAt: string
+  room: ServerRoom | null
+}
+
+export type PendingRoomFinalCursor = { updatedAt: string; roomId: string }
+
 export type ActiveRoomSnapshotRowRead = {
   stateVersion: number
   snapshotJson: string
+  roomStatus: string
 }
 
 export type ActiveRoomSnapshotStore = {
@@ -42,12 +115,19 @@ export type ActiveRoomSnapshotStore = {
   /** Етап 9Д.4Б: само четене на трайния ред (проверка при неясен запис). */
   readRoomRow: (roomId: string) => ActiveRoomSnapshotRowRead | null
   /**
-   * Етап 9Д.4Б: финал на мача (match-ended → status=finished) — изтрива реда
-   * САМО ако той още носи очакваното предишно състояние: същата стая, същата
-   * state_version и същия мач (game.startedAt). Връща броя изтрити редове:
-   * 1 = потвърден финал; 0 = няма доказателство (липсващ или чужд ред).
+   * Етап 9Д.4В: траен маркер за финала на мача (match-ended → status=finished):
+   * условно UPDATE на реда до приключилото състояние (room_status='finished',
+   * is_active=0) САМО ако редът още носи очакваната стая, предишната
+   * state_version и същия мач (game.startedAt). 1 = потвърден финал; 0 = няма
+   * доказателство. Маркерът остава до уреждането (completion ledger +
+   * изплащане/задържане) и се маха само от removeSettledFinal.
    */
-  removeFinishedRoom: (roomId: string, expectedStateVersion: number, expectedMatchStartedAt: number | null) => number
+  finalizeMatch: (candidate: ServerRoom, candidateJson: string, expectedStateVersion: number, expectedMatchStartedAt: number | null) => number
+  /** Етап 9Д.4В: маха маркера на УРЕДЕН финал (точната версия). Връща броя редове. */
+  removeSettledFinal: (roomId: string, stateVersion: number) => number
+  /** Етап 9Д.4В: неуредени финали — keyset по (updated_at, room_id), ограничено. */
+  listPendingFinals: (limit: number, after: PendingRoomFinalCursor | null) => PendingRoomFinal[]
+  /** Изтрива активния ред; трайният маркер на неуреден финал НЕ се трие оттук. */
   markRoomRemoved: (roomId: string) => void
   // Restart-safety recovery (виж production инцидента: completed турнирен
   // walkover/normal мач, чиято runtime стая никога не получи status='finished'
@@ -135,53 +215,7 @@ export async function createActiveRoomSnapshotStore(
     ORDER BY updated_at ASC;
   `)
 
-  const upsertRoomStatement = database.prepare(`
-    INSERT INTO active_room_snapshots (
-      room_id,
-      snapshot_version,
-      room_status,
-      game_phase,
-      state_version,
-      snapshot_json,
-      is_active,
-      finished_at,
-      removed_at
-    ) VALUES (
-      ?,
-      ?,
-      ?,
-      ?,
-      ?,
-      ?,
-      CASE WHEN ? = 'finished' THEN 0 ELSE 1 END,
-      CASE WHEN ? = 'finished' THEN CURRENT_TIMESTAMP ELSE NULL END,
-      NULL
-    )
-    ON CONFLICT(room_id) DO UPDATE SET
-      snapshot_version = excluded.snapshot_version,
-      room_status = excluded.room_status,
-      game_phase = excluded.game_phase,
-      state_version = excluded.state_version,
-      snapshot_json = excluded.snapshot_json,
-      is_active = CASE
-        WHEN excluded.room_status = 'finished' THEN 0
-        ELSE 1
-      END,
-      updated_at = CURRENT_TIMESTAMP,
-      finished_at = CASE
-        WHEN excluded.room_status = 'finished' THEN COALESCE(active_room_snapshots.finished_at, CURRENT_TIMESTAMP)
-        ELSE NULL
-      END,
-      removed_at = NULL
-    WHERE excluded.state_version > active_room_snapshots.state_version
-      OR active_room_snapshots.is_active = 0
-      OR active_room_snapshots.snapshot_version != excluded.snapshot_version
-      OR (
-        excluded.state_version = active_room_snapshots.state_version
-        AND json_remove(json_extract(active_room_snapshots.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
-          IS json_remove(json_extract(excluded.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
-      );
-  `)
+  const upsertRoomStatement = database.prepare(ROOM_SNAPSHOT_UPSERT_SQL)
 
   // Етап 9Д.4Б: монотонният UPSERT по-горе. Правила (без миграция, по
   // съществуващата колона state_version):
@@ -192,23 +226,52 @@ export async function createActiveRoomSnapshotStore(
   //    изместване на връзки, гласове за реванш, аватар, rebase при рестарт);
   //  - по-стара state_version или противоречиво състояние → 0 промени → отказ;
   //  - неактивен (is_active=0) или неподдържан snapshot_version ред не се пази
-  //    (той и без това не се зарежда при рестарт).
+  //    (той и без това не се зарежда при рестарт);
+  //  - Етап 9Д.4В: ред на приключил мач (room_status='finished') е траен маркер
+  //    за финала и НЕ се презаписва (реванш/нов мач — едва след уреждането).
   const readRoomRowStatement = database.prepare(`
-    SELECT state_version, snapshot_json
+    SELECT state_version, snapshot_json, room_status
     FROM active_room_snapshots
     WHERE room_id = ?;
   `)
 
-  const removeFinishedRoomStatement = database.prepare(`
-    DELETE FROM active_room_snapshots
+  const finalizeMatchStatement = database.prepare(`
+    UPDATE active_room_snapshots
+    SET snapshot_version = ?,
+        room_status = 'finished',
+        game_phase = ?,
+        state_version = ?,
+        snapshot_json = ?,
+        is_active = 0,
+        finished_at = CURRENT_TIMESTAMP,
+        updated_at = CURRENT_TIMESTAMP,
+        removed_at = NULL
     WHERE room_id = ?
+      AND room_status != 'finished'
       AND state_version = ?
       AND json_extract(snapshot_json, '$.game.startedAt') IS ?;
   `)
 
+  const removeSettledFinalStatement = database.prepare(`
+    DELETE FROM active_room_snapshots
+    WHERE room_id = ?
+      AND room_status = 'finished'
+      AND state_version = ?;
+  `)
+
+  const listPendingFinalsStatement = database.prepare(`
+    SELECT room_id, state_version, updated_at, snapshot_version, snapshot_json
+    FROM active_room_snapshots
+    WHERE room_status = 'finished'
+      AND (updated_at > ? OR (updated_at = ? AND room_id > ?))
+    ORDER BY updated_at ASC, room_id ASC
+    LIMIT ?;
+  `)
+
   const markRoomRemovedStatement = database.prepare(`
     DELETE FROM active_room_snapshots
-    WHERE room_id = ?;
+    WHERE room_id = ?
+      AND room_status != 'finished';
   `)
 
   const deactivateStaleCompletedTournamentRoomSnapshotsStatement = database.prepare(`
@@ -238,16 +301,7 @@ export async function createActiveRoomSnapshotStore(
     const stringifyStartedAt = performance.now()
     const snapshotJson = JSON.stringify(room)
     const writeStartedAt = performance.now()
-    const result = upsertRoomStatement.run(
-      room.id,
-      ACTIVE_ROOM_SNAPSHOT_VERSION,
-      room.status,
-      room.game.phase,
-      room.game.stateVersion,
-      snapshotJson,
-      room.status,
-      room.status,
-    ) as { changes?: number | bigint }
+    const result = upsertRoomStatement.run(...buildRoomSnapshotUpsertParams(room, snapshotJson)) as { changes?: number | bigint }
     if (Number(result.changes ?? 0) === 0) {
       const stored = readRoomRow(room.id)
       throw new RoomSnapshotWriteRejectedError(
@@ -270,13 +324,38 @@ export async function createActiveRoomSnapshotStore(
   }
 
   function readRoomRow(roomId: string): ActiveRoomSnapshotRowRead | null {
-    const row = readRoomRowStatement.get(roomId) as { state_version: number; snapshot_json: string } | undefined
-    return row === undefined ? null : { stateVersion: Number(row.state_version), snapshotJson: row.snapshot_json }
+    const row = readRoomRowStatement.get(roomId) as { state_version: number; snapshot_json: string; room_status: string } | undefined
+    return row === undefined ? null : { stateVersion: Number(row.state_version), snapshotJson: row.snapshot_json, roomStatus: row.room_status }
   }
 
-  function removeFinishedRoom(roomId: string, expectedStateVersion: number, expectedMatchStartedAt: number | null): number {
-    const result = removeFinishedRoomStatement.run(roomId, expectedStateVersion, expectedMatchStartedAt) as { changes?: number | bigint }
+  function finalizeMatch(candidate: ServerRoom, candidateJson: string, expectedStateVersion: number, expectedMatchStartedAt: number | null): number {
+    const result = finalizeMatchStatement.run(
+      ACTIVE_ROOM_SNAPSHOT_VERSION,
+      candidate.game.phase ?? null,
+      candidate.game.stateVersion,
+      candidateJson,
+      candidate.id,
+      expectedStateVersion,
+      expectedMatchStartedAt,
+    ) as { changes?: number | bigint }
     return Number(result.changes ?? 0)
+  }
+
+  function removeSettledFinal(roomId: string, stateVersion: number): number {
+    const result = removeSettledFinalStatement.run(roomId, stateVersion) as { changes?: number | bigint }
+    return Number(result.changes ?? 0)
+  }
+
+  function listPendingFinals(limit: number, after: PendingRoomFinalCursor | null): PendingRoomFinal[] {
+    const rows = listPendingFinalsStatement.all(after?.updatedAt ?? '', after?.updatedAt ?? '', after?.roomId ?? '', limit) as Array<{
+      room_id: string; state_version: number; updated_at: string; snapshot_version: number; snapshot_json: string
+    }>
+    return rows.map((row) => ({
+      roomId: row.room_id,
+      stateVersion: Number(row.state_version),
+      updatedAt: row.updated_at,
+      room: parseRoomSnapshot({ snapshot_version: row.snapshot_version, snapshot_json: row.snapshot_json }),
+    }))
   }
 
   function markRoomRemoved(roomId: string): void {
@@ -298,7 +377,9 @@ export async function createActiveRoomSnapshotStore(
     loadActiveRooms,
     upsertRoom,
     readRoomRow,
-    removeFinishedRoom,
+    finalizeMatch,
+    removeSettledFinal,
+    listPendingFinals,
     markRoomRemoved,
     deactivateStaleCompletedTournamentRoomSnapshots,
     close,
