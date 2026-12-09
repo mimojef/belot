@@ -381,6 +381,13 @@ export type ReconcileLegacySoloEntriesResult = {
   waitingTeamCreated: boolean
 }
 
+// Етап 9Д.2: допускане (по решение на викащия) на неуспешно изтичане на
+// поканите преди четене на показвания списък. true → грешката е обработена
+// (списъкът се връща без изтеклите покани); false → грешката се хвърля.
+export type PartnerInviteListExpiryOptions = {
+  tolerateExpiryFailure?: (error: unknown) => boolean
+}
+
 export type TournamentEconomyStore = {
   joinTournamentSoloAtomically: (
     tournamentId: TournamentId,
@@ -423,6 +430,7 @@ export type TournamentEconomyStore = {
   ) => TournamentPartnerInviteRecord[]
   listUndismissedPendingPartnerInvitesForProfile: (
     inviteeProfileId: ProfileId,
+    options?: PartnerInviteListExpiryOptions,
   ) => TournamentPartnerInviteRecord[]
   getPendingPartnerLeftNotices: (
     recipientProfileId: ProfileId,
@@ -2077,6 +2085,12 @@ export async function createTournamentEconomyStore(
       } catch {
         // keep original error
       }
+      // Етап 9Д.2: връзката е обща за целия store — незатворена транзакция
+      // би „погълнала“ следващите операции. Неизвестно състояние → не
+      // продължаваме (грешката става фатална, както досега).
+      if (database.isTransaction) {
+        throw new Error('tournament economy store: transaction still open after failed partner invite expiry')
+      }
       throw error
     }
   }
@@ -2956,12 +2970,32 @@ export async function createTournamentEconomyStore(
 
     listUndismissedPendingPartnerInvitesForProfile(
       inviteeProfileId: ProfileId,
+      options?: PartnerInviteListExpiryOptions,
     ): TournamentPartnerInviteRecord[] {
-      expireDuePartnerInvitesAtomicallyLocal()
+      let expiryApplied = true
+      try {
+        expireDuePartnerInvitesAtomicallyLocal()
+      } catch (error) {
+        // Етап 9Д.2: само ако викащият изрично го допуска (WS connect при
+        // SQLite грешка). Изтичането е само почистване на показвания списък:
+        // всяка мутация (създаване/приемане/отказ/отмяна на покана, записване,
+        // напускане с възстановяване, старт, отмяна) изпълнява изтичането
+        // САМА в своята BEGIN IMMEDIATE транзакция, а приемането проверява
+        // expires_at отделно. Тук не се приема нито успех, нито неуспех на
+        // транзакцията — четем текущото потвърдено състояние.
+        if (options?.tolerateExpiryFailure === undefined || !options.tolerateExpiryFailure(error)) throw error
+        expiryApplied = false
+      }
       const rows = selectUndismissedPendingInvitesForProfileStatement.all(
         inviteeProfileId,
       ) as TournamentPartnerInviteRow[]
-      return rows.map(toTournamentPartnerInviteRecord)
+      if (expiryApplied) return rows.map(toTournamentPartnerInviteRecord)
+      // Без изтичане: изтекли (но още 'pending' в базата) покани НЕ се показват —
+      // същото условие като в acceptPartnerInviteAtomically (expires_at <= now).
+      const nowMs = Date.now()
+      return rows
+        .filter((row) => new Date(dbDateToUtc(row.expires_at)).getTime() > nowMs)
+        .map(toTournamentPartnerInviteRecord)
     },
 
     // Durable "партньорът ти се отписа" известия (§ "PARTNER-LEFT

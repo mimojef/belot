@@ -359,7 +359,20 @@ export async function createSupportStore(databaseFilePath: string, deps: Support
       db.exec('COMMIT;')
       return result
     } catch (error) {
-      db.exec('ROLLBACK;')
+      // Етап 9Д.2: ROLLBACK само ако транзакцията още е отворена (ако SQLite
+      // вече я е прекратил, оригиналната грешка НЕ се заменя с „no
+      // transaction is active“). Остане ли отворена — фатално: връзката е обща
+      // за store-а и би задържала write lock-а на базата.
+      if (db.isTransaction) {
+        try {
+          db.exec('ROLLBACK;')
+        } catch {
+          // проверява се по-долу
+        }
+        if (db.isTransaction) {
+          throw new Error('support store: transaction still open after failed transaction')
+        }
+      }
       throw error
     }
   }

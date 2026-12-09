@@ -404,7 +404,20 @@ export async function createMissionStore(
       setAdminSettingStatement.run('last_mission_reset_date', today)
       database.exec('COMMIT')
     } catch (err) {
-      database.exec('ROLLBACK')
+      // Етап 9Д.2: ROLLBACK само ако транзакцията още е отворена (ако SQLite
+      // вече я е прекратил, оригиналната грешка НЕ се заменя с „no
+      // transaction is active“). Остане ли отворена — фатално: връзката е обща
+      // за store-а и би задържала write lock-а на базата.
+      if (database.isTransaction) {
+        try {
+          database.exec('ROLLBACK')
+        } catch {
+          // проверява се по-долу
+        }
+        if (database.isTransaction) {
+          throw new Error('mission store: transaction still open after failed staged mission promotion')
+        }
+      }
       throw err
     }
   }

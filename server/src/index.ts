@@ -29,6 +29,7 @@ import {
   formatWsHandlerErrorLogLine,
   type ResumeRoomDiagnostic,
 } from './diagnostics/reconnectDiagnostics.js'
+import { createSqliteErrorDiagnostics, type SqliteGuardedOperation } from './diagnostics/sqliteErrorDiagnostics.js'
 import { evaluateSilentActiveRoomReconnect, type SilentReconnectDecision } from './game/evaluateSilentActiveRoomReconnect.js'
 import { createConnectedAuthRefFactory } from './core/connectedAuthRef.js'
 import { createReconnectAttemptProofStore } from './core/reconnectAttemptProofs.js'
@@ -990,6 +991,41 @@ function timedTimerCallback(label: string, fn: () => void): () => void {
   return () => mainThreadTimings.time('timer', label, fn)
 }
 
+// Етап 9Д.2 — SQLite грешки по операция (само памет + console; виж
+// diagnostics/sqliteErrorDiagnostics.ts). Ползва се само там, където
+// безопасното продължаване е доказано.
+const sqliteErrorDiagnostics = createSqliteErrorDiagnostics({
+  write: (line) => console.error(line),
+})
+
+/**
+ * Некритична периодична SQLite операция: при ДОПУСТИМА SQLite грешка
+ * изпълнението се пропуска до следващия редовен цикъл (без повторен опит
+ * извън графика), грешката се отчита, таймерът продължава. Всичко друго
+ * (не-SQLite грешки, повредена база) продължава нагоре както досега.
+ */
+function runNonCriticalSqliteJob(operation: SqliteGuardedOperation, job: () => void): boolean {
+  try {
+    job()
+  } catch (error) {
+    if (!sqliteErrorDiagnostics.tolerate(operation, error, 'skipped_until_next_cycle')) throw error
+    return false
+  }
+  sqliteErrorDiagnostics.recordSuccess(operation)
+  return true
+}
+
+const MONITORING_HISTORY_INTERVAL_MS = parsePositiveIntegerEnv(
+  'MONITORING_HISTORY_INTERVAL_MS',
+  process.env.MONITORING_HISTORY_INTERVAL_MS,
+  60_000,
+)
+const CATALOG_BOT_REFILL_INTERVAL_MS = parsePositiveIntegerEnv(
+  'CATALOG_BOT_REFILL_INTERVAL_MS',
+  process.env.CATALOG_BOT_REFILL_INTERVAL_MS,
+  5 * 60 * 1000,
+)
+
 // Human gameplay фаза: записва (now - startedAt) и връща now за следващата фаза.
 function recordGameplayPhase(label: string, startedAt: number): number {
   return mainThreadTimings.recordSince('gameplay', label, startedAt)
@@ -1241,8 +1277,12 @@ catalogBotRefillInterval = timedSetInterval('catalogBotRefill', () => {
     return
   }
 
-  playerProgressStore.refillCatalogBotWallets()
-}, 5 * 60 * 1000)
+  // Етап 9Д.2: една autocommit UPDATE заявка с абсолютна стойност
+  // (баланс < 5000 → 50000) само за каталожните ботове — няма отворена
+  // транзакция след грешка, повторното изпълнение е идемпотентно; при грешка
+  // се изпълнява отново едва в следващия редовен цикъл.
+  runNonCriticalSqliteJob('playerProgress.refillCatalogBotWallets', () => playerProgressStore.refillCatalogBotWallets())
+}, CATALOG_BOT_REFILL_INTERVAL_MS)
 
 const cleanedUpTempBots = playerProgressStore.cleanupAllTemporaryBotProfiles()
 if (cleanedUpTempBots > 0) {
@@ -4514,7 +4554,12 @@ function runSupportCleanup(): void {
     return
   }
 
-  const deleted = supportStore.cleanupInactiveConversations()
+  // Етап 9Д.2: една BEGIN IMMEDIATE транзакция с ROLLBACK при грешка; при
+  // SQLite грешка почистването се изпълнява в следващия ден (идемпотентно).
+  let deleted = 0
+  runNonCriticalSqliteJob('support.cleanupInactiveConversations', () => {
+    deleted = supportStore.cleanupInactiveConversations()
+  })
   if (deleted > 0) {
     console.log(`[support] Cleanup: deleted ${deleted} messages from inactive resolved conversations`)
   }
@@ -5056,7 +5101,11 @@ function scheduleMidnightMissionRotation(): void {
     }
 
     console.log('[missions] Midnight rotation: running')
-    missionStore.maybePromoteStaged()
+    // Етап 9Д.2: ротацията е една транзакция с ROLLBACK при грешка и е
+    // идемпотентна (last_mission_reset_date). При SQLite грешка се изпълнява
+    // от първото GET /api/missions/daily (същото лениво извикване, както
+    // досега), а таймерът се пренасрочва за следващата полунощ, вместо да спре.
+    runNonCriticalSqliteJob('missions.midnightRotation', () => missionStore.maybePromoteStaged())
     scheduleMidnightMissionRotation()
   }, delay)
 }
@@ -27616,6 +27665,22 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
     return
   }
 
+  // Етап 9Д.2: удостоверяването, бан и pending moderation проверките са
+  // задължителни. SQLite грешка тук → връзката се отказва контролирано
+  // (преди каквато и да е регистрация), никога не продължава като гост.
+  let authSession: ReturnType<typeof authStore.getSession>
+  try {
+    authSession = resolveWsConnectAuthSession(socket, request)
+  } catch (error) {
+    if (!sqliteErrorDiagnostics.tolerate('wsConnect.auth', error, 'connection_refused')) throw error
+    socket.close(1013, 'server_unavailable')
+    return
+  }
+  sqliteErrorDiagnostics.recordSuccess('wsConnect.auth')
+  handleWsConnectionAuthenticated(socket, request, authSession)
+}
+
+function resolveWsConnectAuthSession(socket: WebSocket, request: IncomingMessage): ReturnType<typeof authStore.getSession> {
   let authSession = authStore.getSession(
     getSessionTokenFromCookieHeader(request.headers.cookie),
   )
@@ -27667,6 +27732,14 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
     }
   }
 
+  return authSession
+}
+
+function handleWsConnectionAuthenticated(
+  socket: WebSocket,
+  request: IncomingMessage,
+  authSession: ReturnType<typeof authStore.getSession>,
+): void {
   const connection = createServerConnection({
     remoteAddress: request.socket.remoteAddress ?? null,
     userAgent:
@@ -27745,194 +27818,231 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
   // reconnect/refresh; после идват само обновявания при промяна.
   sendJsonMessage(socket, buildMatchmakingWaitingCountsMessage())
 
-  if (connection.profileId !== null) {
-    if (!sendSessionInGameIfNeeded(connection.id, connection.profileId)) {
-      displaceProfileConnections(connection.profileId, connection.id)
-      svaraLobby.reconnect(connection.id)
-    }
+  // Етап 9Д.2: bootstrap flush-ът е след регистрацията на връзката. Допустима
+  // SQLite грешка тук (извън изрично обработените по-долу) → връзката се
+  // отказва контролирано СЛЕД закачането на close handler-а (terminate по-долу),
+  // така че обичайното почистване при затваряне премахва цялата регистрация.
+  // Всяка друга грешка продължава нагоре както досега.
+  let bootstrapRefused = false
+  try {
+    if (connection.profileId !== null) {
+      if (!sendSessionInGameIfNeeded(connection.id, connection.profileId)) {
+        displaceProfileConnections(connection.profileId, connection.id)
+        svaraLobby.reconnect(connection.id)
+      }
 
-    const pendingFriendships = friendshipStore.listForProfile(connection.profileId)
-    if (pendingFriendships.incomingPending.length > 0) {
-      sendJsonMessage(socket, {
-        type: 'pending_friend_requests',
-        requests: pendingFriendships.incomingPending.map((r) => ({
-          friendshipId: r.friendshipId,
-          fromProfileId: r.profile.profileId ?? '',
-          fromDisplayName: r.profile.displayName,
-          fromAvatarUrl: r.profile.avatarUrl,
-        })),
-      })
-    }
-
-    const unreadAcceptances = friendshipStore.getUnreadAcceptances(connection.profileId)
-    if (unreadAcceptances.length > 0) {
-      sendJsonMessage(socket, {
-        type: 'pending_acceptance_notifications',
-        notifications: unreadAcceptances.map((n) => ({
-          friendshipId: n.friendshipId,
-          fromProfileId: n.friendProfile.profileId ?? '',
-          fromDisplayName: n.friendProfile.displayName,
-          fromAvatarUrl: n.friendProfile.avatarUrl,
-        })),
-      })
-    }
-
-    const pendingGifts = yellowCoinGiftStore.getPendingGiftNotifications(connection.profileId)
-    if (pendingGifts.length > 0) {
-      sendJsonMessage(socket, {
-        type: 'pending_gift_notifications',
-        gifts: pendingGifts,
-      })
-    }
-
-    // Огледално на pendingGifts по-горе, но за virtual item подаръци
-    // (gift_item_delivery_log, giftItemStore.ts) — ОТДЕЛЕН domain от
-    // yellow-coin gift системата.
-    const pendingGiftItems = giftItemStore.getPendingDeliveries(connection.profileId)
-    if (pendingGiftItems.length > 0) {
-      sendJsonMessage(socket, {
-        type: 'pending_gift_item_notifications',
-        deliveries: pendingGiftItems,
-      })
-    }
-
-    // "Подари авоари" (§8 в брифа) — durable paid gift notification bootstrap
-    // flush, ОТДЕЛЕН domain от pendingGifts (служебно "Подари жълтици") И
-    // pendingGiftItems (Item Gift System) по-горе. Reuse-ва established
-    // "unread-only fetch при всеки connect/reconnect" pattern.
-    const pendingPaidGiftNotifications = paidGiftNotificationStore.getPendingNotifications(connection.profileId)
-    if (pendingPaidGiftNotifications.length > 0) {
-      sendJsonMessage(socket, {
-        type: 'pending_paid_gift_notifications',
-        notifications: pendingPaidGiftNotifications.map((n) => ({
-          purchaseId: n.purchaseId,
-          purchaseType: n.purchaseType,
-          bodyText: n.bodyText,
-        })),
-      })
-    }
-
-    // Фаза 9 — durable "поздравления за действително предоставени
-    // кампанийни награди" bootstrap flush, mirror на
-    // pendingPaidGiftNotifications по-горе (ОТДЕЛЕН domain). Fires на ВСЯКА
-    // нова WS connection (fresh login И reconnect след drop) — покрива §8's
-    // "преживява logout/login/reconnect/restart" изисквания без polling:
-    // известието остава 'pending' в DB до explicit ack, затова просто ще се
-    // появи пак при следващия connect, ако клиентът не е успял да го
-    // покаже/потвърди. campaignCreditStore е null когато
-    // CAMPAIGNS_FEATURE_ENABLED е изключен — guard-ваме явно (§14, без
-    // ненужна DB заявка).
-    if (campaignCreditStore !== null) {
-      const pendingCampaignRewardNotifications = campaignCreditStore.listPendingNotifications(connection.profileId)
-      if (pendingCampaignRewardNotifications.length > 0) {
+      const pendingFriendships = friendshipStore.listForProfile(connection.profileId)
+      if (pendingFriendships.incomingPending.length > 0) {
         sendJsonMessage(socket, {
-          type: 'pending_campaign_reward_notifications',
-          notifications: pendingCampaignRewardNotifications.map((n) => ({
-            notificationId: n.notificationId,
-            campaignId: n.campaignId,
-            payload: n.payload,
+          type: 'pending_friend_requests',
+          requests: pendingFriendships.incomingPending.map((r) => ({
+            friendshipId: r.friendshipId,
+            fromProfileId: r.profile.profileId ?? '',
+            fromDisplayName: r.profile.displayName,
+            fromAvatarUrl: r.profile.avatarUrl,
           })),
         })
       }
-    }
 
-    // Durable "партньорът ти се отписа" flush (§ "PARTNER-LEFT NOTIFICATION
-    // ТРЯБВА Е DURABLE") — огледално на pendingGifts по-горе: ако recipient-ът
-    // е бил offline в момента на committed auto-release, известието чака тук
-    // с delivered_at=NULL до точно този login/reconnect. Маркираме delivered
-    // веднага след push-а, за да не се доставя повторно при следващ
-    // login/multi-tab reconnect (същия idempotency контракт като gift log-а).
-    const pendingPartnerLeftNotices = tournamentEconomyStore.getPendingPartnerLeftNotices(connection.profileId)
-    for (const notice of pendingPartnerLeftNotices) {
-      sendJsonMessage(socket, {
-        type: 'tournament_economy_notice',
-        eventId: randomUUID(),
-        tournamentId: notice.tournamentId,
-        reason: 'partner_left',
-        amount: notice.refundedAmount,
-        occurredAt: new Date().toISOString(),
-      })
-      tournamentEconomyStore.markPartnerLeftNoticeDelivered(notice.noticeId, connection.profileId)
-    }
-
-    // Durable auto-cancel refund flush (§"OFFLINE USER"/"EXACTLY ONCE" в
-    // допълнението за "Турнирът е анулиран..." известието) — огледално на
-    // pendingPartnerLeftNotices по-горе: ако recipient-ът е бил offline в
-    // момента на committed fill-timeout/scheduled-underfilled auto-cancel,
-    // известието чака тук до точно този login/reconnect. Маркираме delivered
-    // веднага след push-а — same idempotency контракт.
-    const pendingTournamentEconomyNotices = tournamentEconomyStore.getPendingTournamentEconomyNotices(connection.profileId)
-    for (const notice of pendingTournamentEconomyNotices) {
-      sendJsonMessage(socket, {
-        type: 'tournament_economy_notice',
-        eventId: randomUUID(),
-        tournamentId: notice.tournamentId,
-        reason: notice.reason,
-        amount: notice.refundedAmount,
-        occurredAt: new Date().toISOString(),
-      })
-      tournamentEconomyStore.markTournamentEconomyNoticeDelivered(notice.noticeId, connection.profileId)
-    }
-
-    const undismissedPartnerInvites = tournamentEconomyStore
-      .listUndismissedPendingPartnerInvitesForProfile(connection.profileId)
-    for (const invite of undismissedPartnerInvites) {
-      sendJsonMessage(socket, {
-        type: 'tournament_partner_invite_received',
-        invite: buildTournamentPartnerInviteDto(invite),
-      })
-    }
-
-    const tournamentAssignment = tournamentCoordinator?.getAssignmentForProfile(connection.profileId)
-    if (tournamentAssignment !== undefined && tournamentAssignment !== null) {
-      sendJsonMessage(socket, {
-        type: 'tournament_match_assigned',
-        assignment: tournamentAssignment,
-      })
-    } else {
-      // Login/reconnect докато профилът е между кръгове (STATE A/B —
-      // §"НЕ ВРЪЗВАЙ BLOCKING MODAL САМО С ACTIVE ROOM" в допълнението):
-      // tournament_match_assigned по-горе покрива само gameplay/attendance/
-      // countdown (реален runnable match). Тук покриваме случая, когато
-      // профилът все още е 'confirmed'/'finalist' в активен турнир, но
-      // няма runnable match в момента (sibling още играе, ИЛИ next round
-      // room вече е готов) — клиентът получава само tournamentId и сам
-      // resolve-ва точния destination (STATE A/STATE B) чрез
-      // authoritative GET /api/tournaments/:id (myInterRoundWaiting).
-      const activeTournamentId = tournamentCoordinator?.getActiveTournamentIdForProfile(connection.profileId)
-      if (activeTournamentId !== undefined && activeTournamentId !== null) {
+      const unreadAcceptances = friendshipStore.getUnreadAcceptances(connection.profileId)
+      if (unreadAcceptances.length > 0) {
         sendJsonMessage(socket, {
-          type: 'tournament_active_participation',
-          tournamentId: activeTournamentId,
+          type: 'pending_acceptance_notifications',
+          notifications: unreadAcceptances.map((n) => ({
+            friendshipId: n.friendshipId,
+            fromProfileId: n.friendProfile.profileId ?? '',
+            fromDisplayName: n.friendProfile.displayName,
+            fromAvatarUrl: n.friendProfile.avatarUrl,
+          })),
         })
       }
-    }
 
-    // "Рекламни кампании" delivery Checkpoint A (connect/bootstrap/reconnect)
-    // — виж delivery state machine брифа. Ако профилът в момента е в активна
-    // игра, НЕ push-ваме тук — ще го хване Checkpoint B при реален Lobby
-    // entry (switchToLobby hook, request_pending_ad_campaigns). DB е source
-    // of truth — listPendingDispatchesForProfile вече филтрира изтрити
-    // campaigns и dismissed/clicked dispatches за този profile.
-    if (!isProfileInActiveGame(connection.profileId)) {
-      const pendingAdCampaigns = adCampaignsStore.listPendingDispatchesForProfile(connection.profileId)
-      if (pendingAdCampaigns.length > 0) {
+      const pendingGifts = yellowCoinGiftStore.getPendingGiftNotifications(connection.profileId)
+      if (pendingGifts.length > 0) {
         sendJsonMessage(socket, {
-          type: 'ad_campaign_pending_ads',
-          dispatches: pendingAdCampaigns,
+          type: 'pending_gift_notifications',
+          gifts: pendingGifts,
         })
       }
-    }
 
-    // Непотвърдени известия за приключил мют (офлайн доставка / refresh /
-    // reconnect). НАРОЧНО и по време на активна игра — popup-ът е глобален
-    // и не пипа gameplay. Грешка тук не бива да проваля connect bootstrap-а.
-    try {
-      deliverPendingMuteEndNotices(connection.profileId, socket)
-    } catch (error) {
-      console.error('[mute-end-notices] connect delivery failed', error instanceof Error ? error.message : String(error))
+      // Огледално на pendingGifts по-горе, но за virtual item подаръци
+      // (gift_item_delivery_log, giftItemStore.ts) — ОТДЕЛЕН domain от
+      // yellow-coin gift системата.
+      const pendingGiftItems = giftItemStore.getPendingDeliveries(connection.profileId)
+      if (pendingGiftItems.length > 0) {
+        sendJsonMessage(socket, {
+          type: 'pending_gift_item_notifications',
+          deliveries: pendingGiftItems,
+        })
+      }
+
+      // "Подари авоари" (§8 в брифа) — durable paid gift notification bootstrap
+      // flush, ОТДЕЛЕН domain от pendingGifts (служебно "Подари жълтици") И
+      // pendingGiftItems (Item Gift System) по-горе. Reuse-ва established
+      // "unread-only fetch при всеки connect/reconnect" pattern.
+      const pendingPaidGiftNotifications = paidGiftNotificationStore.getPendingNotifications(connection.profileId)
+      if (pendingPaidGiftNotifications.length > 0) {
+        sendJsonMessage(socket, {
+          type: 'pending_paid_gift_notifications',
+          notifications: pendingPaidGiftNotifications.map((n) => ({
+            purchaseId: n.purchaseId,
+            purchaseType: n.purchaseType,
+            bodyText: n.bodyText,
+          })),
+        })
+      }
+
+      // Фаза 9 — durable "поздравления за действително предоставени
+      // кампанийни награди" bootstrap flush, mirror на
+      // pendingPaidGiftNotifications по-горе (ОТДЕЛЕН domain). Fires на ВСЯКА
+      // нова WS connection (fresh login И reconnect след drop) — покрива §8's
+      // "преживява logout/login/reconnect/restart" изисквания без polling:
+      // известието остава 'pending' в DB до explicit ack, затова просто ще се
+      // появи пак при следващия connect, ако клиентът не е успял да го
+      // покаже/потвърди. campaignCreditStore е null когато
+      // CAMPAIGNS_FEATURE_ENABLED е изключен — guard-ваме явно (§14, без
+      // ненужна DB заявка).
+      if (campaignCreditStore !== null) {
+        const pendingCampaignRewardNotifications = campaignCreditStore.listPendingNotifications(connection.profileId)
+        if (pendingCampaignRewardNotifications.length > 0) {
+          sendJsonMessage(socket, {
+            type: 'pending_campaign_reward_notifications',
+            notifications: pendingCampaignRewardNotifications.map((n) => ({
+              notificationId: n.notificationId,
+              campaignId: n.campaignId,
+              payload: n.payload,
+            })),
+          })
+        }
+      }
+
+      // Durable "партньорът ти се отписа" flush (§ "PARTNER-LEFT NOTIFICATION
+      // ТРЯБВА Е DURABLE") — огледално на pendingGifts по-горе: ако recipient-ът
+      // е бил offline в момента на committed auto-release, известието чака тук
+      // с delivered_at=NULL до точно този login/reconnect. Маркираме delivered
+      // веднага след push-а, за да не се доставя повторно при следващ
+      // login/multi-tab reconnect (същия idempotency контракт като gift log-а).
+      const pendingPartnerLeftNotices = tournamentEconomyStore.getPendingPartnerLeftNotices(connection.profileId)
+      for (const notice of pendingPartnerLeftNotices) {
+        sendJsonMessage(socket, {
+          type: 'tournament_economy_notice',
+          eventId: randomUUID(),
+          tournamentId: notice.tournamentId,
+          reason: 'partner_left',
+          amount: notice.refundedAmount,
+          occurredAt: new Date().toISOString(),
+        })
+        // Етап 9Д.2: известието вече е изпратено; при SQLite грешка остава
+        // недоставено в базата и се изпраща пак при следващо свързване (само
+        // известие — възстановяването на сумата вече е потвърдено).
+        try {
+          tournamentEconomyStore.markPartnerLeftNoticeDelivered(notice.noticeId, connection.profileId)
+          sqliteErrorDiagnostics.recordSuccess('wsConnect.markPartnerLeftNoticeDelivered')
+        } catch (error) {
+          if (!sqliteErrorDiagnostics.tolerate('wsConnect.markPartnerLeftNoticeDelivered', error, 'delivery_retried_on_next_connect')) throw error
+        }
+      }
+
+      // Durable auto-cancel refund flush (§"OFFLINE USER"/"EXACTLY ONCE" в
+      // допълнението за "Турнирът е анулиран..." известието) — огледално на
+      // pendingPartnerLeftNotices по-горе: ако recipient-ът е бил offline в
+      // момента на committed fill-timeout/scheduled-underfilled auto-cancel,
+      // известието чака тук до точно този login/reconnect. Маркираме delivered
+      // веднага след push-а — same idempotency контракт.
+      const pendingTournamentEconomyNotices = tournamentEconomyStore.getPendingTournamentEconomyNotices(connection.profileId)
+      for (const notice of pendingTournamentEconomyNotices) {
+        sendJsonMessage(socket, {
+          type: 'tournament_economy_notice',
+          eventId: randomUUID(),
+          tournamentId: notice.tournamentId,
+          reason: notice.reason,
+          amount: notice.refundedAmount,
+          occurredAt: new Date().toISOString(),
+        })
+        // Етап 9Д.2: както по-горе — известие, при грешка се доставя пак.
+        try {
+          tournamentEconomyStore.markTournamentEconomyNoticeDelivered(notice.noticeId, connection.profileId)
+          sqliteErrorDiagnostics.recordSuccess('wsConnect.markTournamentEconomyNoticeDelivered')
+        } catch (error) {
+          if (!sqliteErrorDiagnostics.tolerate('wsConnect.markTournamentEconomyNoticeDelivered', error, 'delivery_retried_on_next_connect')) throw error
+        }
+      }
+
+      // Етап 9Д.2: изтичането на поканите (BEGIN IMMEDIATE) е само почистване
+      // на показвания списък — всяка мутация на покани/записвания/такси го
+      // прави сама в своята транзакция. При допустима SQLite грешка списъкът
+      // се връща без изтеклите покани (без запис); иначе грешката продължава.
+      let partnerInviteExpiryDegraded = false
+      const undismissedPartnerInvites = tournamentEconomyStore
+        .listUndismissedPendingPartnerInvitesForProfile(connection.profileId, {
+          tolerateExpiryFailure: (error) => {
+            partnerInviteExpiryDegraded = sqliteErrorDiagnostics.tolerate('wsConnect.expirePartnerInvites', error, 'degraded_read_only')
+            return partnerInviteExpiryDegraded
+          },
+        })
+      if (!partnerInviteExpiryDegraded) sqliteErrorDiagnostics.recordSuccess('wsConnect.expirePartnerInvites')
+      for (const invite of undismissedPartnerInvites) {
+        sendJsonMessage(socket, {
+          type: 'tournament_partner_invite_received',
+          invite: buildTournamentPartnerInviteDto(invite),
+        })
+      }
+
+      const tournamentAssignment = tournamentCoordinator?.getAssignmentForProfile(connection.profileId)
+      if (tournamentAssignment !== undefined && tournamentAssignment !== null) {
+        sendJsonMessage(socket, {
+          type: 'tournament_match_assigned',
+          assignment: tournamentAssignment,
+        })
+      } else {
+        // Login/reconnect докато профилът е между кръгове (STATE A/B —
+        // §"НЕ ВРЪЗВАЙ BLOCKING MODAL САМО С ACTIVE ROOM" в допълнението):
+        // tournament_match_assigned по-горе покрива само gameplay/attendance/
+        // countdown (реален runnable match). Тук покриваме случая, когато
+        // профилът все още е 'confirmed'/'finalist' в активен турнир, но
+        // няма runnable match в момента (sibling още играе, ИЛИ next round
+        // room вече е готов) — клиентът получава само tournamentId и сам
+        // resolve-ва точния destination (STATE A/STATE B) чрез
+        // authoritative GET /api/tournaments/:id (myInterRoundWaiting).
+        const activeTournamentId = tournamentCoordinator?.getActiveTournamentIdForProfile(connection.profileId)
+        if (activeTournamentId !== undefined && activeTournamentId !== null) {
+          sendJsonMessage(socket, {
+            type: 'tournament_active_participation',
+            tournamentId: activeTournamentId,
+          })
+        }
+      }
+
+      // "Рекламни кампании" delivery Checkpoint A (connect/bootstrap/reconnect)
+      // — виж delivery state machine брифа. Ако профилът в момента е в активна
+      // игра, НЕ push-ваме тук — ще го хване Checkpoint B при реален Lobby
+      // entry (switchToLobby hook, request_pending_ad_campaigns). DB е source
+      // of truth — listPendingDispatchesForProfile вече филтрира изтрити
+      // campaigns и dismissed/clicked dispatches за този profile.
+      if (!isProfileInActiveGame(connection.profileId)) {
+        const pendingAdCampaigns = adCampaignsStore.listPendingDispatchesForProfile(connection.profileId)
+        if (pendingAdCampaigns.length > 0) {
+          sendJsonMessage(socket, {
+            type: 'ad_campaign_pending_ads',
+            dispatches: pendingAdCampaigns,
+          })
+        }
+      }
+
+      // Непотвърдени известия за приключил мют (офлайн доставка / refresh /
+      // reconnect). НАРОЧНО и по време на активна игра — popup-ът е глобален
+      // и не пипа gameplay. Грешка тук не бива да проваля connect bootstrap-а.
+      try {
+        deliverPendingMuteEndNotices(connection.profileId, socket)
+      } catch (error) {
+        console.error('[mute-end-notices] connect delivery failed', error instanceof Error ? error.message : String(error))
+      }
     }
+  } catch (error) {
+    if (!sqliteErrorDiagnostics.tolerate('wsConnect.bootstrap', error, 'connection_refused')) throw error
+    bootstrapRefused = true
   }
+  if (!bootstrapRefused) sqliteErrorDiagnostics.recordSuccess('wsConnect.bootstrap')
 
   socket.on('message', (raw: RawData) => {
     // Phase 0B — sync handler duration по parse-нат ClientMessage type.
@@ -32633,6 +32743,12 @@ function handleWsConnectionUnmeasured(socket: WebSocket, request: IncomingMessag
   socket.on('error', (error) => {
     console.error(`[ws] client error: ${connection.id}`, error)
   })
+
+  // Етап 9Д.2: контролиран отказ след SQLite грешка в bootstrap-а — close
+  // handler-ът по-горе вече е закачен и при terminate премахва регистрацията
+  // (serverState, socketRegistry, Свара, абонаменти) по обичайния път.
+  // terminate (а не close) — без нови съобщения от тази връзка след отказа.
+  if (bootstrapRefused) socket.terminate()
 }
 
 // ─── Game worker lifecycle ────────────────────────────────────────────────────
@@ -33122,14 +33238,17 @@ try {
 
   monitoringHistoryIntervalId = setInterval(() => {
     if (monitoringSampler === null || monitoringHistoryStore === null) return
+    // Етап 9Д.2: една autocommit INSERT заявка на мониторингова проба — при
+    // SQLite грешка пробата се губи (без повторен опит), следващата е след 60 s.
     backgroundJobMetrics.recordSync('monitoringHistoryPersist', () => {
-      monitoringHistoryStore?.record(monitoringSampler!.getSnapshot())
+      runNonCriticalSqliteJob('monitoringHistory.record', () => monitoringHistoryStore?.record(monitoringSampler!.getSnapshot()))
     })
-  }, 60_000)
+  }, MONITORING_HISTORY_INTERVAL_MS)
 
   monitoringHistoryPurgeIntervalId = setInterval(() => {
+    // Етап 9Д.2: една autocommit DELETE по срок на пазене — идемпотентна.
     backgroundJobMetrics.recordSync('monitoringHistoryPurge', () => {
-      monitoringHistoryStore?.purgeOlderThan(getDefaultRetentionCutoffMs())
+      runNonCriticalSqliteJob('monitoringHistory.purge', () => monitoringHistoryStore?.purgeOlderThan(getDefaultRetentionCutoffMs()))
     })
   }, 60 * 60 * 1000)
 
@@ -33325,7 +33444,10 @@ try {
   }, CPU_INCIDENT_SAMPLING.bucketMs)
 
   cpuIncidentPurgeIntervalId = timedSetInterval('cpuIncidentPurge', () => {
-    cpuIncidentStore?.purgeOlderThan(getDefaultSummaryRetentionCutoffMs(), getDefaultTimelineRetentionCutoffMs())
+    // Етап 9Д.2: три независими autocommit DELETE по срок на пазене —
+    // частично изпълнение е безвредно, следващият час продължава.
+    runNonCriticalSqliteJob('cpuIncident.purge', () =>
+      cpuIncidentStore?.purgeOlderThan(getDefaultSummaryRetentionCutoffMs(), getDefaultTimelineRetentionCutoffMs()))
   }, 60 * 60 * 1000)
 
   console.log('[monitoring] CPU incident forensics started (1s sample, 10s bucket, 90d/14d retention)')
