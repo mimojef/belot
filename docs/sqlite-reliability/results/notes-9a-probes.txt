@@ -1,0 +1,14 @@
+Етап 9А — допълнителни проби (08.12.2026), записани за справка.
+
+1) Подразбиращи се настройки на node:sqlite (Node v24.22.3, SQLite 3.54.1), нова връзка + WAL:
+   synchronous=2 (FULL), busy_timeout=0, wal_autocheckpoint=1000, cache_size=-2000 (2 MB),
+   page_size=4096, journal_size_limit=-1, auto_vacuum=0, mmap_size=0, temp_store=0
+   compile: DEFAULT_SYNCHRONOUS=2 DEFAULT_WAL_SYNCHRONOUS=2 DEFAULT_WAL_AUTOCHECKPOINT=1000 TEMP_STORE=1
+
+2) Локална dev база (само четене) — размери на snapshot-ите на Свара:
+   revision 90 → 86 KB; 160 → 148 KB; 198 → 187 KB; 238 → 224 KB (≈0.94 KB на ревизия)
+   при rev 238: processedCommands 120 KB (53%), ledger 61 KB (27%), history 42 KB (18%)
+   active_room_snapshots и active_ludo_match_snapshots: празни локално (няма данни за Белот/Човече)
+
+3) serializeSvaraStoredMatch (replacer + validate) върху реалните локални snapshot-и (svaraSerialize.mts):
+   52 KB 0.77 ms; 145 KB 1.83 ms; 219 KB 2.5 ms (обикновен JSON.stringify 0.26–1.48 ms; validate 0.05–0.16 ms)

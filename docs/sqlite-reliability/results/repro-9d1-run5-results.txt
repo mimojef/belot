@@ -1,0 +1,16 @@
+# Етап 9Д.1 — RESULT редовете от пускане 5 (вж. README за известните грешки в проверките на скрипта)
+[  46.35] LOCK acquired (S1 карта)
+[  46.79] RESULT CONFIRMED B-S1a карта при lock: RAM + broadcast, без траен запис: broadcast=true persistErrors+1 db.stateVersion 12->12 db.cardStillInHand=true errLine=[room-snapshot] failed to persist room=89f83cc7-d6c0-4d0b-ba85-4ae10767db09 Error: database is locked
+[  49.31] LOCK released (S1 карта, 2954 ms)
+[  49.31] RESULT CONFIRMED B-S1b event loop при lock (ping RTT max): 91 ms
+[  50.87] RESULT CONFIRMED B-S1c следващ успешен запис възстановява трайното състояние: db.stateVersion=14 cardInDbHand=false
+[  53.20] LOCK acquired (S5 reconnect)
+[  53.76] LOCK released (S5 reconnect, 556 ms)
+[  53.76] RESULT CONFIRMED B-S5 reconnect при lock: response=room_resumed newPersistErrors=52 pingMax=35 ms
+[ 128.88] LOCK acquired (S3 край на раздаване)
+[ 132.97] LOCK released (S3 край на раздаване, 4087 ms)
+[ 133.03] RESULT NOT-CONFIRMED B-S3 край на раздаване при lock: worker tick е fail-closed: phaseDuringLock=playing scoringBroadcastDuringLock=true tickPersistFailures+9 db.phase=playing db.tricks=7 phaseAfterRelease=scoring pingMax=17 ms
+[ 133.04] LOCK acquired (S4 точкуване {"teamA":6,"teamB":26})
+[ 145.09] LOCK released (S4 точкуване {"teamA":6,"teamB":26}, 12053 ms)
+[1066.14] RESULT NOT-CONFIRMED B-S4 край на мача след lock: изплащане точно веднъж: phase=scoring winner_payout rows=0 stake_debit=4 completionRows=0 sideEffectFailures=0
+FATAL [TypeError: fetch failed] {

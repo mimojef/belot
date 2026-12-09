@@ -1,0 +1,64 @@
+# Етап 9Д.1 — RESULT редовете от пускане 7 (09.12.2026, HEAD fe63fd7f, изолиран сървър, синтетична база)
+# Извлечени от out-7.txt; суровите сървърни логове не са качени.
+[  99.83] LOCK acquired (S1 карта)
+[ 100.28] RESULT CONFIRMED B-S1a карта при lock: RAM + broadcast, без траен запис: broadcast=true persistErrors+1 db.stateVersion 15->15 db.cardStillInHand=true errLine=[room-snapshot] failed to persist room=450e139b-455a-4378-b8ca-e14568f476e4 Error: database is locked
+[ 102.79] LOCK released (S1 карта, 2964 ms)
+[ 102.80] RESULT CONFIRMED B-S1b event loop при lock (ping RTT max): 34 ms
+[ 104.33] RESULT CONFIRMED B-S1c следващ успешен запис възстановява трайното състояние: db.stateVersion=17 cardInDbHand=false
+[ 106.66] LOCK acquired (S5 reconnect)
+[ 107.22] LOCK released (S5 reconnect, 557 ms)
+[ 107.52] RESULT CONFIRMED B-S5 reconnect при lock: response=room_resumed newPersistErrors=2 pingMax=28 ms
+[ 122.37] LOCK acquired (S3 край на раздаване)
+[ 123.66] LOCK released (S3 край на раздаване, 1292 ms)
+[ 124.23] RESULT NOT-CONFIRMED B-S3 край на раздаване при lock: worker tick е fail-closed: phaseDuringLock=playing scoringBroadcastDuringLock=false tickPersistFailures+0 db.phase=playing db.tricks=7 phaseAfterRelease=scoring pingMax=80 ms
+[ 140.15] LOCK acquired (S4 точкуване {"teamA":9,"teamB":7})
+[ 152.21] LOCK released (S4 точкуване {"teamA":9,"teamB":7}, 12051 ms)
+[ 200.25] LOCK acquired (S4 точкуване {"teamA":45,"teamB":7})
+[ 212.26] LOCK released (S4 точкуване {"teamA":45,"teamB":7}, 12020 ms)
+[ 237.48] LOCK acquired (S4 точкуване {"teamA":45,"teamB":23})
+[ 249.52] LOCK released (S4 точкуване {"teamA":45,"teamB":23}, 12039 ms)
+[ 274.96] LOCK acquired (S4 точкуване {"teamA":52,"teamB":34})
+[ 286.99] LOCK released (S4 точкуване {"teamA":52,"teamB":34}, 12027 ms)
+[ 333.87] LOCK acquired (S4 точкуване {"teamA":60,"teamB":44})
+[ 345.88] LOCK released (S4 точкуване {"teamA":60,"teamB":44}, 12014 ms)
+[ 390.97] LOCK acquired (S4 точкуване {"teamA":76,"teamB":46})
+[ 403.10] LOCK released (S4 точкуване {"teamA":76,"teamB":46}, 12127 ms)
+[ 463.98] LOCK acquired (S4 точкуване {"teamA":120,"teamB":46})
+[ 476.00] LOCK released (S4 точкуване {"teamA":120,"teamB":46}, 12025 ms)
+[ 512.34] LOCK acquired (S4 точкуване {"teamA":122,"teamB":70})
+[ 524.39] LOCK released (S4 точкуване {"teamA":122,"teamB":70}, 12043 ms)
+[ 585.27] LOCK acquired (S4 точкуване {"teamA":138,"teamB":80})
+[ 597.31] LOCK released (S4 точкуване {"teamA":138,"teamB":80}, 12039 ms)
+[ 653.55] LOCK acquired (S4 точкуване {"teamA":150,"teamB":96})
+[ 665.60] LOCK released (S4 точкуване {"teamA":150,"teamB":96}, 12057 ms)
+[ 740.20] LOCK acquired (S4 точкуване {"teamA":150,"teamB":124})
+[ 752.24] LOCK released (S4 точкуване {"teamA":150,"teamB":124}, 12040 ms)
+[ 807.73] LOCK acquired (S4 точкуване {"teamA":173,"teamB":127})
+[ 819.77] LOCK released (S4 точкуване {"teamA":173,"teamB":127}, 12041 ms)
+[ 822.85] RESULT CONFIRMED B-S4 край на мача след lock: изплащане точно веднъж: phase=match-ended winner_payout rows=2 stake_debit=4 completionRows=4 sideEffectFailures=0
+[ 833.29] LOCK acquired (SV1 команда Свара)
+[ 839.07] LOCK released (SV1 команда Свара, 5784 ms)
+[ 839.14] RESULT NOT-CONFIRMED SV1 команда при lock: отказ, без промяна в RAM и база: response=svara_command_error/server_unavailable за 5783 ms; ram.revision 5->5; db.revision 5->5; pingMax=5754 ms
+[ 839.22] RESULT CONFIRMED SV1b повторен опит със същия commandId след lock: приложен веднъж: response=svara_command_result/applied db.revision=6
+[ 873.90] LOCK acquired (SV2 изтичане на хода)
+[ 878.41] LOCK released (SV2 изтичане на хода, 4518 ms)
+[ 885.05] RESULT NOT-CONFIRMED SV2 изтекъл ход при lock: масата стои до следващо входящо съобщение: db.revision преди=9 след lock=9 след 6 s тишина=11 след request_svara_table_state=11; pingMax=4378 ms
+[ 893.13] LOCK acquired (LU1 зар)
+[ 893.53] LOCK released (LU1 зар, 399 ms)
+[ 893.53] RESULT CONFIRMED LU1 зар при lock: RAM + broadcast, без траен запис: broadcast.revision=1 persistErrors+1 db.revision 0->0
+[ 895.10] LOCK acquired (LU2 край на мача)
+[ 895.68] LOCK released (LU2 край на мача, 582 ms)
+[ 897.22] RESULT CONFIRMED LU2 край на мача при lock: клиентът вижда победа, базата остава in_progress, без изплащане: finishedBroadcast=true prizeAmount=null db: in_progress/rev0 -> in_progress/rev0; payoutRows=0; revBefore=1
+[ 899.25] RESULT CONFIRMED LU2b след освобождаване и потвърждение: няма нов запис/изплащане до рестарт: db=in_progress/rev0 payoutRows=0
+[ 899.25] LOCK acquired (S7 65 s без активност)
+[ 921.39] LOCK released (S7 65 s без активност, 22144 ms)
+[ 921.39] RESULT NOT-CONFIRMED S7 65 s lock: сървърът оцелява: result=1 lockedErrorLines=8 pingMax=5666 ms tags=["[tournament-scheduler] tick failed database is locked","[mute-expiry-sweep] failed database is locked"]
+[1004.02] LOCK acquired (S2 карта преди срив)
+[1004.22] RESULT CONFIRMED S6 нова WS връзка при чужд write lock → процесът пада: exit=1 след 68 ms; fatalLines=2; първа функция: at expireDuePartnerInvitesAtomicallyLocal (<run>\server\src\db\tournamentEconomyStore.ts:2070:16)
+[1004.22] LOCK released (S2 карта преди срив, 199 ms)
+[1007.60] RESULT CONFIRMED B-S2 рестарт след неуспешен запис: изиграната (и показана) карта се връща в ръката: resume=room_resumed seat=top cardBackInHand=true cardInTrick=false turnSeat=top
+[1009.23] RESULT CONFIRMED LU3 рестарт: приключилият (в RAM) мач се възстановява като in_progress: db={"match_status":"in_progress","revision":21,"is_active":1} l0 sees=ludo_game_state/in_progress l1(отказал се) sees=ludo_game_state/in_progress l1 create_private_room -> cross_game_commitment_blocked; payoutRows=0; boot lines=["[ludo-match-snapshot] restored active matches=1"]
+[1024.25] RESULT NOT-CONFIRMED SV3 рестарт: Свара продължава от последното потвърдено състояние: dbBeforeCrash=12 afterRestart=undefined
+[1024.30] integrity_check: {"integrity_check":"ok"}
+[1024.31] lock windows: [{"label":"S1 карта","ms":2964,"pingMax":34},{"label":"S5 reconnect","ms":557,"pingMax":17},{"label":"S3 край на раздаване","ms":1292,"pingMax":80},{"label":"S4 точкуване {\"teamA\":9,\"teamB\":7}","ms":12051,"pingMax":5644},{"label":"S4 точкуване {\"teamA\":45,\"teamB\":7}","ms":12020,"pingMax":5753},{"label":"S4 точкуване {\"teamA\":45,\"teamB\":23}","ms":12039,"pingMax":5741},{"label":"S4 точкуване {\"teamA\":52,\"teamB\":34}","ms":12027,"pingMax":5740},{"label":"S4 точкуване {\"teamA\":60,\"teamB\":44}","ms":12014,"pingMax":5726},{"label":"S4 точкуване {\"teamA\":76,\"teamB\":46}","ms":12127,"pingMax":5726},{"label":"S4 точкуване {\"teamA\":120,\"teamB\":46}","ms":12025,"pingMax":5612},{"label":"S4 точкуване {\"teamA\":122,\"teamB\":70}","ms":12043,"pingMax":5754},{"label":"S4 точкуване {\"teamA\":138,\"teamB\":80}","ms":12039,"pingMax":5740},{"label":"S4 точкуване {\"teamA\":150,\"teamB\":96}","ms":12057,"pingMax":5630},{"label":"S4 точкуване {\"teamA\":150,\"teamB\":124}","ms":12040,"pingMax":5666},{"label":"S4 точкуване {\"teamA\":173,\"teamB\":127}","ms":12041,"pingMax":5612},{"label":"SV1 команда Свара","ms":5784,"pingMax":5754},{"label":"SV2 изтичане на хода","ms":4518,"pingMax":4378},{"label":"LU1 зар","ms":399,"pingMax":16},{"label":"LU2 край на мача","ms":582,"pingMax":21},{"label":"S7 65 s без активност","ms":22144,"pingMax":5666},{"label":"S2 карта преди срив","ms":199,"pingMax":0}]
+[1024.31] ping RTT overall max=5754 samples=5297

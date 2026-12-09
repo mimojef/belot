@@ -1,0 +1,13 @@
+# Етап 9Д.1 — RESULT редовете от пускане 6 (вж. README за известните грешки в проверките на скрипта)
+[ 108.58] LOCK acquired (S1 карта)
+[ 109.03] RESULT CONFIRMED B-S1a карта при lock: RAM + broadcast, без траен запис: broadcast=true persistErrors+1 db.stateVersion 11->11 db.cardStillInHand=true errLine=[room-snapshot] failed to persist room=e9193814-e9d9-41c5-b638-dff11eec671b Error: database is locked
+[ 111.54] LOCK released (S1 карта, 2965 ms)
+[ 111.55] RESULT CONFIRMED B-S1b event loop при lock (ping RTT max): 20 ms
+[ 113.13] RESULT CONFIRMED B-S1c следващ успешен запис възстановява трайното състояние: db.stateVersion=13 cardInDbHand=false
+[ 115.47] LOCK acquired (S5 reconnect)
+[ 116.04] LOCK released (S5 reconnect, 562 ms)
+[ 116.04] RESULT CONFIRMED B-S5 reconnect при lock: response=room_resumed newPersistErrors=56 pingMax=17 ms
+[ 191.10] LOCK acquired (S3 край на раздаване)
+[ 215.16] LOCK released (S3 край на раздаване, 24054 ms)
+[ 230.19] RESULT NOT-CONFIRMED B-S3 край на раздаване при lock: worker tick е fail-closed: phaseDuringLock=playing scoringBroadcastDuringLock=false tickPersistFailures+1 db.phase=playing db.tricks=7 phaseAfterRelease=null pingMax=5728 ms
+FATAL Error: unable to open database file
