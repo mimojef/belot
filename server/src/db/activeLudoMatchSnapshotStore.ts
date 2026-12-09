@@ -12,7 +12,7 @@ type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
 export type ActiveLudoMatchSnapshotStore = {
   loadActiveMatches: () => LudoMatchSnapshot[]
-  upsertMatch: (snapshot: LudoMatchSnapshot) => void
+  upsertMatch: (snapshot: LudoMatchSnapshot) => 'written' | 'unchanged'
   markMatchRemoved: (matchId: string) => void
   // Фаза 3 (кампании) — durable "оригинален момент на приключване" за
   // crash-recovery/campaign-attribution (виж campaignGameHooks.ts): редът се
@@ -93,16 +93,39 @@ function parseMatchSnapshot(row: ActiveLudoMatchSnapshotRow): PersistableLudoMat
 // runtime import, различни DB connections) от ludoEconomyStore.ts's
 // atomic-start transaction. Промяна тук изисква огледална промяна там —
 // коментарът на другия call site реферира точно към този файл.
+// Етап 9Д.3Б — монотонен запис (без миграция, същият формат на snapshot-а):
+//  - нов ред НЕ се създава за мач, който вече е уреден (има изплащане) или
+//    приключил в историята — остарял запис след почистването не може да
+//    възкреси мача;
+//  - приключил (finished) ред никога не се връща към in_progress и не сменя
+//    победителя; допуска се само следващ finished запис (по-висока revision,
+//    същият победител — напр. връщане на контрола след финала); finished_at се
+//    запазва (COALESCE); след изплащане — никакъв запис (виж NOT EXISTS по-горе,
+//    важи и за обновяването, защото INSERT ... SELECT не дава ред);
+//  - in_progress се обновява само с ПО-ВИСОКА revision или със СЪЩАТА
+//    revision, ако разликата е само в метаданните на срока (deadlineAt /
+//    deadlineTurn — повторният запис на revision 0 при създаването на мача в
+//    runtime-а след стартовата транзакция). Противоречив запис със същата
+//    revision или по-стара revision → 0 промени (отказ).
+// Параметри: 7 стойности (+ статус за finished_at) и matchId два пъти за проверките.
 export const UPSERT_LUDO_MATCH_SNAPSHOT_SQL = `
   INSERT INTO active_ludo_match_snapshots (
     match_id, snapshot_version, ludo_room_id, match_status, revision,
     snapshot_json, is_active, finished_at, removed_at
-  ) VALUES (
+  )
+  SELECT
     ?, ?, ?, ?, ?, ?,
     1,
     CASE WHEN ? = 'finished' THEN CURRENT_TIMESTAMP ELSE NULL END,
     NULL
-  )
+  WHERE NOT EXISTS (
+      SELECT 1 FROM ludo_match_economy_ledger
+      WHERE match_id = ? AND entry_type = 'ludo_winner_payout'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM ludo_room_matches
+      WHERE match_id = ? AND finished_at IS NOT NULL
+    )
   ON CONFLICT(match_id) DO UPDATE SET
     snapshot_version = excluded.snapshot_version,
     ludo_room_id = excluded.ludo_room_id,
@@ -115,8 +138,37 @@ export const UPSERT_LUDO_MATCH_SNAPSHOT_SQL = `
       WHEN excluded.match_status = 'finished' THEN COALESCE(active_ludo_match_snapshots.finished_at, CURRENT_TIMESTAMP)
       ELSE NULL
     END,
-    removed_at = NULL;
+    removed_at = NULL
+  WHERE (
+      active_ludo_match_snapshots.match_status = 'in_progress'
+      AND (
+        excluded.revision > active_ludo_match_snapshots.revision
+        OR (
+          excluded.revision = active_ludo_match_snapshots.revision
+          AND excluded.match_status = 'in_progress'
+          AND json_remove(excluded.snapshot_json, '$.deadlineAt', '$.deadlineTurn')
+            = json_remove(active_ludo_match_snapshots.snapshot_json, '$.deadlineAt', '$.deadlineTurn')
+        )
+      )
+    )
+    -- Приключил мач: само следващ finished запис със СЪЩИЯ победител (напр.
+    -- връщане на контрола след финала) — никога обратно към in_progress.
+    OR (
+      active_ludo_match_snapshots.match_status = 'finished'
+      AND excluded.match_status = 'finished'
+      AND excluded.revision > active_ludo_match_snapshots.revision
+      AND json_extract(excluded.snapshot_json, '$.state.winnerColor')
+        IS json_extract(active_ludo_match_snapshots.snapshot_json, '$.state.winnerColor')
+    );
 `
+
+/** Етап 9Д.3Б: защитеният UPSERT отказа записа (0 промени) — НЕ е успешен запис. */
+export class LudoSnapshotWriteRejectedError extends Error {
+  constructor(matchId: string, public readonly reason: 'stale_revision' | 'conflicting_same_revision' | 'finished' | 'settled_or_finished_history') {
+    super(`ludo match snapshot write rejected match=${matchId} reason=${reason}`)
+    this.name = 'LudoSnapshotWriteRejectedError'
+  }
+}
 
 export async function createActiveLudoMatchSnapshotStore(
   databaseFilePath: string,
@@ -145,6 +197,9 @@ export async function createActiveLudoMatchSnapshotStore(
   `)
 
   const upsertMatchStatement = database.prepare(UPSERT_LUDO_MATCH_SNAPSHOT_SQL)
+  const selectExistingStatement = database.prepare(`
+    SELECT match_status, revision, snapshot_json FROM active_ludo_match_snapshots WHERE match_id = ?;
+  `)
 
   const markMatchRemovedStatement = database.prepare(`
     DELETE FROM active_ludo_match_snapshots WHERE match_id = ?;
@@ -163,12 +218,24 @@ export async function createActiveLudoMatchSnapshotStore(
     })
   }
 
-  function upsertMatch(snapshot: LudoMatchSnapshot): void {
+  // Етап 9Д.3Б: 'written' — записан; 'unchanged' — идентичен повторен запис на
+  // вече приключил мач; отказ → LudoSnapshotWriteRejectedError (никога не се
+  // представя като успешен запис).
+  function upsertMatch(snapshot: LudoMatchSnapshot): 'written' | 'unchanged' {
     const row = buildLudoMatchSnapshotRow(snapshot)
-    upsertMatchStatement.run(
+    const result = upsertMatchStatement.run(
       row.matchId, row.snapshotVersion, row.ludoRoomId, row.matchStatus,
       row.revision, row.snapshotJson, row.matchStatus,
-    )
+      row.matchId, row.matchId,
+    ) as { changes?: number }
+    if ((result.changes ?? 0) === 1) return 'written'
+    const existing = selectExistingStatement.get(row.matchId) as { match_status: string; revision: number; snapshot_json: string } | undefined
+    if (existing === undefined) throw new LudoSnapshotWriteRejectedError(row.matchId, 'settled_or_finished_history')
+    if (existing.match_status === 'finished') {
+      if (existing.revision === row.revision && existing.snapshot_json === row.snapshotJson) return 'unchanged'
+      throw new LudoSnapshotWriteRejectedError(row.matchId, 'finished')
+    }
+    throw new LudoSnapshotWriteRejectedError(row.matchId, row.revision < existing.revision ? 'stale_revision' : 'conflicting_same_revision')
   }
 
   function markMatchRemoved(matchId: string): void {

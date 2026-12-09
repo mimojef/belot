@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { LudoRoom, LudoRoomsStore } from './ludoRoomsStore.js'
+import type { LudoRoom, LudoRoomStartHold, LudoRoomsStore } from './ludoRoomsStore.js'
 import type { LudoEconomyStore } from '../db/ludoEconomyStore.js'
 import { ludoRoomAccessForRoom, ludoTurnSecondsForRoom, type LudoInitialMatchData, type LudoMatchSnapshot } from './ludoMatchRuntime.js'
 
@@ -42,6 +42,10 @@ export type AttemptLudoRoomStartResult =
   | { outcome: 'expired' }
   | { outcome: 'ejected'; ejectedProfileIds: string[]; room: LudoRoom | null }
   | { outcome: 'started'; matchId: string; room: LudoRoom }
+  /** Етап 9Д.3Б: потвърдено незаписан старт (SQLite) — нищо не е удържано, стаята и участниците остават. */
+  | { outcome: 'start_failed'; room: LudoRoom }
+  /** Етап 9Д.3Б: неясен резултат — стаята е задържана със същия matchId до проверка в базата. */
+  | { outcome: 'start_pending'; matchId: string; room: LudoRoom }
 
 export type AttemptLudoRoomStartDeps = {
   ludoRoomsStore: LudoRoomsStore
@@ -57,12 +61,68 @@ export type AttemptLudoRoomStartDeps = {
   hasEnoughBalance: (profileId: string, amount: number) => boolean
   onPlayerEjectedForInsufficientBalance: (connectionId: string, ludoRoomId: string) => void
   onRoomUpdated: (room: LudoRoom) => void
+  /** Етап 9Д.3Б: потвърдено незаписан старт — уведомяване на участниците (без изваждане). */
+  onStartFailed?: (room: LudoRoom) => void
+  /** Етап 9Д.3Б: стартът е задържан (неясен COMMIT) — уведомяване на участниците. */
+  onStartPending?: (room: LudoRoom, matchId: string) => void
+  /** Етап 9Д.3Б: отложена проверка на задържан старт (само четене). */
+  schedule?: (callback: () => void, delayMs: number) => void
+  log?: (line: string) => void
 }
+
+// Етап 9Д.3Б: интервал между проверките на задържан старт (само четене на
+// базата, не финансова операция) — нараства до таван.
+const START_HOLD_RECHECK_DELAYS_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000] as const
 
 export function createAttemptLudoRoomStart(
   deps: AttemptLudoRoomStartDeps,
 ): (roomId: string) => AttemptLudoRoomStartResult {
-  return function attemptLudoRoomStart(roomId: string): AttemptLudoRoomStartResult {
+  const schedule = deps.schedule ?? ((callback: () => void, delayMs: number) => { setTimeout(callback, delayMs).unref?.() })
+  const log = deps.log ?? ((line: string) => console.error(line))
+  const recheckAttempts = new Map<string, number>()
+
+  function scheduleHoldRecheck(roomId: string): void {
+    const attempt = recheckAttempts.get(roomId) ?? 0
+    recheckAttempts.set(roomId, attempt + 1)
+    const delay = START_HOLD_RECHECK_DELAYS_MS[Math.min(attempt, START_HOLD_RECHECK_DELAYS_MS.length - 1)]!
+    schedule(() => { if (deps.ludoRoomsStore.isRoomStartHeld(roomId)) attemptLudoRoomStart(roomId) }, delay)
+  }
+
+  // Етап 9Д.3Б: разрешаване на задържан старт САМО чрез проверка на трайното
+  // състояние за СЪЩИЯ matchId — без повторно удържане, без нов matchId.
+  function resolveHeldStart(roomId: string, hold: LudoRoomStartHold): AttemptLudoRoomStartResult {
+    const room = deps.ludoRoomsStore.getRoomById(roomId)
+    if (!room) return { outcome: 'not_found' }
+    const verification = deps.ludoEconomyStore.verifyLudoMatchStart(hold.matchId, hold.profileIds, hold.stake, hold.initialSnapshot)
+    if (verification === 'committed') {
+      deps.ludoRoomsStore.releaseRoomStartHold(roomId)
+      recheckAttempts.delete(roomId)
+      log(`[ludo-start] held start resolved as committed match=${hold.matchId} room=${roomId}`)
+      const startedRoom = deps.ludoRoomsStore.finalizeRoomStart(roomId, hold.matchId, hold.initialMatchData)
+      return startedRoom ? { outcome: 'started', matchId: hold.matchId, room: startedRoom } : { outcome: 'not_found' }
+    }
+    if (verification === 'absent') {
+      deps.ludoRoomsStore.releaseRoomStartHold(roomId)
+      recheckAttempts.delete(roomId)
+      log(`[ludo-start] held start resolved as not committed match=${hold.matchId} room=${roomId}`)
+      deps.onStartFailed?.(room)
+      return { outcome: 'start_failed', room }
+    }
+    // Противоречиво или нечетимо — НЕ продължаваме в неизвестно финансово
+    // състояние: стаята остава задържана, нова проверка по-късно (без лог storm:
+    // ред само при първата неразрешена проверка и при противоречие).
+    if ((recheckAttempts.get(roomId) ?? 0) <= 1 || verification === 'contradictory') {
+      log(`[ludo-start] held start still unresolved match=${hold.matchId} room=${roomId} verification=${verification}`)
+    }
+    scheduleHoldRecheck(roomId)
+    return { outcome: 'start_pending', matchId: hold.matchId, room }
+  }
+
+  return attemptLudoRoomStart
+
+  function attemptLudoRoomStart(roomId: string): AttemptLudoRoomStartResult {
+    const heldStart = deps.ludoRoomsStore.getRoomStartHold(roomId)
+    if (heldStart !== null) return resolveHeldStart(roomId, heldStart)
     // Етап 3Б: срокът за изчакване печели преди всяко удържане. Функцията е
     // синхронна, затова изтичане между тази проверка и finalizeRoomStart няма.
     if (deps.ludoRoomsStore.expireIfDue(roomId)) return { outcome: 'expired' }
@@ -121,6 +181,24 @@ export function createAttemptLudoRoomStart(
     )
 
     if (!debitResult.ok) {
+      const reason = 'reason' in debitResult ? debitResult.reason : undefined
+      // Етап 9Д.3Б: SQLite неуспех НЕ е недостатъчен баланс — без изваждане.
+      // Потвърдено незаписано: нищо не е удържано, стаята и участниците остават.
+      if (reason === 'storage_failed') {
+        log(`[ludo-start] start not committed (storage) room=${roomId} match=${matchId}: ${debitResult.message}`)
+        deps.onStartFailed?.(room)
+        return { outcome: 'start_failed', room }
+      }
+      // Неясен резултат: стаята се задържа със СЪЩИЯ matchId (участниците
+      // остават заети — ангажиментът в „Човече“ е в паметта), само проверки.
+      if (reason === 'commit_unknown') {
+        const hold: LudoRoomStartHold = { matchId, profileIds, stake: room.stake, initialMatchData, initialSnapshot }
+        deps.ludoRoomsStore.holdRoomStart(roomId, hold)
+        log(`[ludo-start] ambiguous start commit — room held match=${matchId} room=${roomId}`)
+        deps.onStartPending?.(room, matchId)
+        scheduleHoldRecheck(roomId)
+        return { outcome: 'start_pending', matchId, room }
+      }
       // Рядък TOCTOU race — balance-ът е паднал между стъпка 3 (recheck) и
       // атомарния debit опит (напр. паралелен gift spend), ИЛИ snapshot
       // insert-ът е fail-нал (виж инварианта в task spec §3) — в ДВАТА

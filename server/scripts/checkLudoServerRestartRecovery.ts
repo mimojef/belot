@@ -560,7 +560,9 @@ try {
     typeof import('../src/db/activeLudoMatchSnapshotStore.ts')
   const snapshotStoreForSetup = await snapshotModule.createActiveLudoMatchSnapshotStore(dbFile)
   try {
-    snapshotStoreForSetup.upsertMatch(finishedSnapshot as any)
+    // Етап 9Д.3Б: финалният запис е винаги с по-висока revision от началния
+    // (commit() я увеличава) — монотонният UPSERT отказва същата revision.
+    snapshotStoreForSetup.upsertMatch({ ...finishedSnapshot, revision: finishedSnapshot.revision + 1 } as any)
   } finally {
     snapshotStoreForSetup.close()
   }
@@ -626,6 +628,14 @@ try {
       paidMatchId, [E1.profileId, E2.profileId], STAKE, { ...paidSnapshot, state: { ...paidSnapshot.state, status: 'in_progress', winnerColor: null } } as any,
     )
     if (!debit.ok) throw new Error(`setup debit failed: ${JSON.stringify(debit)}`)
+    // Етап 9Д.3Б: продукционният ред е „финален snapshot → изплащане“; след
+    // изплащане защитеният UPSERT вече не пише за мача. Затова финалният ред
+    // (по-висока revision от началния) се записва ПРЕДИ изплащането — крайното
+    // състояние на базата е същото: изплатено + оставен finished ред.
+    const setupSnapshotModule = await import(pathToFileURL(join(isolated.serverDir, 'src', 'db', 'activeLudoMatchSnapshotStore.ts')).href) as
+      typeof import('../src/db/activeLudoMatchSnapshotStore.ts')
+    const setupSnapshotStore = await setupSnapshotModule.createActiveLudoMatchSnapshotStore(dbFile)
+    try { setupSnapshotStore.upsertMatch({ ...paidSnapshot, revision: paidSnapshot.revision + 1 } as any) } finally { setupSnapshotStore.close() }
     // Pay out for real (this is the production function) — simulating
     // "settleLudoMatchIfNeeded already ran".
     const payout = fifthEconomyStore.payoutLudoMatchWinner(paidMatchId, E1.profileId)
@@ -640,7 +650,14 @@ try {
     typeof import('../src/db/activeLudoMatchSnapshotStore.ts')
   const snapshotStoreForSetup2 = await snapshotModule2.createActiveLudoMatchSnapshotStore(dbFile)
   try {
-    snapshotStoreForSetup2.upsertMatch(paidSnapshot as any)
+    // Етап 9Д.3Б: редът вече е записан преди изплащането (виж по-горе);
+    // идентичен повторен запис е идемпотентен ('unchanged'), а всяка промяна
+    // след изплащането се отказва от защитения UPSERT.
+    const same = snapshotStoreForSetup2.upsertMatch({ ...paidSnapshot, revision: paidSnapshot.revision + 1 } as any)
+    if (same !== 'unchanged') throw new Error(`expected unchanged, got ${same}`)
+    let rejected = false
+    try { snapshotStoreForSetup2.upsertMatch({ ...paidSnapshot, revision: paidSnapshot.revision + 2 } as any) } catch { rejected = true }
+    if (!rejected) throw new Error('expected a post-payout change to be rejected')
   } finally {
     snapshotStoreForSetup2.close()
   }

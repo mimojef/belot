@@ -31,8 +31,14 @@ function check(sql, method, phase, database) {
     if ((rule.after === true) !== (phase === 'after')) continue
     if (rule.methods && !rule.methods.includes(method)) continue
     if (!rule.sql.test(sql)) continue
+    // { skip: N } — първите N съвпадения минават нормално (напр. „провали само
+    // проверката СЛЕД транзакцията, не същата заявка вътре в нея“).
+    if (rule.skip > 0) { rule.skip -= 1; continue }
     if (rule.remaining > 0) rule.remaining -= 1
     rule.hits += 1
+    // { arm: {...} } — съвпадението не хвърля, а добавя ново правило (напр.
+    // „следващият COMMIT“ — синхронно е COMMIT-ът на същата транзакция).
+    if (rule.arm) { addSqliteFault({ ...rule.arm, sql: new RegExp(rule.arm.sql, rule.arm.flags ?? '') }); continue }
     if (rule.autoRollback === true && database !== undefined && database.isTransaction) originalExecRef.call(database, 'ROLLBACK')
     throw makeSimulatedSqliteError(rule.errcode, rule.errstr)
   }
@@ -63,7 +69,7 @@ export function installSqliteFaultInjection() {
 
 /** rule: { id, sql: RegExp, errcode, errstr, remaining (-1 = без лимит), methods?, after? } */
 export function addSqliteFault(rule) {
-  rules.push({ remaining: -1, hits: 0, ...rule })
+  rules.push({ remaining: -1, hits: 0, skip: 0, ...rule })
 }
 export function clearSqliteFaults() {
   const summary = rules.map((rule) => ({ id: rule.id, hits: rule.hits }))

@@ -7753,6 +7753,19 @@ const attemptLudoRoomStart = createAttemptLudoRoomStart({
     })
   },
   onRoomUpdated: (room) => sendLudoRoomUpdate(room),
+  // Етап 9Д.3Б: SQLite неуспех при старта — стаята и участниците остават, без
+  // „недостатъчен баланс“. Задържан старт (неясен COMMIT) — участниците чакат.
+  onStartFailed: (room) => {
+    for (const player of room.players) {
+      safeSendToConnection(player.connectionId, { type: 'error', code: 'ludo_room_start_failed', message: 'Играта не можа да започне поради временен проблем. Опитайте отново.' })
+    }
+    sendLudoRoomUpdate(room)
+  },
+  onStartPending: (room) => {
+    for (const player of room.players) {
+      safeSendToConnection(player.connectionId, { type: 'error', code: 'ludo_room_start_pending', message: 'Стартът на играта се проверява. Моля, изчакай.' })
+    }
+  },
 })
 
 // ─── Общи покани за заключени маси (Етап 3А, tables/tableInviteService.ts) ───
@@ -30373,6 +30386,12 @@ function handleWsConnectionAuthenticated(
 
       if (message.type === 'leave_ludo_room') {
         const room = ludoRoomsStore.getRoomByConnectionId(connection.id)
+        // Етап 9Д.3Б: стартът е с неясен резултат (възможно удържан вход) —
+        // участниците не могат да напуснат, докато не се провери базата.
+        if (room !== null && ludoRoomsStore.isRoomStartHeld(room.id)) {
+          safeSendToConnection(connection.id, { type: 'error', code: 'ludo_room_start_pending', message: 'Стартът на играта се проверява. Моля, изчакай.' })
+          return
+        }
         const remaining = ludoRoomsStore.leaveRoom(connection.id)
         safeSendToConnection(connection.id, { type: 'ludo_room_left', ludoRoomId: room?.id ?? '' })
         if (remaining) sendLudoRoomUpdate(remaining)

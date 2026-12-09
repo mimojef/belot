@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { MatchStake } from '../matchmaking/matchmakingTypes.js'
-import type { LudoInitialMatchData } from './ludoMatchRuntime.js'
+import type { LudoInitialMatchData, LudoMatchSnapshot } from './ludoMatchRuntime.js'
 import { tableWaitMs, type TableWaitMinutes } from '../tables/tableWaitTimeout.js'
 import { DEFAULT_TABLE_TURN_SECONDS, type TableTurnSeconds } from '../tables/tableTurnTime.js'
 
@@ -58,8 +58,19 @@ export type LudoRoomErrorCode =
   | 'ludo_room_not_host'
   | 'ludo_room_not_full'
   | 'ludo_room_invalid_target'
+  | 'ludo_room_start_pending'
 
 type Failure = { ok: false; code: LudoRoomErrorCode; message: string }
+
+/** Етап 9Д.3Б: данните на старт с неясен резултат — същият matchId при всяка проверка. */
+export type LudoRoomStartHold = {
+  matchId: string
+  profileIds: string[]
+  stake: number
+  initialMatchData: LudoInitialMatchData
+  initialSnapshot: LudoMatchSnapshot
+}
+const START_PENDING_MESSAGE = 'Стартът на играта се проверява. Моля, изчакай.'
 type Callbacks = {
   onRoomsChanged: () => void
   // matchId се генерира от orchestration слоя (attemptLudoRoomStart.ts) ПРЕДИ
@@ -108,6 +119,13 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
   const rooms = new Map<string, LudoRoom>()
   const connectionToRoom = new Map<string, string>()
   const expiryTimers = new Map<string, () => void>()
+  // Етап 9Д.3Б: стартът е с НЕЯСЕН резултат (COMMIT хвърли, проверката не
+  // доказа записване или отсъствие). Докато е задържан, стаята и участниците
+  // остават заети (ангажиментът между игрите в „Човече“ се основава на тази
+  // памет): без напускане, изваждане, изтичане, нов старт и нов matchId.
+  // Само в паметта — след рестарт истината е в базата (записан мач се
+  // възстановява от snapshot-а, незаписан не съществува).
+  const startHolds = new Map<string, LudoRoomStartHold>()
 
   // ── Етап 3Б: срок за изчакване (по образеца на privateRoomsStore.scheduleExpiry) ──
   function cancelExpiry(roomId: string): void {
@@ -131,6 +149,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
   function expireIfDue(roomId: string): boolean {
     const room = rooms.get(roomId)
     if (!room || room.expiresAt === undefined || clock.now() < room.expiresAt) return false
+    if (startHolds.has(roomId)) return false // Етап 9Д.3Б: задържан старт не изтича
     cancelExpiry(room.id)
     rooms.delete(room.id)
     room.players.forEach((player) => connectionToRoom.delete(player.connectionId))
@@ -228,6 +247,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     if (findByProfile(input.profileId) || findByConnection(input.connectionId)) {
       return fail('ludo_room_duplicate_member', 'Вече участваш в Ludo игра.')
     }
+    if (startHolds.has(room.id)) return fail('ludo_room_start_pending', START_PENDING_MESSAGE)
     if (room.players.length >= room.playerCount) return fail('ludo_room_full', 'Ludo играта вече е пълна.')
     // Етап 3А: заключена маса — последната проверка непосредствено преди
     // заемането на мястото (index.ts вече е минал всички останали проверки).
@@ -258,6 +278,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
   function leaveRoom(connectionId: string): LudoRoom | null {
     const room = findByConnection(connectionId)
     if (!room) return null
+    if (startHolds.has(room.id)) return room // Етап 9Д.3Б: задържан старт — без промяна (викащият отказва)
     const player = room.players.find((item) => item.connectionId === connectionId)
     connectionToRoom.delete(connectionId)
     room.players = room.players.filter((item) => item.connectionId !== connectionId)
@@ -281,6 +302,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
   function kickMember(connectionId: string, targetProfileId: string): { ok: true; room: LudoRoom; player: LudoRoomPlayer } | Failure {
     const room = findByConnection(connectionId)
     if (!room) return fail('ludo_room_not_found', 'Не си в Ludo чакалня.')
+    if (startHolds.has(room.id)) return fail('ludo_room_start_pending', START_PENDING_MESSAGE)
     const caller = room.players.find((player) => player.connectionId === connectionId)
     if (!caller || caller.profileId !== room.hostProfileId) return fail('ludo_room_not_host', 'Само създателят може да премахва играчи.')
     if (targetProfileId === room.hostProfileId) return fail('ludo_room_invalid_target', 'Създателят не може да премахне себе си.')
@@ -299,6 +321,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
   function startRoom(connectionId: string): { ok: true; room: LudoRoom } | Failure {
     const room = findByConnection(connectionId)
     if (!room) return fail('ludo_room_not_found', 'Не си в Ludo чакалня.')
+    if (startHolds.has(room.id)) return fail('ludo_room_start_pending', START_PENDING_MESSAGE)
     const caller = room.players.find((player) => player.connectionId === connectionId)
     if (!caller || caller.profileId !== room.hostProfileId) return fail('ludo_room_not_host', 'Само създателят може да стартира играта.')
     // Етап 3Б: изтекла стая не може да стартира (дори при всички заети места).
@@ -329,6 +352,15 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     kickMember,
     startRoom,
     reconnectMember,
+    /** Етап 9Д.3Б: задържане на старт с неясен резултат (виж startHolds). */
+    holdRoomStart: (roomId: string, hold: LudoRoomStartHold): boolean => {
+      if (!rooms.has(roomId) || startHolds.has(roomId)) return false
+      startHolds.set(roomId, hold)
+      return true
+    },
+    getRoomStartHold: (roomId: string): LudoRoomStartHold | null => startHolds.get(roomId) ?? null,
+    isRoomStartHeld: (roomId: string): boolean => startHolds.has(roomId),
+    releaseRoomStartHold: (roomId: string): void => { startHolds.delete(roomId) },
     finalizeRoomStart,
     authorizeProfile,
     expireIfDue,
