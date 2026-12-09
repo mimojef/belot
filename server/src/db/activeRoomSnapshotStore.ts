@@ -5,9 +5,49 @@ export const ACTIVE_ROOM_SNAPSHOT_VERSION = 1
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
+/**
+ * Етап 9Д.4Б: монотонният запис отказа кандидата — НЕ е записан. Причини:
+ * `stale_version` — в базата има по-нова state_version; `conflicting_same_version`
+ * — същата state_version с различно игрово състояние (извън служебните
+ * phaseEnteredAt/timer, които възстановяването след рестарт пренасочва).
+ */
+export class RoomSnapshotWriteRejectedError extends Error {
+  readonly reason: 'stale_version' | 'conflicting_same_version'
+  readonly roomId: string
+  readonly storedStateVersion: number | null
+
+  constructor(roomId: string, reason: 'stale_version' | 'conflicting_same_version', storedStateVersion: number | null) {
+    super(`Room snapshot write rejected (${reason}) room=${roomId} stored_state_version=${storedStateVersion ?? 'none'}`)
+    this.name = 'RoomSnapshotWriteRejectedError'
+    this.reason = reason
+    this.roomId = roomId
+    this.storedStateVersion = storedStateVersion
+  }
+}
+
+export type ActiveRoomSnapshotRowRead = {
+  stateVersion: number
+  snapshotJson: string
+}
+
 export type ActiveRoomSnapshotStore = {
   loadActiveRooms: () => ServerRoom[]
+  /**
+   * Етап 9Д.4Б: монотонен запис по state_version. Обновяване само при по-нова
+   * state_version или при същата state_version с непроменено игрово
+   * състояние (присъствие, гласове, аватар, възстановяване след рестарт).
+   * Иначе хвърля RoomSnapshotWriteRejectedError (нищо не е записано).
+   */
   upsertRoom: (room: ServerRoom) => void
+  /** Етап 9Д.4Б: само четене на трайния ред (проверка при неясен запис). */
+  readRoomRow: (roomId: string) => ActiveRoomSnapshotRowRead | null
+  /**
+   * Етап 9Д.4Б: финал на мача (match-ended → status=finished) — изтрива реда
+   * САМО ако той още носи очакваното предишно състояние: същата стая, същата
+   * state_version и същия мач (game.startedAt). Връща броя изтрити редове:
+   * 1 = потвърден финал; 0 = няма доказателство (липсващ или чужд ред).
+   */
+  removeFinishedRoom: (roomId: string, expectedStateVersion: number, expectedMatchStartedAt: number | null) => number
   markRoomRemoved: (roomId: string) => void
   // Restart-safety recovery (виж production инцидента: completed турнирен
   // walkover/normal мач, чиято runtime стая никога не получи status='finished'
@@ -132,7 +172,38 @@ export async function createActiveRoomSnapshotStore(
         WHEN excluded.room_status = 'finished' THEN COALESCE(active_room_snapshots.finished_at, CURRENT_TIMESTAMP)
         ELSE NULL
       END,
-      removed_at = NULL;
+      removed_at = NULL
+    WHERE excluded.state_version > active_room_snapshots.state_version
+      OR active_room_snapshots.is_active = 0
+      OR active_room_snapshots.snapshot_version != excluded.snapshot_version
+      OR (
+        excluded.state_version = active_room_snapshots.state_version
+        AND json_remove(json_extract(active_room_snapshots.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
+          IS json_remove(json_extract(excluded.snapshot_json, '$.game.authoritativeState'), '$.phaseEnteredAt', '$.timer')
+      );
+  `)
+
+  // Етап 9Д.4Б: монотонният UPSERT по-горе. Правила (без миграция, по
+  // съществуващата колона state_version):
+  //  - по-нова state_version → запис (ход, обява, таймер, нов мач при реванш —
+  //    реваншът увеличава state_version, затова е винаги „по-нов“);
+  //  - същата state_version → запис САМО ако authoritativeState е същото, без
+  //    служебните phaseEnteredAt/timer (присъствие, reconnect/disconnect,
+  //    изместване на връзки, гласове за реванш, аватар, rebase при рестарт);
+  //  - по-стара state_version или противоречиво състояние → 0 промени → отказ;
+  //  - неактивен (is_active=0) или неподдържан snapshot_version ред не се пази
+  //    (той и без това не се зарежда при рестарт).
+  const readRoomRowStatement = database.prepare(`
+    SELECT state_version, snapshot_json
+    FROM active_room_snapshots
+    WHERE room_id = ?;
+  `)
+
+  const removeFinishedRoomStatement = database.prepare(`
+    DELETE FROM active_room_snapshots
+    WHERE room_id = ?
+      AND state_version = ?
+      AND json_extract(snapshot_json, '$.game.startedAt') IS ?;
   `)
 
   const markRoomRemovedStatement = database.prepare(`
@@ -167,7 +238,7 @@ export async function createActiveRoomSnapshotStore(
     const stringifyStartedAt = performance.now()
     const snapshotJson = JSON.stringify(room)
     const writeStartedAt = performance.now()
-    upsertRoomStatement.run(
+    const result = upsertRoomStatement.run(
       room.id,
       ACTIVE_ROOM_SNAPSHOT_VERSION,
       room.status,
@@ -176,7 +247,15 @@ export async function createActiveRoomSnapshotStore(
       snapshotJson,
       room.status,
       room.status,
-    )
+    ) as { changes?: number | bigint }
+    if (Number(result.changes ?? 0) === 0) {
+      const stored = readRoomRow(room.id)
+      throw new RoomSnapshotWriteRejectedError(
+        room.id,
+        stored !== null && stored.stateVersion > room.game.stateVersion ? 'stale_version' : 'conflicting_same_version',
+        stored?.stateVersion ?? null,
+      )
+    }
     if (options.onUpsertTiming !== undefined) {
       const writeFinishedAt = performance.now()
       try {
@@ -188,6 +267,16 @@ export async function createActiveRoomSnapshotStore(
         // monitoring hook — никога не влияе на persistence-а
       }
     }
+  }
+
+  function readRoomRow(roomId: string): ActiveRoomSnapshotRowRead | null {
+    const row = readRoomRowStatement.get(roomId) as { state_version: number; snapshot_json: string } | undefined
+    return row === undefined ? null : { stateVersion: Number(row.state_version), snapshotJson: row.snapshot_json }
+  }
+
+  function removeFinishedRoom(roomId: string, expectedStateVersion: number, expectedMatchStartedAt: number | null): number {
+    const result = removeFinishedRoomStatement.run(roomId, expectedStateVersion, expectedMatchStartedAt) as { changes?: number | bigint }
+    return Number(result.changes ?? 0)
   }
 
   function markRoomRemoved(roomId: string): void {
@@ -208,6 +297,8 @@ export async function createActiveRoomSnapshotStore(
   return {
     loadActiveRooms,
     upsertRoom,
+    readRoomRow,
+    removeFinishedRoom,
     markRoomRemoved,
     deactivateStaleCompletedTournamentRoomSnapshots,
     close,

@@ -96,6 +96,7 @@ export type SqliteGuardedOperation =
   | 'support.cleanupInactiveConversations'
   | 'ludo.persistMatchSnapshot'
   | 'ludo.settlementCompletion'
+  | 'belot.persistRoomSnapshot'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -111,6 +112,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'support.cleanupInactiveConversations',
   'ludo.persistMatchSnapshot',
   'ludo.settlementCompletion',
+  'belot.persistRoomSnapshot',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -142,6 +144,9 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   'ludo.persistMatchSnapshot': TRANSIENT_LOCK,
   // Етап 9Д.3Г: само четене на неуредените финали — пропуск до следващия цикъл.
   'ludo.settlementCompletion': LOCK_FULL_IO,
+  // Етап 9Д.4Б: само за броячи/логове — строгият запис на стаята при Белот се
+  // класифицира (виж persistRoomCandidateStrict в index.ts), не се „толерира“.
+  'belot.persistRoomSnapshot': TRANSIENT_LOCK,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */
@@ -160,6 +165,7 @@ export type SqliteFailureAction =
   | 'connection_refused'
   | 'action_rejected'
   | 'match_frozen'
+  | 'room_frozen'
 
 type KindCounters = Record<SqliteErrorKind, number>
 

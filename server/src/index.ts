@@ -17,7 +17,8 @@ sharp.block({
 
 import Stripe from 'stripe'
 import { WebSocketServer, WebSocket, type RawData } from 'ws'
-import { createActiveRoomSnapshotStore } from './db/activeRoomSnapshotStore.js'
+import { createActiveRoomSnapshotStore, RoomSnapshotWriteRejectedError } from './db/activeRoomSnapshotStore.js'
+import { classifyStoredRoomRow, mergeConfirmedRoomCandidate, type RoomVerifyOutcome } from './game/belotRoomWriteGuard.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
@@ -435,7 +436,7 @@ import {
   createReconnectedHumanParticipant,
   findHumanParticipantByReconnectToken,
   type ServerGameRuntime,
-  shouldKeepRoomAlive,
+  shouldKeepRoomAlive as shouldKeepRoomAliveBase,
 } from './core/serverGameRuntimeHelpers.js'
 import { updateConnectionHeartbeat } from './core/updateConnectionHeartbeat.js'
 import { updateHumanParticipantInRoom } from './core/updateHumanParticipantInRoom.js'
@@ -5452,6 +5453,9 @@ function registerHeldPayoutsForRestoredRoomsOnBoot(state: ServerState): void {
 }
 
 function persistRoomSnapshot(room: ServerRoom): void {
+  // Етап 9Д.4Б: замразена стая — записът (присъствие, аватар, банери) се
+  // отлага; RAM се обновява, а след потвърждение се слива и записва.
+  if (frozenRoomWrites.has(room.id)) return
   // Етап 3Б.2: преди snapshot-ът на масата да бъде презаписан (напр.
   // „Преиграй“) или изтрит (status=finished) — опит незаписаното задържане
   // да стигне до регистъра. Изтриване при все още незаписан случай се спира.
@@ -5524,6 +5528,221 @@ function commitServerRoomWithSnapshot(
   const nextState = commitServerRoomReplacement(room, currentServerState)
   mainThreadTimings.record('commit', 'replace', performance.now() - notifiedAt)
   return nextState
+}
+
+// ─── Етап 9Д.4Б: fail-closed игрово състояние при Белот ───────────────────
+// Ред: кандидат → траен запис → RAM → revision → worker sync → broadcast.
+// Сигурен неуспех само при allowlisted BUSY / LOCKED / FULL (autocommit
+// заявката е върната цялата). Всичко останало → проверка на трайния ред:
+// записан → прилага се СЪЩИЯТ кандидат точно веднъж; доказано незаписан →
+// отказ; неясно/противоречиво → стаята се замразява и се проверява с backoff
+// в съществуващия tick. Повредена база → fail-stop (9Д.2).
+type RoomPersistOutcome = 'written' | 'not_written' | 'unknown'
+
+const ROOM_ACTION_UNAVAILABLE_CODE = 'room_action_unavailable'
+const ROOM_ACTION_UNAVAILABLE_MESSAGE = 'Действието не беше потвърдено. Масата се обновява — опитайте отново след малко.'
+// Повторна проверка на замразена стая: 0,5 → 15 s, най-много 5 стаи на tick.
+const ROOM_WRITE_RECHECK_DELAYS_MS = [500, 1_000, 2_000, 4_000, 8_000, 15_000] as const
+const ROOM_WRITE_RECHECKS_PER_TICK = 5
+const loggedRoomSnapshotRejections = new Set<string>()
+
+type FrozenRoomWrite = {
+  roomId: string
+  origin: 'direct' | 'worker'
+  action: string
+  candidate: ServerRoom
+  candidateJson: string
+  previous: ServerRoom
+  frozenAt: number
+  attempts: number
+  nextCheckAt: number
+  /** Прилага потвърдения кандидат (RAM, revision, worker sync, broadcast, ефекти). */
+  applyConfirmed: () => void
+}
+
+const frozenRoomWrites = new Map<string, FrozenRoomWrite>()
+
+function isRoomWriteFrozen(roomId: string): boolean {
+  return frozenRoomWrites.has(roomId)
+}
+
+/** Замразена стая не се премахва (участниците не се освобождават). */
+function shouldKeepRoomAlive(room: ServerRoom, now: number = Date.now()): boolean {
+  return frozenRoomWrites.has(room.id) || shouldKeepRoomAliveBase(room, now)
+}
+
+function sendRoomActionUnavailable(connectionId: ConnectionId | null): void {
+  if (connectionId === null) return
+  safeSendToConnection(connectionId, {
+    type: 'error',
+    code: ROOM_ACTION_UNAVAILABLE_CODE,
+    message: ROOM_ACTION_UNAVAILABLE_MESSAGE,
+  })
+}
+
+/** Само четене — записан ли е ТОЧНО този кандидат. Никога не хвърля. */
+function verifyRoomCandidate(candidate: ServerRoom, candidateJson: string, previous: ServerRoom): RoomVerifyOutcome {
+  try {
+    return classifyStoredRoomRow(activeRoomSnapshotStore.readRoomRow(candidate.id), candidate, candidateJson, previous)
+  } catch {
+    return 'unknown'
+  }
+}
+
+/**
+ * Строг запис на кандидат-състояние на стаята (директни действия и worker).
+ * Не пипа RAM. Приключил мач (status=finished, т.е. match-ended) = изтриване
+ * на реда — също строго (класификация + проверка), защото изплащането идва
+ * едва след него. `heldGuard` — само за директните пътища, както досега в
+ * persistRoomSnapshot (3Б.2); worker-ът пише директно в store-а, както досега.
+ */
+function persistRoomCandidateStrict(candidate: ServerRoom, previous: ServerRoom, heldGuard: boolean): RoomPersistOutcome {
+  if (heldGuard) {
+    const heldPayoutRecorded = heldPayoutRegistrationGuard.flushRoom(candidate.id)
+    if (candidate.status === 'finished' && !heldPayoutRecorded) {
+      // 3Б.2: snapshot-ът е последният източник за незаписано задържане —
+      // умишлено се запазва (както досега); кандидатът остава само в RAM.
+      heldPayoutRegistrationGuard.retainSnapshot(candidate.id)
+      ensureHeldPayoutRegistrationRetryTimer()
+      return 'written'
+    }
+  }
+  // Финал на мача (преход към finished): условно изтриване на реда с
+  // очакваната стая, state_version и мач. Точно 1 изтрит ред = потвърден траен
+  // финал. 0 реда = няма доказателство → замразяване (без payout и onApplied).
+  const isMatchFinalTransition = candidate.status === 'finished' && previous.status !== 'finished'
+  try {
+    if (isMatchFinalTransition) {
+      const removed = activeRoomSnapshotStore.removeFinishedRoom(candidate.id, previous.game.stateVersion, previous.game.startedAt ?? null)
+      if (removed !== 1) {
+        console.error(`[room-snapshot] match final NOT confirmed (rows=${removed}) room=${candidate.id} expected_state_version=${previous.game.stateVersion} — room frozen, no payout`)
+        sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', new Error(`final delete affected ${removed} rows`), 'room_frozen')
+        return 'unknown'
+      }
+    } else {
+      activeRoomSnapshotStore.upsertRoom(candidate)
+    }
+    sqliteErrorDiagnostics.recordSuccess('belot.persistRoomSnapshot')
+    return 'written'
+  } catch (error) {
+    if (error instanceof RoomSnapshotWriteRejectedError) {
+      // Монотонният запис отказа: базата е пред RAM или противоречи → замразяване.
+      if (!loggedRoomSnapshotRejections.has(candidate.id) && loggedRoomSnapshotRejections.size < 1000) {
+        loggedRoomSnapshotRejections.add(candidate.id)
+        console.error(`[room-snapshot] write rejected (${error.reason}) room=${candidate.id} state_version=${candidate.game.stateVersion} stored=${error.storedStateVersion ?? 'none'} — room frozen`)
+      }
+      sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', error, 'room_frozen')
+      return 'unknown'
+    }
+    const classification = classifySqliteError(error)
+    if (classification?.kind === 'corrupt') failStopProcess(error instanceof Error ? error : new Error(String(error)))
+    if (classification !== null && classification.allowlisted
+      && (classification.kind === 'busy' || classification.kind === 'locked' || classification.kind === 'full')) {
+      sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', error, 'action_rejected')
+      return 'not_written'
+    }
+    // JSON на кандидата — само при проверка (детерминиран, същият като записания).
+    const verified = verifyRoomCandidate(candidate, JSON.stringify(candidate), previous)
+    sqliteErrorDiagnostics.recordFailure('belot.persistRoomSnapshot', error, verified === 'absent' ? 'action_rejected' : 'room_frozen')
+    return verified === 'written' ? 'written' : verified === 'absent' ? 'not_written' : 'unknown'
+  }
+}
+
+/** RAM + revision за потвърден директен кандидат. Връща приложената стая. */
+function applyConfirmedDirectRoomCandidate(candidate: ServerRoom, previous: ServerRoom): ServerRoom {
+  const current = serverState.rooms[candidate.id] ?? previous
+  const applied = mergeConfirmedRoomCandidate(candidate, previous, current)
+  tournamentCoordinator?.notifyFeederScoreProgress(applied)
+  notifyTournamentMatchesViewersScore(applied)
+  serverState = commitServerRoomReplacement(applied)
+  // Слетите промени на присъствието (без игрово състояние) — best-effort.
+  if (applied !== candidate) persistRoomSnapshot(applied)
+  return applied
+}
+
+function freezeRoomWrite(entry: Omit<FrozenRoomWrite, 'frozenAt' | 'attempts' | 'nextCheckAt' | 'candidateJson'>): void {
+  const now = Date.now()
+  frozenRoomWrites.set(entry.roomId, {
+    ...entry,
+    candidateJson: JSON.stringify(entry.candidate),
+    frozenAt: now,
+    attempts: 0,
+    nextCheckAt: now + ROOM_WRITE_RECHECK_DELAYS_MS[0],
+  })
+  console.error(`[room-write] room FROZEN room=${entry.roomId} origin=${entry.origin} action=${entry.action} state_version=${entry.candidate.game.stateVersion} — unconfirmed durable write, verifying`)
+}
+
+/**
+ * Общ строг commit за директните действия. `onConfirmed` (worker sync,
+ * broadcast, странични ефекти) се изпълнява точно веднъж — веднага или след
+ * потвърждение на замразен запис. При отказ: нищо не е променено.
+ */
+function commitDirectRoomAction(input: {
+  candidate: ServerRoom
+  action: string
+  connectionId: ConnectionId | null
+  onConfirmed: (applied: ServerRoom, deferred: boolean) => void
+}): 'applied' | 'refused' | 'frozen' {
+  const { candidate, action, connectionId, onConfirmed } = input
+  const previous = serverState.rooms[candidate.id] ?? null
+  if (previous === null || isRoomWriteFrozen(candidate.id)) {
+    sendRoomActionUnavailable(connectionId)
+    return 'refused'
+  }
+  const persistStartedAt = performance.now()
+  const outcome = persistRoomCandidateStrict(candidate, previous, true)
+  mainThreadTimings.record('commit', 'persist', performance.now() - persistStartedAt)
+  if (outcome === 'written') {
+    onConfirmed(applyConfirmedDirectRoomCandidate(candidate, previous), false)
+    return 'applied'
+  }
+  if (outcome === 'not_written') {
+    console.warn(`[room-write] action refused (not written) room=${candidate.id} action=${action}`)
+    sendRoomActionUnavailable(connectionId)
+    return 'refused'
+  }
+  freezeRoomWrite({
+    roomId: candidate.id,
+    origin: 'direct',
+    action,
+    candidate,
+    previous,
+    applyConfirmed: () => onConfirmed(applyConfirmedDirectRoomCandidate(candidate, previous), true),
+  })
+  sendRoomActionUnavailable(connectionId)
+  return 'frozen'
+}
+
+/** Повторна проверка на замразените стаи — от съществуващия game tick. */
+function recheckFrozenRoomWrites(now: number): void {
+  if (frozenRoomWrites.size === 0) return
+  let checked = 0
+  for (const entry of [...frozenRoomWrites.values()]) {
+    if (checked >= ROOM_WRITE_RECHECKS_PER_TICK) break
+    if (entry.nextCheckAt > now) continue
+    checked += 1
+    const verified = verifyRoomCandidate(entry.candidate, entry.candidateJson, entry.previous)
+    if (verified === 'unknown') {
+      entry.attempts += 1
+      entry.nextCheckAt = now + ROOM_WRITE_RECHECK_DELAYS_MS[Math.min(entry.attempts, ROOM_WRITE_RECHECK_DELAYS_MS.length - 1)]
+      continue
+    }
+    frozenRoomWrites.delete(entry.roomId)
+    loggedRoomSnapshotRejections.delete(entry.roomId)
+    console.warn(`[room-write] room unfrozen room=${entry.roomId} origin=${entry.origin} action=${entry.action} result=${verified} after_ms=${now - entry.frozenAt} checks=${entry.attempts + 1}`)
+    if (verified === 'written') {
+      try {
+        entry.applyConfirmed()
+      } catch (error) {
+        console.error(`[room-write] apply after unfreeze failed room=${entry.roomId}`, error)
+      }
+      continue
+    }
+    // Доказано незаписан: RAM е непроменената стая (+ присъствие, отложено
+    // докато беше замразена) — best-effort запис на присъствието.
+    const current = serverState.rooms[entry.roomId] ?? null
+    if (current !== null && current !== entry.previous) persistRoomSnapshot(current)
+  }
 }
 
 // "Турнирни срещи" — live резултат към абонатите на турнира. Евтин no-op за
@@ -8340,6 +8559,8 @@ async function tickRoomGameRuntimes(): Promise<void> {
   }
 
   const now = Date.now()
+  // Етап 9Д.4Б: ограничена повторна проверка на замразените стаи (backoff).
+  recheckFrozenRoomWrites(now)
   const allRoomIds = Object.keys(serverState.rooms)
   let trackedRoomIds = activeRoomRuntime.listTrackedRoomIds()
 
@@ -8396,6 +8617,11 @@ async function tickRoomGameRuntimes(): Promise<void> {
       activeRoomRuntime.removeRoom(roomId)
       roomRevisionRegistry.remove(roomId)
       roomTickHealth.remove(roomId)
+      continue
+    }
+
+    // Етап 9Д.4Б: замразена стая — без worker кандидати до потвърждението.
+    if (isRoomWriteFrozen(roomId)) {
       continue
     }
 
@@ -8480,6 +8706,14 @@ async function tickRoomGameRuntimes(): Promise<void> {
         continue
       }
 
+      // Етап 9Д.4Б: закъснял кандидат за замразена стая (замразена докато
+      // worker-ът е смятал) — не се прилага.
+      if (isRoomWriteFrozen(roomId)) {
+        continue
+      }
+
+      let workerPersistOutcome = 'written' as RoomPersistOutcome
+
       const applyStartedAt = performance.now()
       const applyResult = applyAcceptedGameWorkerCandidate({
         serverState,
@@ -8491,7 +8725,11 @@ async function tickRoomGameRuntimes(): Promise<void> {
           serverState = upsertServerRoom(serverState, room)
         },
         persist: (room) => {
-          mainThreadTimings.time('runtime', 'applyPersist', () => activeRoomSnapshotStore.upsertRoom(room))
+          // Етап 9Д.4Б: строг запис (класификация + проверка на трайния ред).
+          workerPersistOutcome = mainThreadTimings.time('runtime', 'applyPersist', () => persistRoomCandidateStrict(room, currentRoom, false))
+          if (workerPersistOutcome !== 'written') {
+            throw new Error(`room snapshot not confirmed (${workerPersistOutcome})`)
+          }
         },
         broadcast: (room) => {
           mainThreadTimings.time('runtime', 'applyBroadcast', () => broadcastRoomSnapshots(room, socketRegistry))
@@ -8669,6 +8907,30 @@ async function tickRoomGameRuntimes(): Promise<void> {
               applyPendingModerationForRoomParticipants(room)
             },
           )
+      }
+
+      if (applyResult.kind === 'persist_failed' && workerPersistOutcome === 'unknown') {
+        // Неясен запис: RAM е върната към currentRoom; кандидатът чака проверка.
+        // Записан → същият кандидат + onApplied точно веднъж; незаписан → нов tick.
+        const frozenCandidate = nextRoom
+        const frozenPrevious = currentRoom
+        freezeRoomWrite({
+          roomId,
+          origin: 'worker',
+          action: 'worker_tick',
+          candidate: frozenCandidate,
+          previous: frozenPrevious,
+          applyConfirmed: () => {
+            const latest = serverState.rooms[roomId] ?? frozenPrevious
+            const applied = mergeConfirmedRoomCandidate(frozenCandidate, frozenPrevious, latest)
+            serverState = upsertServerRoom(serverState, applied)
+            if (applied !== frozenCandidate) persistRoomSnapshot(applied)
+            roomRevisionRegistry.bump(roomId)
+            broadcastRoomSnapshots(applied, socketRegistry)
+            onAppliedUnmeasured(frozenPrevious, applied)
+          },
+        })
+        continue
       }
 
       if (applyResult.kind === 'persist_failed') {
@@ -28408,13 +28670,20 @@ function handleWsConnectionAuthenticated(
           return
         }
 
-        activityCounters.incrementGame('gameplayBidAccepted')
-        serverState = commitServerRoomWithSnapshot(result.room)
-        gameplayPhaseAt = recordGameplayPhase('bid.commit', gameplayPhaseAt)
-        activeRoomRuntime.ensureRoom(result.room)
-        gameplayPhaseAt = recordGameplayPhase('bid.ensureRoom', gameplayPhaseAt)
-        broadcastRoomSnapshots(result.room, socketRegistry)
-        gameplayPhaseAt = recordGameplayPhase('bid.broadcast', gameplayPhaseAt)
+        // Етап 9Д.4Б: строг commit — траен запис преди RAM/revision/broadcast.
+        commitDirectRoomAction({
+          candidate: result.room,
+          action: 'submit_bid_action',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom, deferred) => {
+            activityCounters.incrementGame('gameplayBidAccepted')
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('bid.commit', gameplayPhaseAt)
+            activeRoomRuntime.ensureRoom(appliedRoom)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('bid.ensureRoom', gameplayPhaseAt)
+            broadcastRoomSnapshots(appliedRoom, socketRegistry)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('bid.broadcast', gameplayPhaseAt)
+          },
+        })
         return
       }
 
@@ -28495,13 +28764,20 @@ function handleWsConnectionAuthenticated(
           return
         }
 
-        activityCounters.incrementGame('gameplayCutAccepted')
-        serverState = commitServerRoomWithSnapshot(result.room)
-        gameplayPhaseAt = recordGameplayPhase('cut.commit', gameplayPhaseAt)
-        activeRoomRuntime.ensureRoom(result.room)
-        gameplayPhaseAt = recordGameplayPhase('cut.ensureRoom', gameplayPhaseAt)
-        broadcastRoomSnapshots(result.room, socketRegistry)
-        gameplayPhaseAt = recordGameplayPhase('cut.broadcast', gameplayPhaseAt)
+        // Етап 9Д.4Б: строг commit — траен запис преди RAM/revision/broadcast.
+        commitDirectRoomAction({
+          candidate: result.room,
+          action: 'submit_cut_index',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom, deferred) => {
+            activityCounters.incrementGame('gameplayCutAccepted')
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('cut.commit', gameplayPhaseAt)
+            activeRoomRuntime.ensureRoom(appliedRoom)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('cut.ensureRoom', gameplayPhaseAt)
+            broadcastRoomSnapshots(appliedRoom, socketRegistry)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('cut.broadcast', gameplayPhaseAt)
+          },
+        })
         return
       }
 
@@ -28591,20 +28867,26 @@ function handleWsConnectionAuthenticated(
           return
         }
 
+        // Етап 9Д.4Б: строг commit — картата (и декларациите с нея) е приета
+        // едва след трайния запис; при отказ няма audit, broadcast и ефекти.
+        commitDirectRoomAction({
+          candidate: result.room,
+          action: 'submit_play_card',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom, deferred) => {
         activityCounters.incrementGame('gameplayPlayAccepted')
         logAcceptedCardPlayAudit({
           previousRoom: room,
-          nextRoom: result.room,
+          nextRoom: appliedRoom,
           isHumanManualSubmission: true,
           connectionId: connection.id,
         })
-        gameplayPhaseAt = recordGameplayPhase('play.audit', gameplayPhaseAt)
-        serverState = commitServerRoomWithSnapshot(result.room)
-        gameplayPhaseAt = recordGameplayPhase('play.commit', gameplayPhaseAt)
-        activeRoomRuntime.ensureRoom(result.room)
-        gameplayPhaseAt = recordGameplayPhase('play.ensureRoom', gameplayPhaseAt)
-        broadcastRoomSnapshots(result.room, socketRegistry)
-        gameplayPhaseAt = recordGameplayPhase('play.broadcast', gameplayPhaseAt)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('play.audit', gameplayPhaseAt)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('play.commit', gameplayPhaseAt)
+        activeRoomRuntime.ensureRoom(appliedRoom)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('play.ensureRoom', gameplayPhaseAt)
+        broadcastRoomSnapshots(appliedRoom, socketRegistry)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('play.broadcast', gameplayPhaseAt)
         // Direct human submit_play_card commit минава покрай
         // applyAcceptedGameWorkerCandidate/onApplied (виж коментара при
         // shouldRunMatchCompletionSideEffects) — затова "Играещи" score push
@@ -28613,13 +28895,15 @@ function handleWsConnectionAuthenticated(
         // на мача (worker-tick следващия път вече ще вижда и previousRoom, и
         // nextRoom като match-ended, значи idempotency guard-ът никога не би
         // хванал прехода само от worker-tick страна).
-        if (shouldRunMatchCompletionSideEffects(room, result.room)) {
-          recordPrivateGameFinishedIfApplicable(result.room)
-          sendMatchEndedTournamentStatus(result.room)
+        if (shouldRunMatchCompletionSideEffects(room, appliedRoom)) {
+          recordPrivateGameFinishedIfApplicable(appliedRoom)
+          sendMatchEndedTournamentStatus(appliedRoom)
         } else {
-          notifyPrivateGameScoreProgress(result.room)
+          notifyPrivateGameScoreProgress(appliedRoom)
         }
-        recordGameplayPhase('play.post', gameplayPhaseAt)
+        if (!deferred) recordGameplayPhase('play.post', gameplayPhaseAt)
+          },
+        })
         return
       }
 
@@ -28710,13 +28994,18 @@ function handleWsConnectionAuthenticated(
           return
         }
 
+        // Етап 9Д.4Б: строг commit — траен запис преди RAM/revision/broadcast.
+        commitDirectRoomAction({
+          candidate: result.room,
+          action: 'submit_sweep_decision',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom, deferred) => {
         activityCounters.incrementGame('gameplaySweepDecisionAccepted')
-        serverState = commitServerRoomWithSnapshot(result.room)
-        gameplayPhaseAt = recordGameplayPhase('sweep.commit', gameplayPhaseAt)
-        activeRoomRuntime.ensureRoom(result.room)
-        gameplayPhaseAt = recordGameplayPhase('sweep.ensureRoom', gameplayPhaseAt)
-        broadcastRoomSnapshots(result.room, socketRegistry)
-        gameplayPhaseAt = recordGameplayPhase('sweep.broadcast', gameplayPhaseAt)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('sweep.commit', gameplayPhaseAt)
+        activeRoomRuntime.ensureRoom(appliedRoom)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('sweep.ensureRoom', gameplayPhaseAt)
+        broadcastRoomSnapshots(appliedRoom, socketRegistry)
+        if (!deferred) gameplayPhaseAt = recordGameplayPhase('sweep.broadcast', gameplayPhaseAt)
         // Same reasoning as submit_play_card above — a direct human
         // submit_sweep_decision commit bypasses the worker-tick
         // applyAcceptedGameWorkerCandidate path, so "Играещи" score push
@@ -28725,13 +29014,15 @@ function handleWsConnectionAuthenticated(
         // the throw-down animation — виж getServerPhaseAutoAdvanceDelay.ts),
         // so this always takes the notifyPrivateGameScoreProgress branch in
         // practice, but the same guard is reused for consistency.
-        if (shouldRunMatchCompletionSideEffects(room, result.room)) {
-          recordPrivateGameFinishedIfApplicable(result.room)
-          sendMatchEndedTournamentStatus(result.room)
+        if (shouldRunMatchCompletionSideEffects(room, appliedRoom)) {
+          recordPrivateGameFinishedIfApplicable(appliedRoom)
+          sendMatchEndedTournamentStatus(appliedRoom)
         } else {
-          notifyPrivateGameScoreProgress(result.room)
+          notifyPrivateGameScoreProgress(appliedRoom)
         }
-        recordGameplayPhase('sweep.post', gameplayPhaseAt)
+        if (!deferred) recordGameplayPhase('sweep.post', gameplayPhaseAt)
+          },
+        })
         return
       }
 
@@ -28787,12 +29078,19 @@ function handleWsConnectionAuthenticated(
           return
         }
 
-        serverState = commitServerRoomWithSnapshot(result.room)
-        gameplayPhaseAt = recordGameplayPhase('resume.commit', gameplayPhaseAt)
-        activeRoomRuntime.ensureRoom(result.room)
-        gameplayPhaseAt = recordGameplayPhase('resume.ensureRoom', gameplayPhaseAt)
-        broadcastRoomSnapshots(result.room, socketRegistry)
-        gameplayPhaseAt = recordGameplayPhase('resume.broadcast', gameplayPhaseAt)
+        // Етап 9Д.4Б: строг commit — контролът се връща едва след трайния запис.
+        commitDirectRoomAction({
+          candidate: result.room,
+          action: 'resume_human_control',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom, deferred) => {
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('resume.commit', gameplayPhaseAt)
+            activeRoomRuntime.ensureRoom(appliedRoom)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('resume.ensureRoom', gameplayPhaseAt)
+            broadcastRoomSnapshots(appliedRoom, socketRegistry)
+            if (!deferred) gameplayPhaseAt = recordGameplayPhase('resume.broadcast', gameplayPhaseAt)
+          },
+        })
         return
       }
 
@@ -28978,6 +29276,12 @@ function handleWsConnectionAuthenticated(
           return
         }
 
+        // Етап 9Д.4Б: замразена стая — без нови гласове и без реванш.
+        if (isRoomWriteFrozen(replayRoom.id)) {
+          sendRoomActionUnavailable(connection.id)
+          return
+        }
+
         if (replayRoom.config.isGuestTrial) {
           safeSendToConnection(connection.id, {
             type: 'guest_trial_error',
@@ -29086,8 +29390,18 @@ function handleWsConnectionAuthenticated(
           tryApplyReplayRestart(replayRoom, updatedVotes)
         } else {
           const votedRoom: ServerRoom = { ...replayRoom, replayVotes: updatedVotes }
-          serverState = commitServerRoomReplacement(votedRoom)
-          broadcastRoomSnapshots(votedRoom, socketRegistry)
+          // Етап 9Д.4Б: строг commit — при match-ended стаята е status=finished и
+          // snapshot-ът вече е изтрит, затова трайният ефект е изтриването (no-op);
+          // при недостъпна база гласът се отказва (без broadcast), както всяко действие.
+          const voteOutcome = commitDirectRoomAction({
+            candidate: votedRoom,
+            action: 'request_replay',
+            connectionId: connection.id,
+            onConfirmed: (appliedRoom) => {
+              broadcastRoomSnapshots(appliedRoom, socketRegistry)
+            },
+          })
+          if (voteOutcome !== 'applied') return
 
           // Ако това е първото гласуване от човек — ботовете гласуват автоматично по 1 сек.
           const wasFirstHumanVote = !currentVotes.some(
@@ -29103,6 +29417,8 @@ function handleWsConnectionAuthenticated(
 
                 const latestRoom = serverState.rooms[message.roomId] ?? null
                 if (!latestRoom) return
+                // Етап 9Д.4Б: замразена стая — без гласове на ботовете.
+                if (isRoomWriteFrozen(latestRoom.id)) return
                 const latestAuth = latestRoom.game.authoritativeState
                 if (!latestAuth || 'kind' in latestAuth || latestAuth.phase !== 'match-ended') return
                 if (latestRoom.replayVotes.includes(botSeat)) return
@@ -30079,13 +30395,8 @@ function handleWsConnectionAuthenticated(
 
         const shouldApplyPenalty = shouldApplyTableExitPenalty(room)
         const stakeAmount = room.config.stakeAmount ?? null
-        let exitPenalty:
-          | {
-              penaltyAmount: number
-              chargedAmount: number
-              balanceAfter: number
-            }
-          | undefined
+        let penaltyProfileId: string | null = null
+        let penaltyStakeAmount = 0
 
         if (shouldApplyPenalty) {
           const participantProfileId =
@@ -30115,25 +30426,10 @@ function handleWsConnectionAuthenticated(
             return
           }
 
-          const penaltyResult = tableExitPenaltyStore.applyPenalty(
-            participantProfileId,
-            room.id,
-            stakeAmount,
-          )
-
-          if (!penaltyResult.ok) {
-            safeSendToConnection(connection.id, {
-              type: 'error',
-              message: penaltyResult.message,
-            })
-            return
-          }
-
-          exitPenalty = {
-            penaltyAmount: penaltyResult.penalty.penaltyAmount,
-            chargedAmount: penaltyResult.penalty.chargedAmount,
-            balanceAfter: penaltyResult.penalty.balanceAfter,
-          }
+          // Етап 9Д.4Б: санкцията се начислява едва СЛЕД трайно записания изход
+          // (виж onConfirmed по-долу) — при отказан запис няма финансов ефект.
+          penaltyProfileId = participantProfileId
+          penaltyStakeAmount = stakeAmount
         }
 
         const currentLeaveVotes = room.leaveVotes ?? []
@@ -30179,17 +30475,52 @@ function handleWsConnectionAuthenticated(
           )
         }
 
-        const detachedConnection = detachConnectionFromRoomSeat(
-          latestConnection,
-          connection.id,
-        )
+        // Етап 9Д.4Б: строг commit — участникът се освобождава и санкцията се
+        // начислява едва след трайния запис на изхода.
+        commitDirectRoomAction({
+          candidate: nextRoom,
+          action: 'leave_active_room',
+          connectionId: connection.id,
+          onConfirmed: (appliedRoom) => {
+        let exitPenalty:
+          | {
+              penaltyAmount: number
+              chargedAmount: number
+              balanceAfter: number
+            }
+          | undefined
 
-        serverState = commitServerRoomWithSnapshot(nextRoom)
-        serverState = updateServerConnectionInState(
-          serverState,
-          connection.id,
-          detachedConnection,
-        )
+        if (penaltyProfileId !== null) {
+          try {
+            const penaltyResult = tableExitPenaltyStore.applyPenalty(
+              penaltyProfileId,
+              room.id,
+              penaltyStakeAmount,
+            )
+            if (penaltyResult.ok) {
+              exitPenalty = {
+                penaltyAmount: penaltyResult.penalty.penaltyAmount,
+                chargedAmount: penaltyResult.penalty.chargedAmount,
+                balanceAfter: penaltyResult.penalty.balanceAfter,
+              }
+            } else {
+              console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}: ${penaltyResult.message}`)
+            }
+          } catch (error) {
+            console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}`, error)
+          }
+        }
+
+        // Връзката се откача само ако още е закачена за тази стая (при
+        // потвърждение след замразяване връзката може вече да липсва).
+        const connectionToDetach = getConnectionById(serverState, connection.id)
+        if (connectionToDetach !== null && connectionToDetach.currentRoomId === message.roomId) {
+          serverState = updateServerConnectionInState(
+            serverState,
+            connection.id,
+            detachConnectionFromRoomSeat(connectionToDetach, connection.id),
+          )
+        }
 
         // Гласов чат — окончателното напускане прекратява участието и правото
         // за говорене веднага (без 120 s), с ротация при издаден токен.
@@ -30209,8 +30540,10 @@ function handleWsConnectionAuthenticated(
         })
 
         if (!roomWasRemoved) {
-          broadcastRoomSnapshots(nextRoom, socketRegistry)
+          broadcastRoomSnapshots(appliedRoom, socketRegistry)
         }
+          },
+        })
 
         return
       }
