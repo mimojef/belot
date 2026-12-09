@@ -252,15 +252,22 @@ try {
   await check('[L5] uncertain final write + unreadable verification: frozen, no win/payout published; after verification exactly once', async () => {
     const m = await startMatch()
     const h0 = m.host.frames.length, g0 = m.guest.frames.length
-    await fault('add', { sql: 'INSERT INTO active_ludo_match_snapshots', methods: ['run'], after: true, args: '\\\\"status\\\\":\\\\"finished\\\\"', remaining: 1, errcode: 10 | (4 << 8), errstr: 'disk I/O error' })
-    await fault('add', { sql: 'SELECT match_status, revision, snapshot_json FROM active_ludo_match_snapshots WHERE match_id = \\?', methods: ['get'], errcode: 10 | (1 << 8), errstr: 'disk I/O error' })
+    // Етап 9Д.3Г: финалът е атомарна транзакция — финалният UPDATE „въоръжава“
+    // неясен COMMIT (изпълнен, докладван като неуспешен) и нечетима проверка.
+    await fault('add', { sql: 'UPDATE active_ludo_match_snapshots\\s+SET snapshot_version', methods: ['run'], remaining: 1, errcode: 0, errstr: '',
+      arm: [
+        { sql: '^COMMIT', methods: ['exec'], after: true, remaining: 1, errcode: 10 | (4 << 8), errstr: 'disk I/O error' },
+        { sql: 'SELECT match_status, revision, snapshot_json FROM active_ludo_match_snapshots WHERE match_id = \\?', methods: ['get'], errcode: 10 | (1 << 8), errstr: 'disk I/O error' },
+      ] })
     send(m.guest, { type: 'leave_ludo_match', matchId: m.matchId })
     const refused = await until('refusal', () => since(m.guest, g0, (f) => f.type === 'error' || f.type === 'ludo_match_left'))
     await until('frozen log', () => out.includes(`match frozen until verified match=${m.matchId}`))
     await sleep(1_500)
     const early = since(m.host, h0, (f) => f.type === 'ludo_game_state' && f.snapshot.state.status === 'finished')
     const paidEarly = payoutRows(m.matchId)
-    assert(refused.type === 'error' && refused.code === 'ludo_match_unavailable' && !early && paidEarly === 0, `refused=${JSON.stringify(refused)} early=${!!early} paid=${paidEarly}`)
+    // Етап 9Д.3Г: изплащането е в СЪЩАТА транзакция като финала — изпълненият
+    // COMMIT ги прави трайни заедно; нищо не е публикувано, докато резултатът е неясен.
+    assert(refused.type === 'error' && refused.code === 'ludo_match_unavailable' && !early && paidEarly === 1, `refused=${JSON.stringify(refused)} early=${!!early} paid=${paidEarly}`)
     assert(dbRevision(m.matchId)!.match_status === 'finished', 'fixture: the final write really happened')
     await fault('clear')
     await until('finished after verification', () => since(m.host, h0, (f) => f.type === 'ludo_game_state' && f.snapshot.state.status === 'finished'), 30_000)

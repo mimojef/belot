@@ -1226,14 +1226,19 @@ await check('[25] index.ts вика recordBelotMatchForCampaign СЛЕД payout-
 await check('[26] index.ts markMatchRemoved (onSnapshot И boot recovery) НЕ е гейтнат от campaign резултата (одит-корекция)', () => {
   const occurrences = indexTsSource.split('&& campaignCredited').length - 1
   assert.equal(occurrences, 0, 'markMatchRemoved не бива да зависи от campaign резултата — виж campaignGameHooks.ts doc коментара (accumulation risk)')
-  // Двата gate-а трябва да са точно както ПРЕДИ кампаниите (само progression/payout).
-  const onSnapshotGuardCount = indexTsSource.split("winnerPayout !== null && progressionRecorded) {").length - 1
-  assert.ok(onSnapshotGuardCount >= 1, 'onSnapshot guard-ът трябва да остане progression/payout-only')
+  // Етап 9Д.3Г: onSnapshot И boot recovery минават през completeLudoFinishedMatch —
+  // почистването зависи само от изплащане + прогрес + история, НЕ от кампанията.
+  const guardCount = indexTsSource.split('if (payoutSettled && progressionRecorded && historyRecorded) {').length - 1
+  assert.equal(guardCount, 1, 'почистването трябва да е гейтнато само от изплащане/прогрес/история')
+  assert.ok(indexTsSource.includes('completeLudoFinishedMatch(snapshot, takeLudoFinishSettlement') && indexTsSource.includes('completeLudoFinishedMatch(persisted, null)'), 'onSnapshot и boot recovery трябва да ползват общото довършване')
 })
 
 await check('[42] index.ts вика recordLudoMatchForCampaign ТОЧНО 2 пъти (onSnapshot + boot recovery), резултатът не се присвоява на гейтваща променлива', () => {
+  // Етап 9Д.3Г: един call site в общото довършване (completeLudoFinishedMatch),
+  // което се вика от onSnapshot, boot recovery и периодичното довършване.
   const callCount = (indexTsSource.match(/recordLudoMatchForCampaign\(/g) ?? []).length
-  assert.equal(callCount, 2, 'fast-path hook-ът трябва да продължи да се вика от двата call sites')
+  assert.equal(callCount, 1, 'fast-path hook-ът е в общото довършване')
+  assert.ok(indexTsSource.includes('completeLudoFinishedMatch(snapshot, takeLudoFinishSettlement') && indexTsSource.includes('completeLudoFinishedMatch(persisted, null)'), 'двата пътя трябва да викат общото довършване')
   assert.ok(!/const campaignCredited = recordLudoMatchForCampaign/.test(indexTsSource), 'резултатът не бива да се присвоява на гейтваща campaignCredited променлива')
 })
 

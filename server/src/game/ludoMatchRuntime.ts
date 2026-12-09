@@ -146,7 +146,17 @@ export type LudoMatchSnapshot = {
    * всеки участник с право на глас го получава отделно. Липсва → без глас.
    */
   voiceTableId?: string
+  /**
+   * Етап 9Д.3Г: САМО в записа на приключил мач — трайно задържано изплащане
+   * (финансово несъответствие). Никога в паметта на runtime-а и никога към
+   * клиента; задава се единствено от атомарното приключване/довършването.
+   */
+  settlementHold?: LudoSettlementHold
 }
+
+/** Етап 9Д.3Г: причини за трайно задържано изплащане (без автоматично плащане). */
+export type LudoSettlementHoldReason = 'no_winner' | 'no_pot' | 'invalid_terms' | 'different_winner' | 'amount_mismatch' | 'multiple_payouts'
+export type LudoSettlementHold = { reason: LudoSettlementHoldReason; heldAt: string }
 
 /** Етап 7: гласовата маса от записан мач (повредена стойност → без глас). */
 export function normalizePersistedLudoVoiceTableId(value: unknown): string | null {

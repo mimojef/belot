@@ -41,7 +41,7 @@ function check(sql, method, phase, database, args) {
     rule.hits += 1
     // { arm: {...} } — съвпадението не хвърля, а добавя ново правило (напр.
     // „следващият COMMIT“ — синхронно е COMMIT-ът на същата транзакция).
-    if (rule.arm) { addSqliteFault({ ...rule.arm, sql: new RegExp(rule.arm.sql, rule.arm.flags ?? '') }); continue }
+    if (rule.arm) { for (const armed of [].concat(rule.arm)) addSqliteFault({ ...armed, sql: new RegExp(armed.sql, armed.flags ?? '') }); continue }
     if (rule.autoRollback === true && database !== undefined && database.isTransaction) originalExecRef.call(database, 'ROLLBACK')
     throw makeSimulatedSqliteError(rule.errcode, rule.errstr)
   }

@@ -340,10 +340,11 @@ import {
 import { createPasswordHash, verifyPassword } from './db/authHelpers.js'
 import { importBotProfilesCatalog } from './db/importBotProfilesCatalog.js'
 import { createMatchEconomyStore, setMatchPrizeResolver, type HeldPayoutRecord } from './db/matchEconomyStore.js'
-import { computeLudoFormulaPrize, createLudoEconomyStore } from './db/ludoEconomyStore.js'
+import { computeLudoFormulaPrize, createLudoEconomyStore, type LudoFinishSettlement } from './db/ludoEconomyStore.js'
 import { checkEntryFeePolicy, parseCommissionPercent } from './economy/entryLevelPolicy.js'
 import { buildLudoMatchSnapshotRow, createActiveLudoMatchSnapshotStore, LudoSnapshotWriteRejectedError } from './db/activeLudoMatchSnapshotStore.js'
 import { createAttemptLudoRoomStart } from './game/attemptLudoRoomStart.js'
+import { createLudoSettlementScanner } from './game/ludoSettlementScan.js'
 import { createLudoTableCommunication, type LudoCommunicationMatch } from './game/ludoTableCommunication.js'
 import { createMatchRoomsStore } from './db/matchRoomsStore.js'
 import { createEntryLevelCatalogReader, tryBuildPublicEntryCatalogPayload } from './economy/entryLevelCatalogReader.js'
@@ -521,7 +522,7 @@ import {
   PRIVATE_ROOM_CO_PLAY_REJECTION,
 } from './game/privateRoomsStore.js'
 import { createLudoRoomsStore, type LudoRoom } from './game/ludoRoomsStore.js'
-import { createLudoMatchRuntime, type LudoMatchSnapshot, type LudoPersistOutcome, type LudoVerifyOutcome } from './game/ludoMatchRuntime.js'
+import { createLudoMatchRuntime, type LudoMatchSnapshot, type LudoPersistOutcome, type LudoSettlementHold, type LudoSettlementHoldReason, type LudoVerifyOutcome } from './game/ludoMatchRuntime.js'
 import type {
   PrivateRoom,
   PrivateRoomHumanOccupant,
@@ -7418,19 +7419,104 @@ function scheduleLudoGiftExpiryFinalization(
 // смята от snapshot.players.length (би дал грешно "1 player" pot), а от
 // ludoEconomyStore.getLudoMatchTotalPot() — SUM на реално debit-натите
 // ledger записи, независим от по-късни in-memory промени в players масива.
-function settleLudoMatchIfNeeded(
-  snapshot: LudoMatchSnapshot,
-): { profileId: string; prizeAmount: number } | null {
-  if (snapshot.state.winnerColor === null) return null
-  const winner = snapshot.players.find((player) => player.color === snapshot.state.winnerColor)
-  if (!winner) return null
+// Етап 9Д.3Г: резултатът от атомарното приключване (за публикуването на
+// същия финал) — взема се веднъж от onSnapshot.
+const ludoFinishSettlements = new Map<string, LudoFinishSettlement>()
+function takeLudoFinishSettlement(matchId: string): LudoFinishSettlement | null {
+  const settlement = ludoFinishSettlements.get(matchId) ?? null
+  ludoFinishSettlements.delete(matchId)
+  return settlement
+}
 
-  const payoutResult = ludoEconomyStore.payoutLudoMatchWinner(snapshot.matchId, winner.profileId)
-  if (!payoutResult.ok) {
-    console.error(`[ludo-economy] payout failed matchId=${snapshot.matchId}: ${payoutResult.message}`)
+/** Трайното задържане от записания ред (null — няма или нечетимо). */
+function readLudoSettlementHold(matchId: string): LudoSettlementHoldReason | null {
+  try {
+    const row = activeLudoMatchSnapshotStore.readMatchRow(matchId)
+    if (row === null) return null
+    return (JSON.parse(row.snapshotJson) as { settlementHold?: LudoSettlementHold }).settlementHold?.reason ?? null
+  } catch {
     return null
   }
-  return { profileId: winner.profileId, prizeAmount: payoutResult.prizeAmount }
+}
+
+type LudoCompletion = { winnerPayout: { profileId: string; prizeAmount: number } | null; state: 'done' | 'held' | 'pending' }
+
+/**
+ * Етап 9Д.3Г — довършване на ТРАЙНО приключил мач: изплащане (идемпотентно
+ * по мач) или трайно задържане → прогрес → кампания → история → почистване.
+ * Почистване САМО след изплатено + прогрес + история (историята е трайният
+ * знак за финала срещу възкресяване). Задържаният случай НЕ се почиства —
+ * snapshot-ът е доказателство; прогресът и историята се записват (финалът е
+ * доказан), без изплащане, отнемане или поправка на ledger-а.
+ */
+function completeLudoFinishedMatch(snapshot: LudoMatchSnapshot, known: LudoFinishSettlement | null): LudoCompletion {
+  const matchId = snapshot.matchId
+  let hold: LudoSettlementHoldReason | null = snapshot.settlementHold?.reason ?? (known?.kind === 'held' ? known.reason : null)
+  if (hold === null && known === null) hold = readLudoSettlementHold(matchId)
+  let winnerPayout: LudoCompletion['winnerPayout'] = null
+  let payoutSettled = false
+  if (hold === null && known?.kind === 'paid') {
+    winnerPayout = { profileId: known.winnerProfileId, prizeAmount: known.prizeAmount }
+    payoutSettled = true
+  } else if (hold === null) {
+    const winner = snapshot.state.winnerColor === null
+      ? null
+      : snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
+    if (winner === null) hold = 'no_winner'
+    else {
+      const result = ludoEconomyStore.payoutLudoMatchWinner(matchId, winner)
+      if (result.ok) {
+        winnerPayout = { profileId: winner, prizeAmount: result.prizeAmount }
+        payoutSettled = true
+      } else if (result.reason === 'payout_conflict') hold = result.conflict
+      else if (result.reason === 'invalid_terms' || result.reason === 'no_pot') hold = result.reason
+      // storage_failed / commit_unknown — временно: довършва се по-късно (без ново плащане при неясно).
+    }
+    if (hold !== null) {
+      try {
+        if (activeLudoMatchSnapshotStore.markSettlementHold(matchId, { reason: hold, heldAt: new Date().toISOString() })) {
+          console.error(`[ludo-economy] payout held match=${matchId} reason=${hold} — finished snapshot kept as evidence`)
+        }
+      } catch (error) {
+        // Задържането не е записано → остава „временно“; опит в следващия цикъл.
+        console.error(`[ludo-economy] failed to persist payout hold match=${matchId}`, error instanceof Error ? error.message : String(error))
+        hold = null
+        payoutSettled = false
+      }
+    }
+  }
+  const progressionRecorded = recordLudoMatchProgression(snapshot)
+  if (!progressionRecorded) console.error(`[ludo-match-snapshot] progression not recorded, keeping finished snapshot for completion match=${matchId}`)
+  const durableFinishedAt = resolveLudoDurableFinishedAt(matchId)
+  if (campaignCreditStore !== null && durableFinishedAt !== null) {
+    recordLudoMatchForCampaign({
+      campaignCreditStore,
+      snapshot,
+      eventAt: new Date(dbDateToUtc(durableFinishedAt)),
+      onRewardNotification: pushCampaignRewardNotificationRealtime,
+    })
+  }
+  let historyRecorded = false
+  try {
+    const winnerProfileId = snapshot.state.winnerColor === null
+      ? null
+      : snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
+    ludoRoomMatchStore.recordMatchFinished(matchId, winnerProfileId, durableFinishedAt)
+    historyRecorded = true
+  } catch (error) {
+    console.error(`[ludo-room-match] failed to record finish for match=${matchId}`, error)
+  }
+  if (hold !== null) return { winnerPayout: null, state: 'held' }
+  if (payoutSettled && progressionRecorded && historyRecorded) {
+    try {
+      activeLudoMatchSnapshotStore.markMatchRemoved(matchId)
+    } catch (error) {
+      console.error(`[ludo-match-snapshot] failed to remove match=${matchId}`, error)
+      return { winnerPayout, state: 'pending' }
+    }
+    return { winnerPayout, state: 'done' }
+  }
+  return { winnerPayout, state: 'pending' }
 }
 
 // Етап 9Д.3В — fail-closed: трайният запис на КАНДИДАТА е задължително условие
@@ -7445,6 +7531,20 @@ function settleLudoMatchIfNeeded(
 //    → задължителна проверка на трайния ред (записан / незаписан / неясно).
 const loggedLudoSnapshotConflicts = new Set<string>()
 function persistLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoPersistOutcome {
+  // Етап 9Д.3Г: финалът — атомарно приключване (финал + история + изплащане
+  // или задържане в ЕДНА транзакция на economy връзката).
+  if (snapshot.state.status === 'finished') {
+    const result = ludoEconomyStore.finishLudoMatchAtomically(snapshot)
+    if (result.status === 'committed') {
+      ludoFinishSettlements.set(snapshot.matchId, result.settlement)
+      sqliteErrorDiagnostics.recordSuccess('ludo.persistMatchSnapshot')
+      return 'written'
+    }
+    sqliteErrorDiagnostics.recordFailure('ludo.persistMatchSnapshot', new Error(result.message), result.status === 'not_committed' ? 'action_rejected' : 'match_frozen')
+    // Потвърдено незаписано → отказ; противоречие или неясен COMMIT → замразяване
+    // и проверка (без ново плащане).
+    return result.status === 'not_committed' ? 'not_written' : 'unknown'
+  }
   try {
     activeLudoMatchSnapshotStore.upsertMatch(snapshot)
     sqliteErrorDiagnostics.recordSuccess('ludo.persistMatchSnapshot')
@@ -7480,7 +7580,10 @@ function verifyLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoVerifyOutcom
   try {
     const row = activeLudoMatchSnapshotStore.readMatchRow(snapshot.matchId)
     if (row === null) return 'unknown'
-    if (row.revision === snapshot.revision && row.snapshotJson === buildLudoMatchSnapshotRow(snapshot).snapshotJson) return 'written'
+    // Етап 9Д.3Г: служебното settlementHold не е част от кандидата.
+    const stored = JSON.parse(row.snapshotJson) as Record<string, unknown>
+    delete stored.settlementHold
+    if (row.revision === snapshot.revision && JSON.stringify(stored) === buildLudoMatchSnapshotRow(snapshot).snapshotJson) return 'written'
     if (row.revision < snapshot.revision) return 'absent'
     return 'unknown'
   } catch {
@@ -7549,70 +7652,20 @@ function resolveLudoDurableFinishedAt(matchId: string): string | null {
 
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
-    const winnerPayout = snapshot.state.status === 'finished' ? settleLudoMatchIfNeeded(snapshot) : null
-    // Progression ПРЕДИ snapshot cleanup-а по-долу: ако процесът падне между
-    // persist и progression записа, finished snapshot-ът още е в
-    // active_ludo_match_snapshots и boot recovery го довършва през същата
-    // идемпотентна функция.
-    const progressionRecorded = recordLudoMatchProgression(snapshot)
-    // Преди markMatchRemoved (трие реда на активния snapshot) — виж resolveLudoDurableFinishedAt.
-    const durableFinishedAt = snapshot.state.status === 'finished' ? resolveLudoDurableFinishedAt(snapshot.matchId) : null
-    // Кампании (Фаза 3, КОРИГИРАНО след одит §1/§2) — fast-path начисление,
-    // извиква се ТУК за незабавен credit при успех. eventAt идва от durable
-    // finished_at колоната (записана при трайния финален запис (9Д.3В: преди onSnapshot)
-    // по-горе), не от "now". ВАЖНО: резултатът НЕ гейтва markMatchRemoved
-    // по-долу (за разлика от progressionRecorded) — виж campaignGameHooks.ts
-    // doc коментара: гейтването на cleanup с campaign резултата би оставило
-    // finished snapshots да се трупат безкрайно при ПЕРСИСТЕНТНА (не
-    // еднократна) кампанийна грешка, докато не дойде restart — директно
-    // противно на §7. Recovery при fast-path миш минава изцяло през
-    // createCampaignCreditReconciliationJob (ползва ludo_room_matches,
-    // пишан безусловно по-долу, независимо от тоя резултат).
-    if (campaignCreditStore !== null && durableFinishedAt !== null) {
-      recordLudoMatchForCampaign({
-        campaignCreditStore,
-        snapshot,
-        eventAt: new Date(dbDateToUtc(durableFinishedAt)),
-        onRewardNotification: pushCampaignRewardNotificationRealtime,
-      })
-    }
-    // Snapshot cleanup ЕДИНСТВЕНО след успешен settlement (виж task spec §7:
-    // "НИКОГА: snapshot delete -> после payout") И успешен progression запис.
-    // winnerPayout===null при finished status значи или липсващ winner data
-    // (структурно не би трябвало да се случи), или payoutLudoMatchWinner()
-    // реално е fail-нал (виж settleLudoMatchIfNeeded по-долу);
-    // progressionRecorded===false значи DB грешка в progression записа — и в
-    // двата случая пазим реда, за да може boot recovery да опита пак
-    // (payout: ledger-guarded; progression: ledger PRIMARY KEY + did_win).
-    if (snapshot.state.status === 'finished' && !progressionRecorded) {
-      console.error(`[ludo-match-snapshot] progression not recorded, keeping finished snapshot for recovery match=${snapshot.matchId}`)
-    }
-    if (snapshot.state.status === 'finished' && winnerPayout !== null && progressionRecorded) {
-      try {
-        activeLudoMatchSnapshotStore.markMatchRemoved(snapshot.matchId)
-      } catch (error) {
-        console.error(`[ludo-match-snapshot] failed to remove match=${snapshot.matchId}`, error)
-      }
-    }
-    // "Играещи"/"Приключили" lobby history — чисто additive read-model side
-    // effect, НЕ участва в settlement/cleanup инвариантите по-горе. Пишем
-    // finished независимо от winnerPayout (forfeit-финал също минава оттук,
-    // а payout failure не бива да скрие мача от "Приключили" таба — log-нато
-    // е отделно в settleLudoMatchIfNeeded). try/catch defense-in-depth,
-    // огледало на persistLudoMatchSnapshot по-горе.
+    // Етап 9Д.3Г: финалът тук е ВЕЧЕ трайно записан заедно с изплащането или
+    // задържането (атомарното приключване). Довършват се прогрес, кампания,
+    // история и почистване — всяка стъпка идемпотентна; незавършеното се
+    // довършва периодично (runLudoSettlementCompletion) и при рестарт.
+    const completion = snapshot.state.status === 'finished'
+      ? completeLudoFinishedMatch(snapshot, takeLudoFinishSettlement(snapshot.matchId))
+      : null
+    const winnerPayout = completion?.winnerPayout ?? null
     if (snapshot.state.status === 'finished') {
+      const winnerProfileId = snapshot.state.winnerColor === null
+        ? null
+        : snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
       try {
-        const winnerProfileId = snapshot.state.winnerColor === null
-          ? null
-          : snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
-        ludoRoomMatchStore.recordMatchFinished(snapshot.matchId, winnerProfileId, durableFinishedAt)
         broadcastLudoGamesListToLobbyConnections()
-        // Diagnostic finish + приблизителен cleanup-schedule log — виж task
-        // spec §2. "cleanup_scheduled" НЕ е observed removal event (не
-        // пипаме ludoMatchRuntime.ts::scheduleFinishedCleanup вътрешно, за
-        // да останем изцяло извън runtime module-а) — computed spрямо
-        // known LUDO_FINISHED_MATCH_RETENTION_MS constant-а, explicit
-        // маркирано като "scheduled", не "removed".
         logLudoDiagnosticEvent('ludo_match_finished', {
           matchId: snapshot.matchId,
           ludoRoomId: snapshot.ludoRoomId,
@@ -7624,7 +7677,7 @@ const ludoMatchRuntime = createLudoMatchRuntime({
           ludoRoomId: snapshot.ludoRoomId,
         })
       } catch (error) {
-        console.error(`[ludo-room-match] failed to record finish for match=${snapshot.matchId}`, error)
+        console.error(`[ludo-room-match] failed to publish finish for match=${snapshot.matchId}`, error)
       }
     }
     // Етап 7: гласът — напуснал губи правото; край → масата се освобождава.
@@ -7912,6 +7965,7 @@ for (const room of Object.values(serverState.rooms)) {
 // Белот restore loop-а точно над тук). Waiting rooms НЕ се възстановяват
 // (виж task spec §9 — без debit, без риск, extends scope-а ненужно).
 const restoredLudoMatches = activeLudoMatchSnapshotStore.loadActiveMatches()
+const restoredLudoCompletionStates = { done: 0, held: 0, pending: 0 }
 for (const persisted of restoredLudoMatches) {
   ludoMatchRuntime.restoreMatch(persisted)
   // Етап 7: гласът на възстановения мач (без събития; общата услуга сверява при boot).
@@ -7946,62 +8000,52 @@ for (const persisted of restoredLudoMatches) {
   } catch (error) {
     console.error(`[ludo-room-match] failed to record recovered start for match=${persisted.matchId}`, error)
   }
-  // Crash window "finished snapshot persisted, restart ПРЕДИ payout" (виж
-  // task spec §7/§15) — settleLudoMatchIfNeeded е idempotent (ledger-guarded),
-  // safe да се извика безусловно тук дори payout-ът вече да е минал (crash
-  // window "payout committed, restart ПРЕДИ snapshot delete") — в ТОЗИ
-  // случай просто връща alreadyPaid резултата и пак chisti реда.
+  // Етап 9Д.3Г: приключил мач при старт — същото идемпотентно довършване
+  // (изплащане по мач, прогрес, кампания, история, почистване). Задържаният
+  // случай не се изплаща; доказателствата остават.
   if (persisted.state.status === 'finished') {
-    const winnerPayout = settleLudoMatchIfNeeded(persisted)
-    // Crash window "finished snapshot persisted, restart ПРЕДИ progression
-    // записа" — същата идемпотентна функция като normal finish; ако
-    // progression-ът вече е записан, е no-op (ledger PRIMARY KEY + did_win).
-    // Преди markMatchRemoved по-долу, по същата причина като в onSnapshot;
-    // при повторен fail редът остава за следващия boot.
-    const progressionRecorded = recordLudoMatchProgression(persisted)
-    if (!progressionRecorded) {
-      console.error(`[ludo-match-snapshot] recovered progression not recorded, keeping finished snapshot match=${persisted.matchId}`)
-    }
-    // Кампании (Фаза 3, КОРИГИРАНО след одит) — mirror на onSnapshot's
-    // fast-path по-горе, НЕ гейтва markMatchRemoved (виж doc коментара там).
-    // getFinishedAt тук връща ОРИГИНАЛНИЯ момент на приключване (записан
-    // ПРЕДИ crash-а, COALESCE-guarded в UPSERT_LUDO_MATCH_SNAPSHOT_SQL), не
-    // текущия restart момент — критично за §9 (точна campaign window
-    // атрибуция на вече приключил мач).
-    const recoveredFinishedAt = resolveLudoDurableFinishedAt(persisted.matchId)
-    if (campaignCreditStore !== null && recoveredFinishedAt !== null) {
-      recordLudoMatchForCampaign({
-        campaignCreditStore,
-        snapshot: persisted,
-        eventAt: new Date(dbDateToUtc(recoveredFinishedAt)),
-        onRewardNotification: pushCampaignRewardNotificationRealtime,
-      })
-    }
-    if (winnerPayout !== null && progressionRecorded) {
-      try {
-        activeLudoMatchSnapshotStore.markMatchRemoved(persisted.matchId)
-      } catch (error) {
-        console.error(`[ludo-match-snapshot] failed to remove match=${persisted.matchId}`, error)
-      }
-    }
-    // Виж recordMatchFinished hook-а в ludoMatchRuntime.onSnapshot по-долу за
-    // normal-flow rationale — тук е нужен отделно, защото restored match,
-    // който вече е бил 'finished' в момента на crash-а, никога повече не
-    // минава през commit()->onSnapshot (само boot recovery го докосва
-    // веднъж). Same additive/defensive try/catch, независимо от
-    // settleLudoMatchIfNeeded резултата (forfeit/no-winner случаите също
-    // трябва да се появят в "Приключили").
-    try {
-      const winnerProfileId = persisted.state.winnerColor === null
-        ? null
-        : persisted.players.find((player) => player.color === persisted.state.winnerColor)?.profileId ?? null
-      ludoRoomMatchStore.recordMatchFinished(persisted.matchId, winnerProfileId, recoveredFinishedAt)
-    } catch (error) {
-      console.error(`[ludo-room-match] failed to record recovered finish for match=${persisted.matchId}`, error)
-    }
+    restoredLudoCompletionStates[completeLudoFinishedMatch(persisted, null).state] += 1
   }
 }
-console.log(`[ludo-match-snapshot] restored active matches=${restoredLudoMatches.length}`)
+console.log(`[ludo-match-snapshot] restored active matches=${restoredLudoMatches.length} finished: done=${restoredLudoCompletionStates.done} held=${restoredLudoCompletionStates.held} pending=${restoredLudoCompletionStates.pending}`)
+
+// ─── Етап 9Д.3Г: периодично довършване на приключили мачове ───────────────
+// Ограничен пакет на цикъл (таблицата пази само активни/неуредени редове —
+// уредените се премахват, задържаните се изключват от заявката), без
+// паралелно уреждане на един мач (синхронно; замразен/жив неприключил мач се
+// пропуска), без непосредствен повторен опит (backoff по мач 1 → 30 мин),
+// без натрупване на задачи (един интервал) и без log storm (ред при първия
+// неуспех и при разрешаване).
+const LUDO_SETTLEMENT_COMPLETION_INTERVAL_MS = parsePositiveIntegerEnv(
+  'LUDO_SETTLEMENT_COMPLETION_INTERVAL_MS',
+  process.env.LUDO_SETTLEMENT_COMPLETION_INTERVAL_MS,
+  60_000,
+)
+// Етап 9Д.3Г: изборът с курсор (updated_at, match_id) — виж game/ludoSettlementScan.ts.
+const ludoSettlementScanner = createLudoSettlementScanner({
+  list: (limit, after) => activeLudoMatchSnapshotStore.listUnsettledFinished(limit, after),
+  isBlocked: (matchId) => {
+    if (ludoMatchRuntime.getPersistenceState(matchId)?.frozen) return true
+    const live = ludoMatchRuntime.getMatch(matchId)
+    return live !== undefined && live.state.status !== 'finished'
+  },
+  complete: (snapshot) => completeLudoFinishedMatch(snapshot, null).state,
+})
+function runLudoSettlementCompletion(): void {
+  if (isServerShuttingDown) return
+  try {
+    ludoSettlementScanner.runCycle()
+  } catch (error) {
+    if (!sqliteErrorDiagnostics.tolerate('ludo.settlementCompletion', error, 'skipped_until_next_cycle')) throw error
+    return
+  }
+  sqliteErrorDiagnostics.recordSuccess('ludo.settlementCompletion')
+}
+let ludoSettlementCompletionInterval: ReturnType<typeof setInterval> | null = timedSetInterval(
+  'ludoSettlementCompletion',
+  runLudoSettlementCompletion,
+  LUDO_SETTLEMENT_COMPLETION_INTERVAL_MS,
+)
 
 function getSocketByConnectionId(connectionId: ConnectionId): WebSocket | null {
   return socketRegistry.get(connectionId) ?? null
@@ -33530,6 +33574,10 @@ try {
 
 function clearMutationTimersForShutdown(): void {
   clearInterval(gameRuntimeTickInterval)
+  if (ludoSettlementCompletionInterval !== null) {
+    clearInterval(ludoSettlementCompletionInterval)
+    ludoSettlementCompletionInterval = null
+  }
   clearInterval(matchmakingTickInterval)
 
   if (catalogBotRefillInterval !== null) {

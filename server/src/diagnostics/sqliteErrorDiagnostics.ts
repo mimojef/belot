@@ -95,6 +95,7 @@ export type SqliteGuardedOperation =
   | 'missions.midnightRotation'
   | 'support.cleanupInactiveConversations'
   | 'ludo.persistMatchSnapshot'
+  | 'ludo.settlementCompletion'
 
 export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'wsConnect.auth',
@@ -109,6 +110,7 @@ export const SQLITE_GUARDED_OPERATIONS: readonly SqliteGuardedOperation[] = [
   'missions.midnightRotation',
   'support.cleanupInactiveConversations',
   'ludo.persistMatchSnapshot',
+  'ludo.settlementCompletion',
 ]
 
 type TolerableKind = 'busy' | 'locked' | 'full' | 'ioerr'
@@ -138,6 +140,8 @@ export const SQLITE_OPERATION_TOLERANCE: Readonly<Record<SqliteGuardedOperation,
   // Етап 9Д.3В: само за броячи/логове — запис на „Човече“ не се „толерира“,
   // а се класифицира (виж persistLudoMatchCandidate в index.ts).
   'ludo.persistMatchSnapshot': TRANSIENT_LOCK,
+  // Етап 9Д.3Г: само четене на неуредените финали — пропуск до следващия цикъл.
+  'ludo.settlementCompletion': LOCK_FULL_IO,
 }
 
 /** Допустима ли е грешката за ТАЗИ операция (allowlist + видовете на операцията). */

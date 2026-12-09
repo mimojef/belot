@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type { ProfileId } from '../core/serverTypes.js'
 import { buildLudoMatchSnapshotRow, UPSERT_LUDO_MATCH_SNAPSHOT_SQL } from './activeLudoMatchSnapshotStore.js'
-import type { LudoMatchSnapshot } from '../game/ludoMatchRuntime.js'
+import type { LudoMatchSnapshot, LudoSettlementHold, LudoSettlementHoldReason } from '../game/ludoMatchRuntime.js'
+import { classifySqliteError } from '../diagnostics/sqliteErrorDiagnostics.js'
 import { computePrizeBreakdown, DEFAULT_SITE_COMMISSION_BPS } from '../economy/prizeFormula.js'
 import { checkCommissionBpsPolicy } from '../economy/entryLevelPolicy.js'
 import { commitTransaction, failStopProcess, rollbackAfterFailure, type FailStop } from './sqliteTransactionGuard.js'
@@ -88,8 +89,27 @@ export type LudoEconomyStore = {
     matchId: string,
     winnerProfileId: ProfileId,
   ) => LudoPayoutResult
+  /**
+   * Етап 9Д.3Г — атомарно приключване: в ЕДНА транзакция (BEGIN IMMEDIATE)
+   * проверка на очакваната revision, финалният snapshot, историята, проверка на
+   * условията/фонда/предишните изплащания и изплащането (или трайно задържане).
+   */
+  finishLudoMatchAtomically: (candidate: LudoMatchSnapshot) => LudoFinishResult
   close: () => void
 }
+
+/** Етап 9Д.3Г: уреждането на трайно записан финал. */
+export type LudoFinishSettlement =
+  | { kind: 'paid'; winnerProfileId: ProfileId; prizeAmount: number }
+  | { kind: 'held'; reason: LudoSettlementHoldReason }
+  | { kind: 'unknown' }
+export type LudoFinishResult =
+  | { status: 'committed'; settlement: LudoFinishSettlement; recoveredFromAmbiguousCommit?: true }
+  /** Потвърдено незаписано (ROLLBACK или доказано отсъствие след неясен COMMIT). */
+  | { status: 'not_committed'; message: string }
+  /** Базата не съвпада с очакваното (revision/статус) — нищо не е записано. */
+  | { status: 'conflict'; message: string }
+  | { status: 'commit_unknown'; message: string }
 
 /**
  * Етап 9Д.3Б — резултатът от стартовата транзакция.
@@ -154,6 +174,7 @@ export async function createLudoEconomyStore(
   options: { failStop?: FailStop } = {},
 ): Promise<LudoEconomyStore> {
   const failStop = options.failStop ?? failStopProcess
+  const isCorruption = (error: unknown) => classifySqliteError(error)?.kind === 'corrupt'
   const sqliteModule = await import('node:sqlite')
   const database: SqliteDatabase = new sqliteModule.DatabaseSync(databaseFilePath, {
     open: true,
@@ -438,6 +459,7 @@ export async function createLudoEconomyStore(
     } catch (error) {
       // Грешка ПРЕДИ COMMIT: ROLLBACK (само при отворена транзакция) —
       // нищо не е записано. Незатворена транзакция → fail-stop.
+      if (isCorruption(error)) failStop(error instanceof Error ? error : new Error(String(error)))
       rollbackAfterFailure(database, context, failStop)
       return {
         ok: false,
@@ -483,6 +505,58 @@ export async function createLudoEconomyStore(
     console.error(`[ludo-economy] payout conflict match=${matchId} kind=${conflict} — no payout, ledger left unchanged`)
   }
 
+  // Етап 9Д.3Г: решението за изплащане В ТЕКУЩАТА транзакция — САМО четене
+  // (фонд, фиксирани условия, вече записани изплащания). Записът е отделно.
+  type SettlementPlan =
+    | { kind: 'pay'; totalPot: number; prizeAmount: number }
+    | { kind: 'identical'; totalPot: number; prizeAmount: number }
+    | { kind: 'no_pot' }
+    | { kind: 'invalid_terms' }
+    | { kind: 'conflict'; conflict: LudoPayoutConflict }
+  function planSettlementInCurrentTransaction(matchId: string, winnerProfileId: ProfileId): SettlementPlan {
+    const totalPot = getLudoMatchTotalPot(matchId)
+    if (totalPot <= 0) return { kind: 'no_pot' }
+    // Етап 4В: наградата от ФИКСИРАНИТЕ при старта условия. Липсват → мач,
+    // започнал преди Етап 4В → досегашното правило (80% от фонда).
+    // Несъответствие (фонд ≠ вход × платени входове или невалидни условия) →
+    // изплащането се задържа (без грешна сума).
+    let prizeAmount: number
+    const terms = selectTerms(matchId)
+    if (terms !== null) {
+      const paidEntries = (selectDebitCountStatement.get(matchId) as { n: number }).n
+      const formulaPrize = terms.rules_version === LUDO_FORMULA_RULES && terms.entry_fee * paidEntries === totalPot
+        ? computeLudoFormulaPrize(terms.entry_fee, paidEntries, terms.site_commission_bps)
+        : null
+      if (formulaPrize === null) return { kind: 'invalid_terms' }
+      prizeAmount = formulaPrize
+    } else {
+      prizeAmount = computeLudoWinnerPrize(totalPot)
+    }
+    const existing = classifyExistingPayouts(
+      selectMatchPayoutsStatement.all(matchId) as Array<{ profile_id: string; amount: number }>,
+      winnerProfileId,
+      prizeAmount,
+    )
+    if (existing === 'identical') return { kind: 'identical', totalPot, prizeAmount }
+    if (existing !== 'none') return { kind: 'conflict', conflict: existing }
+    return { kind: 'pay', totalPot, prizeAmount }
+  }
+
+  function applyPayoutInCurrentTransaction(matchId: string, winnerProfileId: ProfileId, prizeAmount: number): void {
+    ensureWalletStatement.run(winnerProfileId)
+    creditWalletStatement.run(prizeAmount, winnerProfileId)
+    const inserted = insertLedgerStatement.run(
+      randomUUID(),
+      matchId,
+      winnerProfileId,
+      'ludo_winner_payout',
+      prizeAmount,
+      getWalletBalance(winnerProfileId),
+    ) as { changes?: number }
+    // ON CONFLICT DO NOTHING не бива да мълчи след кредита.
+    if ((inserted.changes ?? 0) !== 1) throw new Error('Записът на изплащането беше отказан.')
+  }
+
   function payoutLudoMatchWinner(
     matchId: string,
     winnerProfileId: ProfileId,
@@ -495,60 +569,29 @@ export async function createLudoEconomyStore(
       // Етап 9Д.3Б: проверката и изплащането — в ЕДНА write транзакция
       // (BEGIN IMMEDIATE): никой друг писач не може да изплати между тях.
       database.exec('BEGIN IMMEDIATE;')
-
-      totalPot = getLudoMatchTotalPot(matchId)
-      if (totalPot <= 0) {
+      const plan = planSettlementInCurrentTransaction(matchId, winnerProfileId)
+      if (plan.kind === 'no_pot') {
         rollbackAfterFailure(database, context, failStop)
         return { ok: false, reason: 'no_pot', message: 'Няма събран залог за този Ludo match.' }
       }
-
-      // Етап 4В: наградата от ФИКСИРАНИТЕ при старта условия. Липсват → мач,
-      // започнал преди Етап 4В → досегашното правило (80% от фонда).
-      // Несъответствие (фонд ≠ вход × платени входове или невалидни условия) →
-      // изплащането се задържа (без грешна сума), видимо в лога.
-      const terms = selectTerms(matchId)
-      if (terms !== null) {
-        const paidEntries = (selectDebitCountStatement.get(matchId) as { n: number }).n
-        const formulaPrize = terms.rules_version === LUDO_FORMULA_RULES && terms.entry_fee * paidEntries === totalPot
-          ? computeLudoFormulaPrize(terms.entry_fee, paidEntries, terms.site_commission_bps)
-          : null
-        if (formulaPrize === null) {
-          rollbackAfterFailure(database, context, failStop)
-          return { ok: false, reason: 'invalid_terms', message: 'Фиксираните финансови условия не съответстват на събрания фонд — изплащането е задържано.' }
-        }
-        prizeAmount = formulaPrize
-      } else {
-        prizeAmount = computeLudoWinnerPrize(totalPot)
-      }
-
-      const existing = classifyExistingPayouts(
-        selectMatchPayoutsStatement.all(matchId) as Array<{ profile_id: string; amount: number }>,
-        winnerProfileId,
-        prizeAmount,
-      )
-      if (existing === 'identical') {
+      if (plan.kind === 'invalid_terms') {
         rollbackAfterFailure(database, context, failStop)
-        return { ok: true, totalPot, prizeAmount, alreadyPaid: true }
+        return { ok: false, reason: 'invalid_terms', message: 'Фиксираните финансови условия не съответстват на събрания фонд — изплащането е задържано.' }
       }
-      if (existing !== 'none') {
+      if (plan.kind === 'identical') {
         rollbackAfterFailure(database, context, failStop)
-        reportPayoutConflict(matchId, existing)
-        return { ok: false, reason: 'payout_conflict', conflict: existing, message: 'Изплащането е задържано: несъответствие с вече записано изплащане за този мач.' }
+        return { ok: true, totalPot: plan.totalPot, prizeAmount: plan.prizeAmount, alreadyPaid: true }
       }
-
-      ensureWalletStatement.run(winnerProfileId)
-      creditWalletStatement.run(prizeAmount, winnerProfileId)
-      const inserted = insertLedgerStatement.run(
-        randomUUID(),
-        matchId,
-        winnerProfileId,
-        'ludo_winner_payout',
-        prizeAmount,
-        getWalletBalance(winnerProfileId),
-      ) as { changes?: number }
-      // ON CONFLICT DO NOTHING не бива да мълчи след кредита.
-      if ((inserted.changes ?? 0) !== 1) throw new Error('Записът на изплащането беше отказан.')
+      if (plan.kind === 'conflict') {
+        rollbackAfterFailure(database, context, failStop)
+        reportPayoutConflict(matchId, plan.conflict)
+        return { ok: false, reason: 'payout_conflict', conflict: plan.conflict, message: 'Изплащането е задържано: несъответствие с вече записано изплащане за този мач.' }
+      }
+      totalPot = plan.totalPot
+      prizeAmount = plan.prizeAmount
+      applyPayoutInCurrentTransaction(matchId, winnerProfileId, prizeAmount)
     } catch (error) {
+      if (isCorruption(error)) failStop(error instanceof Error ? error : new Error(String(error)))
       rollbackAfterFailure(database, context, failStop)
       return {
         ok: false,
@@ -577,6 +620,136 @@ export async function createLudoEconomyStore(
     return { ok: false, reason: 'commit_unknown', message }
   }
 
+  // ─── Етап 9Д.3Г: атомарно приключване ──────────────────────────────────────
+  // Финалният запис — само върху НЕПОСРЕДСТВЕНО предишната in_progress
+  // revision (проверена под write lock-а на същата транзакция). Отделно от
+  // монотонния UPSERT: той отказва всеки запис след изплащане, а наследен мач
+  // с вече записано изплащане трябва да може да запише финала си като задържан.
+  const writeFinishedSnapshotStatement = database.prepare(`
+    UPDATE active_ludo_match_snapshots
+    SET snapshot_version = ?, match_status = 'finished', revision = ?, snapshot_json = ?,
+        is_active = 1, updated_at = CURRENT_TIMESTAMP,
+        finished_at = COALESCE(finished_at, CURRENT_TIMESTAMP), removed_at = NULL
+    WHERE match_id = ? AND match_status = 'in_progress' AND revision = ?;
+  `)
+  // Историята („Приключили“) в СЪЩАТА транзакция — трайният знак за финала,
+  // който остава и след почистването на пълния snapshot (защита срещу
+  // възкресяване, без да пазим всички finished snapshot-и).
+  const upsertFinishedHistoryStatement = database.prepare(`
+    INSERT INTO ludo_room_matches (
+      match_id, ludo_room_id, status, stake, player_count, players_json, winner_profile_id, finished_at
+    ) VALUES (?, ?, 'finished', ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(match_id) DO UPDATE SET
+      status = 'finished',
+      winner_profile_id = excluded.winner_profile_id,
+      finished_at = COALESCE(ludo_room_matches.finished_at, excluded.finished_at);
+  `)
+
+  function holdReasonOf(plan: SettlementPlan): LudoSettlementHoldReason | null {
+    if (plan.kind === 'no_pot') return 'no_pot'
+    if (plan.kind === 'invalid_terms') return 'invalid_terms'
+    if (plan.kind === 'conflict') return plan.conflict
+    return null
+  }
+
+  function winnerProfileIdOf(snapshot: LudoMatchSnapshot): ProfileId | null {
+    if (snapshot.state.winnerColor === null) return null
+    return snapshot.players.find((player) => player.color === snapshot.state.winnerColor)?.profileId ?? null
+  }
+
+  /** Записаният ред съвпада с кандидата (без служебното settlementHold). */
+  function storedFinalMatches(snapshotJson: string, candidate: LudoMatchSnapshot): boolean {
+    try {
+      const stored = JSON.parse(snapshotJson) as Record<string, unknown>
+      delete stored.settlementHold
+      return JSON.stringify(stored) === buildLudoMatchSnapshotRow(candidate).snapshotJson
+    } catch {
+      return false
+    }
+  }
+
+  /** Резултатът от уреждането по трайното състояние (след потвърден финал). */
+  function readFinishSettlement(matchId: string, snapshotJson: string, winner: ProfileId | null): LudoFinishSettlement {
+    const stored = JSON.parse(snapshotJson) as { settlementHold?: LudoSettlementHold }
+    if (stored.settlementHold) return { kind: 'held', reason: stored.settlementHold.reason }
+    const rows = selectMatchPayoutsStatement.all(matchId) as Array<{ profile_id: string; amount: number }>
+    if (winner !== null && rows.length === 1 && rows[0]!.profile_id === winner) return { kind: 'paid', winnerProfileId: winner, prizeAmount: rows[0]!.amount }
+    return { kind: 'unknown' }
+  }
+
+  function finishLudoMatchAtomically(candidate: LudoMatchSnapshot): LudoFinishResult {
+    const matchId = candidate.matchId
+    const context = `ludo finish match=${matchId}`
+    if (candidate.state.status !== 'finished') return { status: 'conflict', message: 'not a finished snapshot' }
+    const winner = winnerProfileIdOf(candidate)
+    let settlement: LudoFinishSettlement
+    try {
+      database.exec('BEGIN IMMEDIATE;')
+      // Очакваната revision: последният траен запис е непосредствено предишният.
+      const current = selectSnapshotForVerifyStatement.get(matchId) as { match_status: string; revision: number; snapshot_json: string } | undefined
+      if (current === undefined || current.match_status !== 'in_progress' || current.revision !== candidate.revision - 1) {
+        rollbackAfterFailure(database, context, failStop)
+        return { status: 'conflict', message: 'stored match state does not match the expected revision' }
+      }
+      const plan: SettlementPlan = winner === null ? { kind: 'no_pot' } : planSettlementInCurrentTransaction(matchId, winner)
+      const holdReason: LudoSettlementHoldReason | null = winner === null ? 'no_winner' : holdReasonOf(plan)
+      const stored: LudoMatchSnapshot = holdReason === null ? candidate : { ...candidate, settlementHold: { reason: holdReason, heldAt: new Date().toISOString() } }
+      // 1) финалният snapshot (само върху очакваната предишна revision);
+      const row = buildLudoMatchSnapshotRow(stored)
+      const written = writeFinishedSnapshotStatement.run(
+        row.snapshotVersion, row.revision, row.snapshotJson, row.matchId, candidate.revision - 1,
+      ) as { changes?: number }
+      if ((written.changes ?? 0) !== 1) {
+        rollbackAfterFailure(database, context, failStop)
+        return { status: 'conflict', message: 'final snapshot write rejected' }
+      }
+      // 2) историята (трайният знак за финала);
+      upsertFinishedHistoryStatement.run(
+        matchId, candidate.ludoRoomId, candidate.stake, candidate.players.length === 4 ? 4 : 2,
+        JSON.stringify(candidate.players.map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl, color: player.color }))),
+        winner,
+      )
+      // 3) изплащането (или задържане при трайно несъответствие).
+      if (holdReason !== null) {
+        if (plan.kind === 'conflict') reportPayoutConflict(matchId, plan.conflict)
+        settlement = { kind: 'held', reason: holdReason }
+      } else if (plan.kind === 'identical') {
+        settlement = { kind: 'paid', winnerProfileId: winner!, prizeAmount: plan.prizeAmount }
+      } else if (plan.kind === 'pay') {
+        applyPayoutInCurrentTransaction(matchId, winner!, plan.prizeAmount)
+        settlement = { kind: 'paid', winnerProfileId: winner!, prizeAmount: plan.prizeAmount }
+      } else {
+        settlement = { kind: 'held', reason: holdReasonOf(plan) ?? 'no_pot' }
+      }
+    } catch (error) {
+      if (isCorruption(error)) failStop(error instanceof Error ? error : new Error(String(error)))
+      // Грешка ПРЕДИ COMMIT: ROLLBACK (само при отворена транзакция) — нито
+      // финал, нито изплащане. Незатворена транзакция → fail-stop.
+      rollbackAfterFailure(database, context, failStop)
+      return { status: 'not_committed', message: error instanceof Error ? error.message : 'Финалът не беше записан.' }
+    }
+
+    const commit = commitTransaction(database, context, failStop)
+    if (commit.status === 'committed') return { status: 'committed', settlement }
+    const message = commit.error instanceof Error ? commit.error.message : 'Финалът не беше записан.'
+    if (commit.status === 'not_committed') return { status: 'not_committed', message }
+    // Неясен COMMIT: проверка на трайното състояние — snapshot, revision,
+    // победител, история, ledger. Без ново плащане.
+    try {
+      const row = selectSnapshotForVerifyStatement.get(matchId) as { match_status: string; revision: number; snapshot_json: string } | undefined
+      if (row !== undefined && row.revision === candidate.revision && row.match_status === 'finished' && storedFinalMatches(row.snapshot_json, candidate)) {
+        return { status: 'committed', settlement: readFinishSettlement(matchId, row.snapshot_json, winner), recoveredFromAmbiguousCommit: true }
+      }
+      if (row !== undefined && row.revision < candidate.revision && row.match_status === 'in_progress'
+        && (selectMatchPayoutsStatement.all(matchId) as unknown[]).length === 0) {
+        return { status: 'not_committed', message }
+      }
+    } catch {
+      // нечетимо → неясно
+    }
+    return { status: 'commit_unknown', message }
+  }
+
   function close(): void {
     database.close()
   }
@@ -588,6 +761,7 @@ export async function createLudoEconomyStore(
     verifyLudoMatchStart,
     getLudoMatchTotalPot,
     payoutLudoMatchWinner,
+    finishLudoMatchAtomically,
     close,
   }
 }

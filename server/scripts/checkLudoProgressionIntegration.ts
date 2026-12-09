@@ -715,31 +715,24 @@ await check('[E2] onSnapshot И boot recovery викат recordLudoMatchProgress
   const storeCalls = codeOnly.match(/playerProgressStore\.recordCompletedGameForProfile\(/g) ?? []
   assert.equal(storeCalls.length, 1, 'recordCompletedGameForProfile трябва да се вика само от recordLudoMatchProgression')
 
+  // Етап 9Д.3Г: onSnapshot, boot recovery и периодичното довършване минават през
+  // completeLudoFinishedMatch — прогресът е ПРЕДИ почистването, а почистването е
+  // гейтнато от изплащане + прогрес + история (НЕ от кампанийния резултат — виж
+  // campaignGameHooks.ts: гейтването с кампанията би трупало finished snapshots).
   const onSnapshotStart = codeOnly.indexOf('const ludoMatchRuntime = createLudoMatchRuntime({')
   assert.ok(onSnapshotStart >= 0)
-  const onSnapshotProgression = codeOnly.indexOf('const progressionRecorded = recordLudoMatchProgression(snapshot)', onSnapshotStart)
-  // Фаза 3 (кампании) одит-корекция: recordLudoMatchForCampaign-ия резултат
-  // НЕ гейтва markMatchRemoved (виж campaignGameHooks.ts doc коментара —
-  // гейтване с кампанийния резултат би оставило finished snapshots да се
-  // трупат безкрайно при персистентна кампанийна грешка). Recovery за
-  // кампании минава през отделен createCampaignCreditReconciliationJob
-  // (ludo_room_matches-based), не през тоя retained-snapshot механизъм.
-  // Проверката тук остава ТОЧНО както преди кампаниите — само
-  // progressionRecorded гейтва cleanup-а.
-  const onSnapshotRemoveGuard = codeOnly.indexOf("if (snapshot.state.status === 'finished' && winnerPayout !== null && progressionRecorded) {", onSnapshotStart)
-  const onSnapshotRemove = codeOnly.indexOf('activeLudoMatchSnapshotStore.markMatchRemoved(snapshot.matchId)', onSnapshotStart)
-  assert.ok(onSnapshotProgression > onSnapshotStart && onSnapshotProgression < onSnapshotRemove, 'onSnapshot: progression трябва да е преди snapshot cleanup-а')
-  assert.ok(onSnapshotRemoveGuard > onSnapshotProgression && onSnapshotRemoveGuard < onSnapshotRemove, 'onSnapshot: markMatchRemoved трябва да е guard-нат от progressionRecorded')
-
+  const completionStart = codeOnly.indexOf('function completeLudoFinishedMatch(')
+  assert.ok(completionStart >= 0, 'общото довършване трябва да съществува')
+  const completionProgression = codeOnly.indexOf('const progressionRecorded = recordLudoMatchProgression(snapshot)', completionStart)
+  const completionGuard = codeOnly.indexOf('if (payoutSettled && progressionRecorded && historyRecorded) {', completionStart)
+  const completionRemove = codeOnly.indexOf('activeLudoMatchSnapshotStore.markMatchRemoved(matchId)', completionStart)
+  assert.ok(completionProgression > completionStart && completionProgression < completionGuard, 'progression трябва да е преди guard-а')
+  assert.ok(completionGuard < completionRemove, 'markMatchRemoved трябва да е guard-нат от progressionRecorded')
+  assert.ok(codeOnly.indexOf('completeLudoFinishedMatch(snapshot, takeLudoFinishSettlement', onSnapshotStart) > onSnapshotStart, 'onSnapshot ползва общото довършване')
   const recoveryStart = codeOnly.indexOf('for (const persisted of restoredLudoMatches) {')
-  assert.ok(recoveryStart >= 0)
-  const recoveryProgression = codeOnly.indexOf('const progressionRecorded = recordLudoMatchProgression(persisted)', recoveryStart)
-  const recoveryRemoveGuard = codeOnly.indexOf('if (winnerPayout !== null && progressionRecorded) {', recoveryStart)
-  const recoveryRemove = codeOnly.indexOf('activeLudoMatchSnapshotStore.markMatchRemoved(persisted.matchId)', recoveryStart)
-  assert.ok(recoveryProgression > recoveryStart && recoveryProgression < recoveryRemove, 'recovery: progression трябва да е преди snapshot cleanup-а')
-  assert.ok(recoveryRemoveGuard > recoveryProgression && recoveryRemoveGuard < recoveryRemove, 'recovery: markMatchRemoved трябва да е guard-нат от progressionRecorded')
+  assert.ok(recoveryStart >= 0 && codeOnly.indexOf('completeLudoFinishedMatch(persisted, null)', recoveryStart) > recoveryStart, 'boot recovery ползва общото довършване')
 
-  const helperBody = codeOnly.slice(codeOnly.indexOf('function recordLudoMatchProgression('), onSnapshotStart)
+  const helperBody = codeOnly.slice(codeOnly.indexOf('function recordLudoMatchProgression('), codeOnly.indexOf('function resolveLudoDurableFinishedAt('))
   assert.ok(/if \(!result\.ok\) allRecorded = false/.test(helperBody), 'helper-ът трябва да връща false при ok:false')
 })
 

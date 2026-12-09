@@ -1,4 +1,4 @@
-import type { LudoMatchSnapshot } from '../game/ludoMatchRuntime.js'
+import type { LudoMatchSnapshot, LudoSettlementHold } from '../game/ludoMatchRuntime.js'
 
 // Mirrors db/activeRoomSnapshotStore.ts for Ludo (виж task spec §1) —
 // durable authoritative snapshot на всеки STARTED Ludo match (stake вече
@@ -22,6 +22,14 @@ export type ActiveLudoMatchSnapshotStore = {
   getFinishedAt: (matchId: string) => string | null
   /** Етап 9Д.3В: трайният ред на мача (проверка след неясен запис). */
   readMatchRow: (matchId: string) => { matchStatus: string; revision: number; snapshotJson: string } | null
+  /**
+   * Етап 9Д.3Г: ограничен пакет приключили, още неуредени мачове (без трайно
+   * задържаните) — най-старите първи. Таблицата пази само активни/неуредени
+   * редове (уредените се премахват), затова не е сканиране на историята.
+   */
+  listUnsettledFinished: (limit: number, after?: LudoSettlementCursor | null) => LudoUnsettledFinished[]
+  /** Етап 9Д.3Г: трайно задържане на изплащането (само ако още не е задържано). */
+  markSettlementHold: (matchId: string, hold: LudoSettlementHold) => boolean
   close: () => void
 }
 
@@ -164,6 +172,11 @@ export const UPSERT_LUDO_MATCH_SNAPSHOT_SQL = `
     );
 `
 
+/** Етап 9Д.3Г: позиция в списъка на неуредените финали (updated_at, match_id). */
+export type LudoSettlementCursor = { updatedAt: string; matchId: string }
+/** snapshot: null — неразчетим ред (курсорът пак минава през него). */
+export type LudoUnsettledFinished = { snapshot: LudoMatchSnapshot | null; updatedAt: string; matchId: string }
+
 /** Етап 9Д.3Б: защитеният UPSERT отказа записа (0 промени) — НЕ е успешен запис. */
 export class LudoSnapshotWriteRejectedError extends Error {
   constructor(matchId: string, public readonly reason: 'stale_revision' | 'conflicting_same_revision' | 'finished' | 'settled_or_finished_history') {
@@ -199,6 +212,22 @@ export async function createActiveLudoMatchSnapshotStore(
   `)
 
   const upsertMatchStatement = database.prepare(UPSERT_LUDO_MATCH_SNAPSHOT_SQL)
+  // Курсор (updated_at, match_id): продължава СЛЕД последния разгледан ред —
+  // заседнали редове в началото не могат да скрият останалите (без starvation).
+  const listUnsettledFinishedStatement = database.prepare(`
+    SELECT snapshot_version, snapshot_json, updated_at, match_id FROM active_ludo_match_snapshots
+    WHERE match_status = 'finished' AND is_active = 1
+      AND json_extract(snapshot_json, '$.settlementHold') IS NULL
+      AND (? IS NULL OR updated_at > ? OR (updated_at = ? AND match_id > ?))
+    ORDER BY updated_at ASC, match_id ASC
+    LIMIT ?;
+  `)
+  const markSettlementHoldStatement = database.prepare(`
+    UPDATE active_ludo_match_snapshots
+    SET snapshot_json = json_set(snapshot_json, '$.settlementHold', json(?)), updated_at = CURRENT_TIMESTAMP
+    WHERE match_id = ? AND match_status = 'finished'
+      AND json_extract(snapshot_json, '$.settlementHold') IS NULL;
+  `)
   const selectExistingStatement = database.prepare(`
     SELECT match_status, revision, snapshot_json FROM active_ludo_match_snapshots WHERE match_id = ?;
   `)
@@ -258,6 +287,17 @@ export async function createActiveLudoMatchSnapshotStore(
     upsertMatch,
     markMatchRemoved,
     getFinishedAt,
+    listUnsettledFinished: (limit: number, after: LudoSettlementCursor | null = null) => {
+      const now = Date.now()
+      const key = after === null ? null : after.updatedAt
+      const rows = listUnsettledFinishedStatement.all(key, key, key, after?.matchId ?? null, limit) as Array<ActiveLudoMatchSnapshotRow & { updated_at: string; match_id: string }>
+      return rows.map((row) => {
+        const parsed = parseMatchSnapshot(row)
+        return { snapshot: parsed === null ? null : { ...parsed, events: [], serverNow: now }, updatedAt: row.updated_at, matchId: row.match_id }
+      })
+    },
+    markSettlementHold: (matchId: string, hold: LudoSettlementHold) =>
+      ((markSettlementHoldStatement.run(JSON.stringify(hold), matchId) as { changes?: number }).changes ?? 0) === 1,
     readMatchRow: (matchId: string) => {
       const row = selectExistingStatement.get(matchId) as { match_status: string; revision: number; snapshot_json: string } | undefined
       return row ? { matchStatus: row.match_status, revision: row.revision, snapshotJson: row.snapshot_json } : null
