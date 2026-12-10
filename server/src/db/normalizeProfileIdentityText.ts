@@ -47,6 +47,7 @@ const MIN_DISPLAY_NAME_LENGTH = 3
 const MAX_DISPLAY_NAME_LENGTH = 32
 export const OFFICIAL_PIKA_PROFILE_ID = '4c146064-85af-4e6e-b08f-08faa39b167e'
 export const OFFICIAL_METEORA_PROFILE_ID = '2491bc81-8aea-4412-82c5-463da34d089e'
+export const OFFICIAL_SILENCE_PROFILE_ID = '72d4189e-c4c1-49a4-a57d-d1478a12850e'
 
 /**
  * Резервирани имена срещу имитиране (точно съвпадение след нормализация, не
@@ -63,6 +64,8 @@ export type ReservedDisplayNameRule = {
 export const RESERVED_DISPLAY_NAME_RULES: readonly ReservedDisplayNameRule[] = [
   // МЕТЕОРА — и 2^7 = 128-те кирилица/латиница варианти (М Е Т Е О Р А).
   { key: 'METEOPA', ownerProfileIds: [OFFICIAL_METEORA_PROFILE_ID] },
+  // Silence — 2^3 = 8 варианта (латински e, e, c ↔ кирилски е, е, с) × регистър.
+  { key: 'SILENCE', ownerProfileIds: [OFFICIAL_SILENCE_PROFILE_ID] },
 ]
 
 const ALLOWED_DISPLAY_NAME_RE =
@@ -142,6 +145,7 @@ const CYRILLIC_TO_LATIN_LOOKALIKE: Readonly<Record<string, string>> = {
   М: 'M',
   О: 'O',
   Р: 'P',
+  С: 'C',
   Т: 'T',
 }
 // Всичко, което не е видима буква/цифра: интервали, контролни и невидими
@@ -159,7 +163,7 @@ export function getReservedLookalikeDisplayNameKey(value: string): string {
     .normalize('NFKC')
     .replace(RESERVED_KEY_STRIPPED_RE, '')
     .toLocaleUpperCase('bg-BG')
-    .replace(/[АЕМОРТ]/gu, (letter) => CYRILLIC_TO_LATIN_LOOKALIKE[letter] ?? letter)
+    .replace(/[АЕМОРСТ]/gu, (letter) => CYRILLIC_TO_LATIN_LOOKALIKE[letter] ?? letter)
 }
 
 /**

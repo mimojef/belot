@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import {
   OFFICIAL_METEORA_PROFILE_ID,
   OFFICIAL_PIKA_PROFILE_ID,
+  OFFICIAL_SILENCE_PROFILE_ID,
   PROFILE_DISPLAY_NAME_MIXED_ALPHABETS_MESSAGE,
   PROFILE_DISPLAY_NAME_RESERVED_NAME_MESSAGE,
   getReservedLookalikeDisplayNameKey,
@@ -16,8 +17,9 @@ import {
 import { createAuthStore } from '../src/db/authStore.js'
 import { createPlayerProgressStore } from '../src/db/playerProgressStore.js'
 
-// Резервация на името МЕТЕОРА (128 кирилица/латиница варианта) — виж
-// RESERVED_DISPLAY_NAME_RULES в normalizeProfileIdentityText.ts.
+// Резервации на имената МЕТЕОРА (128 кирилица/латиница варианта) и Silence
+// (8 варианта × 128 регистъра = 1024) — виж RESERVED_DISPLAY_NAME_RULES в
+// normalizeProfileIdentityText.ts.
 
 const TEST_REGISTRATION_SECRET = 'reserved-meteora-name-test-secret-0123456789'
 const FORMER_ZAKONA_PROFILE_ID = '5559ea81-7a04-42c3-9fa8-7c46782d6960'
@@ -67,6 +69,34 @@ function buildAllVariants(): string[] {
     )
   }
   return variants
+}
+
+const SILENCE_LATIN = Array.from('Silence')
+// Позиции със заместител: e(3) → е, c(5) → с, e(6) → е.
+const SILENCE_CYRILLIC_SUBSTITUTES = new Map<number, string>([[3, 'е'], [5, 'с'], [6, 'е']])
+
+/** 2^3 = 8 азбучни варианта × 2^7 = 128 комбинации от регистър = 1024 низа. */
+function buildAllSilenceForms(): { letterVariants: string[]; forms: string[] } {
+  const letterVariants: string[] = []
+  const substitutedPositions = [3, 5, 6]
+  for (let mask = 0; mask < 8; mask++) {
+    letterVariants.push(
+      SILENCE_LATIN.map((ch, index) => {
+        const bit = substitutedPositions.indexOf(index)
+        return bit >= 0 && ((mask >> bit) & 1) === 1 ? (SILENCE_CYRILLIC_SUBSTITUTES.get(index) as string) : ch
+      }).join(''),
+    )
+  }
+  const forms: string[] = []
+  for (const variant of letterVariants) {
+    const letters = Array.from(variant.toLocaleLowerCase('bg-BG'))
+    for (let caseMask = 0; caseMask < 128; caseMask++) {
+      forms.push(
+        letters.map((ch, index) => (((caseMask >> index) & 1) === 1 ? ch.toLocaleUpperCase('bg-BG') : ch)).join(''),
+      )
+    }
+  }
+  return { letterVariants, forms }
 }
 
 function alternateCase(value: string): string {
@@ -210,6 +240,98 @@ async function main(): Promise<void> {
 
     const client = await readFile(resolve(serverRoot, '../src/app/lobby/renderLobbyScreen.ts'), 'utf8')
     assert(client.includes("data.reason === 'reserved'"), 'client does not show the reserved message')
+  })
+
+  const silence = buildAllSilenceForms()
+
+  await check('[S1] Silence: 8 азбучни варианта × 128 регистъра = 1024 различни низа с един ключ', () => {
+    assert(silence.letterVariants.length === 8, `letterVariants=${silence.letterVariants.length}`)
+    assert(new Set(silence.letterVariants).size === 8, 'duplicate letter variants')
+    assert(silence.forms.length === 1024, `forms=${silence.forms.length}`)
+    assert(new Set(silence.forms).size === 1024, `distinct forms=${new Set(silence.forms).size}`)
+    for (const form of silence.forms) {
+      const key = getReservedLookalikeDisplayNameKey(form)
+      assert(key === 'SILENCE', `key(${form})=${key}`)
+    }
+  })
+
+  await check('[S2] Silence: всички 1024 са отхвърлени за не-собственик с точния код и съобщение', () => {
+    for (const form of silence.forms) {
+      for (const profileId of [undefined, null, OTHER_PROFILE_ID, OFFICIAL_METEORA_PROFILE_ID, 'not-a-uuid', '']) {
+        const result = validateProfileDisplayName(form, { profileId })
+        assert(!result.ok, `accepted ${form} for ${String(profileId)}`)
+        if (!result.ok) {
+          assert(result.code === 'RESERVED_NAME' && result.reason === 'reserved-name', `${form}: ${result.code}/${result.reason}`)
+          assert(result.message === PROFILE_DISPLAY_NAME_RESERVED_NAME_MESSAGE, `${form}: message=${result.message}`)
+        }
+      }
+    }
+  })
+
+  await check('[S3] Silence: интервали, NFKC и невидими символи не заобикалят резервацията', () => {
+    const reservedForms = [
+      'S i l e n c e',
+      'Si lеn се', // кирилски е, с
+      'Sil  ence',
+      'Sil\u00A0ence', // NBSP
+      'Sil\u3000ence', // идеографски интервал
+      'Ｓｉｌｅｎｃｅ', // fullwidth → NFKC
+      '  Silence  ',
+      'SILENCE',
+      'silence',
+    ]
+    for (const name of reservedForms) {
+      const result = validateProfileDisplayName(name, { profileId: OTHER_PROFILE_ID })
+      assert(!result.ok && result.code === 'RESERVED_NAME', `${JSON.stringify(name)} → ${result.ok ? 'ok' : result.code}`)
+    }
+    const hidden = ['Sil\u200Bence', 'Sil\u200Dence', 'Sil\uFEFFence', 'Sil\u00ADence', 'Sil\u2060ence', 'Sile\u0301nce', 'Sil\u0000ence']
+    for (const name of hidden) {
+      const result = validateProfileDisplayName(name, { profileId: OTHER_PROFILE_ID })
+      assert(!result.ok, `hidden-char name accepted: ${JSON.stringify(name)}`)
+    }
+    assert(getReservedLookalikeDisplayNameKey('S\u200Bi l\u0338е n с е') === 'SILENCE', 'key does not strip hidden chars')
+  })
+
+  await check('[S4] Silence: точно съвпадение — други имена не се засягат', () => {
+    for (const name of ['Silence2', 'Silent', 'Silence Pro', 'Силенсе', 'Silent Night', 'Sience']) {
+      const result = validateProfileDisplayName(name, { profileId: OTHER_PROFILE_ID })
+      assert(result.ok, `${name} rejected: ${result.ok ? '' : `${result.code} ${result.message}`}`)
+    }
+  })
+
+  await check('[S5] Silence: собственикът ползва само чистата латиница; смесването остава забранено', () => {
+    for (const form of silence.forms) {
+      const result = validateProfileDisplayName(form, { profileId: OFFICIAL_SILENCE_PROFILE_ID })
+      const isPureLatin = form.toLocaleLowerCase('bg-BG') === 'silence'
+      if (isPureLatin) {
+        assert(result.ok, `owner rejected pure ${form}: ${result.ok ? '' : result.code}`)
+      } else {
+        assert(!result.ok && result.code === 'MIXED_ALPHABETS', `owner mixed ${form}: ${result.ok ? 'ok' : result.code}`)
+        if (!result.ok) assert(result.message === PROFILE_DISPLAY_NAME_MIXED_ALPHABETS_MESSAGE, 'mixed message changed')
+      }
+    }
+    assert(validateProfileDisplayName('Silence', { profileId: OFFICIAL_SILENCE_PROFILE_ID.toUpperCase() }).ok, 'UUID case must not matter')
+  })
+
+  await check('[S6] изключенията не се смесват; МЕТЕОРА и PIKA са непроменени от добавянето на Silence', () => {
+    const silenceOwnerMeteora = validateProfileDisplayName('МЕТЕОРА', { profileId: OFFICIAL_SILENCE_PROFILE_ID })
+    assert(!silenceOwnerMeteora.ok && silenceOwnerMeteora.code === 'RESERVED_NAME', 'Silence owner got a METEORA exception')
+    const meteoraOwnerSilence = validateProfileDisplayName('Silence', { profileId: OFFICIAL_METEORA_PROFILE_ID })
+    assert(!meteoraOwnerSilence.ok && meteoraOwnerSilence.code === 'RESERVED_NAME', 'METEORA owner got a Silence exception')
+    const pikaOwnerSilence = validateProfileDisplayName('Silence', {
+      profileId: OFFICIAL_PIKA_PROFILE_ID,
+      officialPikaProfileId: OFFICIAL_PIKA_PROFILE_ID,
+    })
+    assert(!pikaOwnerSilence.ok && pikaOwnerSilence.code === 'RESERVED_NAME', 'PIKA owner got a Silence exception')
+    const silenceOwnerPika = validateProfileDisplayName('PIKABG', {
+      profileId: OFFICIAL_SILENCE_PROFILE_ID,
+      officialPikaProfileId: OFFICIAL_PIKA_PROFILE_ID,
+    })
+    assert(!silenceOwnerPika.ok && silenceOwnerPika.code === 'RESERVED_PIKA_NAME', 'Silence owner got a PIKA exception')
+    assert(getReservedLookalikeDisplayNameKey('МЕТЕОРА') === 'METEOPA', 'METEORA key changed')
+    assert(getReservedLookalikeDisplayNameKey('Метеор') === 'METEOP', 'unrelated key changed')
+    const owner = validateProfileDisplayName('МЕТЕОРА', { profileId: OFFICIAL_METEORA_PROFILE_ID })
+    assert(owner.ok, 'METEORA owner exception lost')
   })
 
   const tempDir = await mkdtemp(join(tmpdir(), 'belot-reserved-meteora-'))
@@ -399,6 +521,92 @@ async function main(): Promise<void> {
       assert(renamed.ok, `rename to GooSystems failed: ${renamed.ok ? '' : renamed.message}`)
       assert(balanceOf(FORMER_ZAKONA_PROFILE_ID) === 200, `balance=${balanceOf(FORMER_ZAKONA_PROFILE_ID)}`)
     })
+
+    await check('[S7] Silence (DB): платено преименуване — отказ преди удържане, без записи; админ, регистрация, наличност', () => {
+      // OTHER_PROFILE_ID е 'Plain Player Init' с 500 монети от [8].
+      const beforeBalance = balanceOf(OTHER_PROFILE_ID)
+      const beforeRows = snapshotRowCounts()
+      for (const form of silence.forms) {
+        const result = localProgress.changeProfileDisplayName(OTHER_PROFILE_ID, form, 100)
+        assert(!result.ok, `rename to ${form} succeeded`)
+        if (!result.ok) {
+          assert(result.code === 'RESERVED_NAME', `${form}: code=${result.code}`)
+          assert(result.message === PROFILE_DISPLAY_NAME_RESERVED_NAME_MESSAGE, `${form}: message=${result.message}`)
+        }
+      }
+      assert(balanceOf(OTHER_PROFILE_ID) === beforeBalance, 'balance changed by rejected Silence renames')
+      assert(snapshotRowCounts() === beforeRows, 'rows were written by rejected Silence renames')
+
+      for (const name of ['Silence', 'SILENCE', 'Silеncе', 'S i l e n c e', 'silenсe']) {
+        const admin = localProgress.adminRenameProfileDisplayName(OTHER_PROFILE_ID, name)
+        assert(!admin.ok && admin.code === 'RESERVED_NAME', `admin rename to ${name}: ${admin.ok ? 'ok' : admin.code}`)
+        assert(localProgress.isDisplayNameAvailable(name, OTHER_PROFILE_ID) === false, `${name} available for non-owner`)
+        assert(localProgress.isDisplayNameAvailable(name) === false, `${name} available anonymously`)
+        const reg = localAuth.register({
+          email: `silence-${randomUUID()}@example.test`,
+          password: 'secret1',
+          displayName: name,
+          gender: 'male',
+          visitorId: randomUUID(),
+        })
+        assert(!reg.ok && reg.code === 'RESERVED_NAME' && reg.message === PROFILE_DISPLAY_NAME_RESERVED_NAME_MESSAGE, `register ${name}: ${reg.ok ? 'ok' : reg.code}`)
+      }
+      assert(snapshotRowCounts() === beforeRows, 'rows were written by rejected admin/register attempts')
+
+      const pending = localAuth.register({
+        email: `pending-silence-${randomUUID()}@example.test`,
+        password: 'secret1',
+        displayName: 'Pending Silence Test',
+        gender: 'female',
+        visitorId: randomUUID(),
+      })
+      assert(pending.ok, 'normal pending registration failed')
+      if (pending.ok) {
+        const update = localAuth.updatePendingRegistrationDisplayName({
+          pendingRegistrationId: pending.pendingRegistrationId,
+          displayName: 'Silеnce',
+          ipAddress: null,
+        })
+        assert(!update.ok && update.reason === 'invalid_display_name', 'pending name update to Silence succeeded')
+        if (!update.ok && update.reason === 'invalid_display_name') {
+          assert(update.code === 'RESERVED_NAME' && update.message === PROFILE_DISPLAY_NAME_RESERVED_NAME_MESSAGE, 'pending update code/message')
+        }
+      }
+    })
+
+    await check('[S8] Silence (DB): собственикът преименува срещу такса; смесен вариант е блокиран; МЕТЕОРА непроменена', () => {
+      seedPayingProfile(OFFICIAL_SILENCE_PROFILE_ID, 'Silence Placeholder', 500)
+      const mixed = localProgress.changeProfileDisplayName(OFFICIAL_SILENCE_PROFILE_ID, 'Silеnce', 100)
+      assert(!mixed.ok && mixed.code === 'MIXED_ALPHABETS', 'owner mixed variant not blocked by the global rule')
+      assert(balanceOf(OFFICIAL_SILENCE_PROFILE_ID) === 500, 'owner debited on rejected rename')
+
+      const result = localProgress.changeProfileDisplayName(OFFICIAL_SILENCE_PROFILE_ID, 'Silence', 100)
+      assert(result.ok, `owner rename failed: ${result.ok ? '' : result.message}`)
+      if (result.ok) assert(result.profile.displayName === 'Silence', `displayName=${result.profile.displayName}`)
+      assert(balanceOf(OFFICIAL_SILENCE_PROFILE_ID) === 400, `owner balance=${balanceOf(OFFICIAL_SILENCE_PROFILE_ID)}`)
+
+      // Собственикът на МЕТЕОРА не може да вземе Silence и обратно.
+      const meteoraOwnerTakesSilence = localProgress.changeProfileDisplayName(OFFICIAL_METEORA_PROFILE_ID, 'Silence', 100)
+      assert(!meteoraOwnerTakesSilence.ok && meteoraOwnerTakesSilence.code === 'RESERVED_NAME', 'METEORA owner took Silence')
+      const silenceOwnerTakesMeteora = localProgress.changeProfileDisplayName(OFFICIAL_SILENCE_PROFILE_ID, 'МЕТЕОРА', 100)
+      assert(!silenceOwnerTakesMeteora.ok && silenceOwnerTakesMeteora.code === 'RESERVED_NAME', 'Silence owner took МЕТЕОРА')
+      assert(balanceOf(OFFICIAL_SILENCE_PROFILE_ID) === 400, 'balance changed by cross-owner attempts')
+    })
+
+    await check('[S9] Silence (DB): съществуващ профил с вариант на името не се променя автоматично', () => {
+      const legacyId = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d'
+      insertProfile(legacyId, 'Silеnce') // кирилско е — наследен вариант (суров SQL)
+      const before = JSON.stringify(localDb.prepare(`SELECT display_name, normalized_display_name FROM profiles WHERE profile_id = ?`).get(legacyId))
+      return createPlayerProgressStore(dbPath).then((store) => {
+        try {
+          const after = JSON.stringify(localDb.prepare(`SELECT display_name, normalized_display_name FROM profiles WHERE profile_id = ?`).get(legacyId))
+          assert(before === after, 'legacy Silence-variant row changed on store start')
+          assert(store.getPublicProfile(legacyId)?.displayName === 'Silеnce', 'public name changed')
+        } finally {
+          store.close()
+        }
+      })
+    })
   } finally {
     authStore?.close()
     progressStore?.close()
@@ -406,7 +614,7 @@ async function main(): Promise<void> {
     await rm(tempDir, { recursive: true, force: true })
   }
 
-  console.log(`\nReserved МЕТЕОРА name checks: ${passed} passed, ${failed} failed`)
+  console.log(`\nReserved display name checks (МЕТЕОРА, Silence): ${passed} passed, ${failed} failed`)
   if (failed > 0) process.exitCode = 1
 }
 
