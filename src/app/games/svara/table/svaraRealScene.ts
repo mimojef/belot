@@ -52,6 +52,8 @@ export function svaraRealDealDurationMs(participants: number): number {
 export const SVARA_REAL_PAYOUT_STEP_TARGET_MS = 1800
 
 const DECK_SPRITES = 20
+/** Колко след зададения край прибраните карти се махат принудително (виж removeCollected). */
+const SVARA_COLLECT_REMOVE_FALLBACK_MS = 2000
 // Звукът на раздаването (същият файл и сила като в премахнатото демо).
 /** Оставащото време за отсъствие: ясно видимо върху карето (компютър и телефон). */
 const ABSENCE_TIMER_STYLE = 'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:4;pointer-events:none;padding:3px 10px;border-radius:999px;background:rgba(127,29,29,.92);border:2px solid #fca5a5;color:#fff;font-size:17px;font-weight:900;line-height:1.15;letter-spacing:.5px;font-variant-numeric:tabular-nums;white-space:nowrap;text-shadow:0 1px 2px rgba(0,0,0,.7);box-shadow:0 2px 8px rgba(0,0,0,.55);'
@@ -462,7 +464,7 @@ export function createSvaraRealScene(options: {
     Object.assign(states, next)
   }
   /** Движения по хореографията; без анимации — направо крайното състояние. */
-  function play(inputs: SvaraMoveInput[], elapsedMs = 0, timeScale = 1): number {
+  function play(inputs: SvaraMoveInput[], elapsedMs = 0, timeScale = 1, onPlayed?: (finished: Promise<boolean>, remainingMs: number) => void): number {
     if (inputs.length === 0 || !layout) return 0
     const scaled = timeScale === 1 ? inputs : inputs.map((m) => ({ ...m, delayMs: m.delayMs * timeScale, durationMs: Math.max(1, m.durationMs * timeScale) }))
     const { moves, states: after } = resolveSvaraMoves(scaled, states)
@@ -473,9 +475,11 @@ export function createSvaraRealScene(options: {
       setNow(finals)
       return 0
     }
-    void renderer.playFrom(moves, elapsedMs)
+    const finished = renderer.playFrom(moves, elapsedMs)
     Object.assign(states, after)
-    return Math.max(0, end - elapsedMs)
+    const remainingMs = Math.max(0, end - elapsedMs)
+    onPlayed?.(finished, remainingMs)
+    return remainingMs
   }
   function later(ms: number, fn: () => void): void {
     if (!input?.animations || ms <= 0) { fn(); return }
@@ -659,6 +663,30 @@ export function createSvaraRealScene(options: {
     hands.set(sceneSeat, hand)
     return hand
   }
+  // Етап 12.2: прибраните карти се махат след ДЕЙСТВИТЕЛНИЯ край на анимацията.
+  // Таймер от момента на извикването ги отрязваше, когато браузърът я стартира
+  // късно (натоварен кадър). Резервният таймер е само ако краят не бъде отчетен.
+  const collecting = new Map<string, number>() // спрайт → прибирането, което отговаря за махането му
+  let collectSeq = 0
+  function removeCollected(ids: string[], finished: Promise<boolean>, durationMs: number): void {
+    const collect = (collectSeq += 1)
+    for (const id of ids) collecting.set(id, collect)
+    let timer = 0
+    // Идемпотентно: край, отмяна и fallback минават оттук.
+    const done = () => {
+      window.clearTimeout(timer)
+      timers.delete(timer)
+      const mine = ids.filter((id) => collecting.get(id) === collect)
+      for (const id of mine) collecting.delete(id)
+      // Същият спрайт, междувременно върнат в ръка, остава.
+      const held = new Set([...hands.values()].flatMap((hand) => hand.ids))
+      const gone = mine.filter((id) => !held.has(id))
+      if (gone.length) remove(gone)
+    }
+    timer = window.setTimeout(done, durationMs + SVARA_COLLECT_REMOVE_FALLBACK_MS)
+    timers.add(timer)
+    void finished.then(done, done)
+  }
   /** Карти към позицията на (скритото) тесте, с избледняване. */
   function collectHand(sceneSeat: number, delayMs = 0): void {
     const hand = hands.get(sceneSeat)
@@ -679,8 +707,8 @@ export function createSvaraRealScene(options: {
       const z = states[id]?.z
       return z !== undefined && z < 0 ? { ...move, to: { ...move.to, z } } : move
     })
-    const remaining = play(inputs)
-    later(remaining + 30, () => remove(hand.ids))
+    play(inputs, 0, 1, (finished, remainingMs) => removeCollected(hand.ids, finished, remainingMs))
+    if (!input?.animations) remove(hand.ids)
   }
   /**
    * Инвариант на проектора (05.12.2026): след settle() на масата остават само
@@ -1373,6 +1401,7 @@ export function createSvaraRealScene(options: {
     remove(renderer.spriteIds())
     states = {}
     hands.clear()
+    collecting.clear()
     stacks.clear()
     pot = []
     deckVisible = false
