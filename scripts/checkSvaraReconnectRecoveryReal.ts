@@ -137,22 +137,36 @@ async function command(p: Peer, matchId: string, cmd: Record<string, unknown>): 
   await ev(p, `__sendLive(${JSON.stringify({ type: 'submit_svara_command', matchId, commandId: randomUUID(), expectedRevision: before, command: cmd })})`)
   try { await wait('server applied command', () => stored(matchId).revision > before, 1500); return true } catch { return false }
 }
-/** Раздаване със залагане (не раздаване на картите/показване/изплащане), в което някой е на ход. */
-const bettingTurn = (matchId: string) => db((d) => {
+/** Кой е на ход в раздаване със залагане (null — раздаване на картите/показване/изплащане). */
+const turnOwner = (matchId: string): string | null => db((d) => {
   const row = d.prepare('SELECT snapshot_json FROM svara_match_snapshots WHERE match_id = ?').get(matchId) as { snapshot_json: string }
   const round = JSON.parse(row.snapshot_json).state.round as { kind?: string; dealing?: boolean; betting?: { toAct?: string | null } } | null
-  return (round?.kind === 'ordinary' || round?.kind === 'svara') && !round.dealing && typeof round.betting?.toAct === 'string'
+  return (round?.kind === 'ordinary' || round?.kind === 'svara') && !round.dealing ? round.betting?.toAct ?? null : null
 })
 /**
- * Сървърен трафик (нова ревизия): поглеждане от A/B или пас/сгъване от играча
- * на ход. Първо изчаква раздаване със залагане — по време на раздаването,
+ * Сървърен трафик (нова ревизия): поглеждане или ход от подадените играчи —
+ * и двете са позволени само на играча на ход. Първо изчаква раздаване със залагане — по време на раздаването,
  * показването или изплащането никоя команда не минава (иначе — фалшив срив).
  */
 async function bump(matchId: string, peers: Peer[]) {
-  await wait('a betting turn is open', () => bettingTurn(matchId), 20_000)
+  await wait('a betting turn is open', () => turnOwner(matchId) !== null, 20_000)
   for (const p of peers) if (await command(p, matchId, { type: 'look' })) return
-  for (const p of peers) for (const kind of ['no-bet', 'call', 'stay-blind', 'fold']) if (await command(p, matchId, { type: 'act', action: { kind } })) return
+  for (const p of peers) if (await act(p, matchId)) return
   throw new Error('could not produce server traffic')
+}
+async function act(p: Peer, matchId: string): Promise<boolean> {
+  for (const kind of ['no-bet', 'call', 'stay-blind', 'fold']) if (await command(p, matchId, { type: 'act', action: { kind } })) return true
+  return false
+}
+/** Местата се разбъркват: преди прекъсването на `from` ходът трябва да е у `to` (иначе `to` не може да произведе трафик). */
+async function handTurnTo(matchId: string, to: Peer, from: Peer) {
+  await wait('the turn is with the connected player', async () => {
+    const turn = turnOwner(matchId)
+    if (turn === to.id) return true
+    if (turn === from.id) await act(from, matchId)
+    return false
+  }, 60_000)
+  await synced(from, matchId)
 }
 
 const A = await peer('a'), B = await peer('b')
@@ -187,6 +201,8 @@ try {
   })
 
   await check('[B][F] полуотворен socket (OPEN, без отговори) → открит от проверката за жива връзка и заменен; мачът синхронизиран', async () => {
+    console.log(`         на ход преди прекъсването: ${turnOwner(matchId) === A.id ? 'A (прехвърля се на B)' : turnOwner(matchId) === B.id ? 'B' : 'никой (раздаване)'}`)
+    await handTurnTo(matchId, B, A)
     const before = await socketsCreated(A), mark = await marker(A)
     assert.equal(await ev<number>(A, '__halfOpen()'), 1)
     const t0 = Date.now()

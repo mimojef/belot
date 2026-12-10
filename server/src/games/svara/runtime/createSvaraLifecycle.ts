@@ -166,7 +166,10 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     // 9Д.6: системните записи не чакат синхронно за чужд lock (грешката → retry с backoff).
     runtime.executeSystemCommand(matchId, commandId, command, { nonBlocking: true })
     refresh(matchId)
-    deps.onChange(matchId, before)
+    // Етап 13.3: командата вече е записана — грешка в публикуването не спира
+    // веригата (останалите стъпки и continuation). Записът по-горе не е в този
+    // try, а fail-stop на SQLite (9Д) излиза извън стека и не може да се хване.
+    try { deps.onChange(matchId, before) } catch (cause) { deps.onError?.(cause) }
   }
 
   function sync(matchId: string): void {

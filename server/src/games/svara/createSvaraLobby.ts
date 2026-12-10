@@ -5,6 +5,7 @@ import { evaluateSvaraAccess, isSvaraAllowedRole, type SvaraAccessSession } from
 import { SvaraMatchError } from './engine/svaraMatch.js'
 import { createSvaraMatchRuntime, SvaraRuntimeError, type SvaraMatchRuntime } from './runtime/svaraMatchRuntime.js'
 import { createSvaraCommandExecutor } from './runtime/createSvaraCommandExecutor.js'
+import { createSvaraRejectedCommandLog } from './svaraRejectedCommandLog.js'
 import { createSvaraLifecycle, createSvaraRealClock, svaraSystemRetryDelayMs, type SvaraClock } from './runtime/createSvaraLifecycle.js'
 import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' // ВРЕМЕННО — тестови ботове
 import { exitAndAbortTestBotMatch, isLastHumanLeavingTestBotMatch } from './testBots/abortSvaraTestBotMatch.js' // ВРЕМЕННО — тестови ботове
@@ -147,12 +148,15 @@ export function createSvaraLobby(deps: {
   isVipActive?: (profileId: string) => boolean
   /** Подаръци в играта — общата услуга (виж SvaraGiftHooks). */
   gifts?: SvaraGiftHooks
+  /** Етап 13.5: ограничената диагностика на отказаните команди (по подразбиране console.warn). */
+  writeCommandDiagnostics?: (line: string) => void
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
   if (!deps.runtime && !deps.persistence) throw new Error('Svara lobby requires durable persistence or an explicitly injected runtime')
   const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now })
   const commands = createSvaraCommandExecutor(runtime)
+  const rejectedCommands = createSvaraRejectedCommandLog({ now: () => deps.clock?.now() ?? Date.now(), write: deps.writeCommandDiagnostics ?? ((line) => console.warn(line)) })
   const connections = new Map<string, Transport>()
   // Етап 6Б6Б — два взаимно изключващи се режима на абонамент, по connectionId:
   // subscribers — пълният списък (svara_tables_list); waitingCountSubscribers —
@@ -657,7 +661,7 @@ export function createSvaraLobby(deps: {
       command_id_conflict: 'Идентификаторът вече е използван за друга команда.',
       other_game_commitment: 'Вече участваш в друга игра.', svara_commitment: 'Вече участваш на маса за Свара.',
       server_unavailable: 'Сървърът временно не е наличен.',
-      stale_action: 'Играта вече е обновена. Поискай текущото състояние.',
+      stale_action: 'Играта вече е обновена. Опитай отново.',
       invalid_action: 'Невалидно игрово действие.', not_your_turn: 'Не е твоят ред.',
       insufficient_chips: 'Недостатъчно игрови чипове.', look_required: 'Първо погледни собствените си карти.',
       player_absent: 'Отсъстваш. Заяви връщане за следващото раздаване.',
@@ -675,6 +679,22 @@ export function createSvaraLobby(deps: {
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
     else deliver(transport, { type: 'svara_lobby_error', code, message: messages[code], ...(requestId ? { requestId } : {}) })
+  }
+  /**
+   * Етап 13.2/13.5: отказана игрова команда → диагностичен ред и (само за
+   * участник в собствения си мач) актуалният му snapshot, за да навакса без
+   * намеса. Клиентът отхвърля по-стара/равна revision. Командата не се повтаря.
+   * При server_unavailable (вкл. неуспешен/неясен запис, 9Д) — само грешката:
+   * състоянието клиентът иска по обичайния път, който първо го проверява.
+   */
+  function afterRejectedCommand(transport: Transport, playerId: string, matchId: string, commandId: string, expectedRevision: number, reason: SvaraLobbyErrorCode): void {
+    try {
+      const exists = runtime.hasMatch(matchId)
+      rejectedCommands.record({ matchId, commandId, expectedRevision, actualRevision: exists ? runtime.getMatchRevision(matchId) : null, reason })
+      if (reason === 'server_unavailable' || !exists || finishedDismissals.get(matchId)?.has(playerId)) return
+      if (!runtime.getPublicTable(matchId).players.some((p) => p.playerId === playerId && p.status !== 'exited')) return
+      snapshot(transport, matchId, playerId)
+    } catch (cause) { deps.onError?.(cause) }
   }
   function finishedView(playerId: string) {
     return runtime.listMatchIds().map((id) => runtime.getPublicTable(id)).find((table) => table.phase === 'finished'
@@ -765,35 +785,41 @@ export function createSvaraLobby(deps: {
     presentationMemo = createPresentationMemo()
     try {
       for (const [connectionId, transport] of connections) {
-        if (!subscribers.has(connectionId) && !countDue(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
-        const session = transport.getSession()
-        if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
-        const access = evaluateSvaraAccess(session)
-        const playerId = session.profile.profileId
-        const player = table.players.find((p) => p.playerId === playerId)
-        // Без достъп → само участник в СОБСТВЕНИЯ си мач (довършване), без списъци.
-        if (!access.allowed && !(access.reason === 'forbidden_role' && player !== undefined)) continue
-        if (player && player.status !== 'exited' && !finishedDismissals.get(matchId)?.has(playerId)) {
-          if (publicChanged) deliver(transport, { type: 'svara_table_updated', table })
-          snapshot(transport, matchId, playerId)
-          if (event && !finishedDismissals.get(matchId)?.has(playerId)) deliver(transport, event)
-        } else if (previousPlayers.includes(playerId)) {
-          if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
-        }
-        if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished: finishedForSubscribers() })
-        // Същата проверка на сесията на живо и на достъпа като за списъка; без промяна на броя — нищо.
-        if (access.allowed && countDue(connectionId)) {
-          waitingCountSubscribers.set(connectionId, waitingCount!)
-          deliver(transport, { type: 'svara_waiting_tables_count', count: waitingCount! })
-        }
+        // Етап 13.3: грешка при един получател (напр. четене на сесията) не спира
+        // останалите; при неуспешна проверка на сесията нищо не му се изпраща.
+        try {
+          if (!subscribers.has(connectionId) && !countDue(connectionId) && (transport.profileId === null || !recipients.has(transport.profileId))) continue
+          const session = transport.getSession()
+          if (!session?.profile.profileId || session.profile.profileId !== transport.profileId) continue
+          const access = evaluateSvaraAccess(session)
+          const playerId = session.profile.profileId
+          const player = table.players.find((p) => p.playerId === playerId)
+          // Без достъп → само участник в СОБСТВЕНИЯ си мач (довършване), без списъци.
+          if (!access.allowed && !(access.reason === 'forbidden_role' && player !== undefined)) continue
+          if (player && player.status !== 'exited' && !finishedDismissals.get(matchId)?.has(playerId)) {
+            if (publicChanged) deliver(transport, { type: 'svara_table_updated', table })
+            snapshot(transport, matchId, playerId)
+            if (event && !finishedDismissals.get(matchId)?.has(playerId)) deliver(transport, event)
+          } else if (previousPlayers.includes(playerId)) {
+            if (publicChanged) deliver(transport, { type: 'svara_table_left', matchId })
+          }
+          if (access.allowed && publicChanged && subscribers.has(connectionId)) deliver(transport, { type: 'svara_tables_list', tables, finished: finishedForSubscribers() })
+          // Същата проверка на сесията на живо и на достъпа като за списъка; без промяна на броя — нищо.
+          if (access.allowed && countDue(connectionId)) {
+            waitingCountSubscribers.set(connectionId, waitingCount!)
+            deliver(transport, { type: 'svara_waiting_tables_count', count: waitingCount! })
+          }
+        } catch (cause) { deps.onError?.(cause) }
       }
       // Наблюдение („Гледай“) — СЛЕД участниците; никога не спира доставката към тях.
       publishSpectators(matchId, event)
     } finally {
       presentationMemo = outerMemo
+      // Етап 13.3: освобождаването на приключил мач не зависи от доставката.
+      // Асинхронно по таймер — виж scheduleFinishedRelease.
+      if (table.phase === 'finished') scheduleFinishedRelease(matchId)
     }
-    testBots?.onMatchChanged(matchId) // ВРЕМЕННО — тестови ботове: само планира таймер
-    if (table.phase === 'finished') scheduleFinishedRelease(matchId)
+    try { testBots?.onMatchChanged(matchId) } catch (cause) { deps.onError?.(cause) } // ВРЕМЕННО — тестови ботове: само планира таймер
   }
 
   // ── Наблюдение („Гледай“) — по модела на „Не се сърди човече“ ──
@@ -1432,9 +1458,10 @@ export function createSvaraLobby(deps: {
           return
         }
         if (message.type === 'submit_svara_command') {
-          if (!runtime.hasMatch(message.matchId)) { reject('match_not_found'); return }
+          const refuse = (code: SvaraLobbyErrorCode) => { reject(code); afterRejectedCommand(transport, playerId, message.matchId, message.commandId, message.expectedRevision, code) }
+          if (!runtime.hasMatch(message.matchId)) { refuse('match_not_found'); return }
           const before = runtime.getPublicTable(message.matchId)
-          if (!before.players.some((p) => p.playerId === playerId)) { reject('not_a_participant'); return }
+          if (!before.players.some((p) => p.playerId === playerId)) { refuse('not_a_participant'); return }
           // ВРЕМЕННО — тестови ботове: същото незабавно прекратяване и за изрична
           // игрова команда „exit“ (само при актуален revision; иначе нормален отказ).
           const abortBotMatch = message.command.type === 'exit' && !!testBots && runtime.getMatchRevision(message.matchId) === message.expectedRevision
@@ -1671,10 +1698,13 @@ export function createSvaraLobby(deps: {
             'player-absent': 'player_absent', 'seat-taken': 'seat_taken', 'dealing-in-progress': 'dealing_in_progress',
             'table-locked': 'table_locked',
           }
-          reject(codes[cause.code] ?? (cause.code.startsWith('betting:') ? 'invalid_action' : 'server_unavailable'))
+          const code = codes[cause.code] ?? (cause.code.startsWith('betting:') ? 'invalid_action' : 'server_unavailable')
+          reject(code)
+          if (message.type === 'submit_svara_command') afterRejectedCommand(transport, playerId, message.matchId, message.commandId, message.expectedRevision, code)
         } else {
           deps.onError?.(cause)
           reject('server_unavailable')
+          if (message.type === 'submit_svara_command') afterRejectedCommand(transport, playerId, message.matchId, message.commandId, message.expectedRevision, 'server_unavailable')
         }
       }
     },

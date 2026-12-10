@@ -4056,6 +4056,7 @@ export function createLobbyFlowController(
     isSpectating: () => boolean
     onCommandResult: (commandId: string) => void
     onCommandError: (message: string, commandId?: string) => void
+    confirmServerState: (matchId: string, revision: number) => void
     onPlayerLooked: (event: SvaraPlayerLookedMessage) => void
     requestExit: () => void
     refreshInvites: () => void
@@ -4268,6 +4269,8 @@ export function createLobbyFlowController(
   // Стар сървър (без connected.svaraWaitingTablesCount) → досегашното
   // поведение: пълният списък веднъж на връзка, без отписване.
   let _svaraConnectionClientId: string | null = null
+  // Етап 13.1: расте при всяко ново свързване — команда от предишна връзка няма да получи отговор.
+  let _svaraConnectionEpoch = 0
   let _svaraWaitingCountSupported = false
   /** Последният режим, заявен по ТЕКУЩАТА връзка (null — нищо не е заявено). */
   let _svaraTablesMode: 'full' | 'count' | null = null
@@ -4538,6 +4541,7 @@ export function createLobbyFlowController(
         onLeave: (matchId) => options.onSvaraTableLeave?.(matchId),
         onStart: (matchId) => options.onSvaraTableStart?.(matchId),
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
+        getConnectionEpoch: () => _svaraConnectionEpoch,
         onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
         tableInvites: tableInvitesFor('svara'),
         // Наблюдение („Гледай“): за влязъл профил (сървърът проверява достъпа и заключените маси).
@@ -22909,6 +22913,7 @@ export function createLobbyFlowController(
       // се установява наново (връзка към стар/нов процес при обновяване).
       cancelSvaraTablesRelease()
       _svaraConnectionClientId = message.clientId || 'connected'
+      _svaraConnectionEpoch += 1
       _svaraWaitingCountSupported = message.svaraWaitingTablesCount === true
       _svaraTablesMode = null
       _svaraEntryAccessSeen = null
@@ -23265,6 +23270,8 @@ export function createLobbyFlowController(
         _svaraLastSnapshotRevision.matchId === message.matchId &&
         _svaraLastSnapshotRevision.revision >= message.revision
       ) {
+        // Етап 13.1/13.2: същата revision не прерисува, но потвърждава, че състоянието е актуално.
+        _svaraLobbyController?.confirmServerState(message.matchId, message.revision)
         return true
       }
       // Кешираме БЕЗУСЛОВНО, преди mount проверката — виж _svaraLastSnapshot
@@ -23276,6 +23283,7 @@ export function createLobbyFlowController(
       _svaraLastSnapshot = message
       _svaraLastSnapshotRevision = { matchId: message.matchId, revision: message.revision }
       _svaraLobbyController?.setSnapshot(message)
+      _svaraLobbyController?.confirmServerState(message.matchId, message.revision)
       return true
     }
 

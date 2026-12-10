@@ -42,6 +42,7 @@ import {
   svaraScenePotTotal,
   SVARA_FOLD_BUBBLE_TOTAL_MS,
   SVARA_LOOK_FLIP_TOTAL_MS,
+  SVARA_TOP_BAR_HEIGHT_PX,
   type SvaraActiveFoldEffect,
   type SvaraActiveLookEffect,
   type RenderSvaraActiveTableInput,
@@ -107,6 +108,8 @@ type Options = {
   onLeave: (matchId: string) => void
   onStart: (matchId: string) => void
   onRequestTableState: (matchId: string) => void
+  /** Етап 13.1: поредният номер на WS връзката — расте при всяко ново свързване. */
+  getConnectionEpoch?: () => number
   onOpenProfile?: (profileId: string, displayName: string | null) => void
   /** Задание 2Б.3.7.4 §15 — реалните участнически команди (bet/fold/look/all-in/request-return/...). */
   onSubmitCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
@@ -148,6 +151,11 @@ export type SvaraTableInvites = {
 
 /** Без отговор на „Стартирай“ — бутонът се отключва (сървърът пак пази от двоен старт). */
 const SVARA_START_PENDING_TIMEOUT_MS = 15_000
+// Етап 13.2: ограничено автоматично синхронизиране след отказана команда (ако snapshot не пристигне).
+const SVARA_RESYNC_DELAYS_MS = [1_500, 3_000, 6_000]
+// Съобщението над активната маса изчезва само: скоро след потвърдено актуално състояние, най-късно след горната граница.
+const SVARA_NOTICE_AFTER_SYNC_MS = 2_500
+const SVARA_NOTICE_MAX_MS = 12_000
 
 const esc = (value: unknown) => String(value ?? '').replace(/[&<>'"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', "'": '&#39;', '"': '&quot;' })[char]!)
 const amountFormatter = new Intl.NumberFormat('bg-BG', { useGrouping: 'always' })
@@ -255,6 +263,74 @@ export function createSvaraLobbyController(options: Options) {
   // An ACK may arrive before the updated snapshot. Keep this choice locked
   // until authoritative state resolves it, rather than enabling a second click.
   let pendingDecision: { key: string; commandId: string } | null = null
+  // Етап 13.1: по коя връзка е изпратена чакащата команда.
+  let pendingCommandEpoch = 0
+  let resyncTimer: ReturnType<typeof setTimeout> | null = null
+  function stopResync(): void {
+    if (resyncTimer !== null) { clearTimeout(resyncTimer); resyncTimer = null }
+  }
+  /** Етап 13.2: само заявки за състоянието — командата никога не се изпраща повторно. */
+  function startResync(matchId: string): void {
+    stopResync()
+    let attempt = 0
+    const schedule = (): void => {
+      resyncTimer = setTimeout(() => {
+        resyncTimer = null
+        if (myTable?.matchId !== matchId) return
+        options.onRequestTableState(matchId)
+        attempt += 1
+        if (attempt < SVARA_RESYNC_DELAYS_MS.length) schedule()
+      }, SVARA_RESYNC_DELAYS_MS[attempt])
+    }
+    schedule()
+  }
+  let noticeText = ''
+  let noticeSynced = false
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null
+  function clearNoticeTimer(): void {
+    if (noticeTimer !== null) { clearTimeout(noticeTimer); noticeTimer = null }
+  }
+  function armNoticeTimer(delayMs: number): void {
+    clearNoticeTimer()
+    const text = noticeText
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null
+      if (message !== text) return
+      message = ''
+      render()
+    }, delayMs)
+  }
+  /**
+   * Етап 13.2: съобщението над активната маса е отделен слой ВЪРХУ нея —
+   * не я измества (без resize на сцената) и не сменя обвивката (без пълно
+   * прерисуване, което прекъсва анимациите).
+   */
+  function syncTableNotice(): void {
+    const view = viewTable()
+    const table = view !== null && view.phase !== 'lobby' ? options.root.querySelector<HTMLElement>('[data-svara-table]') : null
+    let node = table?.querySelector<HTMLElement>(':scope > [data-svara-table-notice]') ?? null
+    if (!table || !message) {
+      node?.remove()
+      noticeText = ''
+      clearNoticeTimer()
+      return
+    }
+    if (noticeText !== message) {
+      noticeText = message
+      noticeSynced = false
+      armNoticeTimer(SVARA_NOTICE_MAX_MS)
+    }
+    if (!node) {
+      node = document.createElement('div')
+      node.dataset.svaraTableNotice = '1'
+      node.setAttribute('role', 'status')
+      node.style.cssText = `position:absolute;left:50%;top:${SVARA_TOP_BAR_HEIGHT_PX + 8}px;transform:translateX(-50%);z-index:41;width:max-content;max-width:calc(100% - 24px);box-sizing:border-box;padding:8px 14px;border-radius:10px;border:1px solid rgba(212,165,32,0.45);background:rgba(15,23,42,0.94);color:#f4c95b;font-weight:700;font-size:14px;line-height:1.35;text-align:center;pointer-events:none;`
+      table.appendChild(node)
+    }
+    if (node.textContent !== message) node.textContent = message
+    // Отвореният прозорец за решение показва грешката сам.
+    node.style.display = table.querySelector('[data-svara-decision-window]') ? 'none' : ''
+  }
   // Задание §14 — проследява кои записи от round.actions вече са анимирани,
   // scoped по roundId (reconnect-safe, виж svaraBetAnimationTracker.ts).
   const betAnimationTracker = createSvaraBetAnimationTracker()
@@ -361,6 +437,7 @@ export function createSvaraLobbyController(options: Options) {
       wire()
       ensureResultFrame()
       syncTableMotion()
+      syncTableNotice()
       notifyCommunication()
       return
     }
@@ -376,7 +453,6 @@ export function createSvaraLobbyController(options: Options) {
     const html = isActiveTable
       ? `<section data-svara-lobby="1" style="background:#030303;color:#fff;font-family:Arial,sans-serif;box-sizing:border-box;padding:0;overflow-x:hidden;">
       <div style="max-width:none;margin:0 auto;">
-        ${message ? `<div style="margin-bottom:12px;color:#f4c95b;font-weight:700;">${esc(message)}</div>` : ''}
         ${body}
       </div>
       ${createOpen ? renderCreateModal() : ''}
@@ -428,6 +504,7 @@ export function createSvaraLobbyController(options: Options) {
     wire()
     ensureResultFrame()
     syncTableMotion()
+    syncTableNotice()
     notifyCommunication()
   }
 
@@ -1135,6 +1212,7 @@ export function createSvaraLobbyController(options: Options) {
     return `#${index}`
   }
   const isPersistentNode = (el: Element) => (el as HTMLElement).dataset.svaraSceneStage !== undefined || (el as HTMLElement).dataset.svaraBetFlash !== undefined
+    || (el as HTMLElement).dataset.svaraTableNotice !== undefined
     || (el as HTMLElement).dataset.svaraAnteFlash !== undefined
     // Подаръците на цял екран (прозорец, toast, полет, известие за блокиране) — закачени към масата, не са регион.
     || (el as HTMLElement).dataset.svaraGiftModalHost !== undefined || (el as HTMLElement).dataset.svaraGiftToast !== undefined
@@ -1657,6 +1735,7 @@ export function createSvaraLobbyController(options: Options) {
     const commandId = crypto.randomUUID()
     actionPending = true
     pendingActionCommandId = commandId
+    pendingCommandEpoch = options.getConnectionEpoch?.() ?? 0
     if (decisionKey) pendingDecision = { key: decisionKey, commandId }
     render()
     options.onSubmitCommand(myTable.matchId, commandId, snapshot.revision, command)
@@ -1728,7 +1807,7 @@ export function createSvaraLobbyController(options: Options) {
     },
     /** myTable===null напуска локално (lobby list); иначе актуализира текущата маса (lobby или активна фаза). */
     setMyTable(table: SvaraPublicTable | null) {
-      if (table?.matchId !== myTable?.matchId) { settingsOpen = false; exitConfirmOpen = false }
+      if (table?.matchId !== myTable?.matchId) { settingsOpen = false; exitConfirmOpen = false; stopResync() }
       // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (собствената маса).
       if (table !== null && createOpen) closeCreateDialog()
       // Собствена маса → наблюдението приключва (никога двата изгледа заедно).
@@ -1852,6 +1931,7 @@ export function createSvaraLobbyController(options: Options) {
         else { setCreatePending(false, next); render(); return }
       }
       message = next
+      noticeText = ''
       render()
     },
     // Задание §15 — само СЪЩАТА (или вече изчистената) commandId освобождава
@@ -1870,6 +1950,25 @@ export function createSvaraLobbyController(options: Options) {
       if (commandId === undefined || pendingDecision?.commandId === commandId) pendingDecision = null
       pendingActionCommandId = null
       message = nextMessage
+      noticeText = ''
+      // Етап 13.2: сървърът праща актуалното състояние при отказ; ако не пристигне — ограничени заявки.
+      if (myTable !== null) startResync(myTable.matchId)
+      render()
+    },
+    /**
+     * Етап 13.1: сървърът потвърди актуалното състояние на собствения мач
+     * (вкл. със същата revision). Чакаща команда, изпратена по ПРЕДИШНА връзка,
+     * вече няма да получи отговор → бутоните се освобождават; новото действие
+     * е само по избор на играча. По същата връзка отговорът тепърва идва.
+     */
+    confirmServerState(matchId: string, revision: number) {
+      if (myTable?.matchId !== matchId || (snapshot?.matchId === matchId && revision < snapshot.revision)) return
+      stopResync()
+      if (noticeText && !noticeSynced) { noticeSynced = true; armNoticeTimer(SVARA_NOTICE_AFTER_SYNC_MS) }
+      if ((!actionPending && pendingDecision === null) || (options.getConnectionEpoch?.() ?? 0) === pendingCommandEpoch) return
+      actionPending = false
+      pendingActionCommandId = null
+      pendingDecision = null
       render()
     },
     getMyTableId(): string | null { return myTable?.matchId ?? null },
@@ -1911,6 +2010,8 @@ export function createSvaraLobbyController(options: Options) {
       createOpen = false
       if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
       if (startPendingTimer !== null) { clearTimeout(startPendingTimer); startPendingTimer = null }
+      stopResync()
+      clearNoticeTimer()
       disposeWaitingCountdown()
       createDialogElement?.remove()
       createDialogElement = null
