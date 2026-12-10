@@ -21689,11 +21689,13 @@ export function renderLobbyScreen(
           const res = await fetch(
             `${options.apiBaseUrl}/api/profile/check-name?name=${encodeURIComponent(value)}`,
           )
-          const data = await res.json() as { available: boolean }
+          const data = await res.json() as { available: boolean; reason?: string; message?: string }
           const currentValidation = validateProfileDisplayName(input.value, validationOptions)
           if (!currentValidation.ok || currentValidation.canonicalDisplayName !== value) return
           if (data.available) {
             setHint('✓ Свободно', '#4ade80')
+          } else if (data.reason === 'reserved' && typeof data.message === 'string' && data.message.length > 0) {
+            setHint(data.message, '#f87171')
           } else {
             setHint('✕ Заето', '#f87171')
           }

@@ -370,7 +370,7 @@ import {
   isVipPackageId,
   type VipPackageId,
 } from './db/vipPurchaseStore.js'
-import { getConfiguredOfficialPikaProfileId, getConfiguredPikaOwnerAccountId, normalizeProfileSearchTerm, OFFICIAL_PIKA_PROFILE_ID } from './db/normalizeProfileIdentityText.js'
+import { getConfiguredOfficialPikaProfileId, getConfiguredPikaOwnerAccountId, normalizeProfileSearchTerm, OFFICIAL_PIKA_PROFILE_ID, validateProfileDisplayName } from './db/normalizeProfileIdentityText.js'
 import {
   computePlayersPageOrder,
   generatePlayersPageSeed,
@@ -13487,6 +13487,19 @@ function handleCheckNameRequest(
   // го държи". Чисто informational — GET заявка, никакъв write, никаква
   // reservation не се създава тук (виж register()'s doc коментар за точния
   // момент, в който reservation-ът реално стартира).
+  // Резервирано име (напр. МЕТЕОРА): допълнителни полета `reason`/`message`;
+  // `available` остава (false), така че старите клиенти работят както досега.
+  // excludedProfileId е ДОВЕРЕНИЯТ id от сесията — собственикът на резервацията
+  // се разпознава само по него.
+  const nameValidation = validateProfileDisplayName(name, { profileId: excludedProfileId })
+  if (!nameValidation.ok && nameValidation.code === 'RESERVED_NAME') {
+    sendJsonResponse(res, 200, {
+      available: false,
+      reason: 'reserved',
+      message: nameValidation.message,
+    })
+    return true
+  }
   const available =
     playerProgressStore.isDisplayNameAvailable(name, excludedProfileId) &&
     !authStore.hasActivePendingRegistrationForDisplayName(name)
