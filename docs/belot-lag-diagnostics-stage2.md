@@ -113,6 +113,8 @@
 | `snapW=брой/общо/макс` | записи на room snapshot в SQLite (`roomSnapshotWrite`): брой, обща и максимална продължителност в ms |
 | `elP99` | най-високият 1-секунден p99 на event loop за минутата (ms) |
 | `elMax` | най-голямото единично измерено забавяне (`histogram.max`, ms) |
+| `snapOff=напуснал/несвързан` | нормални пропуски на room snapshot (от Етап 11, виж `stage-11-logging.md`) |
+| `snapBad=сокет/противоречие/грешка` | проблемни пропуски на room snapshot (от Етап 11) |
 
 `na` = метриката е недостъпна (няма event-loop histogram).
 

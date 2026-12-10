@@ -23,6 +23,14 @@ export type PerfMinuteBucketInput = {
   // Максималното единично забавяне (histogram.max) от последния drain
   // (null = недостъпно / няма проби).
   eventLoopDelayMaxMs: number | null
+  // Етап 11.1 — непратени room_snapshot-и от предишното четене (по причина).
+  roomSnapshotSkips: {
+    left: number
+    offline: number
+    socket: number
+    mismatch: number
+    sendFailed: number
+  }
 }
 
 export type PerfMinuteAggregator = {
@@ -51,6 +59,11 @@ export function createPerfMinuteAggregator(
   let writeMaxMs = 0
   let p99MaxMs: number | null = null
   let delayMaxMs: number | null = null
+  let skipLeft = 0
+  let skipOffline = 0
+  let skipSocket = 0
+  let skipMismatch = 0
+  let skipSendFailed = 0
 
   function reset(nextStartMs: number): void {
     buckets = 0
@@ -60,6 +73,11 @@ export function createPerfMinuteAggregator(
     writeMaxMs = 0
     p99MaxMs = null
     delayMaxMs = null
+    skipLeft = 0
+    skipOffline = 0
+    skipSocket = 0
+    skipMismatch = 0
+    skipSendFailed = 0
   }
 
   return {
@@ -82,6 +100,13 @@ export function createPerfMinuteAggregator(
       const delay = input.eventLoopDelayMaxMs
       if (delay !== null && Number.isFinite(delay) && (delayMaxMs === null || delay > delayMaxMs)) delayMaxMs = delay
 
+      const skips = input.roomSnapshotSkips
+      skipLeft += skips.left
+      skipOffline += skips.offline
+      skipSocket += skips.socket
+      skipMismatch += skips.mismatch
+      skipSendFailed += skips.sendFailed
+
       buckets += 1
       if (buckets < bucketsPerReport) return null
 
@@ -89,7 +114,10 @@ export function createPerfMinuteAggregator(
       const line =
         `[perf-minute] sec=${windowSec}` +
         ` snapW=${writeCount}/${round1(writeTotalMs)}/${round1(writeMaxMs)}` +
-        ` elP99=${formatNullable(p99MaxMs)} elMax=${formatNullable(delayMaxMs)}`
+        ` elP99=${formatNullable(p99MaxMs)} elMax=${formatNullable(delayMaxMs)}` +
+        // snapOff = нормални пропуски (напуснал/несвързан);
+        // snapBad = проблеми (сокет/противоречие/неуспешно изпращане).
+        ` snapOff=${skipLeft}/${skipOffline} snapBad=${skipSocket}/${skipMismatch}/${skipSendFailed}`
       reset(input.monotonicNowMs)
       return line
     },

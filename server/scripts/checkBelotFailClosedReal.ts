@@ -88,7 +88,7 @@ async function kill() {
   c.kill('SIGKILL'); await exited
 }
 let ipcSeq = 0
-function fault(action: 'add' | 'clear', rule?: Record<string, unknown>): Promise<any> {
+function fault(action: 'add' | 'clear' | 'status', rule?: Record<string, unknown>): Promise<any> {
   const id = ++ipcSeq
   return new Promise((done, reject) => {
     const timer = setTimeout(() => reject(new Error('ipc timeout')), 10_000)
@@ -96,6 +96,17 @@ function fault(action: 'add' | 'clear', rule?: Record<string, unknown>): Promise
     child!.on('message', onMessage)
     child!.send({ kind: 'sqlite-fault', action, id, rule: rule && { ...rule, id: `r${id}` } })
   })
+}
+// Етап 11.2: еднаквите грешки в лога се обобщават, затова неуспешните записи се
+// броят по задействанията на самото правило, а не по редове.
+async function untilFaultHits(label: string, added: { id: number }, hits: number, timeoutMs: number) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const status = await fault('status')
+    if ((status.summary.find((r: any) => r.id === `r${added.id}`)?.hits ?? 0) >= hits) return
+    await sleep(25)
+  }
+  throw new Error(`timeout: ${label}`)
 }
 let lockDb: DatabaseSync | null = null
 async function lock() {
@@ -357,8 +368,11 @@ try {
     const signature = sig(lastRoom(clients[0]!)); const m = marks(clients); const v0 = dbRoom()!.v
     const failLines = () => lines(/\[game-worker-tick\] Failed to persist candidate/).length
     const fail0 = failLines()
-    await fault('add', { sql: UPSERT, methods: ['run'], errcode: 5, errstr: 'database is locked', remaining: 12, args: roomId })
-    await until('4 failed worker writes', () => failLines() >= fail0 + 4, 20_000)
+    const added = await fault('add', { sql: UPSERT, methods: ['run'], errcode: 5, errstr: 'database is locked', remaining: 12, args: roomId })
+    await untilFaultHits('4 failed worker writes', added, 4, 20_000)
+    await until('persist failure logged', () => failLines() > fail0, 5_000)
+    assert(lines(/\[game-worker-tick\] Failed to persist candidate/).at(-1)!.includes(`roomId=${roomId}`), 'roomId in the log line')
+    assert(failLines() - fail0 < 4, 'identical failures must be summarized, not repeated')
     const during = dbRoom()!.v
     const broadcast = noGameBroadcast(clients, m, signature)
     await fault('clear')
@@ -448,11 +462,9 @@ try {
   })
 
   await check('[B11] end of match: final conditional DELETE BUSY ×4 → no match-ended, no payout; then 1 row deleted → match-ended and payout exactly once', async () => {
-    await fault('add', { sql: DELETE_ROOM, methods: ['run'], errcode: 5, errstr: 'database is locked', remaining: 4, args: roomId })
-    const failLines = () => lines(/\[game-worker-tick\] Failed to persist candidate/).length
-    const fail0 = failLines()
+    const added = await fault('add', { sql: DELETE_ROOM, methods: ['run'], errcode: 5, errstr: 'database is locked', remaining: 4, args: roomId })
     const m = marks(clients)
-    await until('4 failed final writes', () => failLines() >= fail0 + 4, 360_000)
+    await untilFaultHits('4 failed final writes', added, 4, 360_000)
     const sawEnd = clients.some((c, i) => c.frames.slice(m[i]).some((x) => x.type === 'room_snapshot' && x.game?.authoritativePhase === 'match-ended'))
     const payoutsBefore = payoutRows(roomId).length
     assert(!sawEnd && payoutsBefore === 0, `match-ended broadcast=${sawEnd} payouts=${payoutsBefore}`)

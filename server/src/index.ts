@@ -387,6 +387,8 @@ import {
   setBroadcastRoomSnapshotsTimingHook,
   setBroadcastRoomSnapshotsSpectatorHook,
   setBroadcastRoomSnapshotsVoiceSpeakHook,
+  forgetRoomSnapshotSkipState,
+  drainRoomSnapshotSkipCounts,
 } from './core/broadcastRoomSnapshots.js'
 import {
   createBelotSpectatorRegistry,
@@ -619,6 +621,7 @@ import { createGameWorkerBatchMetrics, type GameWorkerBatchMetrics } from './mon
 import { createStartupTimeline, type StartupShadowTotals, type StartupTimeline } from './monitoring/startupTimeline.js'
 import { createEventLoopMonitor } from './monitoring/eventLoopHealth.js'
 import { createPerfMinuteAggregator, isPerfMinuteLogEnabled } from './monitoring/perfMinuteAggregator.js'
+import { createRepeatingErrorLog } from './diagnostics/repeatingErrorLog.js'
 import { createSlowLoopCollector, resolveSlowLoopConfig, type SlowLoopCollector } from './monitoring/slowLoopDiagnostics.js'
 import { installSqliteTiming } from './monitoring/sqliteTiming.js'
 import {
@@ -944,6 +947,11 @@ const eventLoopMonitor = createEventLoopMonitor({
 const perfMinuteAggregator = isPerfMinuteLogEnabled(process.env.PERF_MINUTE_LOG)
   ? createPerfMinuteAggregator()
   : null
+// Етап 11.2 — еднаквите грешки от бързите цикли се обобщават на 60 s. Не се
+// ползва за фатални, финансови, защитни и административни грешки.
+const repeatingErrorLog = createRepeatingErrorLog()
+const repeatingErrorLogFlushInterval = setInterval(() => repeatingErrorLog.flush(), 5_000)
+repeatingErrorLogFlushInterval.unref()
 const cpuForensicRingBuffer: ForensicRingBuffer = createForensicRingBuffer()
 const cpuBucketAccumulator: BucketAccumulator = createBucketAccumulator()
 const cpuIncidentDetector: CpuIncidentDetector = createCpuIncidentDetector()
@@ -1858,7 +1866,7 @@ function runLobbyChatCrossInstancePollUnsafe(): void {
       broadcastLobbyChatMessageToLocalSubscribers(message)
     }
   } catch (error) {
-    console.error('[lobby-chat] cross-instance message poll failed:', error)
+    repeatingErrorLog.error('[lobby-chat] cross-instance message poll failed:', error)
   }
 
   try {
@@ -1871,7 +1879,7 @@ function runLobbyChatCrossInstancePollUnsafe(): void {
       broadcastLobbyChatDeletionToLocalSubscribers(event.messageId)
     }
   } catch (error) {
-    console.error('[lobby-chat] cross-instance deletion poll failed:', error)
+    repeatingErrorLog.error('[lobby-chat] cross-instance deletion poll failed:', error)
   }
 }
 
@@ -3788,7 +3796,7 @@ function runTopicMessageLikePoll(): void {
       }
     }
   } catch (error) {
-    console.error('[topics] like drift-detection poll failed:', error)
+    repeatingErrorLog.error('[topics] like drift-detection poll failed:', error)
   }
 
   // Извън try: грешка в заявката не бива да спира и това почистване
@@ -3891,7 +3899,7 @@ function runTopicMessagesCrossInstancePollUnsafe(): void {
       }
     }
   } catch (error) {
-    console.error('[topics] cross-instance message poll failed:', error)
+    repeatingErrorLog.error('[topics] cross-instance message poll failed:', error)
   }
 
   // Individual message/reply moderation delete — deletion-event poll, СЪЩИЯТ
@@ -3917,7 +3925,7 @@ function runTopicMessagesCrossInstancePollUnsafe(): void {
       )
     }
   } catch (error) {
-    console.error('[topics] cross-instance message deletion poll failed:', error)
+    repeatingErrorLog.error('[topics] cross-instance message deletion poll failed:', error)
   }
 
   try {
@@ -3933,7 +3941,7 @@ function runTopicMessagesCrossInstancePollUnsafe(): void {
       }
     }
   } catch (error) {
-    console.error('[topics] cross-instance message edit poll failed:', error)
+    repeatingErrorLog.error('[topics] cross-instance message edit poll failed:', error)
   }
 
   pruneTopicMessageLocallyAnnouncedSeqs(now)
@@ -4051,7 +4059,7 @@ function runTopicsDirectoryCrossInstancePoll(): void {
       broadcastTopicCreatedToLocalSubscribers(topic)
     }
   } catch (error) {
-    console.error('[topics] directory cross-instance poll failed:', error)
+    repeatingErrorLog.error('[topics] directory cross-instance poll failed:', error)
   }
 }
 
@@ -6037,6 +6045,7 @@ function removeCommittedServerRoom(
   const nextRooms = { ...currentServerState.rooms }
   delete nextRooms[roomId]
   roomRevisionRegistry.remove(roomId)
+  forgetRoomSnapshotSkipState(roomId)
   // Гласов чат — единствената точка за край на игралната маса: освобождава
   // слота, прекратява участията и оттегля LiveKit стаята (асинхронно).
   if (removedVoiceTableId !== null) voiceChatService.onServerRoomRemoved(removedVoiceTableId)
@@ -9199,8 +9208,11 @@ async function tickRoomGameRuntimes(): Promise<void> {
       }
 
       if (applyResult.kind === 'persist_failed') {
-        console.error(
-          `[game-worker-tick] Failed to persist candidate roomId=${roomId}: ${formatErrorMessage(applyResult.error)}`,
+        // Ключ по стая: първата грешка за всяка стая излиза веднага (с roomId и
+        // stack — [sqlite-error] ги няма), еднаквите повторения се обобщават.
+        repeatingErrorLog.error(
+          `[game-worker-tick] Failed to persist candidate roomId=${roomId}:`,
+          applyResult.error instanceof Error ? applyResult.error.stack ?? applyResult.error.message : String(applyResult.error),
         )
         handleRoomTickFailure(roomId, 'apply_failed', now)
         continue
@@ -11047,7 +11059,7 @@ function processMatchmaking(): void {
   try {
     processMatchmakingUnsafe()
   } catch (error) {
-    console.error('[matchmaking] processing error', error)
+    repeatingErrorLog.error('[matchmaking] processing error', error)
   } finally {
     // Хваща всяка промяна на опашката (join, мач с 4 души или с ботове,
     // изтичане, неуспешен залог) — само сравнение в паметта; изпраща се
@@ -26821,7 +26833,7 @@ function runAdCampaignEventsCrossInstancePoll(): void {
       }
     }
   } catch (error) {
-    console.error('[ad-campaigns] cross-instance events poll failed:', error)
+    repeatingErrorLog.error('[ad-campaigns] cross-instance events poll failed:', error)
   }
 }
 
@@ -33811,9 +33823,8 @@ const gameRuntimeTickInterval = setInterval(() => {
   void backgroundJobMetrics
     .recordAsync('gameRuntimeTick', tickRoomGameRuntimes)
     .catch((error) => {
-      const safeErrorMessage =
-        error instanceof Error ? error.message : String(error)
-      console.error('[game-worker-tick] Tick loop failed.', safeErrorMessage)
+      // Само stack-ът (без произволни полета на error обекта).
+      repeatingErrorLog.error('[game-worker-tick] Tick loop failed.', error instanceof Error ? error.stack ?? error.message : String(error))
     })
 }, GAME_RUNTIME_TICK_MS)
 
@@ -34233,6 +34244,7 @@ try {
           roomSnapshotWrite: bucket.backgroundJobs.roomSnapshotWrite,
           eventLoopDelayP99Ms: bucket.eventLoopDelayP99Ms,
           eventLoopDelayMaxMs: eventLoopMonitor.drainMaxDelayMs(),
+          roomSnapshotSkips: drainRoomSnapshotSkipCounts(),
         })
         if (perfMinuteLine !== null) console.log(perfMinuteLine)
       } catch {
@@ -34716,6 +34728,10 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
     if (!storesClosedSuccessfully) {
       exitCode = 1
     }
+
+    // Натрупаните бройки на повтарящи се грешки не се губят при спиране.
+    clearInterval(repeatingErrorLogFlushInterval)
+    repeatingErrorLog.flushAll()
 
     process.exit(exitCode)
   })()

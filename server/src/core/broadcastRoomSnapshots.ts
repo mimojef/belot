@@ -3,6 +3,7 @@ import { createRoomSnapshotMessage } from '../protocol/createRoomSnapshotMessage
 import { sendSerializedJsonMessage } from './sendJsonMessage.js'
 import { safeInvokeTimingHook, type MainThreadTimingHook } from '../monitoring/mainThreadTimingMetrics.js'
 import type { VoiceSpeakPreview } from '../voice/voiceChatProtocol.js'
+import { createRoomSnapshotSkipDiagnostics, type RoomSnapshotSkipCounts } from '../diagnostics/roomSnapshotSkipDiagnostics.js'
 import {
   SERVER_SEAT_ORDER,
   type ConnectionId,
@@ -59,6 +60,19 @@ function resolveVoiceSpeak(room: ServerRoom, profileId: string | null): VoiceSpe
   }
 }
 
+// Етап 11.1 — пропуските се логват при смяна на състоянието и се броят.
+const skipDiagnostics = createRoomSnapshotSkipDiagnostics()
+
+/** Вика се при освобождаване на стаята. */
+export function forgetRoomSnapshotSkipState(roomId: string): void {
+  skipDiagnostics.forgetRoom(roomId)
+}
+
+/** Броячите от последното четене — за [perf-minute]. */
+export function drainRoomSnapshotSkipCounts(): RoomSnapshotSkipCounts {
+  return skipDiagnostics.drainCounts()
+}
+
 export function broadcastRoomSnapshots(
   room: ServerRoom,
   socketRegistry: Map<ConnectionId, WebSocket>,
@@ -78,18 +92,25 @@ export function broadcastRoomSnapshots(
       // от connection-level status (виж submit_bid_action handler-а) —
       // snapshot никога не стига до този играч, без никаква грешка другаде.
       // Не логваме profileId/displayName — само roomId/seat/технически флаг.
-      console.warn(
-        `[room-snapshot] skip room=${room.id} seat=${seat}: participant not marked connected (isConnected=${participant.isConnected}, hasConnectionId=${participant.connectionId !== null})`,
-      )
+      const isNormallyOffline = !participant.isConnected && participant.connectionId === null
+      const reason = participant.permanentlyLeftAt != null ? 'left' : isNormallyOffline ? 'offline' : 'mismatch'
+      const flags = `isConnected=${participant.isConnected}, hasConnectionId=${participant.connectionId !== null}`
+      if (skipDiagnostics.observeSkip(room.id, seat, reason, `${participant.playerId}:${flags}:${participant.connectionId ?? ''}`)) {
+        const line = `[room-snapshot] skip room=${room.id} seat=${seat}: participant not marked connected (${flags})`
+        if (reason === 'offline') console.log(line)
+        else console.warn(line)
+      }
       continue
     }
 
     const socket = socketRegistry.get(participant.connectionId)
 
     if (!socket || socket.readyState !== WebSocket.OPEN) {
-      console.warn(
-        `[room-snapshot] skip room=${room.id} seat=${seat}: socket not sendable (found=${socket !== undefined}, readyState=${socket?.readyState ?? 'n/a'})`,
-      )
+      const reason = participant.permanentlyLeftAt != null ? 'left' : 'socket'
+      const socketState = `found=${socket !== undefined}, readyState=${socket?.readyState ?? 'n/a'}`
+      if (skipDiagnostics.observeSkip(room.id, seat, reason, `${participant.playerId}:${participant.connectionId}:${socketState}`)) {
+        console.warn(`[room-snapshot] skip room=${room.id} seat=${seat}: socket not sendable (${socketState})`)
+      }
       continue
     }
 
@@ -103,6 +124,7 @@ export function broadcastRoomSnapshots(
       const serialized = JSON.stringify(message)
       const sendStartedAt = hook !== null ? performance.now() : 0
       sendSerializedJsonMessage(socket, serialized, message.type)
+      skipDiagnostics.observeSent(room.id, seat)
       if (hook !== null) {
         const sentAt = performance.now()
         safeInvokeTimingHook(hook, 'build', stringifyStartedAt - buildStartedAt)
@@ -110,6 +132,7 @@ export function broadcastRoomSnapshots(
         safeInvokeTimingHook(hook, 'send', sentAt - sendStartedAt)
       }
     } catch (error) {
+      skipDiagnostics.observeSendFailed()
       const message = error instanceof Error ? error.message : String(error)
       console.error(
         `[room-snapshot] broadcast failed room=${room.id} connection=${participant.connectionId}: ${message}`,

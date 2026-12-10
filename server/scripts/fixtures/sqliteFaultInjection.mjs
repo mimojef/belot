@@ -96,6 +96,8 @@ if (process.env.SQLITE_FAULT_INJECTION_IPC === '1' && typeof process.send === 'f
     if (message.action === 'add') {
       addSqliteFault({ ...message.rule, sql: new RegExp(message.rule.sql, message.rule.flags ?? ''), ...(message.rule.args ? { args: new RegExp(message.rule.args) } : {}) })
       process.send({ kind: 'sqlite-fault-ack', id: message.id })
+    } else if (message.action === 'status') {
+      process.send({ kind: 'sqlite-fault-ack', id: message.id, summary: rules.map((rule) => ({ id: rule.id, hits: rule.hits })) })
     } else if (message.action === 'clear') {
       process.send({ kind: 'sqlite-fault-ack', id: message.id, summary: clearSqliteFaults() })
     }

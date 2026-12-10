@@ -168,6 +168,7 @@
     "check:tournament-partner-error-localization": "tsx scripts/checkTournamentPartnerErrorLocalization.ts --project-root=..",
     "check:tournament-auto-pair-solo": "tsx scripts/checkTournamentAutoPairSolo.ts",
     "check:sqlite-error-resilience": "tsx scripts/checkSqliteErrorResilience.ts",
+    "check:stage11-logging": "tsx scripts/checkStage11Logging.ts",
     "check:sqlite-error-resilience-real": "tsx scripts/checkSqliteErrorResilienceReal.ts",
     "check:database-coordination-lock-real": "tsx scripts/checkDatabaseCoordinationLockReal.ts",
     "check:profile-deletion-session-revocation-real": "tsx scripts/checkProfileDeletionSessionRevocationReal.ts",

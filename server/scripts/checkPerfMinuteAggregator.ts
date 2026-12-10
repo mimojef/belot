@@ -32,16 +32,18 @@ function bucket(
   write: [number, number, number],
   p99: number | null,
   max: number | null,
+  skips: [number, number, number, number, number] = [0, 0, 0, 0, 0],
 ): PerfMinuteBucketInput {
   return {
     monotonicNowMs,
     roomSnapshotWrite: { count: write[0], totalDurationMs: write[1], maxDurationMs: write[2] },
     eventLoopDelayP99Ms: p99,
     eventLoopDelayMaxMs: max,
+    roomSnapshotSkips: { left: skips[0], offline: skips[1], socket: skips[2], mismatch: skips[3], sendFailed: skips[4] },
   }
 }
 
-const LINE_RE = /^\[perf-minute\] sec=\d+ snapW=\d+\/\d+(\.\d)?\/\d+(\.\d)? elP99=(na|\d+(\.\d)?) elMax=(na|\d+(\.\d)?)$/
+const LINE_RE = /^\[perf-minute\] sec=\d+ snapW=\d+\/\d+(\.\d)?\/\d+(\.\d)? elP99=(na|\d+(\.\d)?) elMax=(na|\d+(\.\d)?) snapOff=\d+\/\d+ snapBad=\d+\/\d+\/\d+$/
 
 console.log('\n[P1] първият tick само задава началото (покрива време преди старта)')
 {
@@ -50,7 +52,7 @@ console.log('\n[P1] първият tick само задава началото (
   const lines: (string | null)[] = []
   for (let i = 1; i <= 6; i++) lines.push(agg.observeBucket(bucket(i * 10_000, [0, 0, 0], 20, 21)))
   assert(lines.slice(0, 5).every((l) => l === null), 'buckets 1..5 → null')
-  assert(lines[5] === '[perf-minute] sec=60 snapW=0/0/0 elP99=20 elMax=21', `данните от priming tick-а не влизат (got ${lines[5]})`)
+  assert(lines[5] === '[perf-minute] sec=60 snapW=0/0/0 elP99=20 elMax=21 snapOff=0/0 snapBad=0/0/0', `данните от priming tick-а не влизат (got ${lines[5]})`)
 }
 
 console.log('\n[P2] 6 bucket-а → сума на count/total, максимум на max/p99/elMax')
@@ -68,7 +70,7 @@ console.log('\n[P2] 6 bucket-а → сума на count/total, максимум 
   const out = inputs.map((b) => agg.observeBucket(b))
   const line = out[5]
   assert(out.slice(0, 5).every((l) => l === null), 'точно един ред на 6 bucket-а')
-  assert(line === '[perf-minute] sec=60 snapW=460/123.4/14.7 elP99=185.2 elMax=312.4', `агрегатът е точен (got ${line})`)
+  assert(line === '[perf-minute] sec=60 snapW=460/123.4/14.7 elP99=185.2 elMax=312.4 snapOff=0/0 snapBad=0/0/0', `агрегатът е точен (got ${line})`)
   assert(line !== null && LINE_RE.test(line), 'форматът съвпада с документирания')
 }
 
@@ -79,10 +81,10 @@ console.log('\n[P3] нулиране след отчет: следващият �
   for (let i = 1; i <= 6; i++) agg.observeBucket(bucket(i * 10_000, [100, 500, 400], 900, 2500))
   const second: (string | null)[] = []
   for (let i = 7; i <= 12; i++) second.push(agg.observeBucket(bucket(i * 10_000, [3, 1.5, 0.7], 20.4, 20.8)))
-  assert(second[5] === '[perf-minute] sec=60 snapW=18/9/0.7 elP99=20.4 elMax=20.8', `вторият прозорец е само собствените данни (got ${second[5]})`)
+  assert(second[5] === '[perf-minute] sec=60 snapW=18/9/0.7 elP99=20.4 elMax=20.8 snapOff=0/0 snapBad=0/0/0', `вторият прозорец е само собствените данни (got ${second[5]})`)
   const third: (string | null)[] = []
   for (let i = 13; i <= 18; i++) third.push(agg.observeBucket(bucket(i * 10_000, [0, 0, 0], null, null)))
-  assert(third[5] === '[perf-minute] sec=60 snapW=0/0/0 elP99=na elMax=na', `празен прозорец → нули и na (got ${third[5]})`)
+  assert(third[5] === '[perf-minute] sec=60 snapW=0/0/0 elP99=na elMax=na snapOff=0/0 snapBad=0/0/0', `празен прозорец → нули и na (got ${third[5]})`)
 }
 
 console.log('\n[P4] null и невалидни стойности не замърсяват агрегата')
@@ -95,7 +97,18 @@ console.log('\n[P4] null и невалидни стойности не замъ�
   agg.observeBucket(bucket(40_000, [-4, -4, -4], null, null))
   agg.observeBucket(bucket(50_000, [0, 0, 0], null, null))
   const line = agg.observeBucket(bucket(60_000, [0, 0, 0], null, null))
-  assert(line === '[perf-minute] sec=60 snapW=3/1/1 elP99=22 elMax=30', `NaN/Infinity/отрицателни се пропускат (got ${line})`)
+  assert(line === '[perf-minute] sec=60 snapW=3/1/1 elP99=22 elMax=30 snapOff=0/0 snapBad=0/0/0', `NaN/Infinity/отрицателни се пропускат (got ${line})`)
+}
+
+console.log('\n[P4b] броячите на пропуснатите snapshot-и се сумират и нулират')
+{
+  const agg = createPerfMinuteAggregator()
+  agg.observeBucket(bucket(0, [0, 0, 0], null, null, [9, 9, 9, 9, 9]))
+  let line: string | null = null
+  for (let i = 1; i <= 6; i++) line = agg.observeBucket(bucket(i * 10_000, [0, 0, 0], null, null, [3, 10, 2, 1, i === 6 ? 4 : 0]))
+  assert(line === '[perf-minute] sec=60 snapW=0/0/0 elP99=na elMax=na snapOff=18/60 snapBad=12/6/4', `нормални и проблемни пропуски отделно (got ${line})`)
+  for (let i = 7; i <= 12; i++) line = agg.observeBucket(bucket(i * 10_000, [0, 0, 0], null, null))
+  assert(line !== null && line.endsWith('snapOff=0/0 snapBad=0/0/0'), `нулиране след отчет (got ${line})`)
 }
 
 console.log('\n[P5] sec= отразява реалния монотонен прозорец (напр. забавени тикове)')
@@ -113,8 +126,8 @@ console.log('\n[P6] редът е компактен и без идентифи�
   const agg = createPerfMinuteAggregator()
   agg.observeBucket(bucket(0, [0, 0, 0], null, null))
   let line = ''
-  for (let i = 1; i <= 6; i++) line = agg.observeBucket(bucket(i * 10_000, [999_999, 123_456.78, 9_999.9], 99_999.9, 99_999.9)) ?? line
-  assert(line.length <= 110, `дължина ≤ 110 символа дори при екстремни стойности (got ${line.length})`)
+  for (let i = 1; i <= 6; i++) line = agg.observeBucket(bucket(i * 10_000, [999_999, 123_456.78, 9_999.9], 99_999.9, 99_999.9, [99_999, 99_999, 99_999, 99_999, 99_999])) ?? line
+  assert(line.length <= 160, `дължина ≤ 160 символа дори при екстремни стойности (got ${line.length})`)
   assert(!/room|player|user|ip=|[0-9a-f]{8}-/i.test(line), 'няма room/player/IP/UUID')
   assert(PERF_MINUTE_BUCKETS_PER_REPORT * 10_000 === 60_000, '6 × 10 s bucket = 60 s')
 }
@@ -189,7 +202,8 @@ console.log('\n[P10] свързване в index.ts — само в 10 s bucket 
   assert((source.match(/perfMinuteAggregator\.observeBucket\(/g) ?? []).length === 1, 'observeBucket се вика на едно място')
   assert(bucketBody.includes('perfMinuteAggregator.observeBucket('), '… и то вътре в 10 s bucket tick-а')
   assert((source.match(/drainMaxDelayMs\(\)/g) ?? []).length === 1 && bucketBody.includes('drainMaxDelayMs()'), 'drainMaxDelayMs се чете само там')
-  assert(bucketBody.includes('roomSnapshotWrite: bucket.backgroundJobs.roomSnapshotWrite'), 'roomSnapshotWrite идва от вече снетия bucket (без второ snapshotAndReset)')
+  assert(bucketBody.includes('roomSnapshotSkips: drainRoomSnapshotSkipCounts()') && (source.match(/drainRoomSnapshotSkipCounts\(\)/g) ?? []).length === 1, 'броячите на пропуските се четат само там')
+  assert(bucketBody.includes('roomSnapshotWrite: bucket.backgroundJobs.roomSnapshotWrite'),'roomSnapshotWrite идва от вече снетия bucket (без второ snapshotAndReset)')
   assert((bucketBody.match(/backgroundJobMetrics\.snapshot\w*\(/g) ?? []).length === 1, 'backgroundJobMetrics се нулира само веднъж на tick (както преди)')
   const aggregatorSource = readFileSync(join(here, '../src/monitoring/perfMinuteAggregator.ts'), 'utf8')
   assert(!/setInterval\(|setTimeout\(|\.prepare\(|\.run\(|better-sqlite3|\.push\(|new Map|new Array/.test(aggregatorSource), 'агрегаторът: без таймери, SQLite и масиви')
