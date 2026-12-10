@@ -493,8 +493,7 @@ const sourceServerRoot = resolve(
 )
 // Само за локална итерация при debug-ване (не се ползва от npm run
 // check:local-tournament-bot-flow) — full-bot секцията (реален bracket до
-// target score 151, ~15-20+ мин заради непроменената production
-// trick-collection пауза) е най-бавната; skip-ва се с --skip-full-bot, за да
+// target score 151, обичайно ~30 мин, лимит 45) е най-бавната; skip-ва се с --skip-full-bot, за да
 // не се чака цялото ѝ изпълнение при итерация върху по-късни секции.
 const skipFullBot = process.argv.includes('--skip-full-bot')
 
@@ -570,11 +569,11 @@ try {
         mainPort,
         fullBot.tournamentId,
         (s) => s.tournament.status === 'finished' && s.tournament.settlementState === 'settled',
-        // Реален bracket (2 полуфинала + финал), всеки до ~10+ ръце до target
-        // score 151, с production trick-collection паузата непроменена (виж
-        // коментара при [14] по-долу) — реалистично отнема на порядъка на
-        // 15-20+ минути дори с максимално ускорени bot action delays.
-        1_800_000,
+        // Реален bracket (2 полуфинала + финал), всеки до target score 151, с
+        // production паузите непроменени. Стаите само с ботове чакат 1500 ms
+        // на действие (siblingBotOnlyRoomBotDelayMs — BELOT_LOCAL_BOT_ACTION_*
+        // не важи за тях): симулирана медиана ~30 мин, p90 ~34, max ~40.
+        2_700_000,
         mainServer,
       )
       assert(state.matches.length >= 3, `expected >=3 matches (2 semifinals + final), got ${state.matches.length}`)

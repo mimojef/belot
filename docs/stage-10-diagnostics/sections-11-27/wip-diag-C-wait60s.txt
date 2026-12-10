@@ -1,0 +1,20 @@
+
+═══ checkLocalTournamentBotFlow ═══
+Server root: d:\PROJECT\Belot-V2\server
+
+[startup] Чакам главния сървър на порт 50095...
+  Сървърът е готов.
+
+[full-bot] --skip-full-bot подадено — прескачам (само за локална итерация).
+
+[one-human] Създавам one-human турнир (4 отбора, 1 реален играч + ботове)...
+  PASS  [11] one_human режим създава точно 1 тестов човешки профил с валидни credentials
+  PASS  [12] Реалният човешки профил получава match assignment (myActiveMatch) през реалния tournament detail endpoint
+  PASS  [13] Real WS клиент влиза през resume_room и seat binding-ът е правилен
+  [diag] първо действие на човека след 24.2 s; match={"status":"in_progress","attendance_resolution_kind":"bots_inserted"} humanSeatReplacedByBot=0
+  PASS  [14] Поне едно реално човешко действие се приема от сървъра, мачът завършва и tournament detail отразява следващото състояние
+  [diag] приети изпращания от човека: 121
+
+════════════════════════════════════════════════════════════════
+Passed: 4  Failed: 0
+exit=0

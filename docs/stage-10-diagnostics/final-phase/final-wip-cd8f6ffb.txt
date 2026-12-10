@@ -1,0 +1,48 @@
+[wip +   7s] server ready
+[wip +   8s] match semifinal → awaiting_players attendance=-
+[wip +   8s] match semifinal → awaiting_players attendance=-
+[wip +  13s] match semifinal → countdown attendance=bots_inserted
+[wip +  13s] match semifinal → countdown attendance=bots_inserted
+[wip +  33s] match semifinal → in_progress attendance=bots_inserted
+[wip +  34s]   semifinal start: match score 150:150, seat modes bot,bot,bot,bot, timer.durationMs=-
+[wip +  34s] match semifinal → in_progress attendance=bots_inserted
+[wip +  36s]   semifinal start: match score 150:150, seat modes bot,bot,bot,bot, timer.durationMs=-
+[wip + 106s] match semifinal → completed/played_with_bots attendance=bots_inserted
+[wip + 131s] match semifinal → completed/played_with_bots attendance=bots_inserted
+[wip + 131s] match final → awaiting_players attendance=-
+[wip + 133s] match final → in_progress attendance=bots_inserted
+[wip + 135s]   final start: match score 0:0, seat modes bot,bot,bot,bot, timer.durationMs=-
+[wip + 135s]   final sample: stateVersion=3 score=0:0 deal=1 phase=deal-first-3 tricks=0
+[wip + 165s]   final sample: stateVersion=21 score=0:0 deal=2 phase=playing tricks=0
+[wip + 196s]   final sample: stateVersion=40 score=0:0 deal=2 phase=playing tricks=5
+[wip + 226s]   final sample: stateVersion=57 score=23:5 deal=3 phase=bidding tricks=0
+[wip + 256s]   final sample: stateVersion=76 score=23:5 deal=4 phase=playing tricks=1
+[wip + 287s]   final sample: stateVersion=96 score=23:5 deal=4 phase=playing tricks=6
+[wip + 317s]   final sample: stateVersion=112 score=32:12 deal=5 phase=bidding tricks=0
+[wip + 347s]   final sample: stateVersion=131 score=32:12 deal=6 phase=playing tricks=1
+[wip + 378s]   final sample: stateVersion=151 score=32:12 deal=6 phase=playing tricks=6
+[wip + 408s]   final sample: stateVersion=167 score=47:45 deal=7 phase=playing tricks=0
+[wip + 438s]   final sample: stateVersion=187 score=47:45 deal=7 phase=playing tricks=5
+[wip + 469s]   final sample: stateVersion=204 score=66:52 deal=8 phase=bidding tricks=0
+[wip + 499s]   final sample: stateVersion=223 score=66:52 deal=9 phase=playing tricks=1
+[wip + 530s]   final sample: stateVersion=243 score=66:52 deal=9 phase=playing tricks=6
+[wip + 560s]   final sample: stateVersion=259 score=81:53 deal=10 phase=playing tricks=0
+[wip + 590s]   final sample: stateVersion=279 score=81:53 deal=10 phase=playing tricks=5
+[wip + 621s]   final sample: stateVersion=295 score=89:85 deal=11 phase=deal-next-2 tricks=0
+[wip + 651s]   final sample: stateVersion=314 score=89:85 deal=12 phase=playing tricks=1
+[wip + 682s]   final sample: stateVersion=334 score=89:85 deal=12 phase=playing tricks=6
+[wip + 712s]   final sample: stateVersion=351 score=96:104 deal=13 phase=cutting tricks=0
+[wip + 742s]   final sample: stateVersion=370 score=96:104 deal=14 phase=playing tricks=2
+[wip + 773s]   final sample: stateVersion=389 score=96:104 deal=14 phase=playing tricks=7
+[wip + 803s]   final sample: stateVersion=406 score=107:109 deal=15 phase=playing tricks=0
+[wip + 833s]   final sample: stateVersion=425 score=107:109 deal=15 phase=playing tricks=5
+[wip + 864s]   final sample: stateVersion=442 score=110:131 deal=16 phase=bidding tricks=0
+[wip + 894s]   final sample: stateVersion=462 score=110:131 deal=16 phase=playing tricks=3
+[wip + 925s]   final sample: stateVersion=480 score=117:140 deal=16 phase=scoring tricks=8
+[wip + 955s]   final sample: stateVersion=498 score=117:140 deal=17 phase=playing tricks=2
+[wip + 985s]   final sample: stateVersion=517 score=117:140 deal=17 phase=playing tricks=7
+[wip + 998s] match final → completed/played_with_bots attendance=bots_inserted
+[wip + 998s] RESULT settled=true tournament=finished/settled final=completed/played_with_bots finalMinutes=14.4
+[wip + 998s] RESULT champion=yes runnerUp=yes prize_payout_rows=4 active_snapshots_left=0 finalSamples=29 samplesWithoutProgress=0
+[wip + 998s] health.tournamentCoordinator={"state":"running","inFlight":false,"lastTickAt":"2026-12-10T05:31:04.094Z","lastSuccessAt":"2026-12-10T05:31:04.095Z","lastError":null,"processedLastTick":0,"createdRoomsLastTick":0,"recoveredRoomsLastTick":0,"attendanceMatchesTracked":0,"attendanceResolvedLastTick":0,"walkoversLastTick":0,"botFillMatchesLastTick":0,"gameStartsLastTick":0,"takeoversLastTick":0,"settlementAttemptsLastTick":0,"tournamentsSettledLastTick":0,"recoveryActionsLastTick":0,"lastTickMetrics":{"durationMs":1.0171000000555068,"tournaments":0,"sqlStatements":2,"sqlMs":0.9692999999970198,"commitRooms":0,"commitRoomMs":0,"skippedUnchangedCommits":0,"skippedDuplicateCommits":0,"processedMatches":0,"matchDurationsMs":[],"maxMatchMs":0,"profileLookups":0,"profileBatchLookups":0,"notifyAssignments":0},"assignmentIndexWarm":true,"assignmentIndexSize":0}
+[wip + 998s] server output suspicious lines: 0

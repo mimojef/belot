@@ -1,0 +1,33 @@
+
+═══ checkLocalTournamentBotFlow ═══
+Server root: <scratchpad>\base-botflow\server
+
+[startup] Чакам главния сървър на порт 60492...
+  Сървърът е готов.
+
+[full-bot] --skip-full-bot подадено — прескачам (само за локална итерация).
+
+[one-human] Създавам one-human турнир (4 отбора, 1 реален играч + ботове)...
+  PASS  [11] one_human режим създава точно 1 тестов човешки профил с валидни credentials
+  PASS  [12] Реалният човешки профил получава match assignment (myActiveMatch) през реалния tournament detail endpoint
+  PASS  [13] Real WS клиент влиза през resume_room и seat binding-ът е правилен
+  FAIL  [14] Поне едно реално човешко действие се приема от сървъра, мачът завършва и tournament detail отразява следващото състояние: Timeout: human submits at least one real action
+  [diag] приети изпращания от човека: 0
+
+[delta] Регистрирам 8 профила за walkover сценарий (DELTA)...
+  FAIL  [15]-[17] И двата полуфинала се решават реално със служебна победа през ускорения (не-forced) attendance таймер: Timeout: delta semifinal 7e2f1330-aa08-4bfb-a240-684623b95c63 resolves to walkover via real accelerated timer
+  PASS  [17a] semifinal walkover winners изпращат tournament_semifinal_result_acknowledge (real client behavior)
+  PASS  [17b] leave_active_room след walkover е идемпотентен (не връща "You are not attached to this room.")
+  PASS  [18] Победителят вижда service-win (не e "eliminated", изчаква sibling мача), загубилият не е champion/runner_up
+
+[delta] секцията прекъсна: Cannot read properties of undefined (reading '0')
+  [diag] control (DELTA) преди reset: {"status":"semifinal_in_progress","settlement_state":"pending"}
+  PASS  [21] Reset премахва само dev-API-created турнирите (one-human) и техните тестови профили
+  PASS  [22] Премахнатите турнири реално ги няма в базата
+  FAIL  [23] "Нормалният" control турнир (DELTA, създаден извън dev API) остава напълно непокътнат: delta control tournament state corrupted by reset
+  PASS  [24] Втори reset е idempotent (0 промени)
+  [diag] control (DELTA) след reset: {"status":"semifinal_in_progress","settlement_state":"pending"}
+
+════════════════════════════════════════════════════════════════
+Passed: 9  Failed: 4
+exit=1
