@@ -1,0 +1,19 @@
+      1 
+      1 ═══ checkLocalTournamentBotFlow ═══
+      1 Server root: d:\Project\belot-v2\server
+      1 
+      1 [startup] Чакам главния сървър на порт 57278...
+      1   Сървърът е готов.
+      1   PASS  [1] Dev панелът се сервира (guard позволява — флаг + loopback)
+      1   PASS  [2] Local test DB е отделен файл (belot-v2-tournament-test.sqlite), не споделената belot-v2.sqlite
+      1   PASS  [3] Startup log съдържа "[local-tournament-test] enabled"
+      1 
+      1 [full-bot] Създавам full-bot турнир (4 отбора, 8 играчи)...
+      1   PASS  [4] Full-bot турнир създаден с 8 бот-участника (dev API)
+      1   PASS  [5] Турнирът стига до semifinal_in_progress (реален scheduler + coordinator fill/bracket)
+      1   … waiting (full-bot tournament reaches finished+settled): tournament=semifinal_in_progress matches=[semifinal:awaiting_players, semifinal:awaiting_players]
+      1   … waiting (full-bot tournament reaches finished+settled): tournament=semifinal_in_progress matches=[semifinal:countdown, semifinal:countdown]
+     53   … waiting (full-bot tournament reaches finished+settled): tournament=semifinal_in_progress matches=[semifinal:in_progress, semifinal:in_progress]
+      6   … waiting (full-bot tournament reaches finished+settled): tournament=semifinal_in_progress matches=[semifinal:completed/played_with_bots, semifinal:in_progress]
+     52   … waiting (full-bot tournament reaches finished+settled): tournament=final_in_progress matches=[semifinal:completed/played_with_bots, semifinal:completed/played_with_bots, final:in_progress]
+      1 exit=124

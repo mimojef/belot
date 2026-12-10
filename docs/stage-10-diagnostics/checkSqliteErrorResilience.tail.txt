@@ -1,0 +1,25 @@
+  PASS [D] simulated SQLITE_LOCKED on BEGIN IMMEDIATE → degraded read-only list, invite untouched, store usable afterwards
+  PASS [D] simulated SQLITE_BUSY_SNAPSHOT on BEGIN IMMEDIATE → degraded read-only list, invite untouched, store usable afterwards
+  PASS [D] simulated SQLITE_ERROR and IOERR_DATA on BEGIN IMMEDIATE are NOT tolerated (original error propagates, invite untouched)
+  PASS [D] simulated IOERR on COMMIT (not executed) → ROLLBACK, invite still pending; next run expires it once
+  PASS [D] COMMIT executed but reported as failed (ambiguous outcome) → nothing assumed: list read from committed state, no second expiry
+  FAIL [D] simulated SQLITE_CORRUPT is NOT tolerated (the error propagates as before): Error: null
+    at assert (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:46:25)
+    at <anonymous> (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:312:5)
+    at check (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:49:15)
+    at <anonymous> (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:308:9)
+  FAIL [D] COMMIT and ROLLBACK both fail → transaction still open → fatal non-SQLite error, NOT tolerated: Error: null
+    at assert (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:46:25)
+    at <anonymous> (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:325:5)
+    at async check (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:49:9)
+    at async <anonymous> (d:\Project\belot-v2\server\scripts\checkSqliteErrorResilience.ts:314:3)
+  PASS [E1] missions: FULL inside the rotation transaction → ROLLBACK, ORIGINAL error preserved (not "no transaction is active"), nothing changed
+  PASS [E2] missions: transaction already terminated by SQLite (COMMIT fails after a real rollback) → original IOERR preserved, no ROLLBACK error, nothing changed
+  PASS [E3] missions: ambiguous COMMIT (executed, then reported as failed) → original error, NOT assumed failed: rotation persisted once; next run is a no-op (no second rotation)
+  PASS [E4] missions: COMMIT and ROLLBACK both fail → transaction still open → fatal non-SQLite error, NOT tolerated
+  PASS [E5] support cleanup: FULL inside the transaction → ROLLBACK, original error preserved, messages intact
+  PASS [E6] support cleanup: transaction terminated by SQLite (COMMIT fails after a real rollback) → original IOERR preserved, messages intact
+  PASS [E7] support cleanup: ambiguous COMMIT → original error, deletion persisted once; next run deletes nothing more
+  PASS [E8] support cleanup: COMMIT and ROLLBACK both fail → transaction still open → fatal non-SQLite error, NOT tolerated
+
+SQLite error resilience: 27 passed, 2 failed

@@ -20,6 +20,9 @@
  *  [7] no-show → bot replacement → game start → bot takeover
  *  [8] restart: нов coordinator със студен индекс дава същите резултати
  *  [9] serverNow/secondsRemaining се изчисляват при изпращане на snapshot
+ *  [10] Етап 10.4: дублиран commit в същия tick се пропуска САМО при идентично
+ *       съдържание и непроменена стая; всяка промяна по средата на tick-а се
+ *       commit-ва (присъствие, подменена стая)
  */
 
 import { mkdtemp, readFile, readdir } from 'node:fs/promises'
@@ -141,6 +144,8 @@ const playerProgressStore = await createPlayerProgressStore(databaseFilePath)
 const rooms = new Map<string, ServerRoom>()
 const offlineProfiles = new Set<string>()
 const counters = { commitRoom: 0, notifyAssignment: 0, getPublicProfile: 0, getPublicProfiles: 0 }
+// Етап 10.4: куки по средата на tick-а — вика се след commit-а на ensureMatchRoom.
+let onNotifyAssignment: ((assignment: TournamentMatchAssignment) => void) | null = null
 const lookupOutcomes: TournamentAssignmentLookupOutcome[] = []
 
 async function createCoordinator(): Promise<TournamentCoordinator> {
@@ -165,8 +170,9 @@ async function createCoordinator(): Promise<TournamentCoordinator> {
     },
     ensureRoomRuntime: () => ({ ok: true }),
     settleTournamentPrizes: () => ({ ok: true }),
-    notifyAssignment: () => {
+    notifyAssignment: (_profileId, assignment) => {
       counters.notifyAssignment += 1
+      onNotifyAssignment?.(assignment)
     },
     notifyFeederMatchCompleted: () => {},
     notifyFeederScoreProgress: () => {},
@@ -196,6 +202,7 @@ type TickResult = {
   totalSql: number
   coordinatorSql: number
   skipped: number
+  skippedDuplicate: number
   lastError: string | null
 }
 
@@ -211,10 +218,11 @@ function tick(coordinator: TournamentCoordinator, label: string): TickResult {
     totalSql: sqlTotals.statements,
     coordinatorSql: metrics?.sqlStatements ?? -1,
     skipped: metrics?.skippedUnchangedCommits ?? -1,
+    skippedDuplicate: metrics?.skippedDuplicateCommits ?? -1,
     lastError: health.lastError,
   }
   console.log(
-    `    [${label}] commitRoom=${result.commitRoom} skippedUnchanged=${result.skipped} notifyAssignment=${result.notifyAssignment} ` +
+    `    [${label}] commitRoom=${result.commitRoom} skippedUnchanged=${result.skipped} skippedDuplicate=${result.skippedDuplicate} notifyAssignment=${result.notifyAssignment} ` +
     `profileLookups=${result.profileQueries} (single=${counters.getPublicProfile} batch=${counters.getPublicProfiles}) ` +
     `coordinatorSql=${result.coordinatorSql} totalSql=${result.totalSql} maxMatchMs=${metrics?.maxMatchMs.toFixed(2) ?? '-'}`,
   )
@@ -287,14 +295,20 @@ try {
   check('start tick: one batch profile lookup instead of per-player lookups', startTick.profileQueries <= 2, String(startTick.profileQueries))
 
   const countdownTick = tick(coordinator, 'countdown')
-  check('countdown tick: unchanged commit count (16)', countdownTick.commitRoom === 16, String(countdownTick.commitRoom))
+  // Етап 10.4: преди — 2 commit-а на стая (ensureMatchRoom + startResolvedMatchIfDue
+  // със същото съдържание); сега само периодичният на ensureMatchRoom.
+  check('countdown tick: 8 commits (one periodic commit per room; the 8 identical duplicates are skipped, was 16)', countdownTick.commitRoom === 8, String(countdownTick.commitRoom))
+  check('countdown tick: 8 duplicate commits reported as skipped', countdownTick.skippedDuplicate === 8, String(countdownTick.skippedDuplicate))
+  check('start tick: nothing skipped (creation → countdown transition changes the content)', startTick.skippedDuplicate === 0, String(startTick.skippedDuplicate))
+  check('countdown tick: every room still got its periodic snapshot (rooms committed this tick = 8)', [...rooms.values()].length === 8)
   check('countdown tick: 5-second assignment resend unchanged (32)', countdownTick.notifyAssignment === 32, String(countdownTick.notifyAssignment))
 
   seed.prepare(`UPDATE tournament_matches SET game_start_at = '2000-01-01T00:00:00.000Z' WHERE status = 'countdown';`).run()
   const gameStartTick = tick(coordinator, 'game start')
   check('game start tick: all 8 matches in_progress', Object.values(matchStatuses()).every((status) => status === 'in_progress'))
   check('game start tick: rooms have a real game state', [...rooms.values()].every((room) => room.game.authoritativeState !== null && !('kind' in room.game.authoritativeState)))
-  check('game start tick: unchanged commit count (16)', gameStartTick.commitRoom === 16, String(gameStartTick.commitRoom))
+  check('game start tick: unchanged commit count (16) — the game-start commit has new content', gameStartTick.commitRoom === 16, String(gameStartTick.commitRoom))
+  check('game start tick: nothing skipped', gameStartTick.skippedDuplicate === 0, String(gameStartTick.skippedDuplicate))
 
   console.log('\n[3] steady in_progress tick')
   const steadyTicks = [tick(coordinator, 'steady #1'), tick(coordinator, 'steady #2')]
@@ -349,7 +363,7 @@ try {
   for (const profileId of qfProfiles) offlineProfiles.add(profileId)
   const awaitingTick = tick(coordinator, 'after completion')
   check('QF1 waits for attendance (awaiting_players)', matchStatuses()[qf[0]!.match_id] === 'awaiting_players')
-  check('awaiting QF1 keeps the unconditional commits (ensureMatchRoom + resolveAttendance)', awaitingTick.commitRoom === 2, String(awaitingTick.commitRoom))
+  check('awaiting QF1: one periodic commit (the identical second commit of resolveAttendance is skipped, was 2)', awaitingTick.commitRoom === 1 && awaitingTick.skippedDuplicate === 1, `${awaitingTick.commitRoom}/${awaitingTick.skippedDuplicate}`)
   await compareAssignments(coordinator, 'after completion (after tick)')
 
   console.log('\n[7] no-show → bot replacement → game start → takeover')
@@ -405,6 +419,59 @@ try {
   check('restart first tick: unchanged in_progress rooms are not recommitted', restartTick.commitRoom === 0, String(restartTick.commitRoom))
   await compareAssignments(restarted, 'restarted (warm index)')
   restarted.close()
+
+  console.log('\n[10] duplicate commit in the same tick: only identical content, only an untouched room')
+  {
+    const matchId = 'cost-match-3'
+    const matchProfiles = [profileIds[8]!, profileIds[9]!, profileIds[10]!, profileIds[11]!]
+    const future = new Date(Date.now() + 10 * 60_000).toISOString()
+    const revertToAwaiting = (): void => {
+      seed.prepare(`
+        UPDATE tournament_matches
+        SET status = 'awaiting_players', game_start_at = NULL, attendance_resolution_kind = NULL, attendance_resolved_at = NULL,
+            attendance_deadline_at = ?, no_show_deadline_at = ?
+        WHERE match_id = ?;
+      `).run(future, future, matchId)
+    }
+    offlineProfiles.add(matchProfiles[0]!)
+    revertToAwaiting()
+    const plain = tick(coordinator, 'awaiting, nothing changes mid-tick')
+    check('awaiting with a missing player: 1 commit + 1 skipped duplicate (was 2 commits)', plain.commitRoom === 1 && plain.skippedDuplicate === 1, `${plain.commitRoom}/${plain.skippedDuplicate}`)
+    check('the periodic snapshot still reaches the room (still committed every tick)', rooms.get(roomIdForMatch(matchId))?.config.tournamentAttendance?.state === 'waiting')
+    const second = tick(coordinator, 'awaiting, next tick')
+    check('next tick: again exactly one periodic commit (periodic updates are not removed)', second.commitRoom === 1 && second.skippedDuplicate === 1, `${second.commitRoom}/${second.skippedDuplicate}`)
+
+    // presence changes in the middle of the tick (after the first commit)
+    let toggled = false
+    onNotifyAssignment = (assignment) => {
+      if (toggled || assignment.matchId !== matchId) return
+      toggled = true
+      offlineProfiles.add(matchProfiles[1]!)
+    }
+    const presenceMid = tick(coordinator, 'presence changes mid-tick')
+    onNotifyAssignment = null
+    check('presence change mid-tick → both commits happen (content differs, nothing skipped)', presenceMid.commitRoom === 2 && presenceMid.skippedDuplicate === 0, `${presenceMid.commitRoom}/${presenceMid.skippedDuplicate}`)
+    const roster = rooms.get(roomIdForMatch(matchId))!.config.tournamentAttendance!.roster
+    check('the last commit already shows both players offline', roster.filter((entry) => !entry.isOnline).length === 2)
+    offlineProfiles.delete(matchProfiles[1]!)
+    tick(coordinator, 'presence back')
+
+    // the room object is replaced in the middle of the tick (any other change)
+    toggled = false
+    onNotifyAssignment = (assignment) => {
+      if (toggled || assignment.matchId !== matchId) return
+      toggled = true
+      const current = rooms.get(roomIdForMatch(matchId))!
+      rooms.set(current.id, { ...current, updatedAt: current.updatedAt + 1 })
+    }
+    const replaced = tick(coordinator, 'room replaced mid-tick')
+    onNotifyAssignment = null
+    check('room replaced mid-tick → second commit is NOT skipped', replaced.commitRoom === 2 && replaced.skippedDuplicate === 0, `${replaced.commitRoom}/${replaced.skippedDuplicate}`)
+    offlineProfiles.delete(matchProfiles[0]!)
+    for (const p of matchProfiles) offlineProfiles.delete(p)
+    seed.prepare(`UPDATE tournament_matches SET status = 'in_progress', attendance_resolution_kind = 'all_present' WHERE match_id = ?;`).run(matchId)
+    tick(coordinator, 'back to in_progress')
+  }
 
   console.log('\n[9] serverNow / secondsRemaining computed at send time')
   {

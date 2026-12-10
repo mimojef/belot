@@ -24,10 +24,20 @@ import type { ConnectionId, ServerConnection, ServerState } from './serverTypes.
  * обект, а не се променя на място.
  */
 
+// Етап 10.1: брои всяка промяна на място — индексът за присъствие
+// (core/belotPresenceIndex.ts) ги отчита, защото референцията на
+// serverState.connections при тях не се сменя.
+let inPlaceEpoch = 0
+
+export function getServerConnectionsInPlaceEpoch(): number {
+  return inPlaceEpoch
+}
+
 export function insertServerConnectionInPlace(
   serverState: ServerState,
   connection: ServerConnection,
 ): void {
+  inPlaceEpoch += 1
   serverState.connections[connection.id] = connection
 }
 
@@ -46,6 +56,7 @@ export function replaceServerConnectionInPlace(
     )
   }
 
+  inPlaceEpoch += 1
   serverState.connections[connectionId] = connection
 }
 
@@ -58,6 +69,7 @@ export function deleteServerConnectionInPlace(
     return false
   }
 
+  inPlaceEpoch += 1
   delete serverState.connections[connectionId]
   return true
 }

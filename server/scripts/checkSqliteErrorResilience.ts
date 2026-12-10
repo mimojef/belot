@@ -306,6 +306,9 @@ try {
     assert(expiredEvents(inv) === 1, 'expired twice')
   })
   await check('[D] simulated SQLITE_CORRUPT is NOT tolerated (the error propagates as before)', () => {
+    // Етап 10.3: без изтекла покана няма транзакция (read-only pre-check) —
+    // грешката трябва да се предизвика от реално изтичане.
+    makeInvite(g, h, true)
     addSqliteFault({ id: 'corrupt', sql: /^BEGIN IMMEDIATE/, errcode: 11, errstr: 'database disk image is malformed', remaining: 1, methods: ['exec'] })
     const error = capture(() => economy.listUndismissedPendingPartnerInvitesForProfile(h, tolerant))
     clearSqliteFaults()
@@ -313,9 +316,10 @@ try {
   })
   await check('[D] COMMIT and ROLLBACK both fail → transaction still open → fatal non-SQLite error, NOT tolerated', async () => {
     const isolatedPath = join(tempDir, 'economy-open-tx.sqlite')
-    const s = new DatabaseSync(isolatedPath, { enableForeignKeyConstraints: true }); await applyMigrations(s)
-    s.prepare(`INSERT INTO profiles (profile_id, account_id, display_name, normalized_display_name, profile_kind, status) VALUES ('x', 'x', 'X', 'x', 'human', 'active')`).run()
-    s.close()
+    // Етап 10.3: изолираното копие трябва да съдържа изтекла покана (иначе
+    // pre-check-ът не отваря транзакция) — копие на основната база с такава.
+    makeInvite(g, h, true)
+    view.exec(`VACUUM INTO '${isolatedPath.replace(/'/g, "''")}'`)
     const isolated = await createTournamentEconomyStore(isolatedPath)
     addSqliteFault({ id: 'commit', sql: /^COMMIT/, errcode: 10, errstr: 'disk I/O error', remaining: 1, methods: ['exec'] })
     addSqliteFault({ id: 'rollback', sql: /^ROLLBACK/, errcode: 10, errstr: 'disk I/O error', remaining: 1, methods: ['exec'] })
