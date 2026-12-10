@@ -1,0 +1,10 @@
+mode=local matches=600 unfinished(>3h)=0
+match minutes: min=7.3 p10=11.7 median=14.8 p90=17.2 p99=19.5 max=21.4
+hands: min=7 median=18 p90=23 max=32
+full bracket (max(SF1,SF2)+F) minutes: p10=26.6 median=30.4 p90=34.0 max=40.0
+share of brackets over 29 min: 68.0%
+mode=prod matches=600 unfinished(>3h)=0
+match minutes: min=6.7 p10=9.3 median=11.4 p90=13.6 p99=15.3 max=15.9
+hands: min=9 median=18 p90=23 max=33
+full bracket (max(SF1,SF2)+F) minutes: p10=21.2 median=23.9 p90=26.7 max=29.9
+share of brackets over 29 min: 0.5%

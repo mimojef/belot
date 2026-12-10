@@ -1,0 +1,25 @@
+  ok replaced player gets the replacement reconnect token
+  ok bot takeover succeeds
+  ok hasUnresolvedBotReplacement false after takeover
+    [after takeover] commitRoom=0 skippedUnchanged=7 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.39
+  ok after takeover: tick has no error
+    [after takeover stable] commitRoom=0 skippedUnchanged=7 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.36
+  ok after takeover: stable tick commits nothing
+  ok after takeover: getAssignmentForProfile index path === legacy scan for 32 profiles
+
+[8] restart with an empty cache
+  ok restarted (cold index): getAssignmentForProfile index path === legacy scan for 32 profiles
+  ok cold index uses the legacy path
+    [restart first tick] commitRoom=0 skippedUnchanged=7 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=1.34
+  ok restart first tick: no error
+  ok restart warms the index
+  ok restart first tick: unchanged in_progress rooms are not recommitted
+  ok restarted (warm index): getAssignmentForProfile index path === legacy scan for 32 profiles
+
+[9] serverNow / secondsRemaining computed at send time
+  ok serverNow reflects send time, not the persisted value
+  ok secondsRemaining recomputed from deadlineAt
+  ok startSecondsRemaining is 0 without gameStartAt
+  ok persisted room config is not mutated
+
+65 passed, 2 failed

@@ -1,0 +1,128 @@
+# Повторно пускане 10.12.2026, HEAD cd8f6ffb, Node v24.13.1
+
+> belot-v2-server@0.0.0 check:tournament-coordinator-cost
+> tsx scripts/checkTournamentCoordinatorCost.ts
+
+(node:3888) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+[1] getPublicProfilesByIds === getPublicProfile
+  ok batch returns identical snapshots (incl. gallery order)
+  ok missing id is absent (getPublicProfile → null)
+  ok duplicate ids collapse
+
+[2] start / countdown / game start keep the existing commit semantics
+    [start] commitRoom=16 skippedUnchanged=0 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=106 totalSql=108 maxMatchMs=87.57
+  ok start tick: no error
+  ok start tick: 8 rooms created
+  ok start tick: all 8 matches in countdown (all present)
+  ok start tick: unchanged commit count for awaiting/countdown (16)
+  ok start tick: one batch profile lookup instead of per-player lookups
+    [countdown] commitRoom=8 skippedUnchanged=0 skippedDuplicate=8 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.28
+  ok countdown tick: 8 commits (one periodic commit per room; the 8 identical duplicates are skipped, was 16)
+  ok countdown tick: 8 duplicate commits reported as skipped
+  ok start tick: nothing skipped (creation → countdown transition changes the content)
+  ok countdown tick: every room still got its periodic snapshot (rooms committed this tick = 8)
+  ok countdown tick: 5-second assignment resend unchanged (32)
+    [game start] commitRoom=16 skippedUnchanged=0 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=65 totalSql=67 maxMatchMs=202.22
+  ok game start tick: all 8 matches in_progress
+  ok game start tick: rooms have a real game state
+  ok game start tick: unchanged commit count (16) — the game-start commit has new content
+  ok game start tick: nothing skipped
+
+[3] steady in_progress tick
+    [steady #1] commitRoom=0 skippedUnchanged=8 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.13
+    [steady #2] commitRoom=0 skippedUnchanged=8 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.10
+  ok steady #1: 0 commitRoom for unchanged in_progress rooms
+  ok steady #1: 8 unchanged commits skipped
+  ok steady #1: assignment resend unchanged (32)
+  ok steady #1: ≤ 1 profile batch lookup (baseline 224 single lookups)
+  ok steady #1: coordinator SQL ≤ 80 (baseline 616)
+  ok steady #1: total SQL incl. profile store ≤ 90
+  ok steady #2: 0 commitRoom for unchanged in_progress rooms
+  ok steady #2: 8 unchanged commits skipped
+  ok steady #2: assignment resend unchanged (32)
+  ok steady #2: ≤ 1 profile batch lookup (baseline 224 single lookups)
+  ok steady #2: coordinator SQL ≤ 80 (baseline 616)
+  ok steady #2: total SQL incl. profile store ≤ 90
+
+[4] presence change during a game commits exactly once
+    [presence offline] commitRoom=1 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.19
+  ok one player offline → exactly 1 commit (roster isOnline changed)
+  ok committed roster shows the player offline
+    [presence stable] commitRoom=0 skippedUnchanged=8 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.10
+  ok no further commit while presence is unchanged
+    [presence back] commitRoom=1 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=32 profileLookups=1 (single=0 batch=1) coordinatorSql=41 totalSql=43 maxMatchMs=0.16
+  ok player back online → exactly 1 commit
+
+[5] getAssignmentForProfile: index path vs legacy scan
+  ok in_progress: getAssignmentForProfile index path === legacy scan for 34 profiles
+  ok 32 index hits + 1 no_match, no legacy scan
+  ok 33 lookups cost ≤ 70 SQL (baseline ~6784 for 32)
+  ok index lookups do not call getPublicProfile
+
+[6] match completion → next round
+  ok QF1 created from the two R16 winners
+  ok QF1 room exists from T0
+  ok R16 losers eliminated
+  ok winner now resolves to QF1 (index path)
+  ok loser resolves to null
+  ok after completion (before next tick): getAssignmentForProfile index path === legacy scan for 32 profiles
+    [after completion] commitRoom=1 skippedUnchanged=6 skippedDuplicate=1 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.16
+  ok QF1 waits for attendance (awaiting_players)
+  ok awaiting QF1: one periodic commit (the identical second commit of resolveAttendance is skipped, was 2)
+  ok after completion (after tick): getAssignmentForProfile index path === legacy scan for 32 profiles
+
+[7] no-show → bot replacement → game start → takeover
+    [bots inserted] commitRoom=3 skippedUnchanged=6 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=51 totalSql=51 maxMatchMs=11.27
+  ok QF1 resolved by bot insertion and started (awaiting_players → in_progress)
+  ok resolution kind is bots_inserted
+  ok 4 replacement rows inserted
+  ok hasUnresolvedBotReplacement true for a replaced player
+  ok bot tick had no error
+    [QF1 game start] commitRoom=0 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.19
+  ok QF1 in_progress
+  ok QF1 seats are tournament bots
+    [QF1 steady] commitRoom=0 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.15
+  ok steady with bots: no commit
+  ok with bot replacements: getAssignmentForProfile index path === legacy scan for 32 profiles
+  ok replaced player gets the replacement reconnect token
+  ok bot takeover succeeds
+  ok hasUnresolvedBotReplacement false after takeover
+    [after takeover] commitRoom=0 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.14
+  ok after takeover: tick has no error
+    [after takeover stable] commitRoom=0 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.13
+  ok after takeover: stable tick commits nothing
+  ok after takeover: getAssignmentForProfile index path === legacy scan for 32 profiles
+
+[8] restart with an empty cache
+  ok restarted (cold index): getAssignmentForProfile index path === legacy scan for 32 profiles
+  ok cold index uses the legacy path
+    [restart first tick] commitRoom=0 skippedUnchanged=7 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.21
+  ok restart first tick: no error
+  ok restart warms the index
+  ok restart first tick: unchanged in_progress rooms are not recommitted
+  ok restarted (warm index): getAssignmentForProfile index path === legacy scan for 32 profiles
+
+[10] duplicate commit in the same tick: only identical content, only an untouched room
+    [awaiting, nothing changes mid-tick] commitRoom=1 skippedUnchanged=6 skippedDuplicate=1 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.18
+  ok awaiting with a missing player: 1 commit + 1 skipped duplicate (was 2 commits)
+  ok the periodic snapshot still reaches the room (still committed every tick)
+    [awaiting, next tick] commitRoom=1 skippedUnchanged=6 skippedDuplicate=1 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.19
+  ok next tick: again exactly one periodic commit (periodic updates are not removed)
+    [presence changes mid-tick] commitRoom=2 skippedUnchanged=6 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.21
+  ok presence change mid-tick → both commits happen (content differs, nothing skipped)
+  ok the last commit already shows both players offline
+    [presence back] commitRoom=1 skippedUnchanged=6 skippedDuplicate=1 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.17
+    [room replaced mid-tick] commitRoom=2 skippedUnchanged=6 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=41 maxMatchMs=0.25
+  ok room replaced mid-tick → second commit is NOT skipped
+    [back to in_progress] commitRoom=1 skippedUnchanged=6 skippedDuplicate=0 notifyAssignment=28 profileLookups=1 (single=0 batch=1) coordinatorSql=38 totalSql=40 maxMatchMs=0.15
+
+[9] serverNow / secondsRemaining computed at send time
+  ok serverNow reflects send time, not the persisted value
+  ok secondsRemaining recomputed from deadlineAt
+  ok startSecondsRemaining is 0 without gameStartAt
+  ok persisted room config is not mutated
+
+77 passed, 0 failed
+exit=0

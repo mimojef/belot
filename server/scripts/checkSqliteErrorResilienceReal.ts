@@ -161,6 +161,18 @@ try {
   const humanMoney = () => db((d) => (d.prepare("SELECT SUM(w.yellow_coins_balance) s FROM profile_wallets w JOIN profiles p USING (profile_id) WHERE p.profile_kind = 'human'").get() as { s: number }).s)
   const money0 = humanMoney()
   const bot = db((d) => d.prepare("SELECT profile_id FROM profiles WHERE profile_kind = 'bot' AND status = 'active' AND is_temporary = 0 LIMIT 1").get() as { profile_id: string } | undefined)?.profile_id
+  // Етап 10.3: изтичането на покани започва транзакция САМО при изтекла покана
+  // (read-only pre-check). Тестовете, които проверяват грешка в самата
+  // транзакция, засяват изтекла покана (турнир + отбор + покана) през DB.
+  const seedDueInvite = (inviter: string, invitee: string): string => db((d) => {
+    const tournamentId = randomUUID(), teamId = randomUUID(), inviteId = randomUUID()
+    d.prepare("INSERT INTO tournaments (tournament_id, name, entry_fee, player_capacity, start_mode, status) VALUES (?, ?, 10, 8, 'fill', 'open')").run(tournamentId, `Due ${tournamentId.slice(0, 6)}`)
+    d.prepare("INSERT INTO tournament_teams (team_id, tournament_id, status) VALUES (?, ?, 'forming')").run(teamId, tournamentId)
+    d.prepare("INSERT INTO tournament_partner_invites (invite_id, tournament_id, team_id, inviter_profile_id, invitee_profile_id, status, expires_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)")
+      .run(inviteId, tournamentId, teamId, inviter, invitee, new Date(Date.now() - 60_000).toISOString())
+    return inviteId
+  })
+  const inviteStatusOf = (id: string): string | undefined => db((d) => (d.prepare('SELECT status FROM tournament_partner_invites WHERE invite_id = ?').get(id) as { status: string } | undefined)?.status)
   const monitoringRows = () => db((d) => (d.prepare('SELECT COUNT(*) n FROM monitoring_history').get() as { n: number }).n)
 
   await check('[R0] /health has no sqliteErrors field (public format unchanged)', async () => {
@@ -171,6 +183,7 @@ try {
   await check('[R1] real SQLITE_BUSY (6 s foreign BEGIN IMMEDIATE): no crash, same PID, new WS connections served, existing kept, periodic jobs skip and recover', async () => {
     assert(bot, 'catalog bot')
     db((d) => d.prepare('UPDATE profile_wallets SET yellow_coins_balance = 100 WHERE profile_id = ?').run(bot))
+    const dueInvite = seedDueInvite(A.profileId, C.profileId)
     const o0 = out.length
     await lock()
     const lockedAt = Date.now()
@@ -303,6 +316,7 @@ try {
   })
 
   await check('[R7] simulated IOERR inside the partner-invite expiry transaction → ROLLBACK, connection continues (degraded list)', async () => {
+    const dueInvite = seedDueInvite(A.profileId, C.profileId)
     const o0 = out.length
     await fault('add', { sql: 'julianday\\(expires_at\\) <= julianday\\(\\?\\)', ...IOERR, remaining: 1, methods: ['all'] })
     const c = await connectRaw(B.cookie)
@@ -317,6 +331,26 @@ try {
     await sleep(300)
     await until('recovered', () => diagEvents(o0, 'wsConnect.expirePartnerInvites', 'recovered').length === 1, 10_000)
     assert(exitCode === 'running', 'server exited')
+    // отборът без запис се изтрива при изтичането (каскадно и поканата) → вече не е чакаща
+    assert(inviteStatusOf(dueInvite) !== 'pending', `invite ${inviteStatusOf(dueInvite)}`)
+    c.ws.close(); next.ws.close()
+  })
+
+  await check('[R7b] Етап 10.3: simulated IOERR in the read-only pre-check → no transaction opened, degraded list, connection continues, expiry applied afterwards', async () => {
+    const dueInvite = seedDueInvite(A.profileId, C.profileId)
+    const o0 = out.length
+    await fault('add', { sql: 'julianday\\(expires_at\\) <= julianday\\(\\?\\)', ...IOERR, remaining: 1, methods: ['get'] })
+    const c = await connectRaw(B.cookie)
+    await until('connected', () => c.clientId, 10_000)
+    await sleep(500)
+    const summary = (await fault('clear')).summary
+    assert(summary[0].hits === 1 && !c.closed, `hits ${summary[0].hits} closed ${c.closed}`)
+    assert(diagEvents(o0, 'wsConnect.expirePartnerInvites', 'failure').some((l) => l.includes('"kind":"ioerr"') && l.includes('"errcode":266')), 'ioerr not logged')
+    const next = await connectRaw(B.cookie)
+    await until('connected', () => next.clientId, 10_000)
+    await sleep(300)
+    await until('recovered', () => diagEvents(o0, 'wsConnect.expirePartnerInvites', 'recovered').length === 1, 10_000)
+    assert(exitCode === 'running' && inviteStatusOf(dueInvite) !== 'pending', `exit ${exitCode} invite ${inviteStatusOf(dueInvite)}`)
     c.ws.close(); next.ws.close()
   })
 

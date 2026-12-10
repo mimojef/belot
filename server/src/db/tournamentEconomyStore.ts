@@ -1326,6 +1326,17 @@ export async function createTournamentEconomyStore(
     ORDER BY expires_at ASC;
   `)
 
+  // Етап 10.3: същото условие като selectDuePendingInvitesStatement, но само
+  // съществуване (LIMIT 1, без колони/сортиране) — за pre-check-а извън транзакция.
+  const selectAnyDuePendingInviteStatement = database.prepare(`
+    SELECT 1 AS due
+    FROM tournament_partner_invites
+    WHERE status = 'pending'
+      AND julianday(expires_at) <= julianday(?)
+      AND (? IS NULL OR tournament_id = ?)
+    LIMIT 1;
+  `)
+
   // Всички още чакащи покани на един турнир — ползва се САМО от стартовата
   // транзакция на scheduled турнир, след като началният час е настъпил
   // (тогава никоя покана вече не е валидна, независимо от expires_at —
@@ -1926,6 +1937,16 @@ export async function createTournamentEconomyStore(
     }
   }
 
+  // Етап 10.3: същото сравнение като expireDuePartnerInvitesInCurrentTransaction.
+  function hasDuePendingInvites(tournamentId: TournamentId | undefined, nowMs: number): boolean {
+    const tournamentParam = tournamentId ?? null
+    return selectAnyDuePendingInviteStatement.get(
+      new Date(nowMs).toISOString(),
+      tournamentParam,
+      tournamentParam,
+    ) !== undefined
+  }
+
   // Сравнението е с милисекундна точност (julianday) спрямо сървърното
   // `nowMs` на caller-а — покана с expires_at = 20:00:00.000 е валидна в
   // 19:59:59.999 и изтича в 20:00:00.000.
@@ -2074,6 +2095,14 @@ export async function createTournamentEconomyStore(
   }
 
   function expireDuePartnerInvitesAtomicallyLocal(tournamentId?: TournamentId, nowMs: number = Date.now()): number {
+    // Етап 10.3: read-only pre-check. Тази функция се вика при всяко четене на
+    // турнир (списък/детайл), на всеки scheduler tick и при WS връзка; в
+    // огромното мнозинство от случаите няма изтекла покана, а BEGIN IMMEDIATE
+    // без запис само заема write заключването. Без изтекли покани → връщаме 0
+    // без транзакция. Иначе транзакцията ПОВТАРЯ същата проверка (редът може
+    // вече да е разрешен/изтекъл от друга операция) и изтичането остава атомарно.
+    // Грешка от pre-check-а се хвърля както досега (няма отворена транзакция).
+    if (!hasDuePendingInvites(tournamentId, nowMs)) return 0
     try {
       database.exec('BEGIN IMMEDIATE;')
       const expired = expireDuePartnerInvitesInCurrentTransaction(tournamentId, nowMs)

@@ -69,6 +69,7 @@ export type TournamentActivityCounters = {
   coordinatorSqlStatements: number
   coordinatorCommitRooms: number
   coordinatorSkippedUnchangedCommits: number
+  coordinatorSkippedDuplicateCommits: number
   coordinatorProcessedMatches: number
   coordinatorProfileLookups: number
   coordinatorNotifyAssignments: number
@@ -153,6 +154,7 @@ const TOURNAMENT_KEYS: Array<keyof TournamentActivityCounters> = [
   'coordinatorSqlStatements',
   'coordinatorCommitRooms',
   'coordinatorSkippedUnchangedCommits',
+  'coordinatorSkippedDuplicateCommits',
   'coordinatorProcessedMatches',
   'coordinatorProfileLookups',
   'coordinatorNotifyAssignments',

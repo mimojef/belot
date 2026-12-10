@@ -453,7 +453,8 @@ import { updateConnectionHeartbeat } from './core/updateConnectionHeartbeat.js'
 import { updateHumanParticipantInRoom } from './core/updateHumanParticipantInRoom.js'
 import { updateServerConnectionInState } from './core/updateServerConnectionInState.js'
 import { updateServerRoomInState } from './core/updateServerRoomInState.js'
-import { insertServerConnectionInPlace, replaceServerConnectionInPlace } from './core/serverConnectionsInPlace.js'
+import { getServerConnectionsInPlaceEpoch, insertServerConnectionInPlace, replaceServerConnectionInPlace } from './core/serverConnectionsInPlace.js'
+import { createBelotPresenceIndex } from './core/belotPresenceIndex.js'
 import { upsertServerRoom } from './core/upsertServerRoom.js'
 import { addQueueEntry } from './matchmaking/addQueueEntry.js'
 import { createInitialMatchmakingState } from './matchmaking/createInitialMatchmakingState.js'
@@ -9782,6 +9783,18 @@ function isProfileBusyInOtherBelotMatch(profileId: string, exceptRoomId: string)
   const endedRoom = findReplayableRoomAttachmentForProfile(profileId)
   return endedRoom !== null && endedRoom.id !== exceptRoomId
 }
+
+// Етап 10.1 — индекс за присъствие/заетост за турнирния координатор. Същите
+// предикати като isProfileBusyInOtherBelotMatch / онлайн проверката по-долу, но
+// без обход на всички стаи и връзки за всяка заявка; валиден само за текущото
+// състояние (виж core/belotPresenceIndex.ts) — сокетите се четат живо.
+const belotPresenceIndex = createBelotPresenceIndex({
+  getState: () => serverState,
+  getConnectionsEpoch: getServerConnectionsInPlaceEpoch,
+  isSocketOpen: (connectionId) => socketRegistry.get(connectionId)?.readyState === WebSocket.OPEN,
+  isReplayableMatchEndedRoom,
+  seatOrder: SERVER_SEAT_ORDER,
+})
 
 /**
  * Вход в турнирна стая (вкл. поемане от бот) се отказва, докато профилът
@@ -33911,20 +33924,10 @@ try {
     // pattern като /api/players листинга по-долу (Set-building за online
     // статус), НЕ room/seat-scoped isConnectionAttached по-горе. Multi-tab:
     // достатъчна е поне ЕДНА отворена връзка за профила.
-    isProfileOnline: (profileId) => {
-      for (const connection of Object.values(serverState.connections)) {
-        if (
-          connection.profileId === profileId &&
-          socketRegistry.get(connection.id)?.readyState === WebSocket.OPEN
-        ) {
-          return true
-        }
-      }
-      return false
-    },
+    isProfileOnline: (profileId) => belotPresenceIndex.isProfileOnline(profileId),
     // Едно Белот участие (Вариант Б) — зает в друг Belot мач = неявил се.
     isProfileBusyInOtherBelotMatch: (profileId, tournamentRoomId) =>
-      isProfileBusyInOtherBelotMatch(profileId, tournamentRoomId),
+      belotPresenceIndex.isProfileBusyInOtherBelotMatch(profileId, tournamentRoomId),
     onMatchRoomCreated: (room) => {
       releaseBelotCommitmentsForTournamentRoom(room)
     },
@@ -33979,6 +33982,7 @@ try {
       activityCounters.addTournament('coordinatorSqlStatements', metrics.sqlStatements)
       activityCounters.addTournament('coordinatorCommitRooms', metrics.commitRooms)
       activityCounters.addTournament('coordinatorSkippedUnchangedCommits', metrics.skippedUnchangedCommits)
+      activityCounters.addTournament('coordinatorSkippedDuplicateCommits', metrics.skippedDuplicateCommits)
       activityCounters.addTournament('coordinatorProcessedMatches', metrics.processedMatches)
       activityCounters.addTournament('coordinatorProfileLookups', metrics.profileLookups + metrics.profileBatchLookups)
       activityCounters.addTournament('coordinatorNotifyAssignments', metrics.notifyAssignments)

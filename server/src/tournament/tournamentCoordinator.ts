@@ -92,6 +92,9 @@ export type TournamentCoordinatorTickMetrics = {
   commitRooms: number
   commitRoomMs: number
   skippedUnchangedCommits: number
+  // Етап 10.4: втори commit на същата стая в същия tick с идентично турнирно
+  // съдържание, пропуснат (виж commitSnapshotUnlessDuplicateInTick).
+  skippedDuplicateCommits: number
   processedMatches: number
   // Само последователни ms за всеки обработен runnable мач (ограничен от
   // batchSize × мачове на турнир) — за max единична операция.
@@ -1063,6 +1066,7 @@ export async function createTournamentCoordinator(
     commitRooms: 0,
     commitRoomMs: 0,
     skippedUnchangedCommits: 0,
+    skippedDuplicateCommits: 0,
     profileLookups: 0,
     profileBatchLookups: 0,
     notifyAssignments: 0,
@@ -1073,10 +1077,16 @@ export async function createTournamentCoordinator(
     tickCounters.commitRooms = 0
     tickCounters.commitRoomMs = 0
     tickCounters.skippedUnchangedCommits = 0
+    tickCounters.skippedDuplicateCommits = 0
     tickCounters.profileLookups = 0
     tickCounters.profileBatchLookups = 0
     tickCounters.notifyAssignments = 0
   }
+
+  // Етап 10.4: какво е commit-нато за всяка стая в ТЕКУЩИЯ tick (null извън
+  // tick) — турнирното съдържание (без времевите полета) и самата записана
+  // стая. Служи само за разпознаване на доказан дубликат в същия tick.
+  let tickCommittedViews: Map<string, { room: ServerRoom; signature: string }> | null = null
 
   function commitRoom(room: ServerRoom): void {
     const startedAt = performance.now()
@@ -1085,6 +1095,11 @@ export async function createTournamentCoordinator(
     } finally {
       tickCounters.commitRooms += 1
       tickCounters.commitRoomMs += performance.now() - startedAt
+    }
+    if (tickCommittedViews !== null) {
+      const stored = room.status === 'finished' ? null : deps.getRoom(room.id)
+      if (stored === null) tickCommittedViews.delete(room.id)
+      else tickCommittedViews.set(room.id, { room: stored, signature: tournamentViewSignature(room) })
     }
   }
 
@@ -1557,6 +1572,28 @@ export async function createTournamentCoordinator(
   // след това извикваме deps.closeCompletedRoom — детерминирано, независимо
   // дали печелившият отбор все още е свързан (roomHasConnectedHumanParticipants
   // би върнал true и би отложил обичайния TTL-basiran reap инак).
+  // Етап 10.4: периодичното обновяване на мач в чакане/обратно броене
+  // (resolveAttendance / startResolvedMatchIfDue) идва веднага след commit-а на
+  // ensureMatchRoom за СЪЩАТА стая в СЪЩИЯ tick. Пропуска се САМО ако:
+  //  - стаята в runtime е точно обектът, записан от предишния commit в този tick
+  //    (нищо друго не я е променило — игрово състояние, места, участници), И
+  //  - турнирното съдържание (присъствие, ростер, замествания, банери — без
+  //    serverNow/secondsRemaining/startSecondsRemaining) е идентично.
+  // Тогава commit-ът би повторил същия запис и broadcast; периодичният commit на
+  // tick-а (първият) остава, така че клиентите пак получават snapshot на всеки
+  // tick (secondsRemaining се изчислява при изпращане). Всичко различно
+  // (прехвърляне към countdown, ботове, ново игрово състояние) се commit-ва.
+  function commitSnapshotUnlessDuplicateInTick(match: MatchRow, room: ServerRoom): ServerRoom {
+    const refreshed = refreshTournamentRoomSnapshot(match, room)
+    const recorded = tickCommittedViews?.get(room.id)
+    if (recorded !== undefined && recorded.room === room && recorded.signature === tournamentViewSignature(refreshed)) {
+      tickCounters.skippedDuplicateCommits += 1
+      return room
+    }
+    commitRoom(refreshed)
+    return refreshed
+  }
+
   function finishTournamentRoom(match: MatchRow, room: ServerRoom): ServerRoom {
     const refreshed = refreshTournamentRoomSnapshot(match, room)
     return {
@@ -1832,7 +1869,7 @@ export async function createTournamentCoordinator(
 
     const deadlineAt = match.attendance_deadline_at ?? match.no_show_deadline_at
     if (deadlineAt === null || Date.parse(deadlineAt) > Date.now()) {
-      commitSnapshot(match, room)
+      commitSnapshotUnlessDuplicateInTick(match, room)
       return match
     }
 
@@ -1895,7 +1932,7 @@ export async function createTournamentCoordinator(
     if (match.status !== 'countdown' || match.room_id === null || match.game_start_at === null) return
     if (Date.parse(match.game_start_at) > Date.now()) {
       const room = deps.getRoom(match.room_id)
-      if (room !== null) commitSnapshot(match, room)
+      if (room !== null) commitSnapshotUnlessDuplicateInTick(match, room)
       return
     }
     const room = deps.getRoom(match.room_id)
@@ -2269,6 +2306,7 @@ export async function createTournamentCoordinator(
     const sqlMsAtStart = sqlCounters.ms
     let tournamentsThisTick = 0
     resetTickCounters()
+    tickCommittedViews = new Map()
     currentTickMatchDurationsMs = []
     nextAssignmentIndex = new Map()
     lastTickAt = utcNow()
@@ -2313,6 +2351,7 @@ export async function createTournamentCoordinator(
       logError('[tournament-coordinator] tick failed', error)
     } finally {
       inFlight = false
+      tickCommittedViews = null
       nextAssignmentIndex = null
       const durationMs = performance.now() - tickStartedAtMs
       const matchDurationsMs = currentTickMatchDurationsMs ?? []
@@ -2325,6 +2364,7 @@ export async function createTournamentCoordinator(
         commitRooms: tickCounters.commitRooms,
         commitRoomMs: tickCounters.commitRoomMs,
         skippedUnchangedCommits: tickCounters.skippedUnchangedCommits,
+        skippedDuplicateCommits: tickCounters.skippedDuplicateCommits,
         processedMatches: matchDurationsMs.length,
         matchDurationsMs,
         maxMatchMs: matchDurationsMs.reduce((max, value) => Math.max(max, value), 0),
