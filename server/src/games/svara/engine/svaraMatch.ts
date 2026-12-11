@@ -305,13 +305,40 @@ export type SvaraMatchState = {
    * че никое увеличение не се прилага повторно.
    */
   dynamicAnte?: SvaraDynamicAnte
+  /**
+   * Новите правила за отсъствие (docs/svara-bot-takeover-architecture.md, раздел 0).
+   * Задава се само при старта; липсва → старите правила и нито едно от полетата
+   * по-долу не съществува. Сървърът още не създава мачове с новите правила.
+   */
+  rulesVersion?: 2
+  /** Участници, управлявани от заместващ бот (статусът им остава 'active'). */
+  botControlled?: string[]
+  /** Планираният ход на бота за отворения ход (R14) — остава и след „Върни се“. */
+  botTurn?: SvaraBotTurn | null
   /** Archive containers are immutable after commit; live-linked history is copied with the game. */
   ledger: SvaraMatchLedgerEntry[]
   history: SvaraRoundRecord[]
   processedCommands: Record<string, { fingerprint: string; outcome: SvaraMatchOutcome }>
 }
 
+/**
+ * Една конкретна възможност за действие на бота (R20): ходът (рунд, играч,
+ * пореден номер на залоговото действие) и колко действия ботът вече е извършил
+ * в него (поглеждането не завършва хода). Идентичността се сменя само когато
+ * ботът действа или ходът приключи — не при връщане, повторно поемане или
+ * „Погледни“ от човека, затова планираният момент не се мести.
+ */
+export type SvaraBotTurn = { playerId: string; roundId: string; actionVersion: number; botMoves: number }
+
+export type SvaraBotDecision =
+  | { kind: 'look' }
+  | { kind: 'act'; action: SvaraBettingAction }
+  | { kind: 'svara-join' }
+  | { kind: 'svara-decline' }
+
 export type SvaraMatchCommand =
+  /** Само при новите правила. actionVersion/botMoves: за ходовете; прозорецът за Свара ги подава 0. */
+  | { type: 'bot-act'; commandId: string; playerId: string; roundId: string; actionVersion: number; botMoves: number; decision: SvaraBotDecision }
   | { type: 'join-seat'; commandId: string; playerId: string; seat?: number }
   | { type: 'leave-seat'; commandId: string; playerId: string }
   | { type: 'start-match'; commandId: string; playerId: string }
@@ -356,6 +383,7 @@ export type SvaraMatchErrorCode =
   | 'not-allowed'
   | 'no-round-available'
   | 'player-absent'
+  | 'player-bot-controlled'
   | 'invariant-violation'
   | 'dealing-in-progress'
   | 'seat-taken'
@@ -385,6 +413,12 @@ export type SvaraMatchEnv = {
   now?: number
   /** Само за тестове: контролирано тесте за следващото раздаване. */
   createDeck?: () => readonly SvaraCard[]
+  /**
+   * Новите правила за мач, който стартира с тази команда. Runtime-ът НЕ го
+   * подава: всички мачове на сървъра остават по старите правила, докато
+   * разработката не приключи.
+   */
+  rulesVersion?: 2
 }
 
 export type SvaraMatchApplyResult = { state: SvaraMatchState; status: 'applied' | 'duplicate'; outcome: SvaraMatchOutcome }
@@ -585,6 +619,7 @@ export function assertSvaraMatchInvariants(state: SvaraMatchState): void {
     return
   }
   if (state.totalChips !== state.startingChips * state.seats.length) violation('totalChips')
+  if (state.rulesVersion !== undefined) assertSvaraBotControl(state)
   const returning = state.pendingReturns ?? []
   if (new Set(returning).size !== returning.length || returning.some((id) => state.status[id] !== 'absent')) violation('pending returns')
   const balances = new Map<string, number>()
@@ -651,6 +686,91 @@ export function assertSvaraMatchInvariants(state: SvaraMatchState): void {
   const missing = roundPotIds.find((id) => !potIds.has(id))
   if (missing !== undefined) violation(`round refers to missing locked ${missing}`)
   if (state.phase === 'finished' && (state.round || state.lockedPots.length || state.carried.length)) violation('finished with open pots')
+}
+
+// ── Заместващ бот (новите правила) ──────────────────────────────────────────
+
+/** Поредният номер на хода: доброволните залогови действия до момента. */
+const svaraActionVersion = (betting: SvaraBettingState): number => betting.log.filter((entry) => entry.kind !== 'forced-fold').length
+
+/** Отвореният в момента ход; няма по време на раздаването и между рундовете. */
+function svaraOpenTurn(state: SvaraMatchState): { playerId: string; roundId: string; actionVersion: number } | null {
+  const round = state.round
+  if (!round || (round.kind !== 'ordinary' && round.kind !== 'svara') || round.dealing || !round.betting.toAct) return null
+  return { playerId: round.betting.toAct, roundId: round.roundId, actionVersion: svaraActionVersion(round.betting) }
+}
+
+const isSameSvaraTurn = (a: { playerId: string; roundId: string; actionVersion: number }, b: { playerId: string; roundId: string; actionVersion: number }): boolean =>
+  a.playerId === b.playerId && a.roundId === b.roundId && a.actionVersion === b.actionVersion
+
+/**
+ * Единственото място, където планираният ход на бота се отваря и затваря —
+ * след всяка команда. Отворен ход на заместен получава botTurn; вече отвореният
+ * се пази (и след „Върни се“), докато самият ход не приключи.
+ */
+function syncSvaraBotControl(state: SvaraMatchState): void {
+  if (state.rulesVersion !== 2) return
+  const running = state.phase === 'in-progress'
+  state.botControlled = running ? state.botControlled!.filter((id) => state.status[id] === 'active') : []
+  const open = running ? svaraOpenTurn(state) : null
+  if (open && state.botTurn && isSameSvaraTurn(state.botTurn, open)) return
+  state.botTurn = open && state.botControlled.includes(open.playerId) ? { ...open, botMoves: 0 } : null
+}
+
+function assertSvaraBotControl(state: SvaraMatchState): void {
+  const violation = (message: string) => fail('invariant-violation', message)
+  if (state.rulesVersion !== 2) violation('rules version')
+  const controlled = state.botControlled
+  if (!Array.isArray(controlled) || new Set(controlled).size !== controlled.length
+    || controlled.some((id) => !state.seats.includes(id) || state.status[id] !== 'active')) violation('bot controlled players')
+  if (state.seats.some((id) => state.status[id] === 'absent') || (state.pendingReturns?.length ?? 0) > 0) violation('absence under bot rules')
+  if (state.phase !== 'in-progress' && (controlled!.length > 0 || state.botTurn)) violation('bot control after the end')
+  const open = state.phase === 'in-progress' ? svaraOpenTurn(state) : null
+  const planned = state.botTurn
+  if (planned && (!open || !isSameSvaraTurn(planned, open) || !Number.isSafeInteger(planned.botMoves) || planned.botMoves < 0)) violation('bot turn')
+  if (open && controlled!.includes(open.playerId) && !planned) violation('substituted player without a bot turn')
+}
+
+/** Команди само на старите правила за отсъствие. */
+const SVARA_ABSENCE_COMMANDS: ReadonlySet<SvaraMatchCommand['type']> = new Set(['set-absent', 'absence-expired', 'absence-limit-expired', 'activate-returns', 'finish-presence-wait'])
+
+/** Новите правила: без команди за отсъствие и без игрови действия от заместен (напускането остава позволено). */
+function requireSvaraRulesAllow(ctx: Ctx): void {
+  const { state, command } = ctx
+  if (state.rulesVersion !== 2) return
+  if (SVARA_ABSENCE_COMMANDS.has(command.type)) fail('not-allowed', `${command.type} belongs to the absence rules`)
+  switch (command.type) {
+    case 'look': case 'act': case 'svara-join': case 'svara-decline': case 'reveal-cards': case 'hide-cards':
+      if (state.botControlled!.includes(command.playerId)) fail('player-bot-controlled', `${command.playerId} is controlled by the bot`)
+  }
+}
+
+/**
+ * Действие на бота за точно една възможност. За ход: приема се, ако за него
+ * има планиран ход — тогава и върнатият, който не е действал навреме, се поема
+ * отново в същата команда (R14, R15). За прозореца за Свара: само за все още
+ * заместен — прозорците не поемат управление и връщането отменя решението (R5, R18).
+ */
+function botAct(ctx: Ctx, command: Extract<SvaraMatchCommand, { type: 'bot-act' }>): void {
+  requirePhase(ctx, 'in-progress')
+  requireSeated(ctx, command.playerId)
+  const { state } = ctx
+  const { playerId, decision } = command
+  if (state.rulesVersion !== 2) fail('not-allowed', 'bot moves exist only under the bot rules')
+  if (!decision || typeof decision !== 'object') fail('invalid-command', 'decision required')
+  if (decision.kind === 'svara-join' || decision.kind === 'svara-decline') {
+    if (state.round?.roundId !== command.roundId || !describeSvaraLifecycle(state).botJoinPlayerIds!.includes(playerId)) fail('not-allowed', 'no bot decision is pending in this window')
+    return decision.kind === 'svara-join' ? svaraJoin(ctx, playerId) : svaraDecline(ctx, playerId)
+  }
+  if (decision.kind !== 'look' && decision.kind !== 'act') fail('invalid-command', 'unknown bot decision')
+  const planned = state.botTurn
+  if (!planned || !isSameSvaraTurn(planned, command) || planned.botMoves !== command.botMoves) fail('not-allowed', 'stale bot move')
+  if (!state.botControlled!.includes(playerId)) state.botControlled!.push(playerId)
+  if (decision.kind === 'act') return act(ctx, playerId, decision.action)
+  // Повторно „поглеждане“ не е действие — иначе би отворило нов срок.
+  if (requireBettingRound(ctx).betting.looked.includes(playerId)) fail('not-allowed', `${playerId} has already looked`)
+  look(ctx, playerId)
+  planned!.botMoves += 1
 }
 
 // ── Прилагане на команди ────────────────────────────────────────────────────
@@ -776,7 +896,9 @@ export function applySvaraMatchCommand(state: SvaraMatchState, command: SvaraMat
   const ctx: Ctx = { state: copyMatchForCommand(state), command, env, completedRounds: [] }
   const ledgerStart = ctx.state.ledger.length
   try {
+    requireSvaraRulesAllow(ctx)
     dispatch(ctx)
+    syncSvaraBotControl(ctx.state)
   } catch (error) {
     if (error instanceof SvaraBettingError) fail(`betting:${error.code}`, error.message)
     if (error instanceof SvaraInvalidInputError) fail('invalid-command', error.message)
@@ -800,6 +922,7 @@ export function applySvaraMatchCommand(state: SvaraMatchState, command: SvaraMat
 function dispatch(ctx: Ctx): void {
   const { command } = ctx
   switch (command.type) {
+    case 'bot-act': return botAct(ctx, command)
     case 'join-seat': return joinSeat(ctx, command.playerId, command.seat)
     case 'leave-seat': return leaveSeat(ctx, command.playerId)
     case 'start-match': return startMatchByCreator(ctx, command.playerId)
@@ -937,6 +1060,11 @@ function startMatch(ctx: Ctx): void {
   }
   // §4.1: първият дилър се избира случайно.
   state.firstDealerId = state.seats[random.nextInt(state.seats.length)]!
+  if (ctx.env.rulesVersion === 2) {
+    state.rulesVersion = 2
+    state.botControlled = []
+    state.botTurn = null
+  }
 }
 
 // ── Следващ рунд ────────────────────────────────────────────────────────────
@@ -1769,7 +1897,24 @@ function absenceExpired(ctx: Ctx, playerId: string): void {
 }
 
 /** Safe server scheduling facts, without cards, balances, ledger or engine references. */
-export function describeSvaraLifecycle(state: SvaraMatchState) {
+export function describeSvaraLifecycle(state: SvaraMatchState): SvaraLifecycleView {
+  const view = describeSvaraRound(state)
+  if (state.rulesVersion !== 2) return view
+  const joining = view.joining
+  return {
+    ...view,
+    botTurn: state.botTurn ? { ...state.botTurn, resumed: !state.botControlled!.includes(state.botTurn.playerId) } : null,
+    botJoinPlayerIds: joining?.open ? joining.undecided.filter((id) => state.botControlled!.includes(id)) : [],
+  }
+}
+
+export type SvaraLifecycleView = ReturnType<typeof describeSvaraRound> & {
+  /** Само при новите правила. resumed: играчът се е върнал, но планираният момент остава. */
+  botTurn?: (SvaraBotTurn & { resumed: boolean }) | null
+  botJoinPlayerIds?: string[]
+}
+
+function describeSvaraRound(state: SvaraMatchState) {
   const round = state.round
   const activePlayerIds = state.seats.filter((id) => state.status[id] === 'active')
   const returningPlayerIds = (state.pendingReturns ?? []).filter((id) => state.status[id] === 'absent')
@@ -1793,7 +1938,7 @@ export function describeSvaraLifecycle(state: SvaraMatchState) {
     dealing, dealingParticipantCount,
     // An off-turn exit/forced fold must not grant the current actor a fresh
     // deadline. Voluntary actions plus actor/round identify the actual turn.
-    actorId: dealing ? null : (betting?.toAct ?? null), actionVersion: betting?.log.filter((entry) => entry.kind !== 'forced-fold').length ?? 0,
+    actorId: dealing ? null : (betting?.toAct ?? null), actionVersion: betting ? svaraActionVersion(betting) : 0,
     actorAbsent: !dealing && !!betting?.toAct && state.status[betting.toAct] === 'absent',
     joining: round?.kind === 'svara-joining' ? {
       open: !round.closed, candidates,
@@ -1808,6 +1953,12 @@ export function describeSvaraLifecycle(state: SvaraMatchState) {
 function requestReturn(ctx: Ctx, playerId: string): void {
   requirePhase(ctx, 'in-progress')
   requireSeated(ctx, playerId)
+  if (ctx.state.rulesVersion === 2) {
+    // Веднага, идемпотентно и без ново време: botTurn не се пипа (R12–R14, R19).
+    if (ctx.state.status[playerId] === 'exited') fail('not-allowed', `${playerId} has left the match`)
+    ctx.state.botControlled = ctx.state.botControlled!.filter((id) => id !== playerId)
+    return
+  }
   if (ctx.state.status[playerId] !== 'absent') fail('not-allowed', 'only an absent player can request return')
   if (!ctx.state.pendingReturns?.includes(playerId)) (ctx.state.pendingReturns ??= []).push(playerId)
 }
@@ -1845,6 +1996,13 @@ function timeoutTurn(ctx: Ctx, command: Extract<SvaraMatchCommand, { type: 'turn
   const bettingRound = round as OrdinaryRound | SvaraDealRound
   const status = ctx.state.status[command.playerId]
   if (status !== 'active' && status !== 'absent') fail('not-allowed', 'player cannot time out')
+  if (ctx.state.rulesVersion === 2) {
+    // Ботът поема, без фолд (R3). Ход с планиран ход на бота не изтича втори
+    // път: иначе върнатият би получил ново време (R13, R14).
+    if (ctx.state.botTurn || ctx.state.botControlled!.includes(command.playerId)) fail('not-allowed', 'the bot already holds this turn')
+    ctx.state.botControlled!.push(command.playerId)
+    return
+  }
   // One atomic engine operation, not two separately committed fold/absence steps.
   ctx.state.status[command.playerId] = 'absent'
   bettingRound.betting = forceSvaraFold(bettingRound.betting, command.playerId)

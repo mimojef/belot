@@ -39,12 +39,15 @@ export const SVARA_PAYOUT_STEP_MS = 1_200
 export const SVARA_DEAL_ENTRY_ANIMATION_MS = 800
 export const SVARA_DEAL_CARD_ANIMATION_MS = 350
 export const SVARA_DEAL_CARDS_PER_PLAYER = 3
+/** Новите правила: ботът действа след случаен интервал в тези граници. */
+export const SVARA_BOT_DELAY_MIN_MS = 1_000
+export const SVARA_BOT_DELAY_MAX_MS = 2_000
 /** 2/3/4 участници -> 2900/3950/5000ms при текущите временни константи. */
 export function svaraDealingAnimationMs(participantCount: number): number {
   return SVARA_DEAL_ENTRY_ANIMATION_MS + participantCount * SVARA_DEAL_CARDS_PER_PLAYER * SVARA_DEAL_CARD_ANIMATION_MS
 }
 export const svaraEpochNow = () => Math.floor(performance.timeOrigin + performance.now())
-export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display' | 'absence-limit'
+export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display' | 'absence-limit' | 'bot-action'
 export type SvaraDeadline = {
   kind: SvaraDeadlineKind
   key: string
@@ -57,25 +60,37 @@ export type SvaraDeadline = {
   actionVersion: number
 }
 
-/** Pure planning: no handles, callbacks or writes. Unchanged semantic keys keep their absolute deadline. */
+/**
+ * Pure planning: no handles, callbacks or writes. Unchanged semantic keys keep their absolute deadline.
+ * random ([0, 1)) се ползва само за забавянето на НОВ срок 'bot-action'.
+ */
 export function planSvaraDeadlines(state: SvaraMatchState, revision: number,
-  previous: readonly SvaraDeadline[], sequence: number, now: number) {
+  previous: readonly SvaraDeadline[], sequence: number, now: number, random: () => number = Math.random) {
   const view = describeSvaraLifecycle(state)
   const deadlines: SvaraDeadline[] = []
   if (view.phase !== 'in-progress') return { deadlines, deadlineSequence: sequence }
-  function want(kind: SvaraDeadlineKind, key: string, duration: number, playerId: string | null) {
+  function want(kind: SvaraDeadlineKind, key: string, duration: number | (() => number), playerId: string | null) {
     const existing = previous.find((entry) => entry.kind === kind && entry.key === key)
     deadlines.push(existing ?? { kind, key, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
-      deadlineAt: now + duration, playerId, roundId: view.roundId, actionVersion: view.actionVersion })
+      deadlineAt: now + (typeof duration === 'number' ? duration : duration()), playerId, roundId: view.roundId, actionVersion: view.actionVersion })
   }
+  const botDelay = () => SVARA_BOT_DELAY_MIN_MS + Math.floor(random() * (SVARA_BOT_DELAY_MAX_MS - SVARA_BOT_DELAY_MIN_MS + 1))
   if (view.dealingParticipantCount !== null) want('dealing', JSON.stringify(['dealing', view.roundId]), svaraDealingAnimationMs(view.dealingParticipantCount), null)
-  if (view.actorId && !view.actorAbsent) want('turn', JSON.stringify(['turn', view.roundId, view.actorId, view.actionVersion]), svaraTurnMs(state), view.actorId)
+  if (view.actorId && !view.actorAbsent && !view.botTurn) want('turn', JSON.stringify(['turn', view.roundId, view.actorId, view.actionVersion]), svaraTurnMs(state), view.actorId)
   if (view.joining?.open && view.joining.undecided.length > 0) want('svara-joining', JSON.stringify(['join', view.roundId]), SVARA_JOIN_MS, null)
   if (view.revealChoice?.decision === 'pending') want('reveal-choice', JSON.stringify(['reveal-choice', view.roundId]), SVARA_REVEAL_CHOICE_MS, view.revealChoice.winnerId)
   if (view.revealChoice?.decision === 'revealed') want('reveal-display', JSON.stringify(['reveal-display', view.roundId]), SVARA_REVEAL_DISPLAY_MS, view.revealChoice.winnerId)
   if (view.showdownDisplay?.phase === 'showdown') want('showdown-display', JSON.stringify(['showdown-display', view.roundId]), SVARA_SHOWDOWN_DISPLAY_MS, null)
   if (view.showdownDisplay?.phase === 'payout') want('payout-display', JSON.stringify(['payout-display', view.roundId]), Math.max(1, view.showdownDisplay.payoutStepCount) * SVARA_PAYOUT_STEP_MS, null)
-  if (view.atBoundary && view.readyPlayerIds.length < 2) want('presence-wait', JSON.stringify(['wait', view.readyPlayerIds]), SVARA_PRESENCE_WAIT_MS, view.readyPlayerIds[0] ?? null)
+  // Новите правила. Ключът не зависи от това кой управлява: връщане и повторно
+  // поемане запазват вече планирания момент, а 'turn' срок за такъв ход няма.
+  if (view.botTurn) {
+    want('bot-action', JSON.stringify(['bot-turn', view.roundId, view.botTurn.playerId, view.botTurn.actionVersion, view.botTurn.botMoves]), botDelay, view.botTurn.playerId)
+  } else if (view.botJoinPlayerIds?.length) {
+    const playerId = view.botJoinPlayerIds[0]!
+    want('bot-action', JSON.stringify(['bot-join', view.roundId, playerId]), botDelay, playerId)
+  }
+  if (state.rulesVersion !== 2 && view.atBoundary && view.readyPlayerIds.length < 2) want('presence-wait', JSON.stringify(['wait', view.readyPlayerIds]), SVARA_PRESENCE_WAIT_MS, view.readyPlayerIds[0] ?? null)
   // Общият бюджет за отсъствие: абсолютен срок от състоянието (не от „сега“),
   // само за най-ранното изчерпване; след него планировчикът дава следващото.
   const absence = svaraAbsenceLimitTarget(state)
