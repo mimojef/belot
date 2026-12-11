@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+# Управление на диагностичния колектор. Колекторът върви като ВРЕМЕННА systemd
+# услуга (не се enable-ва, не оцелява след рестарт на машината).
+#
+#   pikabg-diag preflight
+#   pikabg-diag start test|pilot|monitor [--hours N] [--extended-approved] [--skip-gate]
+#   pikabg-diag status | stop | summary
+#   pikabg-diag clear-data --yes | uninstall --yes
+
+set -euo pipefail
+
+UNIT="pikabg-diag"
+PREFIX="${PIKABG_DIAG_PREFIX:-}"
+STATE_DIR="$PREFIX/var/lib/pikabg-diag"
+DRY_RUN="${PIKABG_DIAG_DRY_RUN:-0}"
+RELEASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RELEASE="unreleased"
+if [[ -f "$RELEASE_DIR/VERSION" ]]; then
+    RELEASE="$(awk '$1 == "commit" { print $2; exit }' "$RELEASE_DIR/VERSION")"
+fi
+
+die() { echo "pikabg-diag: $*" >&2; exit 1; }
+
+node_bin() {
+    local found
+    found="$(command -v node)" || die "няма node в PATH"
+    readlink -f "$found"
+}
+
+is_active() {
+    [[ "$DRY_RUN" == "1" ]] && return 1
+    systemctl is-active --quiet "$UNIT.service"
+}
+
+run_or_print() {
+    if [[ "$DRY_RUN" == "1" ]]; then
+        printf '%s\n' "$@"
+    else
+        "$@"
+    fi
+}
+
+# Ресурсни лимити и sandbox - еднакви за preflight и за реалните стартове.
+build_sandbox() {
+    NODE_BIN="$(node_bin)"
+    local protect_home="yes"
+    case "$NODE_BIN" in /root/*|/home/*) protect_home="read-only" ;; esac
+    # Непривилегирован временен потребител: DAC забранява запис и сигнали към
+    # процесите на root (вкл. през /proc/1/root и /proc/<pid>/mem).
+    # Capabilities само за четене на /proc: DAC_READ_SEARCH (stack/io са 0400),
+    # SYS_PTRACE (проверката за достъп), SYS_ADMIN (изисква се от ядрото за stack).
+    local caps="CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_SYS_ADMIN"
+    # Забранени независимо от capabilities; извикване връща EPERM.
+    local denied="@mount @swap @reboot @module @raw-io @debug ptrace process_vm_readv process_vm_writev"
+    denied+=" kill tkill tgkill pidfd_send_signal rt_sigqueueinfo rt_tgsigqueueinfo open_by_handle_at bpf"
+    SANDBOX=(
+        -p CPUQuota=5% -p MemoryMax=128M -p MemorySwapMax=0 -p Nice=19
+        -p OOMScoreAdjust=1000 -p TasksMax=32
+        -p DynamicUser=yes -p "AmbientCapabilities=$caps" -p "CapabilityBoundingSet=$caps"
+        -p ProtectSystem=strict -p "ProtectHome=$protect_home"
+        -p PrivateTmp=yes -p PrivateDevices=yes -p NoNewPrivileges=yes
+        -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes
+        -p RestrictNamespaces=yes -p PrivateNetwork=yes -p RestrictAddressFamilies=AF_UNIX -p IPAddressDeny=any
+        -p "SystemCallFilter=~$denied" -p SystemCallErrorNumber=EPERM
+        -p StateDirectory=pikabg-diag -p StateDirectoryMode=0700 -p UMask=0077
+        -p WorkingDirectory=/ -p Restart=no -p TimeoutStopSec=20
+        --setenv=UV_THREADPOOL_SIZE=4 --setenv=UV_USE_IO_URING=0
+    )
+    COLLECTOR=("$NODE_BIN" --max-old-space-size=48 --max-semi-space-size=2 "$RELEASE_DIR/collector/main.mjs")
+}
+
+cmd_preflight() {
+    is_active && die "колекторът вече работи"
+    build_sandbox
+    run_or_print systemd-run --unit="$UNIT-preflight" --wait --pipe --collect \
+        "${SANDBOX[@]}" -p RuntimeMaxSec=90 -- "${COLLECTOR[@]}" preflight
+}
+
+cmd_start() {
+    local mode="${1:-}"; shift || true
+    local hours="" extended=0 skip_gate=0 seconds requires=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --hours) hours="${2:-}"; shift 2 || die "--hours иска стойност" ;;
+            --extended-approved) extended=1; shift ;;
+            --skip-gate) skip_gate=1; shift ;;
+            *) die "непознат аргумент: $1" ;;
+        esac
+    done
+
+    case "$mode" in
+        test) seconds=300 ;;
+        pilot) seconds=7200; requires="test" ;;
+        monitor)
+            requires="pilot"
+            local h="${hours:-24}"
+            [[ "$h" =~ ^[0-9]+$ ]] && (( h >= 1 && h <= 168 )) || die "--hours трябва да е цяло число от 1 до 168"
+            if (( h > 24 && extended == 0 )); then
+                die "над 24 часа се изисква --extended-approved (изрично одобрение)"
+            fi
+            seconds=$(( h * 3600 ))
+            ;;
+        *) die "режим: test | pilot | monitor" ;;
+    esac
+    [[ -n "$hours" && "$mode" != "monitor" ]] && die "--hours е само за monitor"
+
+    is_active && die "колекторът вече работи (pikabg-diag status)"
+    if [[ -n "$requires" && $skip_gate -eq 0 && ! -f "$STATE_DIR/passed-$requires-$RELEASE" ]]; then
+        die "няма успешен '$requires' за тази версия. Вижте 'pikabg-diag summary' (или --skip-gate)."
+    fi
+
+    build_sandbox
+    local args=(run --mode "$mode" --release "$RELEASE")
+    [[ -n "$hours" ]] && args+=(--hours "$hours")
+    (( extended == 1 )) && args+=(--extended-approved)
+
+    run_or_print systemd-run --unit="$UNIT" --collect \
+        --description="PikaBG read-only diagnostics ($mode)" \
+        "${SANDBOX[@]}" -p "RuntimeMaxSec=$(( seconds + 120 ))" -- "${COLLECTOR[@]}" "${args[@]}"
+}
+
+latest_run() {
+    ls -1d "$STATE_DIR"/runs/*/ 2>/dev/null | sort | tail -1 || true
+}
+
+cmd_status() {
+    run_or_print systemctl status "$UNIT.service" --no-pager || true
+    local run; run="$(latest_run)"
+    [[ -z "$run" ]] && { echo "Няма записани изпълнения."; return 0; }
+    echo "Последно изпълнение: $run"
+    [[ -f "$run/status.json" ]] && cat "$run/status.json"
+    du -sh "$STATE_DIR/" 2>/dev/null || true
+}
+
+cmd_summary() {
+    local run; run="$(latest_run)"
+    [[ -n "$run" && -f "$run/summary.json" ]] || die "няма обобщение (вижте status и journalctl -u $UNIT)"
+    cat "$run/summary.json"
+}
+
+cmd_stop() {
+    run_or_print systemctl stop "$UNIT.service"
+}
+
+cmd_clear_data() {
+    [[ "${1:-}" == "--yes" ]] || die "изтрива всички записани данни; потвърдете с --yes"
+    is_active && die "първо: pikabg-diag stop"
+    rm -rf -- "$STATE_DIR/runs"
+    echo "Данните са изтрити."
+}
+
+cmd_uninstall() {
+    [[ "${1:-}" == "--yes" ]] || die "премахва инструмента и данните; потвърдете с --yes"
+    is_active && die "първо: pikabg-diag stop"
+    # При DynamicUser данните са в private/, а STATE_DIR е symlink към тях.
+    rm -rf -- "$STATE_DIR" "$PREFIX/var/lib/private/pikabg-diag"
+    rm -f -- "$PREFIX/usr/local/sbin/pikabg-diag"
+    rm -rf -- "$PREFIX/usr/local/lib/pikabg-diagnostics"
+    echo "Премахнато."
+}
+
+command="${1:-}"; shift || true
+case "$command" in
+    preflight) cmd_preflight ;;
+    start) cmd_start "$@" ;;
+    status) cmd_status ;;
+    summary) cmd_summary ;;
+    stop) cmd_stop ;;
+    clear-data) cmd_clear_data "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    *) die "команди: preflight | start | status | summary | stop | clear-data | uninstall" ;;
+esac
