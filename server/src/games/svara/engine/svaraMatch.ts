@@ -644,6 +644,12 @@ export function assertSvaraMatchInvariants(state: SvaraMatchState): void {
   for (const [account, value] of balances) {
     if ((replay.get(account) ?? 0) !== value) violation(`balance ${account} not backed by ledger`)
   }
+  // Рундът не сочи несъществуваща заключена банка (такъв запис не се възстановява).
+  const roundPotIds = round?.kind === 'svara' || round?.kind === 'svara-joining' ? [round.potId]
+    : round?.kind === 'allin-svara' ? round.potIds
+    : round?.kind === 'showdown-display' ? round.nextRound?.potIds ?? [] : []
+  const missing = roundPotIds.find((id) => !potIds.has(id))
+  if (missing !== undefined) violation(`round refers to missing locked ${missing}`)
   if (state.phase === 'finished' && (state.round || state.lockedPots.length || state.carried.length)) violation('finished with open pots')
 }
 
@@ -1663,6 +1669,27 @@ function dropLockedRights(ctx: Ctx, playerId: string): void {
     activeRound.potIds = activeRound.potIds.filter((id) => state.lockedPots.some((pot) => pot.potId === id))
     if (activeRound.potIds.length === 0) finishRound(ctx, null)
   }
+  // Показването на картите помни кои банки чакат Свара с ол-ин — присъдените
+  // и пренесените сега отпадат и оттам (иначе рундът сочи несъществуваща банка).
+  if (activeRound?.kind === 'showdown-display' && activeRound.nextRound) {
+    const potIds = activeRound.nextRound.potIds.filter((id) => state.lockedPots.some((pot) => pot.potId === id))
+    activeRound.nextRound = potIds.length > 0 ? { potIds } : null
+  }
+}
+
+/**
+ * Вече окончателно определеният победител в МАЧА, докато прозорецът след
+ * раздаването още тече („Покажи“/„Скрий“ или показването на картите): всичко е
+ * изплатено, няма заключени банки и чакаща Свара, и само един активен играч има
+ * чипове. Победата само в раздаването (друг още има чипове или права) не е
+ * такава. Отсъстващ не е определен победител (правилата за отсъствие).
+ */
+function decidedWinnerInDisplay(state: SvaraMatchState): string | null {
+  const round = state.round
+  if (!round || (round.kind !== 'reveal-choice' && round.kind !== 'showdown-display')) return null
+  if (state.lockedPots.length > 0 || (round.kind === 'showdown-display' && round.nextRound)) return null
+  const contenders = alivePlayers(state).filter((id) => state.stacks[id]! > 0)
+  return contenders.length === 1 && state.status[contenders[0]!] === 'active' ? contenders[0]! : null
 }
 
 function exitMatch(ctx: Ctx, playerId: string): void {
@@ -1671,6 +1698,14 @@ function exitMatch(ctx: Ctx, playerId: string): void {
   const { state } = ctx
   const status = state.status[playerId]
   if (status !== 'active' && status !== 'absent' && status !== 'eliminated') fail('not-allowed', `${playerId} has already exited`)
+  if (decidedWinnerInDisplay(state) === playerId) {
+    // Изходът не отменя спечеления мач: прозорецът се затваря (победителят се
+    // обявява, докато още е активен; чиповете му не излизат от играта), после
+    // играчът напуска вече приключилия мач.
+    finishRound(ctx, (state.round as RevealChoiceRound | ShowdownDisplayRound).record)
+    state.status[playerId] = 'exited'
+    return
+  }
   removeFromMatch(ctx, playerId)
 }
 

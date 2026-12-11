@@ -1,5 +1,5 @@
 import { performance } from 'node:perf_hooks'
-import { validateSvaraStoredMatch } from '../games/svara/runtime/svaraStoredMatchValidation.js'
+import { repairResolvedSvaraPotReferences, validateSvaraStoredMatch } from '../games/svara/runtime/svaraStoredMatchValidation.js'
 import { SvaraPersistenceError, type SvaraFinishedMatchSummary, type SvaraMatchPersistence, type SvaraStoredMatch } from '../games/svara/runtime/svaraPersistence.js'
 import { withBusyTimeout } from './sqliteBusyTimeout.js'
 import { commitTransaction, failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.js'
@@ -153,7 +153,9 @@ export async function createSvaraMatchSnapshotStore(databaseFilePath: string, op
           const row = read.get(matchId) as { format_version: number; revision: number; match_status: string; snapshot_json: string } | undefined
           if (!row) return null
           const snapshot = JSON.parse(row.snapshot_json) as SvaraStoredMatch
+          const repaired = repairResolvedSvaraPotReferences(snapshot)
           validateSvaraStoredMatch(snapshot)
+          if (repaired) console.warn(`[svara] repaired a resolved locked pot reference match=${matchId}`)
           if (snapshot.matchId !== matchId || snapshot.formatVersion !== row.format_version || snapshot.revision !== row.revision || snapshot.state.phase !== row.match_status) throw new Error()
           return snapshot
         } catch { throw new SvaraPersistenceError('invalid-snapshot') }

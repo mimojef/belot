@@ -181,6 +181,33 @@ function validateStructure(state: SvaraMatchState): void {
     (entry.potId === null || text(entry.potId)) && (entry.playerId === null || member(entry.playerId, s.seats)))
 }
 
+/**
+ * Записи отпреди корекцията на изхода по време на показването (до a61fc03d):
+ * мач, заседнал с рунд, който сочи заключена банка, вече присъдена или
+ * пренесена при изхода. Такъв запис се отхвърля при зареждане и спира
+ * възстановяването на всички маси. Тук само такива препратки се премахват —
+ * и то САМО когато ledger-ът доказва, че банката е изпразнена; всичко друго
+ * остава за проверката (fail-closed). Пари и чипове не се пипат; записът в
+ * базата се обновява със следващата приета команда. Връща дали е променен.
+ */
+export function repairResolvedSvaraPotReferences(value: unknown): boolean {
+  const state: any = (value as any)?.state
+  if (state?.phase !== 'in-progress' || !Array.isArray(state.lockedPots) || !Array.isArray(state.ledger)) return false
+  const round = state.round
+  const holder = round?.kind === 'allin-svara' ? round : round?.kind === 'showdown-display' ? round.nextRound : null
+  if (!Array.isArray(holder?.potIds)) return false
+  const open = new Set(state.lockedPots.map((pot: any) => pot?.potId))
+  const stale = holder.potIds.filter((id: unknown) => !open.has(id))
+  if (stale.length === 0 || !stale.every((id: unknown) => state.ledger.some((entry: any) => entry?.from === `locked:${String(id)}`))) return false
+  holder.potIds = holder.potIds.filter((id: unknown) => open.has(id))
+  if (holder.potIds.length === 0) {
+    // Същото състояние, в което engine-ът оставя мача без чакаща Свара с ол-ин.
+    if (round.kind === 'allin-svara') state.round = null
+    else round.nextRound = null
+  }
+  return true
+}
+
 /** Full untrusted-disk validation for import; the lighter mode is for engine-validated writes. */
 export function validateSvaraStoredMatch(value: unknown, full = true): asserts value is SvaraStoredMatch {
   try {
