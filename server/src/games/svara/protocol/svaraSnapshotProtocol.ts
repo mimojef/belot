@@ -300,7 +300,7 @@ export type SvaraMatchSnapshotMessage = {
   totalChips: number
   history: { totalRounds: number; showdownReveal: typeof SVARA_SNAPSHOT_SHOWDOWN_REVEAL; recent: SvaraSnapshotHistoryRecord[] }
   result: { finished: boolean; closed: boolean; winnerId: string | null;
-    aborted: boolean; reason: 'prolonged-absence' | 'all-absent' | null; message: string | null }
+    aborted: boolean; reason: 'prolonged-absence' | 'all-absent' | 'opponent-left' | null; message: string | null }
 }
 
 export class SvaraSnapshotAccessError extends Error {

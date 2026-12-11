@@ -113,6 +113,7 @@ class Sim {
     const state = this.state
     if (state.phase !== 'in-progress') return null
     const view = engine.describeSvaraLifecycle(state)
+    if (view.pause) return null // Етап 2: по време на паузата автоматичните преходи чакат (R48)
     if (view.atBoundary && view.readyPlayerIds.length < 2) return null
     if (!state.round) {
       const startable = state.lockedPots.some((pot) => pot.kind === 'ordinary' && pot.eligible.every((id) => state.status[id] === 'active'))
@@ -160,6 +161,7 @@ class Sim {
       case 'reveal-display': return { type: 'close-reveal-display', roundId }
       case 'showdown-display': return { type: 'advance-showdown-display', roundId }
       case 'payout-display': return { type: 'close-payout-display', roundId }
+      case 'exit-pause': return { type: 'finish-exit-pause', pauseId: this.state.pause!.id }
       case 'bot-action': {
         const playerId = deadline.playerId!
         if (JSON.parse(deadline.key)[0] === 'bot-join') return { type: 'bot-act', playerId, roundId, actionVersion: 0, botMoves: 0, decision: this.botDecision(playerId, 'join') }
@@ -565,7 +567,7 @@ scenario('10. Човек и бот за една възможност: прие�
   check('но залага в планирания момент', mixed.sim.turn() !== mixed.actor && mixed.sim.log.some((e) => e.command.type === 'bot-act' && e.at === mixed.planned.deadlineAt))
 })
 
-// ── 6. Изход (чиповете — още по старата логика, Етап 2) ─────────────────────
+// ── 6. Изход (чиповете и паузата — Етап 2; подробно в checkSvaraBotLeaveStage2.ts) ──
 
 scenario('11. Напускане: заместеният може да излезе; следите на бота се изчистват', () => {
   const sim = new Sim({ players: 3, seed: 5 })
@@ -577,9 +579,13 @@ scenario('11. Напускане: заместеният може да изле�
   const taken = off.takeOver()
   const other = off.ids.find((id) => id !== taken)!
   const before = off.deadline('bot-action')!
-  off.request({ type: 'exit', playerId: other })
+  const exitedAt = off.now
+  check('изход на друг играч е приет', off.request({ type: 'exit', playerId: other }) === 'ok')
   const still = off.deadline('bot-action')
-  check('изход на друг играч не мести момента на бота', off.turn() !== taken || still?.deadlineAt === before.deadlineAt, { before, still })
+  const pause = off.deadline('exit-pause')
+  // Етап 2: напускането с чипове спира всички срокове за двете секунди на паузата — остава точно оставащото време.
+  check('изход на друг играч запазва оставащото време до хода на бота',
+    !!pause && !!still && still.deadlineAt - pause.deadlineAt === before.deadlineAt - exitedAt, { before, still, pause })
 })
 
 // ── 7. Случайни мачове ──────────────────────────────────────────────────────

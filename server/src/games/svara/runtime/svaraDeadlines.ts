@@ -42,12 +42,14 @@ export const SVARA_DEAL_CARDS_PER_PLAYER = 3
 /** Новите правила: ботът действа след случаен интервал в тези граници. */
 export const SVARA_BOT_DELAY_MIN_MS = 1_000
 export const SVARA_BOT_DELAY_MAX_MS = 2_000
+/** Новите правила (R30, R46): двусекундна пауза за анимацията на разпределените чипове след напускане. */
+export const SVARA_EXIT_PAUSE_MS = 2_000
 /** 2/3/4 участници -> 2900/3950/5000ms при текущите временни константи. */
 export function svaraDealingAnimationMs(participantCount: number): number {
   return SVARA_DEAL_ENTRY_ANIMATION_MS + participantCount * SVARA_DEAL_CARDS_PER_PLAYER * SVARA_DEAL_CARD_ANIMATION_MS
 }
 export const svaraEpochNow = () => Math.floor(performance.timeOrigin + performance.now())
-export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display' | 'absence-limit' | 'bot-action'
+export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display' | 'absence-limit' | 'bot-action' | 'exit-pause'
 export type SvaraDeadline = {
   kind: SvaraDeadlineKind
   key: string
@@ -69,10 +71,26 @@ export function planSvaraDeadlines(state: SvaraMatchState, revision: number,
   const view = describeSvaraLifecycle(state)
   const deadlines: SvaraDeadline[] = []
   if (view.phase !== 'in-progress') return { deadlines, deadlineSequence: sequence }
+  // Пауза след напускане (новите правила, R46–R49). Когато се появи НОВ ключ на пауза,
+  // всеки запазен срок се измества с краят на новата пауза минус max(сега, краят на старата):
+  // така остава точно оставащото време, и при второ напускане по време на паузата. Изместеният
+  // срок получава ново generation (lifecycle-ът пренастройва таймер само при смяна на generation).
+  // Срок, създаден по време на пауза, започва да тече след нея.
+  const pauseKey = view.pause ? JSON.stringify(['exit-pause', view.pause.id]) : null
+  const existingPause = pauseKey ? previous.find((entry) => entry.kind === 'exit-pause' && entry.key === pauseKey) : undefined
+  const pauseEnd = view.pause ? existingPause?.deadlineAt ?? now + SVARA_EXIT_PAUSE_MS : null
+  const shift = view.pause && !existingPause
+    ? pauseEnd! - Math.max(now, previous.find((entry) => entry.kind === 'exit-pause')?.deadlineAt ?? now)
+    : 0
+  if (view.pause) {
+    deadlines.push(existingPause ?? { kind: 'exit-pause', key: pauseKey!, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
+      deadlineAt: pauseEnd!, playerId: null, roundId: view.roundId, actionVersion: view.actionVersion })
+  }
+  const carryOver = (existing: SvaraDeadline): SvaraDeadline => shift === 0 ? existing : { ...existing, deadlineAt: existing.deadlineAt + shift, generation: ++sequence }
   function want(kind: SvaraDeadlineKind, key: string, duration: number | (() => number), playerId: string | null) {
     const existing = previous.find((entry) => entry.kind === kind && entry.key === key)
-    deadlines.push(existing ?? { kind, key, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
-      deadlineAt: now + (typeof duration === 'number' ? duration : duration()), playerId, roundId: view.roundId, actionVersion: view.actionVersion })
+    deadlines.push(existing ? carryOver(existing) : { kind, key, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
+      deadlineAt: (pauseEnd ?? now) + (typeof duration === 'number' ? duration : duration()), playerId, roundId: view.roundId, actionVersion: view.actionVersion })
   }
   const botDelay = () => SVARA_BOT_DELAY_MIN_MS + Math.floor(random() * (SVARA_BOT_DELAY_MAX_MS - SVARA_BOT_DELAY_MIN_MS + 1))
   if (view.dealingParticipantCount !== null) want('dealing', JSON.stringify(['dealing', view.roundId]), svaraDealingAnimationMs(view.dealingParticipantCount), null)
@@ -97,7 +115,7 @@ export function planSvaraDeadlines(state: SvaraMatchState, revision: number,
   if (absence) {
     const key = JSON.stringify(['absence-limit', absence.playerId, absence.since])
     const existing = previous.find((entry) => entry.kind === 'absence-limit' && entry.key === key)
-    deadlines.push(existing ?? { kind: 'absence-limit', key, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
+    deadlines.push(existing ? carryOver(existing) : { kind: 'absence-limit', key, generation: ++sequence, phase: 'in-progress', baseRevision: revision,
       deadlineAt: absence.deadlineAt, playerId: absence.playerId, roundId: null, actionVersion: 0 })
   }
   return { deadlines, deadlineSequence: sequence }

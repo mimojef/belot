@@ -88,6 +88,10 @@ export type SvaraMatchLedgerType =
   | 'pot-split'
   | 'split-remainder-removed'
   | 'exit-removed'
+  /** Новите правила: свободните чипове на напусналия, разпределени между останалите в играта (R27). */
+  | 'exit-share'
+  /** Новите правила: напускане при двама в играта — всичко (стек, ръка, банки) отива при другия (R51). */
+  | 'forfeit-award'
 
 export type SvaraMatchLedgerEntry = {
   seq: number
@@ -296,7 +300,7 @@ export type SvaraMatchState = {
   winnerId: string | null
   /** Requests made during a deal never reactivate that deal's player. */
   pendingReturns?: string[]
-  finishReason?: 'prolonged-absence' | 'all-absent' | null
+  finishReason?: 'prolonged-absence' | 'all-absent' | 'opponent-left' | null
   /** Часовници на общия бюджет за отсъствие — пише ги само runtime-ът (двигателят е без време). */
   absence?: Record<string, SvaraAbsenceClock>
   /**
@@ -315,6 +319,22 @@ export type SvaraMatchState = {
   botControlled?: string[]
   /** Планираният ход на бота за отворения ход (R14) — остава и след „Върни се“. */
   botTurn?: SvaraBotTurn | null
+  /**
+   * Само при новите правила (Етап 2): записът за всяко доброволно напускане с движение
+   * на чипове (R35) — трайният одит; съвпада с дневника (`exit-share`/`forfeit-award`).
+   */
+  departures?: SvaraDeparture[]
+  /**
+   * Двусекундната пауза за анимацията на разпределянето (R30, R46–R49). Чиповете вече са
+   * преместени и записани; паузата спира всички срокове. Идентификаторът се сменя при
+   * второ напускане по време на паузата.
+   */
+  pause?: SvaraExitPause | null
+  /**
+   * Окончателно определеният победител на мача (R32, R50): веднъж записан, не се променя.
+   * byBot — дали ботът е управлявал победителя в мига на определянето (R50).
+   */
+  decidedWinner?: SvaraDecidedWinner | null
   /** Archive containers are immutable after commit; live-linked history is copied with the game. */
   ledger: SvaraMatchLedgerEntry[]
   history: SvaraRoundRecord[]
@@ -329,6 +349,22 @@ export type SvaraMatchState = {
  * „Погледни“ от човека, затова планираният момент не се мести.
  */
 export type SvaraBotTurn = { playerId: string; roundId: string; actionVersion: number; botMoves: number }
+
+/**
+ * Едно доброволно напускане с участник „в играта“ (R38). free — свободните чипове
+ * преди разпределянето; transfers — точната сума на всеки получател (вкл. остатъка);
+ * remainderTo — получателят на остатъка от делението (R27). При двама в играта (R51)
+ * единственият получател е другият и остатък няма.
+ */
+export type SvaraDeparture = {
+  playerId: string
+  free: number
+  transfers: Array<{ playerId: string; amount: number }>
+  remainder: number
+  remainderTo: string | null
+}
+export type SvaraExitPause = { id: string; departureIndexes: number[] }
+export type SvaraDecidedWinner = { playerId: string; byBot: boolean }
 
 export type SvaraBotDecision =
   | { kind: 'look' }
@@ -352,6 +388,8 @@ export type SvaraMatchCommand =
   | { type: 'turn-timeout'; commandId: string; playerId: string; roundId: string; actionVersion: number }
   | { type: 'close-svara-joining'; commandId: string; roundId: string }
   | { type: 'finish-presence-wait'; commandId: string; winnerId: string | null }
+  /** Системна, само при новите правила: край на паузата след напускане; остарял pauseId се отхвърля. */
+  | { type: 'finish-exit-pause'; commandId: string; pauseId: string }
   | { type: 'svara-start'; commandId: string }
   | { type: 'advance-allin-svara'; commandId: string }
   | { type: 'set-absent'; commandId: string; playerId: string; absent: boolean }
@@ -384,6 +422,7 @@ export type SvaraMatchErrorCode =
   | 'no-round-available'
   | 'player-absent'
   | 'player-bot-controlled'
+  | 'match-paused'
   | 'invariant-violation'
   | 'dealing-in-progress'
   | 'seat-taken'
@@ -619,7 +658,7 @@ export function assertSvaraMatchInvariants(state: SvaraMatchState): void {
     return
   }
   if (state.totalChips !== state.startingChips * state.seats.length) violation('totalChips')
-  if (state.rulesVersion !== undefined) assertSvaraBotControl(state)
+  if (state.rulesVersion !== undefined) { assertSvaraBotControl(state); assertSvaraLeaveState(state) }
   const returning = state.pendingReturns ?? []
   if (new Set(returning).size !== returning.length || returning.some((id) => state.status[id] !== 'absent')) violation('pending returns')
   const balances = new Map<string, number>()
@@ -731,14 +770,68 @@ function assertSvaraBotControl(state: SvaraMatchState): void {
   if (open && controlled!.includes(open.playerId) && !planned) violation('substituted player without a bot turn')
 }
 
+/**
+ * Напускане (Етап 2): записите за разпределянето съвпадат с дневника, паузата е
+ * целостна, определеният победител е в съгласие с края на мача.
+ */
+function assertSvaraLeaveState(state: SvaraMatchState): void {
+  const violation = (message: string) => fail('invariant-violation', message)
+  const departures = state.departures ?? []
+  if (!Array.isArray(departures)) violation('departures')
+  const departed = new Set<string>()
+  for (const departure of departures) {
+    if (!state.seats.includes(departure.playerId) || state.status[departure.playerId] !== 'exited' || departed.has(departure.playerId)) violation(`departure of ${departure.playerId}`)
+    departed.add(departure.playerId)
+    if (state.phase === 'in-progress' && state.stacks[departure.playerId] !== 0) violation(`departed ${departure.playerId} keeps chips`)
+    const received = new Map<string, number>()
+    let sum = 0
+    for (const transfer of departure.transfers) {
+      if (!isChips(transfer.amount) || transfer.amount === 0 || transfer.playerId === departure.playerId || !state.seats.includes(transfer.playerId) || received.has(transfer.playerId)) violation(`transfer of ${departure.playerId}`)
+      received.set(transfer.playerId, transfer.amount)
+      sum += transfer.amount
+    }
+    if (sum !== departure.free) violation(`departure ${departure.playerId}: ${sum} ≠ ${departure.free}`)
+    if (!isChips(departure.remainder) || (departure.remainderTo === null) !== (departure.remainder === 0)
+      || (departure.remainderTo !== null && !received.has(departure.remainderTo))) violation(`remainder of ${departure.playerId}`)
+    // Дневникът: точно тези получатели с точно тези суми (exit-share или, при двама, forfeit-award).
+    const logged = new Map<string, number>()
+    for (const entry of state.ledger) {
+      if ((entry.type === 'exit-share' || entry.type === 'forfeit-award') && entry.from === `stack:${departure.playerId}`) {
+        logged.set(entry.to, (logged.get(entry.to) ?? 0) + entry.amount)
+      }
+    }
+    if (logged.size !== received.size || [...received].some(([id, amount]) => logged.get(`stack:${id}`) !== amount)) violation(`ledger of departure ${departure.playerId}`)
+  }
+  // Няма разпределяне без запис.
+  for (const entry of state.ledger) {
+    if ((entry.type === 'exit-share' || entry.type === 'forfeit-award') && entry.from.startsWith('stack:') && !departed.has(entry.from.slice('stack:'.length))) violation(`unrecorded departure ${entry.seq}`)
+  }
+  const pause = state.pause ?? null
+  if (pause) {
+    const indexes = pause.departureIndexes
+    if (state.phase !== 'in-progress' || !Array.isArray(indexes) || indexes.length === 0
+      || indexes.some((index, at) => !Number.isSafeInteger(index) || index < 0 || index >= departures.length || (at > 0 && index <= indexes[at - 1]!))
+      || pause.id !== `exit-pause-${indexes[indexes.length - 1]! + 1}`) violation('pause')
+  }
+  const decided = state.decidedWinner ?? null
+  if (decided && !state.seats.includes(decided.playerId)) violation('decided winner')
+  if (state.phase === 'finished' && state.winnerId !== null && decided?.playerId !== state.winnerId) violation('winner is not the decided winner')
+}
+
 /** Команди само на старите правила за отсъствие. */
 const SVARA_ABSENCE_COMMANDS: ReadonlySet<SvaraMatchCommand['type']> = new Set(['set-absent', 'absence-expired', 'absence-limit-expired', 'activate-returns', 'finish-presence-wait'])
+/** По време на паузата след напускане (R48) се приемат само тези. */
+const SVARA_PAUSE_COMMANDS: ReadonlySet<SvaraMatchCommand['type']> = new Set(['exit', 'request-return', 'finish-exit-pause'])
 
 /** Новите правила: без команди за отсъствие и без игрови действия от заместен (напускането остава позволено). */
 function requireSvaraRulesAllow(ctx: Ctx): void {
   const { state, command } = ctx
-  if (state.rulesVersion !== 2) return
+  if (state.rulesVersion !== 2) {
+    if (command.type === 'finish-exit-pause') fail('not-allowed', 'the exit pause exists only under the bot rules')
+    return
+  }
   if (SVARA_ABSENCE_COMMANDS.has(command.type)) fail('not-allowed', `${command.type} belongs to the absence rules`)
+  if (state.pause && !SVARA_PAUSE_COMMANDS.has(command.type)) fail('match-paused', `${command.type} is not accepted during the exit pause`)
   switch (command.type) {
     case 'look': case 'act': case 'svara-join': case 'svara-decline': case 'reveal-cards': case 'hide-cards':
       if (state.botControlled!.includes(command.playerId)) fail('player-bot-controlled', `${command.playerId} is controlled by the bot`)
@@ -773,9 +866,196 @@ function botAct(ctx: Ctx, command: Extract<SvaraMatchCommand, { type: 'bot-act' 
   planned!.botMoves += 1
 }
 
+// ── Напускане и определен победител (новите правила, Етап 2) ───────────────
+
+/**
+ * R38: „в играта“ е всеки ненапуснал участник, който сега има свободни чипове, или
+ * е ол-ин/внесъл в още неуредена ръка, или има права върху заключена банка. Само те
+ * получават дял при напускане (R27) и по тях се брои дали остават двама (R26).
+ * Изгубилият всичко, чиито карти още се показват, не е в играта.
+ */
+export function svaraInGamePlayers(state: SvaraMatchState): string[] {
+  const round = state.round
+  const betting = round && (round.kind === 'ordinary' || round.kind === 'svara') ? round : null
+  return state.seats.filter((id) => {
+    if (state.status[id] !== 'active' && state.status[id] !== 'absent') return false
+    if ((state.stacks[id] ?? 0) > 0) return true
+    if (state.lockedPots.some((pot) => pot.eligible.includes(id))) return true
+    return !!betting && betting.participants.includes(id) && !betting.betting.folded.includes(id)
+  })
+}
+
+/**
+ * R32: победителят в целия мач е еднозначно определен — няма заключени банки и чакаща
+ * Свара, ръката е уредена (или се показва) и точно един участник е в играта. Спечелено
+ * раздаване при противник с чипове или права не е спечелен мач.
+ */
+export function svaraDecidedWinner(state: SvaraMatchState): string | null {
+  if (state.phase !== 'in-progress' || state.lockedPots.length > 0) return null
+  const round = state.round
+  if (round && round.kind !== 'reveal-choice' && round.kind !== 'showdown-display') return null
+  if (round?.kind === 'showdown-display' && round.nextRound) return null
+  const inGame = svaraInGamePlayers(state)
+  return inGame.length === 1 ? inGame[0]! : null
+}
+
+/** Предупреждението при напускане (R25, R39, R32): отнема ли изходът нещо на този играч. */
+export function svaraExitForfeitsReward(state: SvaraMatchState, playerId: string): boolean {
+  if (state.phase !== 'in-progress' || !svaraInGamePlayers(state).includes(playerId)) return false
+  return (state.decidedWinner?.playerId ?? svaraDecidedWinner(state)) !== playerId
+}
+
+/**
+ * Записва определения победител веднага след командата, която го определя — преди
+ * `syncSvaraBotControl` да изчисти заместването, затова byBot е верен и при решаващ
+ * ход на бота за вече върнат играч, и при победа заради напуснал противник (R50).
+ */
+function settleSvaraDecidedWinner(state: SvaraMatchState): void {
+  if (state.rulesVersion !== 2 || state.decidedWinner) return
+  const winnerId = state.phase === 'finished' ? state.winnerId : svaraDecidedWinner(state)
+  if (winnerId) state.decidedWinner = { playerId: winnerId, byBot: state.botControlled!.includes(winnerId) }
+}
+
+/**
+ * R27, R40: свободните чипове на напусналия — поравно между останалите в играта.
+ * Остатъкът получава участникът с най-малко свободни чипове ПРЕДИ разпределянето;
+ * при равенство — първият от равните по часовниковата стрелка от мястото на напусналия.
+ * Връща индекса на записа в `departures`.
+ */
+function distributeLeaverChips(ctx: Ctx, leaverId: string, recipients: readonly string[]): number {
+  const { state } = ctx
+  const free = state.stacks[leaverId]!
+  const ordered = clockwiseAfter(state.seats, leaverId, recipients)
+  const share = Math.floor(free / ordered.length)
+  const remainder = free - share * ordered.length
+  let remainderTo: string | null = null
+  if (remainder > 0) {
+    const least = Math.min(...ordered.map((id) => state.stacks[id]!))
+    remainderTo = ordered.find((id) => state.stacks[id] === least)!
+  }
+  const transfers: SvaraDeparture['transfers'] = []
+  for (const id of ordered) {
+    const amount = share + (id === remainderTo ? remainder : 0)
+    if (amount > 0) transfers.push({ playerId: id, amount })
+  }
+  for (const { playerId, amount } of transfers) {
+    state.stacks[leaverId] = state.stacks[leaverId]! - amount
+    state.stacks[playerId] = state.stacks[playerId]! + amount
+    pushLedger(ctx, { type: 'exit-share', from: `stack:${leaverId}`, to: `stack:${playerId}`, amount, roundId: state.round?.roundId ?? null, potId: null, playerId })
+  }
+  ;(state.departures ??= []).push({ playerId: leaverId, free, transfers, remainder, remainderTo })
+  return state.departures.length - 1
+}
+
+/**
+ * R51: при двама в играта напускането приключва мача веднага — всичко в играта (стек,
+ * внесеното в неуредена ръка, заключените и пренесените банки) отива при другия, без
+ * пауза и без показване на карти. Вече уредена ръка в прозорец записва историята си.
+ */
+function forfeitToOpponent(ctx: Ctx, leaverId: string, winnerId: string): void {
+  const { state } = ctx
+  const round = state.round
+  if ((round?.kind === 'reveal-choice' || round?.kind === 'showdown-display') && round.record) {
+    state.history.push(round.record)
+    ctx.completedRounds.push(round.record.roundId)
+  }
+  const award = (from: SvaraMatchAccount, amount: number, potId: string | null) => {
+    if (amount === 0) return
+    state.stacks[winnerId] = state.stacks[winnerId]! + amount
+    pushLedger(ctx, { type: 'forfeit-award', from, to: `stack:${winnerId}`, amount, roundId: round?.roundId ?? null, potId, playerId: winnerId })
+  }
+  const free = state.stacks[leaverId]!
+  state.stacks[leaverId] = 0
+  award(`stack:${leaverId}`, free, null)
+  ;(state.departures ??= []).push({ playerId: leaverId, free, transfers: free > 0 ? [{ playerId: winnerId, amount: free }] : [], remainder: 0, remainderTo: null })
+  if (round && (round.kind === 'ordinary' || round.kind === 'svara')) {
+    const staked = Object.values(round.contributions).reduce((sum, amount) => sum + amount, 0) + (round.kind === 'ordinary' ? round.deadMoney : 0)
+    award(`round:${round.roundId}`, staked, null)
+  }
+  for (const pot of state.lockedPots) award(`locked:${pot.potId}`, pot.amount, pot.potId)
+  for (const carry of state.carried) award(`carried:${carry.carryId}`, carry.amount, carry.fromPotId)
+  state.round = null
+  state.lockedPots = []
+  state.carried = []
+  state.status[leaverId] = 'exited'
+  for (const id of state.seats) {
+    if ((state.status[id] === 'active' || state.status[id] === 'absent') && id !== winnerId) state.status[id] = 'eliminated'
+  }
+  state.pendingReturns = []
+  state.pause = null
+  state.phase = 'finished'
+  state.winnerId = winnerId
+  state.finishReason = 'opponent-left'
+}
+
+/** R46, R49: пауза само когато реално се местят чипове; второ напускане по време на паузата сменя идентификатора. */
+function openExitPause(ctx: Ctx, departureIndex: number): void {
+  const { state } = ctx
+  state.pause = { id: `exit-pause-${departureIndex + 1}`, departureIndexes: [...(state.pause?.departureIndexes ?? []), departureIndex] }
+}
+
+/**
+ * Доброволно напускане при новите правила (раздел 16.4). Редът е важен: списъкът
+ * „в играта“ и получателите се определят преди всяка промяна (R40).
+ */
+function exitUnderBotRules(ctx: Ctx, playerId: string): void {
+  const { state } = ctx
+  const inGame = svaraInGamePlayers(state)
+  const decided = state.decidedWinner?.playerId ?? svaraDecidedWinner(state)
+  // 1. Определеният победител: затваря прозореца и приключва мача (R33).
+  if (decided === playerId) {
+    const round = state.round
+    if (round && (round.kind === 'reveal-choice' || round.kind === 'showdown-display')) finishRound(ctx, round.record)
+    else if (round) fail('invariant-violation', `decided winner leaves during ${round.kind}`)
+    state.status[playerId] = 'exited'
+    return
+  }
+  // 2. Не е в играта: само статусът (R39). Отпадането в динамичното анте се отчита веднъж.
+  if (!inGame.includes(playerId) || inGame.length < 2) {
+    if (state.status[playerId] === 'active' || state.status[playerId] === 'absent') recordAnteRemoval(ctx)
+    state.status[playerId] = 'exited'
+    state.pendingReturns = (state.pendingReturns ?? []).filter((id) => id !== playerId)
+    if (!state.round) finishRound(ctx, null)
+    return
+  }
+  // 4. Двама в играта (R51).
+  if (inGame.length === 2) {
+    forfeitToOpponent(ctx, playerId, inGame.find((id) => id !== playerId)!)
+    return
+  }
+  // 5. Трима или четирима: разпределянето е първо, преди банки и уреждане на ръката (R40).
+  const departureIndex = distributeLeaverChips(ctx, playerId, inGame.filter((id) => id !== playerId))
+  const moved = state.departures![departureIndex]!.free > 0
+  // 6. После както при отпадане, но без `exit-removed`.
+  recordAnteRemoval(ctx)
+  state.status[playerId] = 'exited'
+  state.pendingReturns = (state.pendingReturns ?? []).filter((id) => id !== playerId)
+  const round = state.round
+  let roundToSettle: 'ordinary' | 'svara' | null = null
+  if ((round?.kind === 'ordinary' || round?.kind === 'svara') && round.participants.includes(playerId)) {
+    round.betting = forceSvaraFold(round.betting, playerId)
+    if (round.betting.complete) roundToSettle = round.kind
+  }
+  dropLockedRights(ctx, playerId)
+  if (roundToSettle === 'ordinary') settleOrdinary(ctx)
+  else if (roundToSettle === 'svara') settleSvaraDeal(ctx)
+  else if (!state.round) finishRound(ctx, null)
+  // 7. Победителят в раздаването напусна в „Покажи/Скрий“: прозорецът се затваря, картите остават скрити (R45).
+  const after = state.round
+  if (after?.kind === 'reveal-choice' && after.winnerId === playerId) finishRound(ctx, after.record)
+  // 8. Пауза само ако са преместени чипове и мачът продължава (R46, R49).
+  if (moved && state.phase === 'in-progress') openExitPause(ctx, departureIndex)
+}
+
+function finishExitPause(ctx: Ctx, pauseId: string): void {
+  requirePhase(ctx, 'in-progress')
+  if (ctx.state.rulesVersion !== 2 || !ctx.state.pause || ctx.state.pause.id !== pauseId) fail('not-allowed', 'stale exit pause')
+  ctx.state.pause = null
+}
+
 // ── Прилагане на команди ────────────────────────────────────────────────────
 
-type Ctx = { state: SvaraMatchState; command: SvaraMatchCommand; env: SvaraMatchEnv; completedRounds: string[] }
+type Ctx ={ state: SvaraMatchState; command: SvaraMatchCommand; env: SvaraMatchEnv; completedRounds: string[] }
 
 // Ledger/command data is shared only after this module has recursively frozen it.
 // Weak metadata is deliberately outside the serializable state. Restored or
@@ -898,6 +1178,7 @@ export function applySvaraMatchCommand(state: SvaraMatchState, command: SvaraMat
   try {
     requireSvaraRulesAllow(ctx)
     dispatch(ctx)
+    settleSvaraDecidedWinner(ctx.state)
     syncSvaraBotControl(ctx.state)
   } catch (error) {
     if (error instanceof SvaraBettingError) fail(`betting:${error.code}`, error.message)
@@ -936,6 +1217,7 @@ function dispatch(ctx: Ctx): void {
     case 'turn-timeout': return timeoutTurn(ctx, command)
     case 'close-svara-joining': return closeSvaraJoining(ctx, command.roundId)
     case 'finish-presence-wait': return finishPresenceWait(ctx, command.winnerId)
+    case 'finish-exit-pause': return finishExitPause(ctx, command.pauseId)
     case 'svara-start': return svaraStart(ctx)
     case 'advance-allin-svara': return advanceAllInSvara(ctx)
     case 'set-absent': return setAbsent(ctx, command.playerId, command.absent)
@@ -1064,6 +1346,9 @@ function startMatch(ctx: Ctx): void {
     state.rulesVersion = 2
     state.botControlled = []
     state.botTurn = null
+    state.departures = []
+    state.pause = null
+    state.decidedWinner = null
   }
 }
 
@@ -1826,6 +2111,7 @@ function exitMatch(ctx: Ctx, playerId: string): void {
   const { state } = ctx
   const status = state.status[playerId]
   if (status !== 'active' && status !== 'absent' && status !== 'eliminated') fail('not-allowed', `${playerId} has already exited`)
+  if (state.rulesVersion === 2) return exitUnderBotRules(ctx, playerId)
   if (decidedWinnerInDisplay(state) === playerId) {
     // Изходът не отменя спечеления мач: прозорецът се затваря (победителят се
     // обявява, докато още е активен; чиповете му не излизат от играта), после
@@ -1905,6 +2191,7 @@ export function describeSvaraLifecycle(state: SvaraMatchState): SvaraLifecycleVi
     ...view,
     botTurn: state.botTurn ? { ...state.botTurn, resumed: !state.botControlled!.includes(state.botTurn.playerId) } : null,
     botJoinPlayerIds: joining?.open ? joining.undecided.filter((id) => state.botControlled!.includes(id)) : [],
+    pause: state.pause ? { id: state.pause.id } : null,
   }
 }
 
@@ -1912,6 +2199,8 @@ export type SvaraLifecycleView = ReturnType<typeof describeSvaraRound> & {
   /** Само при новите правила. resumed: играчът се е върнал, но планираният момент остава. */
   botTurn?: (SvaraBotTurn & { resumed: boolean }) | null
   botJoinPlayerIds?: string[]
+  /** Само при новите правила: двусекундната пауза след напускане — сроковете и автоматичните преходи чакат. */
+  pause?: { id: string } | null
 }
 
 function describeSvaraRound(state: SvaraMatchState) {

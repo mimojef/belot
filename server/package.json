@@ -30,6 +30,7 @@
     "check:svara-command-recovery": "tsx scripts/checkSvaraCommandRecovery.ts",
     "check:svara-exit-defects-stage0": "tsx scripts/checkSvaraExitDefectsStage0.ts",
     "check:svara-bot-control-stage1": "tsx scripts/checkSvaraBotControlStage1.ts",
+    "check:svara-bot-leave-stage2": "tsx scripts/checkSvaraBotLeaveStage2.ts",
     "check:svara-dealing-2b37": "tsx scripts/checkSvaraDealing2B37.ts",
     "check:svara-showdown-2b376a": "tsx scripts/checkSvaraShowdown2B376A.ts",
     "check:svara-test-bots": "tsx scripts/checkSvaraTestBots.ts",

@@ -14,7 +14,7 @@
 |---|---|
 | 0 — трите дефекта при изход | `749d3127` + браузърни тестове `8098bf92` в `v2-clean-architecture`; push-нати, **не са deploy-нати** |
 | 1 — поемане, ход на бота, връщане | `f07b246b` в `feature/svara-bot-takeover`; одобрен |
-| 2 — напускане, чипове, пауза, победител | Решенията са одобрени (R38–R51), планът е раздел 16; **не е започнат** |
+| 2 — напускане, чипове, пауза, победител | Двигателят и планирането на сроковете са реализирани и тествани (раздел 17); **одобрен 11.12.2026, commit-нат в `feature/svara-bot-takeover`; не е deploy-нат**; задължителните задачи за Етапи 3–6 са в раздел 17.6 |
 | 3–8 | Раздел 11; задължителните ограничения са в 15.3 (Р1–Р11) |
 
 - Production към 11.12.2026: `a61fc03d` (без Етап 0).
@@ -36,11 +36,11 @@
 
 | Тема | Място |
 |---|---|
-| Двигател | `server/src/games/svara/engine/svaraMatch.ts`: `applySvaraMatchCommand`, `requireSvaraRulesAllow`, `syncSvaraBotControl`, `botAct`, `startMatch`, `exitMatch`, `removeFromMatch`, `dropLockedRights`, `decidedWinnerInDisplay`, `finishRound` |
+| Двигател | `server/src/games/svara/engine/svaraMatch.ts`: `applySvaraMatchCommand`, `requireSvaraRulesAllow`, `syncSvaraBotControl`, `botAct`, `startMatch`, `exitMatch`, `removeFromMatch`, `dropLockedRights`, `decidedWinnerInDisplay`, `finishRound`; Етап 2: `exitUnderBotRules`, `distributeLeaverChips`, `forfeitToOpponent`, `openExitPause`, `svaraInGamePlayers`, `svaraDecidedWinner`, `svaraExitForfeitsReward`, `settleSvaraDecidedWinner` |
 | Залагане | `engine/svaraBetting.ts` |
-| Срокове | `runtime/svaraDeadlines.ts` (`planSvaraDeadlines`); таймерите: `runtime/createSvaraLifecycle.ts` |
+| Срокове | `runtime/svaraDeadlines.ts` (`planSvaraDeadlines`, срок `exit-pause`); таймерите: `runtime/createSvaraLifecycle.ts` |
 | Проверка на записите | `runtime/svaraStoredMatchValidation.ts` (бели списъци за команди, дневник, `finishReason`, видове срокове) |
-| Тестове | `server/scripts/checkSvaraBotControlStage1.ts`, `checkSvaraExitDefectsStage0.ts`, `scripts/checkSvaraStage0ExitReal.ts` |
+| Тестове | `server/scripts/checkSvaraBotLeaveStage2.ts`, `checkSvaraBotControlStage1.ts`, `checkSvaraExitDefectsStage0.ts`, `scripts/checkSvaraStage0ExitReal.ts` |
 
 ## Настройка на друг компютър
 
@@ -122,6 +122,7 @@
 ```powershell
 cd D:\PROJECT\Belot-V2-svara-bots\server
 npm.cmd run check:svara-bot-control-stage1      # Етап 1
+npm.cmd run check:svara-bot-leave-stage2        # Етап 2 (SVARA_STAGE2_FUZZ=<брой мачове>, по подразбиране 600)
 npm.cmd run check:svara-exit-defects-stage0     # Етап 0
 cd ..
 npm.cmd run check:svara-stage0-exit-real        # браузър, 2–3 играчи (строи клиента)
