@@ -11,6 +11,7 @@ import { createSvaraMatchSnapshotStore } from '../../src/db/svaraMatchSnapshotSt
 import { createSvaraLifecycle } from '../../src/games/svara/runtime/createSvaraLifecycle.js'
 import { createSvaraMatchRuntime } from '../../src/games/svara/runtime/svaraMatchRuntime.js'
 import type { SvaraMatchPersistence, SvaraStoredMatch } from '../../src/games/svara/runtime/svaraPersistence.js'
+import { chooseMinimalSvaraBotDecision } from '../../src/games/svara/runtime/svaraBotMinimalDecision.js'
 import { describeSvaraLifecycle } from '../../src/games/svara/engine/svaraMatch.js'
 
 process.env.SVARA_TEST_ENABLED = '1'
@@ -50,7 +51,7 @@ if (mode === 'prepare') {
   const view = describeSvaraLifecycle(runtime.exportInternalStateForServer('m1'))
   runtime.executeSystemCommand('m1', 'setup-3', { type: 'turn-timeout', playerId: view.actorId!, roundId, actionVersion: view.actionVersion })
   armed = true
-  const lifecycle = createSvaraLifecycle(wrap(runtime) as never, { onChange: () => {}, onError: () => {} })
+  const lifecycle = createSvaraLifecycle(wrap(runtime) as never, { onChange: () => {}, onError: () => {}, botDecision: chooseMinimalSvaraBotDecision })
   lifecycle.sync('m1')
   lifecycle.refresh('m1')
   // Срокът на бота е след 1–2 s; процесът умира в записа на командата.
@@ -58,7 +59,7 @@ if (mode === 'prepare') {
 } else if (mode === 'resume') {
   const runtime = createSvaraMatchRuntime({ persistence: store }) // без тестовия флаг: версията е в състоянието
   runtime.restoreMatchesForServer(store.loadActiveMatches())
-  const lifecycle = createSvaraLifecycle(wrap(runtime) as never, { onChange: () => {}, onError: () => {} })
+  const lifecycle = createSvaraLifecycle(wrap(runtime) as never, { onChange: () => {}, onError: () => {}, botDecision: chooseMinimalSvaraBotDecision })
   const startedAt = Date.now()
   const before = runtime.exportStoredMatchForServer('m1')
   lifecycle.sync('m1')

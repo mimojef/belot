@@ -1,13 +1,14 @@
 /**
  * Етап 3Б: МИНИМАЛНА детерминистична стратегия за изолираните тестове на lifecycle-а. Изпълнява само позволени
  * действия според текущите опции на хода и служи и за безопасен резервен ход (Р4). Окончателните стратегии
- * (предпазлива, нормална, агресивна) са Етап 3В и заместват тази през `botDecision` на lifecycle-а.
+ * (предпазлива, нормална, агресивна) са в ../bots/ (Етап 3В); тази остава САМО като безопасен резервен ход (Р4) и стратегия на тестовете на 3Б.
  *
  * Не вижда карти, тесте или чужди данни — само какво е позволено в момента.
  */
 
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
 import type { SvaraBotDecision, SvaraBotStrategy } from '../engine/svaraMatch.js'
+import type { SvaraBotView } from '../bots/svaraBotView.js'
 
 /** Какво знае решението за възможността, която ботът обслужва — без скрити данни. */
 export type SvaraBotChoices = {
@@ -27,6 +28,8 @@ export type SvaraBotChoices = {
   canLook: boolean
   /** За ход: позволените залози на играча в момента. */
   options: SvaraBettingOptions | null
+  /** Минималният защитен изглед на бота (решение 7): собствени карти само след поглеждане; null — не е наличен. */
+  view: SvaraBotView | null
 }
 
 export type SvaraBotDecisionProvider = (choices: SvaraBotChoices) => SvaraBotDecision

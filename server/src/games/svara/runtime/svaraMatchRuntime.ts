@@ -43,6 +43,7 @@ import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatch
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
 import type { SvaraBotChoices } from './svaraBotMinimalDecision.js'
+import { buildSvaraBotView } from '../bots/svaraBotView.js'
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
 import type { SvaraRandomSource } from '../engine/svaraRandom.js'
 import {
@@ -693,7 +694,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       const looked = !!betting && betting.looked.includes(request.playerId)
       const options = request.kind === 'turn' ? describeSvaraMatchOptions(state, request.playerId) : null
       return { matchId, kind: request.kind, playerId: request.playerId, roundId: request.roundId, actionVersion: request.actionVersion, botMoves: request.botMoves,
-        revision: entry.revision, strategy: state.botStrategy ?? 'aggressive', seed: state.botSeed ?? '', looked,
+        revision: entry.revision, strategy: state.botStrategy ?? 'aggressive', seed: state.botSeed ?? '', looked, view: buildSvaraBotView(createSvaraMatchPlayerView(state, request.playerId), request.playerId),
         canLook: request.kind === 'turn' && !!betting && betting.toAct === request.playerId && !looked && state.status[request.playerId] === 'active', options }
     },
     exportStoredMatchForServer(matchId) { return structuredClone(stored(matchId, entryOf(matchId))) },

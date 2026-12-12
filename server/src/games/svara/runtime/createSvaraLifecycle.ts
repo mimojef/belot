@@ -6,6 +6,7 @@ import type { SvaraPublicTable } from '../protocol/svaraSnapshotProtocol.js'
 import { SvaraRuntimeError, type SvaraMatchRuntime, type SvaraSystemCommand } from './svaraMatchRuntime.js'
 import { SvaraMatchError, type SvaraBotDecision } from '../engine/svaraMatch.js'
 import { chooseMinimalSvaraBotDecision, type SvaraBotDecisionProvider } from './svaraBotMinimalDecision.js'
+import { decideSvaraBot } from '../bots/svaraBotStrategies.js'
 import { svaraProgressCommandId, svaraTimerCommandId } from './svaraSystemCommandIds.js'
 import { SvaraPersistenceError } from './svaraPersistence.js'
 import { safeInvokeTimingHook, type MainThreadTimingHook } from '../../../monitoring/mainThreadTimingMetrics.js'
@@ -96,13 +97,13 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   /** Етап 9Д.6: мачът е продължил след серия неуспешни системни записи (един ред при възстановяване). */
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
   /**
-   * Етап 3Б: решението на заместващия бот за една възможност. Без него се ползва минималната детерминистична
-   * стратегия (само позволени действия); окончателните стратегии са Етап 3В. Хвърляне или непозволено решение →
-   * безопасен резервен ход от текущото състояние (Р4).
+   * Решението на заместващия бот за една възможност. Без него се ползват окончателните стратегии (Етап 3В,
+   * `decideSvaraBot`, по записаната стратегия на мача). Хвърляне или непозволено решение → безопасният минимален
+   * резервен ход от текущото състояние (Р4). Договорът за чистота е в раздел 18.9.
    */
   botDecision?: SvaraBotDecisionProvider
 }) {
-  const decide = deps.botDecision ?? chooseMinimalSvaraBotDecision
+  const decide = deps.botDecision ?? decideSvaraBot
   const clock = deps.clock ?? realClock()
   const namespace = randomUUID()
   const schedules = new Map<string, Map<SvaraDeadlineKind, Entry>>()

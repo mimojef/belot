@@ -12,7 +12,7 @@ import { createSvaraMatchSnapshotStore } from '../../src/db/svaraMatchSnapshotSt
 import { createSvaraLifecycle, type SvaraClock } from '../../src/games/svara/runtime/createSvaraLifecycle.js'
 import { createSvaraMatchRuntime, type SvaraLateHumanContext, type SvaraMatchRuntime } from '../../src/games/svara/runtime/svaraMatchRuntime.js'
 import { SvaraPersistenceError, type SvaraMatchPersistence, type SvaraStoredMatch } from '../../src/games/svara/runtime/svaraPersistence.js'
-import type { SvaraBotDecisionProvider } from '../../src/games/svara/runtime/svaraBotMinimalDecision.js'
+import { chooseMinimalSvaraBotDecision, type SvaraBotDecisionProvider } from '../../src/games/svara/runtime/svaraBotMinimalDecision.js'
 import { SvaraMatchError, type SvaraMatchState } from '../../src/games/svara/engine/svaraMatch.js'
 import { svaraProgressCommandId, svaraTimerCommandId } from '../../src/games/svara/runtime/svaraSystemCommandIds.js'
 
@@ -69,6 +69,8 @@ export type HarnessOptions = {
   /** false → мач по старите правила (без тестовия режим). */
   botRules?: boolean
   botDecision?: SvaraBotDecisionProvider
+  /** true → без подаден provider се ползват окончателните стратегии (3В); иначе тестовете на 3Б ползват минималната стратегия. */
+  useStrategies?: boolean
   strategy?: 'cautious' | 'normal' | 'aggressive'
   clock?: SvaraClock & { time?: number }
   /** Извиква се при всеки опит за запис (след евентуалния инжектиран отказ). */
@@ -154,7 +156,7 @@ export class Harness {
       } catch (error) { calls.push({ ...base, outcome: 'error', code: (error as { code?: string }).code }); throw error }
     } }
     this.lifecycle = createSvaraLifecycle(this.runtime, { clock: this.clock, onChange: () => {}, onError: (cause) => { this.errors.push(cause) },
-      ...(this.options.botDecision ? { botDecision: this.options.botDecision } : {}) })
+      ...(this.options.botDecision ? { botDecision: this.options.botDecision } : this.options.useStrategies ? {} : { botDecision: chooseMinimalSvaraBotDecision }) })
   }
 
   /** „Рестарт на процеса“: старият lifecycle се спира, всичко се възстановява от базата. */
