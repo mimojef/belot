@@ -42,6 +42,7 @@ import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
 import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraSaveOptions, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
+import type { SvaraBotChoices } from './svaraBotMinimalDecision.js'
 import type { SvaraBettingAction, SvaraBettingOptions } from '../engine/svaraBetting.js'
 import type { SvaraRandomSource } from '../engine/svaraRandom.js'
 import {
@@ -51,6 +52,7 @@ import {
   createSvaraMatchPlayerView,
   describeSvaraMatchOptions,
   describeSvaraLifecycle,
+  type SvaraBotDecision,
   type SvaraBotStrategy,
   type SvaraEntryPercent,
   type SvaraMatchConfig,
@@ -131,6 +133,17 @@ export type SvaraSystemCommand =
   | { type: 'finish-dealing'; roundId: string }
   | { type: 'advance-showdown-display'; roundId: string }
   | { type: 'close-payout-display'; roundId: string }
+  /** Етап 3Б, само при новите правила: действие на заместващия бот за една конкретна възможност. */
+  | { type: 'bot-act'; playerId: string; roundId: string; actionVersion: number; botMoves: number; decision: SvaraBotDecision }
+  /** Етап 3Б, само при новите правила: края на двусекундната пауза след напускане. */
+  | { type: 'finish-exit-pause'; pauseId: string }
+
+/**
+ * Етап 3Б (решение 6): контекстът, с който клиентът пази за закъсняла команда. Приема се остаряла ревизия само
+ * ако рундът и конкретната възможност за действие (actionVersion) са същите, периодът на човешко управление не е
+ * прекъсван, действието е позволено и срокът не е изтекъл. Полето в протокола е Етап 4; runtime-ът е готов.
+ */
+export type SvaraLateHumanContext = { roundId: string; actionVersion: number }
 
 export type SvaraAutomaticCommand = Extract<SvaraSystemCommand, { type: 'start-next-round' | 'svara-start' | 'advance-allin-svara' | 'activate-returns' | 'turn-timeout' }>
 
@@ -183,8 +196,8 @@ export type SvaraRuntimeOptions = {
   now?: () => number
   /**
    * Само за тестове: източник [0, 1) за случайните закъснения на ботовете. Без него закъснението е
-   * детерминистична функция на (тайна на инстанцията, мач, ревизия): повторен опит на същата команда
-   * (неуспешен или с неясен COMMIT) планира същия срок, а отвън то не може да се предвиди.
+   * детерминистична функция на (семе на мача от записаното състояние, мач, ревизия): повторен опит на същата
+   * команда (неуспешен или с неясен COMMIT) и рестарт планират същия срок, а отвън то не може да се предвиди.
    */
   delayRandom?: () => number
   /**
@@ -225,10 +238,16 @@ export type SvaraMatchRuntime = {
   getPublicTable(matchId: string): SvaraPublicTable
   isParticipant(matchId: string, playerId: string): boolean
   isMatchFinished(matchId: string): boolean
-  executeParticipantCommand(matchId: string, actor: SvaraTrustedActor, clientCommandId: string, command: unknown, expectedRevision?: number, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult
+  executeParticipantCommand(matchId: string, actor: SvaraTrustedActor, clientCommandId: string, command: unknown, expectedRevision?: number, writeOptions?: SvaraSaveOptions, lateContext?: SvaraLateHumanContext): SvaraRuntimeCommandResult
   executeSystemCommand(matchId: string, systemCommandId: string, command: SvaraSystemCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult
   getMatchRevision(matchId: string): number
   getDeadlinesForServer(matchId: string): SvaraDeadline[]
+  /** Етап 3Б: поколението на текущия срок от този вид (без копиране); null — няма такъв. */
+  getDeadlineGeneration(matchId: string, kind: SvaraDeadline['kind']): number | null
+  /** Етап 3Б: дали мачът е по новите правила и дали е в пауза след напускане (бърз, без копиране). */
+  getRulesFacts(matchId: string): { botRules: boolean; paused: boolean }
+  /** Етап 3Б: само позволеното за възможността, която ботът обслужва — без карти и чужди данни. */
+  getBotChoices(matchId: string, request: { kind: 'turn' | 'join'; playerId: string; roundId: string; actionVersion: number; botMoves: number }): SvaraBotChoices
   exportStoredMatchForServer(matchId: string): SvaraStoredMatch
   getLifecycleView(matchId: string): ReturnType<typeof describeSvaraLifecycle> & { revision: number }
   /** Server-only orchestration hint. Never closes an available joining opportunity. */
@@ -263,7 +282,7 @@ export type SvaraRuntimeClientFacade = Pick<SvaraMatchRuntime, 'hasMatch' | 'isP
 // ── Помощни ─────────────────────────────────────────────────────────────────
 
 const PARTICIPANT_TYPES = new Set(['join-seat', 'leave-seat', 'start-match', 'look', 'act', 'svara-join', 'svara-decline', 'request-return', 'exit', 'reveal-cards', 'hide-cards'])
-const SYSTEM_TYPES = new Set(['start-next-round', 'svara-start', 'advance-allin-svara', 'absence-expired', 'absence-limit-expired', 'set-absent', 'activate-returns', 'turn-timeout', 'close-svara-joining', 'finish-presence-wait', 'expire-reveal-choice', 'close-reveal-display', 'finish-dealing', 'advance-showdown-display', 'close-payout-display'])
+const SYSTEM_TYPES = new Set(['start-next-round', 'svara-start', 'advance-allin-svara', 'absence-expired', 'absence-limit-expired', 'set-absent', 'activate-returns', 'turn-timeout', 'close-svara-joining', 'finish-presence-wait', 'expire-reveal-choice', 'close-reveal-display', 'finish-dealing', 'advance-showdown-display', 'close-payout-display', 'bot-act', 'finish-exit-pause'])
 const ACTION_KINDS = new Set(['fold', 'call', 'all-in', 'no-bet', 'stay-blind', 'bet', 'blind-bet'])
 
 const fail = (code: SvaraRuntimeErrorCode, message: string): never => {
@@ -339,7 +358,27 @@ function normalizeSystemCommand(input: SvaraSystemCommand, commandId: string): S
       return { type: input.type, commandId, playerId: requireId(input.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'playerId') }
     case 'set-absent':
       return { type: 'set-absent', commandId, playerId: requireId(input.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'playerId'), absent: input.absent }
+    case 'finish-exit-pause':
+      return { type: input.type, commandId, pauseId: requireId(input.pauseId, 128, 'pauseId') }
+    case 'bot-act': {
+      if (!Number.isSafeInteger(input.actionVersion) || input.actionVersion < 0 || !Number.isSafeInteger(input.botMoves) || input.botMoves < 0) fail('invalid-input', 'invalid bot move identity')
+      return { type: input.type, commandId, playerId: requireId(input.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'playerId'),
+        roundId: requireId(input.roundId, 128, 'roundId'), actionVersion: input.actionVersion, botMoves: input.botMoves, decision: normalizeBotDecision(input.decision) }
+    }
   }
+}
+
+/** Строи решението на бота наново от белия списък (като при действията на участниците). */
+function normalizeBotDecision(input: unknown): SvaraBotDecision {
+  if (!input || typeof input !== 'object') fail('invalid-input', 'decision required')
+  const decision = input as { kind?: unknown; action?: unknown }
+  if (decision.kind === 'look' || decision.kind === 'svara-join' || decision.kind === 'svara-decline') return { kind: decision.kind }
+  if (decision.kind !== 'act') fail('invalid-input', 'unknown bot decision')
+  const action = decision.action
+  if (!action || typeof action !== 'object') fail('invalid-input', 'action required')
+  const kind = (action as { kind?: unknown }).kind
+  if (typeof kind !== 'string' || !ACTION_KINDS.has(kind)) fail('invalid-input', `unknown action ${String(kind)}`)
+  return { kind: 'act', action: kind === 'bet' || kind === 'blind-bet' ? { kind, total: (action as { total?: unknown }).total as number } : ({ kind } as SvaraBettingAction) }
 }
 
 const isTerminal = (state: SvaraMatchState) => state.phase === 'finished' || state.phase === 'closed'
@@ -356,6 +395,44 @@ type MatchEntry = {
   /** Етап 3Б: краен срок за изчакване (липсва → без срок). Извън игровото състояние. */
   waitingDeadline?: SvaraWaitingDeadline
   stats: { applied: number; duplicate: number; rejected: number; totalMs: number; maxMs: number; lastMs: number }
+}
+
+/**
+ * Решение 6: приемане на човешка команда със стара ревизия. Всички условия трябва да са изпълнени заедно:
+ *  – мачът е по новите правила, върви и не е в пауза; командата е игрово действие на самия играч;
+ *  – раздаването (roundId) и конкретната възможност за действие (actionVersion) съвпадат с текущите;
+ *  – възможността е на ТОЗИ играч сега (негов ход / отворено решение за Свара / изборът „Покажи/Скрий“);
+ *  – периодът на човешко управление не е прекъсван: играчът не е заместен и за възможността няма планиран ход
+ *    на бота (поемането създава botTurn, който остава и след „Върни се“ — така върнатият не получава ново време);
+ *  – срокът на възможността съществува и не е изтекъл по сървърния часовник.
+ * Двойно действие е невъзможно: приетото действие сменя actionVersion/състоянието, а повторение със същия commandId
+ * е „дубликат“. Двигателят независимо проверява, че самото действие е позволено.
+ */
+function lateHumanCommandAllowed(entry: Pick<MatchEntry, 'state' | 'deadlines'>, playerId: string, command: SvaraMatchCommand, context: SvaraLateHumanContext | undefined, nowMs: number): boolean {
+  const { state } = entry
+  if (!context || typeof context.roundId !== 'string' || !Number.isSafeInteger(context.actionVersion)) return false
+  if (state.rulesVersion !== 2 || state.phase !== 'in-progress' || state.pause) return false
+  if (state.status[playerId] !== 'active' || state.botControlled!.includes(playerId)) return false
+  const view = describeSvaraLifecycle(state)
+  if (view.roundId === null || view.roundId !== context.roundId || view.actionVersion !== context.actionVersion) return false
+  let deadline: SvaraDeadline | undefined
+  switch (command.type) {
+    case 'look': case 'act':
+      if (view.actorId !== playerId || view.botTurn) return false
+      deadline = entry.deadlines.find((d) => d.kind === 'turn' && d.playerId === playerId && d.roundId === view.roundId && d.actionVersion === view.actionVersion)
+      break
+    case 'svara-join': case 'svara-decline':
+      if (!view.joining?.open || !view.joining.undecided.includes(playerId) || view.botTurn) return false
+      deadline = entry.deadlines.find((d) => d.kind === 'svara-joining' && d.roundId === view.roundId)
+      break
+    case 'reveal-cards': case 'hide-cards':
+      if (view.revealChoice?.decision !== 'pending' || view.revealChoice.winnerId !== playerId) return false
+      deadline = entry.deadlines.find((d) => d.kind === 'reveal-choice' && d.roundId === view.roundId)
+      break
+    default:
+      return false
+  }
+  return !!deadline && nowMs < deadline.deadlineAt
 }
 
 export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): SvaraMatchRuntime {
@@ -527,7 +604,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       return isTerminal(entryOf(matchId).state)
     },
 
-    executeParticipantCommand(matchId, actor, clientCommandId, command, expectedRevision, writeOptions) {
+    executeParticipantCommand(matchId, actor, clientCommandId, command, expectedRevision, writeOptions, lateContext) {
       const entry = entryOf(matchId)
       resolveUnconfirmed(entry, matchId) // 9Д.6: преди проверките по revision/идемпотентност
       const playerId = requireId(actor?.playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'actor.playerId')
@@ -544,7 +621,13 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       // Duplicates/conflicts go to the engine BEFORE the stale check: a retry
       // after a lost response must not debit chips again or become a new move.
       if (!alreadyProcessed && expectedRevision !== undefined && expectedRevision !== entry.revision) {
-        fail('stale-action', 'the match has advanced')
+        // Ревизията никога не се заобикаля глобално. Само две точно определени изключения при новите правила:
+        // „Върни се“ (Р6а — идемпотентно и независимо от реда) и закъсняла човешка команда, която изпълнява всички
+        // условия на решение 6 (виж lateHumanCommandAllowed). Бъдеща ревизия е винаги отказ.
+        const olderRevision = expectedRevision < entry.revision
+        const exempt = olderRevision && entry.state.rulesVersion === 2 &&
+          (normalized.type === 'request-return' || lateHumanCommandAllowed(entry, playerId, normalized, lateContext, now()))
+        if (!exempt) fail('stale-action', 'the match has advanced')
       }
       if (!alreadyProcessed && normalized.type !== 'join-seat' && (!entry.state.seats.includes(playerId) || entry.state.status[playerId] === 'exited')) {
         fail('not-a-participant', `${playerId} is not a participant of ${matchId}`)
@@ -597,6 +680,22 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     },
 
     getDeadlinesForServer(matchId) { return structuredClone(entryOf(matchId).deadlines) },
+    getDeadlineGeneration(matchId, kind) { return entryOf(matchId).deadlines.find((d) => d.kind === kind)?.generation ?? null },
+    getRulesFacts(matchId) {
+      const { state } = entryOf(matchId)
+      return { botRules: state.rulesVersion === 2, paused: state.rulesVersion === 2 && !!state.pause }
+    },
+    getBotChoices(matchId, request) {
+      const entry = entryOf(matchId)
+      const { state } = entry
+      const round = state.round
+      const betting = round && (round.kind === 'ordinary' || round.kind === 'svara') ? round.betting : null
+      const looked = !!betting && betting.looked.includes(request.playerId)
+      const options = request.kind === 'turn' ? describeSvaraMatchOptions(state, request.playerId) : null
+      return { matchId, kind: request.kind, playerId: request.playerId, roundId: request.roundId, actionVersion: request.actionVersion, botMoves: request.botMoves,
+        revision: entry.revision, strategy: state.botStrategy ?? 'aggressive', seed: state.botSeed ?? '', looked,
+        canLook: request.kind === 'turn' && !!betting && betting.toAct === request.playerId && !looked && state.status[request.playerId] === 'active', options }
+    },
     exportStoredMatchForServer(matchId) { return structuredClone(stored(matchId, entryOf(matchId))) },
 
     getLifecycleView(matchId) {
@@ -607,6 +706,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     getAutomaticCommand(matchId) {
       const { state } = entryOf(matchId)
       if (state.phase !== 'in-progress') return null
+      // Етап 3Б (Р8): докато трае паузата след напускане, нищо не се върти автоматично.
+      if (state.rulesVersion === 2 && state.pause) return null
       const round = state.round
       const view = describeSvaraLifecycle(state)
       if (view.atBoundary && view.readyPlayerIds.length < 2) return null

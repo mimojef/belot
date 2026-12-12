@@ -33,6 +33,8 @@
     "check:svara-bot-leave-stage2": "tsx scripts/checkSvaraBotLeaveStage2.ts",
     "check:svara-bot-storage-stage3a": "tsx scripts/checkSvaraBotStorageStage3A.ts",
     "check:svara-golden-runs-stage3a": "tsx scripts/checkSvaraGoldenRunsStage3A.ts",
+    "check:svara-bot-lifecycle-stage3b": "tsx scripts/checkSvaraBotLifecycleStage3B.ts",
+    "stress:svara-bot-lifecycle-stage3b": "tsx scripts/stressSvaraLifecycle3B.ts",
     "check:svara-dealing-2b37": "tsx scripts/checkSvaraDealing2B37.ts",
     "check:svara-showdown-2b376a": "tsx scripts/checkSvaraShowdown2B376A.ts",
     "check:svara-test-bots": "tsx scripts/checkSvaraTestBots.ts",

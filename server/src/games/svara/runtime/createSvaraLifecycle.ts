@@ -3,7 +3,10 @@ import { svaraEpochNow, type SvaraDeadline, type SvaraDeadlineKind } from './sva
 export { SVARA_TURN_MS, SVARA_JOIN_MS, SVARA_PRESENCE_WAIT_MS, SVARA_DEAL_ENTRY_ANIMATION_MS, SVARA_DEAL_CARD_ANIMATION_MS,
   SVARA_DEAL_CARDS_PER_PLAYER, svaraDealingAnimationMs, type SvaraDeadline, type SvaraDeadlineKind } from './svaraDeadlines.js'
 import type { SvaraPublicTable } from '../protocol/svaraSnapshotProtocol.js'
-import type { SvaraMatchRuntime, SvaraSystemCommand } from './svaraMatchRuntime.js'
+import { SvaraRuntimeError, type SvaraMatchRuntime, type SvaraSystemCommand } from './svaraMatchRuntime.js'
+import { SvaraMatchError, type SvaraBotDecision } from '../engine/svaraMatch.js'
+import { chooseMinimalSvaraBotDecision, type SvaraBotDecisionProvider } from './svaraBotMinimalDecision.js'
+import { svaraProgressCommandId, svaraTimerCommandId } from './svaraSystemCommandIds.js'
 import { SvaraPersistenceError } from './svaraPersistence.js'
 import { safeInvokeTimingHook, type MainThreadTimingHook } from '../../../monitoring/mainThreadTimingMetrics.js'
 
@@ -15,6 +18,24 @@ export interface SvaraClock {
 }
 
 type Entry = SvaraDeadline & { cancel: () => void }
+
+/**
+ * Етап 3Б: грешка на самия lifecycle (не на правилата и не на записа). Непознат вид срок, несъгласувано състояние
+ * или бот без позволено действие НИКОГА не се превръщат мълчаливо в друга команда (преди: непознат срок →
+ * `finish-presence-wait`). Не е „write-failed“, затова не води до безкраен retry.
+ */
+export class SvaraLifecycleError extends Error {
+  /** Срокът, чието изпълнение е пропаднало (попълва се от цикъла); по него се блокира само този срок до следващия опит. */
+  generation: number | null = null
+  deadlineKind: SvaraDeadlineKind | null = null
+  constructor(readonly code: 'unexpected-deadline' | 'inconsistent-deadline' | 'bot-decision-failed', message: string) {
+    super(message)
+    this.name = 'SvaraLifecycleError'
+  }
+}
+
+/** Грешка на правилата (двигателят или runtime-ът отказва командата) — различава се от грешка при запис. */
+const isRuleRejection = (cause: unknown): boolean => cause instanceof SvaraMatchError || cause instanceof SvaraRuntimeError
 
 /**
  * Етап 9Д.6: повторен опит за системна команда, чийто запис е пропаднал
@@ -74,11 +95,25 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   onError?: (cause: unknown) => void
   /** Етап 9Д.6: мачът е продължил след серия неуспешни системни записи (един ред при възстановяване). */
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
+  /**
+   * Етап 3Б: решението на заместващия бот за една възможност. Без него се ползва минималната детерминистична
+   * стратегия (само позволени действия); окончателните стратегии са Етап 3В. Хвърляне или непозволено решение →
+   * безопасен резервен ход от текущото състояние (Р4).
+   */
+  botDecision?: SvaraBotDecisionProvider
 }) {
+  const decide = deps.botDecision ?? chooseMinimalSvaraBotDecision
   const clock = deps.clock ?? realClock()
   const namespace = randomUUID()
   const schedules = new Map<string, Map<SvaraDeadlineKind, Entry>>()
   const continuations = new Map<string, () => void>()
+  // Решението на бота за командата, която е в изпълнение (най-много една на мач): повторен опит след пропаднал запис
+  // изпраща СЪЩОТО решение (същия отпечатък за същия идентификатор), дори стратегията да не е чиста функция.
+  const botDecisions = new Map<string, { commandId: string; decision: SvaraBotDecision }>()
+  // Изпълнение на срок, което пропадна по причина от lifecycle-а (напр. и стратегията, и резервният ход са отказани):
+  // срокът се блокира до момента на следващия опит (същият backoff като при отказан запис). Докато е блокиран, мачът
+  // не напредва автоматично и не се правят нови опити при всяка входяща команда — без hot loop и без спам в журнала.
+  const blocks = new Map<string, { kind: SvaraDeadlineKind; generation: number; until: number }>()
   const running = new Set<string>()
   // Етап 9Д.6: най-много ЕДИН чакащ retry на мач; серията неуспехи се нулира при успех.
   const retries = new Map<string, () => void>()
@@ -91,14 +126,33 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   }
   /** true → записът е пропаднал и е уместен повторен опит (сигурно или неясно неуспешен запис). */
   function isRetriable(cause: unknown): boolean {
-    return cause instanceof SvaraPersistenceError && cause.code === 'write-failed'
+    return (cause instanceof SvaraPersistenceError && cause.code === 'write-failed') || cause instanceof SvaraLifecycleError
   }
+  /** Блокът е „жив“, докато блокираният срок още е текущият (смяна на възможността/ход/връщане на човека го прекратява). */
+  function activeBlock(matchId: string): { kind: SvaraDeadlineKind; generation: number; until: number } | null {
+    const block = blocks.get(matchId)
+    if (!block) return null
+    if (runtime.hasMatch(matchId) && runtime.getDeadlineGeneration(matchId, block.kind) === block.generation) return block
+    blocks.delete(matchId)
+    return null
+  }
+  const blockedNow = (matchId: string): boolean => { const block = activeBlock(matchId); return !!block && clock.now() < block.until }
   function scheduleRetry(matchId: string, cause: unknown): void {
-    if (stopped || !isRetriable(cause) || retries.has(matchId) || !runtime.hasMatch(matchId)) return
+    if (stopped || !isRetriable(cause) || !runtime.hasMatch(matchId)) return
+    if (retries.has(matchId)) {
+      // Вече има чакащ retry: новата грешка от lifecycle-а само блокира срока до него (без нов таймер).
+      if (cause instanceof SvaraLifecycleError && cause.generation !== null && cause.deadlineKind !== null) {
+        blocks.set(matchId, { kind: cause.deadlineKind, generation: cause.generation, until: clock.now() + svaraSystemRetryDelayMs(failureStreaks.get(matchId)?.failures ?? 1) })
+      }
+      return
+    }
     const streak = failureStreaks.get(matchId) ?? { failures: 0, sinceMs: clock.now() }
     streak.failures += 1
     failureStreaks.set(matchId, streak)
     const delay = svaraSystemRetryDelayMs(streak.failures)
+    if (cause instanceof SvaraLifecycleError && cause.generation !== null && cause.deadlineKind !== null) {
+      blocks.set(matchId, { kind: cause.deadlineKind, generation: cause.generation, until: clock.now() + delay })
+    }
     const cancel = clock.schedule(() => {
       // Остарял retry (отменен/заменен) не прави нищо; актуалността се определя
       // от ТЕКУЩОТО състояние в sync() — няма запомнени команди.
@@ -114,6 +168,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     retries.set(matchId, cancel)
   }
   function noteSuccess(matchId: string): void {
+    blocks.delete(matchId)
     cancelRetry(matchId)
     const streak = failureStreaks.get(matchId)
     if (!streak) return
@@ -124,6 +179,8 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   function clear(matchId: string) {
     for (const entry of schedules.get(matchId)?.values() ?? []) entry.cancel()
     schedules.delete(matchId)
+    botDecisions.delete(matchId)
+    blocks.delete(matchId)
     cancelRetry(matchId)
     failureStreaks.delete(matchId)
   }
@@ -146,7 +203,11 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       const entry: Entry = { ...target, cancel: () => {} }
       entries.set(kind, entry)
       const fire = () => {
+        // Условие А (18.8): callback, вече чакащ на опашката на отменен/изместен срок, не прави нищо. Записът трябва да е
+        // същият обект И поколението му да е още текущото записано (паузата и смяната на ход дават ново поколение).
         if (stopped || schedules.get(matchId)?.get(kind) !== entry) return
+        if (!runtime.hasMatch(matchId)) { clear(matchId); return }
+        if (runtime.getDeadlineGeneration(matchId, kind) !== entry.generation) { refresh(matchId); return }
         if (clock.now() < entry.deadlineAt) { entry.cancel = clock.schedule(fire, entry.deadlineAt - clock.now()); return }
         try { sync(matchId) } catch (cause) { deps.onError?.(cause) }
       }
@@ -156,8 +217,13 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     else schedules.delete(matchId)
   }
 
-  function due(matchId: string): Entry | undefined {
-    return [...schedules.get(matchId)?.values() ?? []].filter((entry) => clock.now() >= entry.deadlineAt)
+  /**
+   * Изтеклият срок, който трябва да се изпълни първи: по (deadlineAt, generation). По време на паузата след
+   * напускане само нейният собствен срок е допустим — всички игрови срокове са замразени (записът им вече е изместен
+   * от планировчика; това е втора защита и срещу срок, изтекъл преди паузата и още непреработен).
+   */
+  function due(matchId: string, paused = false): Entry | undefined {
+    return [...schedules.get(matchId)?.values() ?? []].filter((entry) => clock.now() >= entry.deadlineAt && (!paused || entry.kind === 'exit-pause'))
       .sort((a, b) => a.deadlineAt - b.deadlineAt || a.generation - b.generation)[0]
   }
 
@@ -172,6 +238,69 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     try { deps.onChange(matchId, before) } catch (cause) { deps.onError?.(cause) }
   }
 
+  /** Изрично съпоставяне на вид срок → команда. Непознат или чужд за версията на правилата вид е грешка, не друга команда. */
+  function commandForDeadline(matchId: string, expired: Entry, botRules: boolean): SvaraSystemCommand {
+    const foreign = (): never => { throw new SvaraLifecycleError('unexpected-deadline', `deadline ${String(expired.kind)} does not belong to this match's rules`) }
+    switch (expired.kind) {
+      case 'turn': return { type: 'turn-timeout', playerId: expired.playerId!, roundId: expired.roundId!, actionVersion: expired.actionVersion }
+      case 'dealing': return { type: 'finish-dealing', roundId: expired.roundId! }
+      case 'svara-joining': return { type: 'close-svara-joining', roundId: expired.roundId! }
+      case 'reveal-choice': return { type: 'expire-reveal-choice', roundId: expired.roundId! }
+      case 'reveal-display': return { type: 'close-reveal-display', roundId: expired.roundId! }
+      case 'showdown-display': return { type: 'advance-showdown-display', roundId: expired.roundId! }
+      case 'payout-display': return { type: 'close-payout-display', roundId: expired.roundId! }
+      case 'absence-limit': return botRules ? foreign() : { type: 'absence-limit-expired', playerId: expired.playerId! }
+      case 'presence-wait': return botRules ? foreign() : { type: 'finish-presence-wait', winnerId: expired.playerId }
+      case 'exit-pause': {
+        if (!botRules) return foreign()
+        const pause = runtime.getLifecycleView(matchId).pause
+        if (!pause || JSON.stringify(['exit-pause', pause.id]) !== expired.key) throw new SvaraLifecycleError('inconsistent-deadline', 'exit-pause deadline does not match the state')
+        return { type: 'finish-exit-pause', pauseId: pause.id }
+      }
+      default:
+        throw new SvaraLifecycleError('unexpected-deadline', `unknown deadline kind ${String((expired as { kind?: unknown }).kind)}`)
+    }
+  }
+
+  /**
+   * Срокът `bot-action` → `bot-act`. Възможността се чете от СЪСТОЯНИЕТО при изпълнение (Р4), решението е на
+   * стратегията, а при непозволено решение или грешка в нея — безопасният минимален ход от същото състояние. Отказът на
+   * правилата не променя нищо (не е записан); отказът на записа (SQLite) се връща нагоре към retry-ното с backoff, а
+   * същото решение (стратегията е детерминистична по записаното семе) дава същата команда → «дубликат» при неясен COMMIT.
+   */
+  function runBotAction(matchId: string, expired: Entry, commandId: string, botRules: boolean): void {
+    if (!botRules) throw new SvaraLifecycleError('unexpected-deadline', 'bot-action deadline in a match under the old rules')
+    const view = runtime.getLifecycleView(matchId)
+    let request: { kind: 'turn' | 'join'; playerId: string; roundId: string; actionVersion: number; botMoves: number }
+    if (view.botTurn && view.botTurn.playerId === expired.playerId && view.botTurn.roundId === expired.roundId && view.botTurn.actionVersion === expired.actionVersion) {
+      request = { kind: 'turn', playerId: view.botTurn.playerId, roundId: view.botTurn.roundId, actionVersion: view.botTurn.actionVersion, botMoves: view.botTurn.botMoves }
+    } else if (!view.botTurn && expired.playerId && view.roundId === expired.roundId && view.botJoinPlayerIds?.[0] === expired.playerId) {
+      request = { kind: 'join', playerId: expired.playerId, roundId: view.roundId!, actionVersion: 0, botMoves: 0 }
+    } else throw new SvaraLifecycleError('inconsistent-deadline', 'bot-action deadline does not match the open bot opportunity')
+    const choices = runtime.getBotChoices(matchId, request)
+    const rejections: string[] = []
+    const act = (decision: SvaraBotDecision) => {
+      botDecisions.set(matchId, { commandId, decision })
+      try { system(matchId, { type: 'bot-act', ...request, decision }, commandId) } catch (cause) {
+        // Отказ на правилата: решението не е записано и не се пази. Отказ на записа: решението остава за повторния опит.
+        if (isRuleRejection(cause)) { botDecisions.delete(matchId); rejections.push(`${JSON.stringify(decision)}: ${(cause as Error).message}`) }
+        throw cause
+      }
+      botDecisions.delete(matchId)
+    }
+    const pending = botDecisions.get(matchId)
+    let decision: SvaraBotDecision | null = pending?.commandId === commandId ? pending.decision : null
+    if (!decision) { try { decision = decide(choices) } catch { decision = null } }
+    if (decision) {
+      try { return act(decision) } catch (cause) { if (!isRuleRejection(cause)) throw cause }
+    }
+    const fallback = chooseMinimalSvaraBotDecision(choices)
+    if (!decision || JSON.stringify(fallback) !== JSON.stringify(decision)) {
+      try { return act(fallback) } catch (cause) { if (!isRuleRejection(cause)) throw cause }
+    }
+    throw new SvaraLifecycleError('bot-decision-failed', `no allowed bot action for ${request.kind} of ${request.playerId}: ${rejections.join('; ')} | choices ${JSON.stringify({ ...choices, seed: undefined })}`)
+  }
+
   function sync(matchId: string): void {
     if (stopped || running.has(matchId) || !runtime.hasMatch(matchId)) return
     // An incoming packet may flush overdue work before a scheduled yield.
@@ -180,9 +309,15 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     running.add(matchId)
     try {
       runSteps(matchId)
-      noteSuccess(matchId)
+      // Докато има жив блок (срокът още чака следващия опит), чакащият retry и серията неуспехи се запазват.
+      if (!activeBlock(matchId)) noteSuccess(matchId)
     } catch (cause) {
       scheduleRetry(matchId, cause)
+      // Грешките от lifecycle-а се докладват първия път и после на всеки 20-и опит (без спам); retry-ят е активен и мълчи.
+      if (cause instanceof SvaraLifecycleError) {
+        const failures = failureStreaks.get(matchId)?.failures ?? 1
+        if (failures !== 1 && failures % SVARA_SYSTEM_RETRY_LOG_EVERY !== 0) return
+      }
       throw cause
     } finally { running.delete(matchId) }
   }
@@ -190,33 +325,37 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   function runSteps(matchId: string): void {
     for (let step = 0; step < 16; step++) {
       refresh(matchId) // semantic fence: discard callbacks from an old actor/phase/wait owner
-      const expired = due(matchId)
+      if (blockedNow(matchId)) return // пропаднало изпълнение на срок: чака своя backoff, нищо друго не напредва
+      const facts = runtime.getRulesFacts(matchId)
+      const expired = due(matchId, facts.paused)
       if (expired) {
-        let command: SvaraSystemCommand
-        if (expired.kind === 'turn') command = { type: 'turn-timeout', playerId: expired.playerId!, roundId: expired.roundId!, actionVersion: expired.actionVersion }
-        else if (expired.kind === 'dealing') command = { type: 'finish-dealing', roundId: expired.roundId! }
-        else if (expired.kind === 'svara-joining') command = { type: 'close-svara-joining', roundId: expired.roundId! }
-        else if (expired.kind === 'reveal-choice') command = { type: 'expire-reveal-choice', roundId: expired.roundId! }
-        else if (expired.kind === 'reveal-display') command = { type: 'close-reveal-display', roundId: expired.roundId! }
-        else if (expired.kind === 'showdown-display') command = { type: 'advance-showdown-display', roundId: expired.roundId! }
-        else if (expired.kind === 'payout-display') command = { type: 'close-payout-display', roundId: expired.roundId! }
-        else if (expired.kind === 'absence-limit') command = { type: 'absence-limit-expired', playerId: expired.playerId! }
-        else command = { type: 'finish-presence-wait', winnerId: expired.playerId }
+        // Новите правила: идентификаторът е функция на трайни данни (18.8) — същият след повторен опит и рестарт.
+        // Старите правила пазят точно предишния формат (пространство на инстанцията).
+        const commandId = facts.botRules ? svaraTimerCommandId(matchId, expired) : `${namespace}:timer:${expired.generation}`
         // IDs have their own system namespace. Failed transitions retain the
         // expired record: a retry cannot silently grant another 15s/5min.
-        system(matchId, command, `${namespace}:timer:${expired.generation}`)
+        try {
+          if (expired.kind === 'bot-action') runBotAction(matchId, expired, commandId, facts.botRules)
+          else system(matchId, commandForDeadline(matchId, expired, facts.botRules), commandId)
+        } catch (cause) {
+          if (cause instanceof SvaraLifecycleError) { cause.generation = expired.generation; cause.deadlineKind = expired.kind }
+          throw cause
+        }
         continue
       }
       const command = runtime.getAutomaticCommand(matchId)
       if (!command) return
-      system(matchId, command, `${namespace}:progress:${runtime.getMatchRevision(matchId)}`)
+      const revision = runtime.getMatchRevision(matchId)
+      system(matchId, command, facts.botRules ? svaraProgressCommandId(matchId, revision, command.type) : `${namespace}:progress:${revision}`)
     }
     refresh(matchId)
-    if (due(matchId) || runtime.getAutomaticCommand(matchId)) {
-      continuations.set(matchId, clock.defer(() => {
+    if (due(matchId, runtime.getRulesFacts(matchId).paused) || runtime.getAutomaticCommand(matchId)) {
+      const handle: () => void = clock.defer(() => {
+        if (continuations.get(matchId) !== handle) return // остарял continuation (вече отменен или заменен)
         continuations.delete(matchId)
         try { sync(matchId) } catch (cause) { deps.onError?.(cause) }
-      }))
+      })
+      continuations.set(matchId, handle)
     }
   }
 
@@ -226,8 +365,15 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       const serverNow = clock.now()
       return { type: 'svara_match_timing' as const, matchId, revision: runtime.getMatchRevision(matchId), serverNow,
         // Бюджетът за отсъствие се показва по местата от snapshot-а (absenceDeadlineAt), не тук.
-        deadlines: [...schedules.get(matchId)?.values() ?? []].filter((entry) => entry.kind !== 'absence-limit').map((entry) => ({ kind: entry.kind,
+        deadlines: [...schedules.get(matchId)?.values() ?? []].filter((entry) => entry.kind !== 'absence-limit' && entry.kind !== 'bot-action').map((entry) => ({ kind: entry.kind,
           deadlineAt: entry.deadlineAt, remainingMs: Math.max(0, entry.deadlineAt - serverNow), playerId: entry.playerId })) }
+    },
+    /** Размери на вътрешните структури — за тестове и диагностика (без данни от мачовете). */
+    diagnostics() {
+      let timers = 0
+      for (const entries of schedules.values()) timers += entries.size
+      return { matches: schedules.size, deadlineTimers: timers, continuations: continuations.size, retries: retries.size, failureStreaks: failureStreaks.size,
+        botDecisions: botDecisions.size, blocks: blocks.size }
     },
     exportDeadlines(matchId: string): SvaraDeadline[] {
       return [...schedules.get(matchId)?.values() ?? []].map(({ cancel: _cancel, ...data }) => ({ ...data }))
@@ -240,6 +386,8 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       for (const cancel of retries.values()) cancel()
       retries.clear()
       failureStreaks.clear()
+      botDecisions.clear()
+      blocks.clear()
     },
   }
 }
