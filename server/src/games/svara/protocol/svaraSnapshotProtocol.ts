@@ -522,6 +522,8 @@ export function createSvaraMatchSnapshotMessage(matchId: string, state: SvaraMat
 export const SVARA_SNAPSHOT_FORBIDDEN_KEYS: readonly string[] = Object.freeze([
   'hands', 'shownHands', 'points', 'ledger', 'processedCommands', 'fingerprint', 'deck', 'random', 'createDeck',
   'pending', 'acted', 'raiseLocked', 'firstActor', 'order', 'voluntary', 'deadMoneyFrom', 'stacks', 'config',
+  // Етап 3А (заместващи ботове): вътрешни полета на състоянието, които никога не се пращат на клиента.
+  'botSeed', 'botStrategy', 'botControlled', 'botTurn', 'departures', 'decidedWinner',
 ])
 
 function findForbiddenKey(value: unknown, path: string): string | null {

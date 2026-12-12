@@ -45,6 +45,10 @@ import {
 export type SvaraEntryPercent = 1 | 2 | 3 | 5
 export type SvaraStartMode = 'auto' | 'manual'
 export type SvaraSeatStatus = 'active' | 'absent' | 'exited' | 'eliminated'
+/** Стратегията на заместващите ботове (R10): фиксира се при старта на мача и не се променя до края му. */
+export type SvaraBotStrategy = 'cautious' | 'normal' | 'aggressive'
+export const SVARA_BOT_STRATEGIES: readonly SvaraBotStrategy[] = Object.freeze(['cautious', 'normal', 'aggressive'])
+export const SVARA_DEFAULT_BOT_STRATEGY: SvaraBotStrategy = 'aggressive'
 /** Общият бюджет за отсъствие на играч (виж runtime/svaraAbsenceBudget.ts): изразходвано + начало на текущото броене. */
 export type SvaraAbsenceClock = { usedMs: number; since: number | null }
 
@@ -315,6 +319,14 @@ export type SvaraMatchState = {
    * по-долу не съществува. Сървърът още не създава мачове с новите правила.
    */
   rulesVersion?: 2
+  /** Стратегията на ботовете за този мач (R10); задава се при старта и повече не се променя. */
+  botStrategy?: SvaraBotStrategy
+  /**
+   * Вътрешно семе на мача (16 hex): от него се извеждат закъсненията и решенията на ботовете (хеш от семето,
+   * мача, ревизията и поредния номер). Записва се в състоянието, затова е същото след всеки рестарт и повторен
+   * опит; никога не излиза към клиента.
+   */
+  botSeed?: string
   /** Участници, управлявани от заместващ бот (статусът им остава 'active'). */
   botControlled?: string[]
   /** Планираният ход на бота за отворения ход (R14) — остава и след „Върни се“. */
@@ -458,6 +470,10 @@ export type SvaraMatchEnv = {
    * разработката не приключи.
    */
   rulesVersion?: 2
+  /** Стратегия на заместващите ботове за мач, който стартира с тази команда (само с rulesVersion 2; по подразбиране агресивна). */
+  botStrategy?: SvaraBotStrategy
+  /** Само за тестове: фиксирано семе вместо случайно (иначе се тегли от криптографския източник при старта). */
+  botSeed?: string
 }
 
 export type SvaraMatchApplyResult = { state: SvaraMatchState; status: 'applied' | 'duplicate'; outcome: SvaraMatchOutcome }
@@ -759,6 +775,8 @@ function syncSvaraBotControl(state: SvaraMatchState): void {
 function assertSvaraBotControl(state: SvaraMatchState): void {
   const violation = (message: string) => fail('invariant-violation', message)
   if (state.rulesVersion !== 2) violation('rules version')
+  if (!SVARA_BOT_STRATEGIES.includes(state.botStrategy as SvaraBotStrategy)) violation('bot strategy')
+  if (typeof state.botSeed !== 'string' || !/^[0-9a-f]{16}$/.test(state.botSeed)) violation('bot seed')
   const controlled = state.botControlled
   if (!Array.isArray(controlled) || new Set(controlled).size !== controlled.length
     || controlled.some((id) => !state.seats.includes(id) || state.status[id] !== 'active')) violation('bot controlled players')
@@ -1326,6 +1344,12 @@ function shuffleSeatsForStart(seats: readonly string[], random: SvaraRandomSourc
   return [...order, ...remaining]
 }
 
+/** Случайно семе на мача от криптографския източник — независимо от източника за раздаване (не променя неговата последователност). */
+function createBotSeed(): string {
+  const random = createCryptoSvaraRandomSource()
+  return Array.from({ length: 4 }, () => random.nextInt(65536).toString(16).padStart(4, '0')).join('')
+}
+
 function startMatch(ctx: Ctx): void {
   const { state } = ctx
   const random = ctx.env.random ?? createCryptoSvaraRandomSource()
@@ -1344,6 +1368,8 @@ function startMatch(ctx: Ctx): void {
   state.firstDealerId = state.seats[random.nextInt(state.seats.length)]!
   if (ctx.env.rulesVersion === 2) {
     state.rulesVersion = 2
+    state.botStrategy = ctx.env.botStrategy ?? SVARA_DEFAULT_BOT_STRATEGY
+    state.botSeed = ctx.env.botSeed ?? createBotSeed()
     state.botControlled = []
     state.botTurn = null
     state.departures = []

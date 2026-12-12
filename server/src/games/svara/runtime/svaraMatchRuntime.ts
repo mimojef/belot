@@ -36,6 +36,7 @@
 // на една маса → един процес) или външна координация.
 
 import { performance } from 'node:perf_hooks'
+import { createHash } from 'node:crypto'
 import { planSvaraDeadlines, svaraEpochNow, type SvaraDeadline } from './svaraDeadlines.js'
 import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
 import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraSaveOptions, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
@@ -50,6 +51,7 @@ import {
   createSvaraMatchPlayerView,
   describeSvaraMatchOptions,
   describeSvaraLifecycle,
+  type SvaraBotStrategy,
   type SvaraEntryPercent,
   type SvaraMatchConfig,
   type SvaraMatchCommand,
@@ -179,6 +181,20 @@ export type SvaraRuntimeOptions = {
   seatOrder?: SvaraRandomSource
   persistence?: SvaraMatchPersistence
   now?: () => number
+  /**
+   * Само за тестове: източник [0, 1) за случайните закъснения на ботовете. Без него закъснението е
+   * детерминистична функция на (тайна на инстанцията, мач, ревизия): повторен опит на същата команда
+   * (неуспешен или с неясен COMMIT) планира същия срок, а отвън то не може да се предвиди.
+   */
+  delayRandom?: () => number
+  /**
+   * ЗАБРАНЕНО В PRODUCTION (Етапи 3–6, докато новите правила не са готови — И2). Мачовете, които
+   * стартират през този runtime, са по новите правила (rulesVersion 2). Production кодът
+   * (createSvaraLobby, createPersistentSvaraLobby) никога не го подава — проверява се от тест.
+   * Версията се определя при старта на мача и се запазва в състоянието му: след рестарт и дори без
+   * тази опция съществуващият мач продължава по новите правила (раздел 18, решение 4).
+   */
+  botRulesForTests?: { strategy?: SvaraBotStrategy }
 }
 
 export type SvaraRegisterMatchInput = {
@@ -345,7 +361,21 @@ type MatchEntry = {
 export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): SvaraMatchRuntime {
   // Собствено състояние за всяка инстанция — без глобални променливи на модула.
   const matches = new Map<string, MatchEntry>()
-  const env: SvaraMatchEnv = { ...(options.random ? { random: options.random } : {}), ...(options.seatOrder ? { seatOrder: options.seatOrder } : {}) }
+  // Затворено по подразбиране: тестовите правила се допускат САМО при изричното SVARA_BOT_RULES_TEST=1 и никога при
+  // NODE_ENV=production. Липсващ NODE_ENV (сървър без настроена среда) сам по себе си не отваря режима.
+  if (options.botRulesForTests && (process.env.NODE_ENV === 'production' || process.env.SVARA_BOT_RULES_TEST !== '1')) throw new Error('botRulesForTests is forbidden outside explicit test mode')
+  const env: SvaraMatchEnv = { ...(options.random ? { random: options.random } : {}), ...(options.seatOrder ? { seatOrder: options.seatOrder } : {}),
+    ...(options.botRulesForTests ? { rulesVersion: 2 as const, ...(options.botRulesForTests.strategy ? { botStrategy: options.botRulesForTests.strategy } : {}) } : {}) }
+  /**
+   * Закъснението на бота за кандидата с тази ревизия: хеш от семето НА МАЧА (записано в състоянието), мача,
+   * ревизията и номера на тегленето. Няма тайна на процеса — след повторен опит, рестарт преди COMMIT и
+   * възстановяване кандидатът получава същото закъснение; вече записан срок не се планира отново изобщо.
+   */
+  const delaySource = (matchId: string, revision: number, seed: string | undefined): (() => number) => {
+    if (options.delayRandom) return options.delayRandom
+    let draw = 0
+    return () => createHash('sha256').update(`${seed ?? ''}\0${matchId}\0${revision}\0${draw++}`).digest().readUInt32BE(0) / 4294967296
+  }
   const now = options.now ?? svaraEpochNow
   const writing = new Set<string>()
   // Етап 9Д.6: запис с НЕЯСЕН резултат (COMMIT изпълнен, транзакцията затворена). Докато
@@ -394,7 +424,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         const revision = entry.revision + 1
         // Общият бюджет за отсъствие: отваря/затваря часовниците по новите статуси.
         updateSvaraAbsenceClocks(result.state, at)
-        const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at)
+        const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at, delaySource(matchId, revision, result.state.botSeed))
         // The candidate remains private until the synchronous SQLite COMMIT returns.
         // Failure leaves state, revision, IDs and absolute deadlines untouched.
         const candidate = stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline })

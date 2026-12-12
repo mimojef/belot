@@ -18,8 +18,13 @@ const amounts = (value: unknown, ids: string[]) => object(value) && Object.entri
 const exactKeys = (value: Record<string, unknown>, keys: string[]) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key))
 const actions = ['fold', 'call', 'all-in', 'no-bet', 'stay-blind', 'bet', 'blind-bet']
 const participantTypes = ['join-seat', 'leave-seat', 'start-match', 'look', 'act', 'svara-join', 'svara-decline', 'request-return', 'exit', 'reveal-cards', 'hide-cards']
-const systemTypes = ['start-next-round', 'svara-start', 'advance-allin-svara', 'absence-expired', 'absence-limit-expired', 'set-absent', 'activate-returns', 'turn-timeout', 'close-svara-joining', 'finish-presence-wait', 'expire-reveal-choice', 'close-reveal-display', 'finish-dealing', 'advance-showdown-display', 'close-payout-display']
-const ledgerTypes = ['absence-pot-award', 'abandoned-pot-removed', 'starting-chips', 'entry', 'bet', 'svara-join-fee', 'carry-in', 'uncalled-return', 'pot-award', 'pot-lock', 'pot-carry', 'pot-split', 'split-remainder-removed', 'exit-removed']
+const systemTypes = ['start-next-round', 'svara-start', 'advance-allin-svara', 'absence-expired', 'absence-limit-expired', 'set-absent', 'activate-returns', 'turn-timeout', 'close-svara-joining', 'finish-presence-wait', 'expire-reveal-choice', 'close-reveal-display', 'finish-dealing', 'advance-showdown-display', 'close-payout-display', 'bot-act', 'finish-exit-pause']
+/** Само при новите правила (rulesVersion 2) — Етапи 1–3. */
+const botRulesSystemTypes = ['bot-act', 'finish-exit-pause']
+const botRulesDeadlineKinds = ['bot-action', 'exit-pause']
+const botStrategies = ['cautious', 'normal', 'aggressive']
+const botDecisionKinds = ['look', 'act', 'svara-join', 'svara-decline']
+const ledgerTypes = ['absence-pot-award', 'abandoned-pot-removed', 'starting-chips', 'entry', 'bet', 'svara-join-fee', 'carry-in', 'uncalled-return', 'pot-award', 'pot-lock', 'pot-carry', 'pot-split', 'split-remainder-removed', 'exit-removed', 'exit-share', 'forfeit-award']
 
 function hands(value: unknown, players: string[], full: boolean): void {
   require(object(value))
@@ -73,6 +78,31 @@ function betting(value: any, players: string[]): void {
     integer(item.total) && integer(item.added) && typeof item.allIn === 'boolean' && typeof item.blind === 'boolean')
 }
 
+/**
+ * Новите правила (Етапи 1–2): формата на полетата, които старите записи нямат. Старият запис не бива да
+ * носи нито едно от тях (и обратно: мач по новите правила ги има всички). Версията на правилата се
+ * определя при реалния старт и не се сменя до края на мача.
+ */
+function validateBotRulesFields(s: any, started: boolean): void {
+  const keys = ['rulesVersion', 'botStrategy', 'botSeed', 'botControlled', 'botTurn', 'departures', 'pause', 'decidedWinner']
+  if (s.rulesVersion === undefined) {
+    require(keys.every((key) => s[key] === undefined) && s.finishReason !== 'opponent-left')
+    return
+  }
+  require(s.rulesVersion === 2 && started && botStrategies.includes(s.botStrategy) && typeof s.botSeed === 'string' && /^[0-9a-f]{16}$/.test(s.botSeed) && subset(s.botControlled, s.seats))
+  require(s.botTurn === null || (object(s.botTurn) && exactKeys(s.botTurn, ['playerId', 'roundId', 'actionVersion', 'botMoves'])
+    && member(s.botTurn.playerId, s.seats) && text(s.botTurn.roundId) && integer(s.botTurn.actionVersion) && integer(s.botTurn.botMoves)))
+  require(Array.isArray(s.departures) && s.departures.length <= s.config.capacity)
+  for (const departure of s.departures) {
+    require(object(departure) && exactKeys(departure, ['playerId', 'free', 'transfers', 'remainder', 'remainderTo']) && member(departure.playerId, s.seats)
+      && integer(departure.free) && integer(departure.remainder) && (departure.remainderTo === null || member(departure.remainderTo, s.seats)) && Array.isArray(departure.transfers))
+    for (const transfer of departure.transfers) require(object(transfer) && exactKeys(transfer, ['playerId', 'amount']) && member(transfer.playerId, s.seats) && integer(transfer.amount) && transfer.amount > 0)
+  }
+  require(s.pause === null || (object(s.pause) && exactKeys(s.pause, ['id', 'departureIndexes']) && text(s.pause.id) && s.pause.id.length <= 64
+    && Array.isArray(s.pause.departureIndexes) && s.pause.departureIndexes.length > 0 && s.pause.departureIndexes.every((index: unknown) => integer(index))))
+  require(s.decidedWinner === null || (object(s.decidedWinner) && exactKeys(s.decidedWinner, ['playerId', 'byBot']) && member(s.decidedWinner.playerId, s.seats) && typeof s.decidedWinner.byBot === 'boolean'))
+}
+
 function validateStructure(state: SvaraMatchState): void {
   const s: any = state
   require(object(s.config) && [2, 3, 4].includes(s.config.capacity) && [1, 2, 3, 5].includes(s.config.entryPercent) && ['auto', 'manual'].includes(s.config.startMode))
@@ -105,7 +135,8 @@ function validateStructure(state: SvaraMatchState): void {
   for (const field of ['firstDealerId', 'ordinaryDealerId', 'winnerId']) require(s[field] === null || member(s[field], s.seats))
   require(!started || member(s.firstDealerId, s.seats))
   require(s.phase !== 'in-progress' || s.winnerId === null)
-  require(subset(s.pendingReturns, s.seats) && [null, 'prolonged-absence', 'all-absent'].includes(s.finishReason))
+  require(subset(s.pendingReturns, s.seats) && [null, 'prolonged-absence', 'all-absent', 'opponent-left'].includes(s.finishReason))
+  validateBotRulesFields(s, started)
   // Незадължително (по-стар запис го няма): часовниците на бюджета за отсъствие.
   require(s.absence === undefined || (object(s.absence) && Object.entries(s.absence).every(([id, clock]: [string, any]) =>
     s.seats.includes(id) && object(clock) && exactKeys(clock, ['usedMs', 'since']) && integer(clock.usedMs) && (clock.since === null || (integer(clock.since) && clock.since > 0)))))
@@ -171,6 +202,11 @@ function validateStructure(state: SvaraMatchState): void {
     const command = JSON.parse(record.fingerprint), space = JSON.parse(key), outcome = record.outcome
     require(Array.isArray(space) && (space[0] === 'p' ? space.length === 3 && text(space[1]) && text(space[2]) && participantTypes.includes(command.type) && command.playerId === space[1] :
       space[0] === 's' && space.length === 2 && text(space[1]) && systemTypes.includes(command.type)))
+    if (botRulesSystemTypes.includes(command.type)) {
+      require(s.rulesVersion === 2)
+      if (command.type === 'bot-act') require(member(command.playerId, s.seats) && text(command.roundId) && integer(command.actionVersion) && integer(command.botMoves) && object(command.decision) && botDecisionKinds.includes(command.decision.kind))
+      else require(text(command.pauseId))
+    }
     require(command.commandId === key && outcome.commandId === key && outcome.type === command.type && strings(outcome.completedRounds))
     require(outcome.ledgerSeqFrom === null ? outcome.ledgerSeqTo === null : integer(outcome.ledgerSeqFrom) && outcome.ledgerSeqFrom > 0 &&
       integer(outcome.ledgerSeqTo) && outcome.ledgerSeqTo >= outcome.ledgerSeqFrom && outcome.ledgerSeqTo <= s.ledger.length)
@@ -230,13 +266,15 @@ export function validateSvaraStoredMatch(value: unknown, full = true): asserts v
     assertSvaraMatchInvariants(state)
     const kinds = new Set<string>(), generations = new Set<number>(), view = describeSvaraLifecycle(state)
     for (const d of snapshot.deadlines) {
-      require(object(d) && state.phase === 'in-progress' && d.phase === 'in-progress' && ['dealing', 'turn', 'svara-joining', 'presence-wait', 'reveal-choice', 'reveal-display', 'showdown-display', 'payout-display', 'absence-limit'].includes(d.kind) && !kinds.has(d.kind))
+      require(object(d) && state.phase === 'in-progress' && d.phase === 'in-progress' && ['dealing', 'turn', 'svara-joining', 'presence-wait', 'reveal-choice', 'reveal-display', 'showdown-display', 'payout-display', 'absence-limit', ...botRulesDeadlineKinds].includes(d.kind) && !kinds.has(d.kind))
+      require(state.rulesVersion === 2 ? d.kind !== 'presence-wait' && d.kind !== 'absence-limit' : !botRulesDeadlineKinds.includes(d.kind))
       require(text(d.key) && integer(d.deadlineAt) && d.deadlineAt > 0 && integer(d.generation) && d.generation > 0 && d.generation <= snapshot.deadlineSequence && !generations.has(d.generation))
       require(integer(d.baseRevision) && d.baseRevision <= snapshot.revision && integer(d.actionVersion) && (d.roundId === null || text(d.roundId)))
       require(d.playerId === (d.kind === 'turn' ? view.actorId : d.kind === 'presence-wait' ? view.readyPlayerIds[0] ?? null
         : d.kind === 'absence-limit' ? svaraAbsenceLimitTarget(state)?.playerId ?? null
-        : d.kind === 'reveal-choice' || d.kind === 'reveal-display' ? view.revealChoice?.winnerId ?? null : null))
-      if (d.kind === 'dealing' || d.kind === 'turn' || d.kind === 'svara-joining' || d.kind === 'reveal-choice' || d.kind === 'reveal-display' || d.kind === 'showdown-display' || d.kind === 'payout-display') {
+        : d.kind === 'reveal-choice' || d.kind === 'reveal-display' ? view.revealChoice?.winnerId ?? null
+        : d.kind === 'bot-action' ? view.botTurn?.playerId ?? view.botJoinPlayerIds?.[0] ?? null : null))
+      if (d.kind === 'dealing' || d.kind === 'turn' || d.kind === 'svara-joining' || d.kind === 'reveal-choice' || d.kind === 'reveal-display' || d.kind === 'showdown-display' || d.kind === 'payout-display' || d.kind === 'bot-action' || d.kind === 'exit-pause') {
         require(d.roundId === view.roundId && d.actionVersion === view.actionVersion)
       }
       kinds.add(d.kind); generations.add(d.generation)
