@@ -15,18 +15,94 @@ export type SvaraMatchSnapshotStore = SvaraMatchPersistence & {
   getCommitmentScanModeForServer(): SvaraCommitmentScanMode
 }
 
+/**
+ * Строгият replacer: отказва стойности, които JSON губи мълчаливо (undefined, функции, символи, bigint, не-безопасни числа,
+ * toJSON, класове). Поведението е същото като преди Етап 3Г — само се прилага върху части на записа (виж по-долу).
+ */
+function strictReplacer(this: unknown, key: string, value: unknown): unknown {
+  const original: unknown = (this as Record<string, unknown>)[key]
+  if (original !== value) throw new Error() // includes custom toJSON transformations
+  if (original === undefined || typeof original === 'function' || typeof original === 'symbol' || typeof original === 'bigint') throw new Error()
+  if (typeof original === 'number' && !Number.isSafeInteger(original)) throw new Error()
+  if (original && typeof original === 'object' && !Array.isArray(original) &&
+    Object.getPrototypeOf(original) !== Object.prototype && Object.getPrototypeOf(original) !== null) throw new Error()
+  return value
+}
+const strictStringify = (value: unknown): string => {
+  const json = JSON.stringify(value, strictReplacer)
+  if (json === undefined) throw new Error()
+  return json
+}
+
+/**
+ * Етап 3Г: КЕШ НА ДЪЛБОКО ЗАМРАЗЕНИТЕ елементи на архивите (дневник, история, обработени команди). След commit двигателят
+ * замразява тези записи рекурсивно — те вече не могат да се променят — затова техният JSON се строи веднъж и се
+ * преизползва при всеки следващ запис (преди: целият архив се обхождаше със строгия replacer при ВСЯКА команда, около 70%
+ * от цената на сериализацията при дълъг мач). Кешът е по идентичност на обекта (WeakMap): нищо не се държи след
+ * освобождаване на мача. Не-замразени (или частично замразени) елементи НЕ се кешират и се сериализират всеки път.
+ * Резултатът е БАЙТ-ИДЕНТИЧЕН със строгия JSON.stringify на целия запис (доказва се от теста на Етап 3Г).
+ */
+const elementJsonCache = new WeakMap<object, string>()
+function isDeepFrozen(value: unknown): boolean {
+  if (value === null || typeof value !== 'object') return true
+  if (!Object.isFrozen(value)) return false
+  for (const key of Object.keys(value)) if (!isDeepFrozen((value as Record<string, unknown>)[key])) return false
+  return true
+}
+function elementJson(element: unknown): string {
+  if (element !== null && typeof element === 'object') {
+    const hit = elementJsonCache.get(element)
+    if (hit !== undefined) return hit
+    const json = strictStringify(element)
+    if (isDeepFrozen(element)) elementJsonCache.set(element, json)
+    return json
+  }
+  return strictStringify(element)
+}
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === 'object' && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+/** Архивите на състоянието: масив (дневник, история) или запис по идентификатор (обработени команди). */
+const ARCHIVE_KEYS: ReadonlySet<string> = new Set(['ledger', 'history', 'processedCommands'])
+/** Кешът на „ключ:стойност“ за записите на обработените команди (ключът е свързан с обекта: един запис — един ключ). */
+const memberJsonCache = new WeakMap<object, { key: string; json: string }>()
+function memberJson(key: string, element: unknown): string {
+  if (element !== null && typeof element === 'object') {
+    const hit = memberJsonCache.get(element)
+    if (hit !== undefined && hit.key === key) return hit.json
+    const json = `${JSON.stringify(key)}:${elementJson(element)}`
+    if (elementJsonCache.has(element)) memberJsonCache.set(element, { key, json }) // само за напълно замразени елементи
+    return json
+  }
+  return `${JSON.stringify(key)}:${strictStringify(element)}`
+}
+function archiveJson(value: unknown): string {
+  // Контейнерите на архивите се замразяват от двигателя след commit; незамразен контейнер (клонинг, JSON) → стария път.
+  if (!Object.isFrozen(value)) return strictStringify(value)
+  if (Array.isArray(value)) {
+    const parts: string[] = []
+    for (let i = 0; i < value.length; i++) parts.push(elementJson(value[i])) // индексен обход: дупките са undefined → отказ (като JSON.stringify)
+    return `[${parts.join(',')}]`
+  }
+  if (isPlainObject(value)) {
+    const parts: string[] = []
+    for (const key of Object.keys(value)) parts.push(memberJson(key, value[key]))
+    return `{${parts.join(',')}}`
+  }
+  return strictStringify(value)
+}
+function stateJson(state: unknown): string {
+  if (!isPlainObject(state)) return strictStringify(state)
+  return `{${Object.keys(state).map((key) => `${JSON.stringify(key)}:${ARCHIVE_KEYS.has(key) ? archiveJson(state[key]) : strictStringify(state[key])}`).join(',')}}`
+}
+function snapshotJson(snapshot: unknown): string {
+  if (!isPlainObject(snapshot)) return strictStringify(snapshot)
+  return `{${Object.keys(snapshot).map((key) => `${JSON.stringify(key)}:${key === 'state' ? stateJson(snapshot[key]) : strictStringify(snapshot[key])}`).join(',')}}`
+}
+
 /** Reject lossy JSON values instead of silently dropping hidden game data. */
 export function serializeSvaraStoredMatch(snapshot: SvaraStoredMatch): string {
   try {
-    const json = JSON.stringify(snapshot, function (key, value: unknown) {
-      const original: unknown = (this as Record<string, unknown>)[key]
-      if (original !== value) throw new Error() // includes custom toJSON transformations
-      if (original === undefined || typeof original === 'function' || typeof original === 'symbol' || typeof original === 'bigint') throw new Error()
-      if (typeof original === 'number' && !Number.isSafeInteger(original)) throw new Error()
-      if (original && typeof original === 'object' && !Array.isArray(original) &&
-        Object.getPrototypeOf(original) !== Object.prototype && Object.getPrototypeOf(original) !== null) throw new Error()
-      return value
-    })
+    const json = snapshotJson(snapshot)
     validateSvaraStoredMatch(snapshot, false)
     return json
   } catch { throw new SvaraPersistenceError('invalid-snapshot') }

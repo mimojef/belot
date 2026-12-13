@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import { svaraEpochNow, type SvaraDeadline, type SvaraDeadlineKind } from './svaraDeadlines.js'
 export { SVARA_TURN_MS, SVARA_JOIN_MS, SVARA_PRESENCE_WAIT_MS, SVARA_DEAL_ENTRY_ANIMATION_MS, SVARA_DEAL_CARD_ANIMATION_MS,
   SVARA_DEAL_CARDS_PER_PLAYER, svaraDealingAnimationMs, type SvaraDeadline, type SvaraDeadlineKind } from './svaraDeadlines.js'
@@ -44,6 +45,18 @@ const isRuleRejection = (cause: unknown): boolean => cause instanceof SvaraMatch
  * 0,5 → 1 → 2 → 4 → 8 → 15 s (таван), без блокиращо чакане (системните записи
  * са с busy_timeout 0 за самия запис). Само по тези константи — без други таймери.
  */
+/**
+ * Етап 3Г: бюджет на работата на таймерите на lifecycle-а — най-много SVARA_LIFECYCLE_TICK_BUDGET_MS ms работа в
+ * прозорец от SVARA_LIFECYCLE_TICK_WINDOW_MS ms реално време. Когато много мачове имат съвпадащи срокове, Node изпълнява
+ * таймерите им един след друг без да върне управлението; всеки callback е отделен запис (до десетки ms), а сборът
+ * блокира цикъла (при 50 мача — стотици ms). След изразходване на бюджета останалите callback-и се отлагат до края на
+ * прозореца (обикновен таймер, не активно чакане), така че цикълът да обслужва вход/изход между тях. Закъснението на
+ * срок е най-много един прозорец (под 50 ms при срокове от секунди). Редът на командите в мача не се променя (всеки
+ * callback пак преглежда състоянието и изпълнява само изтеклото). Докато бюджетът не е надхвърлен, не се създава нищо
+ * допълнително (поведението е същото като преди). 0 изключва бюджета (за сравнение при измерване).
+ */
+export const SVARA_LIFECYCLE_TICK_BUDGET_MS = 20
+export const SVARA_LIFECYCLE_TICK_WINDOW_MS = 50
 export const SVARA_SYSTEM_RETRY_BASE_MS = 500
 export const SVARA_SYSTEM_RETRY_MAX_MS = 15_000
 /** Ограничено логване: първата грешка и после на всеки 20-и неуспешен опит. */
@@ -102,7 +115,21 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
    * резервен ход от текущото състояние (Р4). Договорът за чистота е в раздел 18.9.
    */
   botDecision?: SvaraBotDecisionProvider
+  /** Етап 3Г: бюджет на тик в ms (подразбиране SVARA_LIFECYCLE_TICK_BUDGET_MS; 0 — без бюджет). */
+  tickBudgetMs?: number
 }) {
+  const tickBudgetMs = deps.tickBudgetMs ?? SVARA_LIFECYCLE_TICK_BUDGET_MS
+  // Прозорецът се мери по часовника на lifecycle-а (реален в production, управляем в тестовете — иначе виртуалното време
+  // би течало без реално и отложеният срок би се отлагал безкрай), а работата — в реално процесорно време (performance.now).
+  let windowStartedAt = Number.NEGATIVE_INFINITY
+  let windowUsedMs = 0
+  let deferredFires = 0
+  /** Изразходваното от бюджета в текущия прозорец; при изтекъл прозорец — нов (тук се решава и колко остава до края му). */
+  function budgetWindow(): { exhausted: boolean; untilEndMs: number } {
+    const now = clock.now()
+    if (now - windowStartedAt >= SVARA_LIFECYCLE_TICK_WINDOW_MS) { windowStartedAt = now; windowUsedMs = 0 }
+    return { exhausted: tickBudgetMs > 0 && windowUsedMs >= tickBudgetMs, untilEndMs: Math.max(1, Math.ceil(windowStartedAt + SVARA_LIFECYCLE_TICK_WINDOW_MS - now)) }
+  }
   const decide = deps.botDecision ?? decideSvaraBot
   const clock = deps.clock ?? realClock()
   const namespace = randomUUID()
@@ -210,7 +237,11 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
         if (!runtime.hasMatch(matchId)) { clear(matchId); return }
         if (runtime.getDeadlineGeneration(matchId, kind) !== entry.generation) { refresh(matchId); return }
         if (clock.now() < entry.deadlineAt) { entry.cancel = clock.schedule(fire, entry.deadlineAt - clock.now()); return }
-        try { sync(matchId) } catch (cause) { deps.onError?.(cause) }
+        // Бюджетът е изчерпан от други мачове → до края на прозореца (редът в мача не се променя: fire пак проверява състоянието).
+        const window = budgetWindow()
+        if (window.exhausted) { deferredFires++; entry.cancel = clock.schedule(fire, window.untilEndMs); return }
+        const started = performance.now()
+        try { sync(matchId) } catch (cause) { deps.onError?.(cause) } finally { if (tickBudgetMs > 0) windowUsedMs += performance.now() - started }
       }
       entry.cancel = clock.schedule(fire, Math.max(0, entry.deadlineAt - clock.now()))
     }
@@ -374,7 +405,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       let timers = 0
       for (const entries of schedules.values()) timers += entries.size
       return { matches: schedules.size, deadlineTimers: timers, continuations: continuations.size, retries: retries.size, failureStreaks: failureStreaks.size,
-        botDecisions: botDecisions.size, blocks: blocks.size }
+        botDecisions: botDecisions.size, blocks: blocks.size, deferredFires }
     },
     exportDeadlines(matchId: string): SvaraDeadline[] {
       return [...schedules.get(matchId)?.values() ?? []].map(({ cancel: _cancel, ...data }) => ({ ...data }))

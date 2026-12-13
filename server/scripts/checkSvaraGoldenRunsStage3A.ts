@@ -107,7 +107,8 @@ for (let seed = 1; seed <= TOTAL; seed++) {
   const orderRandom = mulberry32(seed + 77)
   const runtime = createSvaraMatchRuntime({ persistence, now: clock.now,
     random: { nextInt: (max: number) => Math.floor(dealRandom() * max) }, seatOrder: { nextInt: (max: number) => Math.floor(orderRandom() * max) } })
-  const lifecycle = createSvaraLifecycle(runtime, { clock, onChange: () => {}, onError: (cause) => digests.push(`L:${(cause as { code?: string })?.code ?? String(cause).slice(0, 40)}`) })
+  // tickBudgetMs: 0 — златната проба сравнява с поведението отпреди бюджета на Етап 3Г: бюджетът при бавен запис (≥ 20 ms) отлага срок и променя реда на стъпките на теста (не данните на играта).
+  const lifecycle = createSvaraLifecycle(runtime, { clock, tickBudgetMs: 0, onChange: () => {}, onError: (cause) => digests.push(`L:${(cause as { code?: string })?.code ?? String(cause).slice(0, 40)}`) })
   let serial = 0
   const run = (playerId: string, command: Record<string, unknown>): void => {
     try { lifecycle.sync(matchId) } catch (cause) { digests.push(`S:${(cause as { code?: string })?.code ?? 'x'}`) }
