@@ -53,8 +53,18 @@ const GCM_IV_LENGTH = 12
 const GCM_AUTH_TAG_LENGTH = 16
 const LOCATOR_PURPOSE = 'registration-verification-page'
 
+// Ключът е детерминиран за даден secret (константен salt) — изчислява се веднъж
+// на процес, а не scryptSync (~50 ms в главната нишка) при всяко издаване и
+// всяко отваряне на страницата за потвърждение. Алгоритъмът и резултатът са същите.
+const derivedLocatorKeys = new Map<string, Buffer>()
+
 function deriveLocatorKey(registrationSecret: string): Buffer {
-  return scryptSync(registrationSecret, KEY_DERIVATION_SALT, AES_KEY_LENGTH)
+  let key = derivedLocatorKeys.get(registrationSecret)
+  if (key === undefined) {
+    key = scryptSync(registrationSecret, KEY_DERIVATION_SALT, AES_KEY_LENGTH)
+    derivedLocatorKeys.set(registrationSecret, key)
+  }
+  return key
 }
 
 type LocatorPayload = {

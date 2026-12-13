@@ -351,7 +351,7 @@ import {
   createTournamentAdminStore,
   type TournamentIntegrityState,
 } from './tournament/tournamentAdmin.js'
-import { createPasswordHash, verifyPassword } from './db/authHelpers.js'
+import { createPasswordHash, PasswordHashOverloadedError, verifyPassword } from './db/authHelpers.js'
 import { importBotProfilesCatalog } from './db/importBotProfilesCatalog.js'
 import { createMatchEconomyStore, setMatchPrizeResolver, type HeldPayoutRecord } from './db/matchEconomyStore.js'
 import { computeLudoFormulaPrize, createLudoEconomyStore, type LudoFinishSettlement } from './db/ludoEconomyStore.js'
@@ -11447,6 +11447,32 @@ function sendJsonResponse(
   res.end(JSON.stringify(payload))
 }
 
+const PASSWORD_HASH_OVERLOADED_MESSAGE = 'Сървърът е временно претоварен. Опитайте отново след малко.'
+
+// Паролите се хешират асинхронно с ограничен паралелизъм и опашка до 32
+// чакащи (db/authHelpers.ts). При препълване: контролиран 503 — не е грешна
+// парола (не се записва неуспех във входа) и не променя нищо. Всяка друга
+// грешка се препредава.
+async function runPasswordHashOperation<T>(
+  res: ServerResponse,
+  operation: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  try {
+    return { ok: true, value: await operation() }
+  } catch (error) {
+    if (error instanceof PasswordHashOverloadedError) {
+      sendJsonResponse(
+        res,
+        503,
+        { ok: false, code: 'TEMPORARILY_OVERLOADED', message: PASSWORD_HASH_OVERLOADED_MESSAGE },
+        { 'Retry-After': '2' },
+      )
+      return { ok: false }
+    }
+    throw error
+  }
+}
+
 function readJsonRequestBody(
   req: IncomingMessage,
   maxBytes: number = 64_000,
@@ -13207,7 +13233,7 @@ async function handleAuthRequest(
     // + rawCode за ТОЗИ handler да го изпрати по email — НИКОГА в HTTP
     // response-а); 'direct' — account/profile вече материализирани, session
     // готова, БЕЗ email изобщо да се праща (виж клона по-долу).
-    const pendingResult = authStore.register({
+    const guardedRegister = await runPasswordHashOperation(res, () => authStore.registerAsync({
       email: getStringField(body, 'email'),
       password: getStringField(body, 'password'),
       displayName: getStringField(body, 'displayName'),
@@ -13215,7 +13241,9 @@ async function handleAuthRequest(
       visitorId,
       ipAddress,
       userAgent,
-    })
+    }))
+    if (!guardedRegister.ok) return true
+    const pendingResult = guardedRegister.value
 
     if (!pendingResult.ok) {
       const status = 'code' in pendingResult && pendingResult.code === 'EMAIL_VERIFICATION_PENDING' ? 409 : 400
@@ -13297,12 +13325,14 @@ async function handleAuthRequest(
     const rememberMe = body.rememberMe !== false
 
     const loginResolvedIp = getRequestIp(req)
-    const result = authStore.login({
+    const guardedLogin = await runPasswordHashOperation(res, () => authStore.loginAsync({
       email: getStringField(body, 'email'),
       password: getStringField(body, 'password'),
       rememberMe,
       ipAddress: loginResolvedIp === 'unknown' ? null : loginResolvedIp,
-    })
+    }))
+    if (!guardedLogin.ok) return true
+    const result = guardedLogin.value
 
     if (!result.ok) {
       // Структуриран PROFILE_BANNED branch (spec §5A) — отделен статус код
@@ -13491,11 +13521,13 @@ async function handleAccountRequest(
     return true
   }
 
-  const result = authStore.changePassword({
+  const guardedChange = await runPasswordHashOperation(res, () => authStore.changePasswordAsync({
     accountId: session.account.accountId,
     currentPassword: getStringField(body, 'currentPassword'),
     newPassword: getStringField(body, 'newPassword'),
-  })
+  }))
+  if (!guardedChange.ok) return true
+  const result = guardedChange.value
 
   if (!result.ok) {
     sendJsonResponse(res, 400, result)
@@ -15232,7 +15264,9 @@ async function handleAccountDeletionSubmit(req: IncomingMessage, res: ServerResp
     return true
   }
 
-  if (!authStore.verifyAccountPassword(session.account.accountId, getStringField(body, 'password'))) {
+  const guardedPasswordCheck = await runPasswordHashOperation(res, () => authStore.verifyAccountPasswordAsync(session.account.accountId, getStringField(body, 'password')))
+  if (!guardedPasswordCheck.ok) return true
+  if (!guardedPasswordCheck.value) {
     sendJsonResponse(res, 401, { ok: false, code: 'INVALID_PASSWORD', message: 'Грешна парола.' })
     return true
   }

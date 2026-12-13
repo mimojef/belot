@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/
 const EMAIL_MAX_LENGTH = 254
@@ -31,18 +31,111 @@ export function createPasswordHash(password: string): string {
   return `scrypt:${salt}:${hash}`
 }
 
-export function verifyPassword(password: string, storedHash: string): boolean {
+function parseStoredPasswordHash(storedHash: string): { salt: string; expectedHash: Buffer } | null {
   const parts = storedHash.split(':')
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return null
 
   const [, salt, expectedHashHex] = parts
-  if (!salt || !expectedHashHex) return false
+  if (!salt || !expectedHashHex) return null
+  return { salt, expectedHash: Buffer.from(expectedHashHex, 'hex') }
+}
 
-  const actualHash = scryptSync(password, salt, SCRYPT_KEY_LENGTH)
-  const expectedHash = Buffer.from(expectedHashHex, 'hex')
+// Формат на хеша: `scrypt:<salt hex>:<hash hex>` — солта се подава на scrypt
+// като ТЕКСТ (hex низът), параметри по подразбиране на Node (N=16384, r=8,
+// p=1, 64 байта). Синхронните функции и асинхронните по-долу дават БАЙТ ПО
+// БАЙТ еднакъв резултат и са взаимно съвместими.
+export function verifyPassword(password: string, storedHash: string): boolean {
+  const parsed = parseStoredPasswordHash(storedHash)
+  if (parsed === null) return false
 
-  if (actualHash.length !== expectedHash.length) return false
-  return timingSafeEqual(actualHash, expectedHash)
+  const actualHash = scryptSync(password, parsed.salt, SCRYPT_KEY_LENGTH)
+
+  if (actualHash.length !== parsed.expectedHash.length) return false
+  return timingSafeEqual(actualHash, parsed.expectedHash)
+}
+
+// ─── Асинхронен scrypt (вход, регистрация, смяна на парола) ─────────────────
+// crypto.scrypt работи в libuv threadpool (не в главната нишка), но threadpool-ът
+// е общ (по подразбиране 4 нишки: fs, zlib/zstd, DNS…) и всяко изчисление
+// държи ~16 MB. Затова едновременните изчисления са ограничени (по подразбиране
+// 2), а останалите чакат на опашка. Не е worker pool — само брояч.
+const SCRYPT_DEFAULT_CONCURRENCY = 2
+const SCRYPT_MAX_CONCURRENCY = 8
+
+function resolveScryptConcurrency(): number {
+  const raw = Number(process.env.PASSWORD_SCRYPT_CONCURRENCY)
+  if (!Number.isInteger(raw) || raw < 1) return SCRYPT_DEFAULT_CONCURRENCY
+  return Math.min(raw, SCRYPT_MAX_CONCURRENCY)
+}
+
+// Най-много толкова чакащи изчисления; при препълване се хвърля
+// PasswordHashOverloadedError (контролирана грешка за временно претоварване —
+// HTTP слоят връща 503). Отхвърлената заявка не заема слот, не се брои като
+// грешна парола и не оставя резервации.
+export const SCRYPT_MAX_QUEUE = 32
+
+export class PasswordHashOverloadedError extends Error {
+  constructor() {
+    super('Password hashing queue is full')
+    this.name = 'PasswordHashOverloadedError'
+  }
+}
+
+const scryptConcurrency = resolveScryptConcurrency()
+let scryptActive = 0
+let scryptMaxObservedActive = 0
+const scryptWaiters: Array<() => void> = []
+
+async function acquireScryptSlot(): Promise<void> {
+  if (scryptActive < scryptConcurrency) {
+    scryptActive += 1
+  } else {
+    if (scryptWaiters.length >= SCRYPT_MAX_QUEUE) throw new PasswordHashOverloadedError()
+    // Освободилият слот се предава директно на първия чакащ (scryptActive не пада).
+    await new Promise<void>((resolve) => { scryptWaiters.push(resolve) })
+  }
+  scryptMaxObservedActive = Math.max(scryptMaxObservedActive, scryptActive)
+}
+
+function releaseScryptSlot(): void {
+  const next = scryptWaiters.shift()
+  if (next !== undefined) next()
+  else scryptActive -= 1
+}
+
+async function scryptLimited(password: string, salt: string): Promise<Buffer> {
+  await acquireScryptSlot()
+  try {
+    return await new Promise<Buffer>((resolve, reject) => {
+      scrypt(password, salt, SCRYPT_KEY_LENGTH, (error, derivedKey) => {
+        if (error) reject(error)
+        else resolve(derivedKey)
+      })
+    })
+  } finally {
+    releaseScryptSlot()
+  }
+}
+
+/** Само за тестове/диагностика. */
+export function getPasswordScryptStats(): { concurrency: number; active: number; queued: number; maxObservedActive: number } {
+  return { concurrency: scryptConcurrency, active: scryptActive, queued: scryptWaiters.length, maxObservedActive: scryptMaxObservedActive }
+}
+
+export async function createPasswordHashAsync(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex')
+  const hash = (await scryptLimited(password, salt)).toString('hex')
+  return `scrypt:${salt}:${hash}`
+}
+
+export async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  const parsed = parseStoredPasswordHash(storedHash)
+  if (parsed === null) return false
+
+  const actualHash = await scryptLimited(password, parsed.salt)
+
+  if (actualHash.length !== parsed.expectedHash.length) return false
+  return timingSafeEqual(actualHash, parsed.expectedHash)
 }
 
 // ─── Reset token ─────────────────────────────────────────────────────────────

@@ -3,6 +3,7 @@ import type { AccountId, PlayerPublicProfileSnapshot, ProfileId } from '../core/
 import { isProtectedStaffRole } from '../core/protectedStaffProfiles.js'
 import {
   createPasswordHash,
+  createPasswordHashAsync,
   generateVerificationCode,
   hashVerificationCode,
   hmacRateLimitSubject,
@@ -11,6 +12,7 @@ import {
   validatePassword,
   validateRateLimitSecret,
   verifyPassword,
+  verifyPasswordAsync,
   verifyVerificationCode,
 } from './authHelpers.js'
 import {
@@ -592,6 +594,31 @@ export type MarketingRoleChangeResult =
   | { ok: true; role: 'marketing' | 'player'; removedIncomingBlockerProfileIds?: string[] }
   | { ok: false; code: MarketingRoleChangeErrorCode; message: string }
 
+export type LoginInput = {
+  email: string
+  password: string
+  rememberMe: boolean
+  ipAddress?: string | null
+}
+
+// Резултатът на login()/loginAsync() (същата обединена форма като преди).
+export type LoginResult =
+  | { ok: true; sessionToken: string; session: AuthSessionSnapshot }
+  | { ok: false; message: string }
+  | {
+      ok: false
+      code: 'PROFILE_BANNED'
+      message: string
+      bannedUntil: string
+      reason: string
+      remainingDays: number
+    }
+  | { ok: false; code: 'EMAIL_VERIFICATION_REQUIRED'; pendingRegistrationId: string; maskedEmail: string }
+  | { ok: false; code: 'REGISTRATION_EXPIRED'; message: string }
+  | { ok: false; code: 'PROFILE_PENDING_DELETION'; message: string; profileId: string; isBanned: boolean }
+  | { ok: false; code: 'PROFILE_DELETION_SCHEDULED'; message: string }
+  | { ok: false; code: 'LOGIN_RATE_LIMITED'; message: string }
+
 export type AuthStore = {
   /**
    * Email verification pending-first registration (виж production report-а
@@ -614,6 +641,21 @@ export type AuthStore = {
     /** Raw User-Agent header на текущия registration опит — записва се само в immediate visitor/profile binding-а при verifyRegistrationEmail() успех. */
     userAgent?: string | null
   }) => PendingRegistrationCreatedResult
+  /**
+   * Същото като register(), но scrypt хеширането е асинхронно (не блокира
+   * главната нишка). Единственото await е ПРЕДИ транзакцията — никаква
+   * SQLite транзакция не е отворена по време на await. HTTP слоят ползва
+   * тази версия; синхронната остава за тестове/скриптове.
+   */
+  registerAsync: (input: {
+    email: string
+    password: string
+    displayName: string
+    gender?: 'male' | 'female' | null
+    visitorId?: string | null
+    ipAddress?: string | null
+    userAgent?: string | null
+  }) => Promise<PendingRegistrationCreatedResult>
   /**
    * Resend на 6-цифрения код (production report-а "RESEND CODE") — генерира
    * НОВ код, стария веднага става невалиден (UPDATE презаписва code_hash),
@@ -687,6 +729,13 @@ export type AuthStore = {
    * НЕ хвърля/разкрива нищо за чужди pending registrations.
    */
   cancelPendingRegistration: (pendingRegistrationId: string) => { ok: true }
+  /**
+   * Същото като login(), но с асинхронен scrypt (не блокира главната нишка).
+   * Rate limit-ът на неуспешните опити брои и вече стартираните, още
+   * неприключили проверки (иначе паралелни заявки биха го заобиколили);
+   * след await профилът се чете наново (виж имплементацията).
+   */
+  loginAsync: (input: LoginInput) => Promise<LoginResult>
   login: (input: {
     email: string
     password: string
@@ -747,6 +796,11 @@ export type AuthStore = {
     currentPassword: string
     newPassword: string
   }) => { ok: true } | { ok: false; message: string }
+  changePasswordAsync: (input: {
+    accountId: string
+    currentPassword: string
+    newPassword: string
+  }) => Promise<{ ok: true } | { ok: false; message: string }>
   getSession: (sessionToken: string | null) => AuthSessionSnapshot | null
   /**
    * Rolling/sliding session renewal (auth session-lifetime fix) — виж
@@ -774,6 +828,7 @@ export type AuthStore = {
   revokeAllSessionsForProfile: (profileId: string) => number
   /** Самоизтриване — повторно въвеждане на паролата за потвърждение (без сесия, без странични ефекти). */
   verifyAccountPassword: (accountId: string, password: string) => boolean
+  verifyAccountPasswordAsync: (accountId: string, password: string) => Promise<boolean>
   /**
    * Профилът, който login() избира за този акаунт (най-старият human
    * профил). Заявка за изтриване се приема само за него, за да има винаги
@@ -2071,7 +2126,7 @@ export async function createAuthStore(
   const PENDING_REGISTRATION_EMAIL_MESSAGE =
     'Този имейл има незавършена регистрация. Влезте с имейла и паролата си, за да я завършите.'
 
-  function register(input: {
+  type RegisterInput = {
     email: string
     password: string
     displayName: string
@@ -2079,7 +2134,35 @@ export async function createAuthStore(
     visitorId?: string | null
     ipAddress?: string | null
     userAgent?: string | null
-  }): PendingRegistrationCreatedResult {
+  }
+
+  // Контекст между валидирането и записа: паролата се хешира между двете
+  // стъпки (синхронно в register(), асинхронно в registerAsync()) — никаква
+  // транзакция не е отворена по това време.
+  type RegisterContext = {
+    proceed: true
+    email: string
+    displayNameResult: Extract<ReturnType<typeof validateProfileDisplayName>, { ok: true }>
+    visitorId: string
+    gender: 'male' | 'female' | null
+  }
+
+  function register(input: RegisterInput): PendingRegistrationCreatedResult {
+    const prepared = registerPrepare(input)
+    if ('proceed' in prepared) return registerCommit(input, prepared, createPasswordHash(input.password))
+    return prepared
+  }
+
+  async function registerAsync(input: RegisterInput): Promise<PendingRegistrationCreatedResult> {
+    const prepared = registerPrepare(input)
+    if (!('proceed' in prepared)) return prepared
+    const passwordHash = await createPasswordHashAsync(input.password)
+    // Записът (транзакциите вътре) е изцяло синхронен след хеша; уникалността на
+    // имейла/името се налага ВЪТРЕ в транзакцията, не от проверките преди await.
+    return registerCommit(input, prepared, passwordHash)
+  }
+
+  function registerPrepare(input: RegisterInput): PendingRegistrationCreatedResult | RegisterContext {
     if (!isRegistrationSecretConfigured) {
       return { ok: false, message: 'Регистрацията временно не е налична.' }
     }
@@ -2128,7 +2211,11 @@ export async function createAuthStore(
     }
 
     const gender = input.gender === 'male' || input.gender === 'female' ? input.gender : null
-    const passwordHash = createPasswordHash(input.password)
+    return { proceed: true, email, displayNameResult, visitorId, gender }
+  }
+
+  function registerCommit(input: RegisterInput, context: RegisterContext, passwordHash: string): PendingRegistrationCreatedResult {
+    const { email, displayNameResult, visitorId, gender } = context
 
     // Server-authoritative registration mode (Admin -> Настройки, виж
     // RegistrationVerificationMode/adminSettingsStore.ts) — четена LIVE тук,
@@ -2726,79 +2813,142 @@ export async function createAuthStore(
     return { ok: true }
   }
 
-  function login(input: {
-    email: string
-    password: string
-    rememberMe: boolean
-    ipAddress?: string | null
-  }):
-    | { ok: true; sessionToken: string; session: AuthSessionSnapshot }
-    | { ok: false; message: string }
-    | {
-        ok: false
-        code: 'PROFILE_BANNED'
-        message: string
-        bannedUntil: string
-        reason: string
-        remainingDays: number
-      }
-    | { ok: false; code: 'EMAIL_VERIFICATION_REQUIRED'; pendingRegistrationId: string; maskedEmail: string }
-    | { ok: false; code: 'REGISTRATION_EXPIRED'; message: string }
-    | { ok: false; code: 'PROFILE_PENDING_DELETION'; message: string; profileId: string; isBanned: boolean }
-    | { ok: false; code: 'PROFILE_DELETION_SCHEDULED'; message: string }
-    | { ok: false; code: 'LOGIN_RATE_LIMITED'; message: string } {
+  // ─── Вход: подготовка → проверка на паролата → завършване ───
+  // Паролата се проверява между стъпките (синхронно в login(), асинхронно в
+  // loginAsync()); всички останали проверки и записи са общи и синхронни.
+  // Никаква SQLite транзакция не е отворена по време на await.
+
+  type LoginInFlight = { email: number; ip: number }
+  const NO_LOGIN_IN_FLIGHT: LoginInFlight = { email: 0, ip: 0 }
+  // Още неприключили асинхронни проверки по имейл/IP. Броят се като временни
+  // неуспешни опити в rate limit-а — иначе паралелни заявки биха минали
+  // проверката преди да е записан първият неуспех (синхронният вариант
+  // сериализираше опитите сам).
+  const loginInFlightByEmail = new Map<string, number>()
+  const loginInFlightByIp = new Map<string, number>()
+
+  function adjustLoginInFlight(email: string, ipAddress: string | null, delta: 1 | -1): void {
+    const entries: Array<[Map<string, number>, string | null]> = [[loginInFlightByEmail, email], [loginInFlightByIp, ipAddress]]
+    for (const [map, key] of entries) {
+      if (key === null) continue
+      const next = (map.get(key) ?? 0) + delta
+      if (next <= 0) map.delete(key)
+      else map.set(key, next)
+    }
+  }
+
+  type LoginBegin =
+    | { done: true; result: LoginResult }
+    | { done: false; email: string; account: AccountRow | undefined }
+
+  function loginBegin(input: LoginInput, inFlight: LoginInFlight): LoginBegin {
     const email = normalizeEmail(input.email)
 
     if (email === null) {
-      return { ok: false, message: 'Невалиден email адрес.' }
+      return { done: true, result: { ok: false, message: 'Невалиден email адрес.' } }
     }
 
     // Самоизтриване, Етап 3 — rate limit само на НЕУСПЕШНИТЕ опити (срещу
     // изпробване на пароли, вкл. за отмяна на заявка). Проверява се ПРЕДИ
     // паролата и важи еднакво за съществуващи и несъществуващи имейли, затова
     // не издава нищо за самия акаунт. Нормален успешен вход не се брои.
-    if (isLoginFailureRateLimited(email, input.ipAddress ?? null)) {
-      return { ok: false, code: 'LOGIN_RATE_LIMITED', message: LOGIN_RATE_LIMITED_MESSAGE }
+    if (isLoginFailureRateLimited(email, input.ipAddress ?? null, inFlight)) {
+      return { done: true, result: { ok: false, code: 'LOGIN_RATE_LIMITED', message: LOGIN_RATE_LIMITED_MESSAGE } }
     }
 
-    const account = selectAccountByEmailStatement.get(email) as AccountRow | undefined
+    return { done: false, email, account: selectAccountByEmailStatement.get(email) as AccountRow | undefined }
+  }
 
-    if (!account || !verifyPassword(input.password, account.password_hash)) {
-      recordLoginFailure(email, input.ipAddress ?? null)
-      // "Затваря сайта преди кода" сценарий (production report-а §"ЗАТВАРЯ
-      // САЙТА ПРЕДИ КОДА"/"EXPIRED PENDING + LOGIN") — active account НЯМА
-      // за този email (ако имаше, горният verifyPassword branch вече би
-      // хванал грешна парола independent от pending). Разкриваме pending
-      // registration състояние САМО ако подадената парола реално съвпада с
-      // pending password_hash-а — non-enumeration за трети страни, които не
-      // знаят паролата.
-      if (!account) {
-        const pendingRow = selectPendingRegistrationByEmailStatement.get(email) as
-          | PendingRegistrationRow
-          | undefined
-        if (pendingRow !== undefined && verifyPassword(input.password, pendingRow.password_hash)) {
-          const isExpired = new Date(pendingRow.expires_at).getTime() <= Date.now()
-          if (isExpired) {
-            // Opportunistic cleanup — освобождава email-а за чисто нова
-            // регистрация (spec §"EXPIRED PENDING + LOGIN").
-            deletePendingRegistrationByIdStatement.run(pendingRow.pending_registration_id)
-            return {
-              ok: false,
-              code: 'REGISTRATION_EXPIRED',
-              message: 'Регистрацията ви е изтекла. Моля, регистрирайте се отново.',
-            }
-          }
-          return {
-            ok: false,
-            code: 'EMAIL_VERIFICATION_REQUIRED',
-            pendingRegistrationId: pendingRow.pending_registration_id,
-            maskedEmail: maskEmailForDisplay(pendingRow.normalized_email),
-          }
+  function login(input: LoginInput): LoginResult {
+    const stage = loginBegin(input, NO_LOGIN_IN_FLIGHT)
+    if (stage.done) return stage.result
+    const { email, account } = stage
+
+    if (account !== undefined && verifyPassword(input.password, account.password_hash)) {
+      return loginComplete(account, input)
+    }
+    const failure = loginAfterPasswordFailure(email, input, account)
+    if (failure.done) return failure.result
+    return loginPendingOutcome(failure.pendingRow, verifyPassword(input.password, failure.pendingRow.password_hash))
+  }
+
+  async function loginAsync(input: LoginInput): Promise<LoginResult> {
+    const ipAddress = input.ipAddress ?? null
+    const normalizedEmail = normalizeEmail(input.email)
+    const inFlight: LoginInFlight = normalizedEmail === null
+      ? NO_LOGIN_IN_FLIGHT
+      : { email: loginInFlightByEmail.get(normalizedEmail) ?? 0, ip: ipAddress === null ? 0 : loginInFlightByIp.get(ipAddress) ?? 0 }
+    const stage = loginBegin(input, inFlight)
+    if (stage.done) return stage.result
+    const { email, account } = stage
+
+    // Резервацията е в същия синхронен участък като проверката на лимита и се
+    // освобождава СЛЕД записа на неуспеха (не остава „дупка“ между двата).
+    adjustLoginInFlight(email, ipAddress, 1)
+    try {
+      if (account !== undefined && (await verifyPasswordAsync(input.password, account.password_hash))) {
+        // Профилът се чете наново: докато траеше хеширането, паролата или
+        // статусът може да са се променили. Непроменен -> нормално
+        // завършване; променен -> като невалидни данни.
+        const fresh = selectAccountByEmailStatement.get(email) as AccountRow | undefined
+        if (fresh !== undefined && fresh.account_id === account.account_id && fresh.password_hash === account.password_hash) {
+          return loginComplete(fresh, input)
         }
       }
-      return { ok: false, message: 'Грешен email или парола.' }
+      const failure = loginAfterPasswordFailure(email, input, account)
+      if (failure.done) return failure.result
+      return loginPendingOutcome(failure.pendingRow, await verifyPasswordAsync(input.password, failure.pendingRow.password_hash))
+    } finally {
+      adjustLoginInFlight(email, ipAddress, -1)
     }
+  }
 
+  function loginAfterPasswordFailure(
+    email: string,
+    input: LoginInput,
+    account: AccountRow | undefined,
+  ): { done: true; result: LoginResult } | { done: false; pendingRow: PendingRegistrationRow } {
+    recordLoginFailure(email, input.ipAddress ?? null)
+    // "Затваря сайта преди кода" сценарий (production report-а §"ЗАТВАРЯ
+    // САЙТА ПРЕДИ КОДА"/"EXPIRED PENDING + LOGIN") — active account НЯМА
+    // за този email (ако имаше, горният verifyPassword branch вече би
+    // хванал грешна парола independent от pending). Разкриваме pending
+    // registration състояние САМО ако подадената парола реално съвпада с
+    // pending password_hash-а — non-enumeration за трети страни, които не
+    // знаят паролата.
+    if (account === undefined) {
+      const pendingRow = selectPendingRegistrationByEmailStatement.get(email) as
+        | PendingRegistrationRow
+        | undefined
+      if (pendingRow !== undefined) return { done: false, pendingRow }
+    }
+    return { done: true, result: { ok: false, message: 'Грешен email или парола.' } }
+  }
+
+  function loginPendingOutcome(pendingRow: PendingRegistrationRow, passwordMatches: boolean): LoginResult {
+    if (passwordMatches) {
+      const isExpired = new Date(pendingRow.expires_at).getTime() <= Date.now()
+      if (isExpired) {
+        // Opportunistic cleanup — освобождава email-а за чисто нова
+        // регистрация (spec §"EXPIRED PENDING + LOGIN").
+        deletePendingRegistrationByIdStatement.run(pendingRow.pending_registration_id)
+        return {
+          ok: false,
+          code: 'REGISTRATION_EXPIRED',
+          message: 'Регистрацията ви е изтекла. Моля, регистрирайте се отново.',
+        }
+      }
+      return {
+        ok: false,
+        code: 'EMAIL_VERIFICATION_REQUIRED',
+        pendingRegistrationId: pendingRow.pending_registration_id,
+        maskedEmail: maskEmailForDisplay(pendingRow.normalized_email),
+      }
+    }
+    return { ok: false, message: 'Грешен email или парола.' }
+  }
+
+  function loginComplete(account: AccountRow, input: LoginInput): LoginResult {
     if (account.status !== 'active') {
       return { ok: false, message: 'Профилът е деактивиран.' }
     }
@@ -3026,6 +3176,39 @@ export async function createAuthStore(
     return { ok: true }
   }
 
+  async function changePasswordAsync(input: {
+    accountId: string
+    currentPassword: string
+    newPassword: string
+  }): Promise<{ ok: true } | { ok: false; message: string }> {
+    const account = selectAccountByIdStatement.get(input.accountId) as AccountRow | undefined
+
+    if (!account) {
+      return { ok: false, message: 'Профилът не беше намерен.' }
+    }
+
+    if (!(await verifyPasswordAsync(input.currentPassword, account.password_hash))) {
+      return { ok: false, message: 'Грешна текуща парола.' }
+    }
+
+    if (!validatePassword(input.newPassword)) {
+      return { ok: false, message: 'Новата парола трябва да е поне 6 символа.' }
+    }
+
+    const newHash = await createPasswordHashAsync(input.newPassword)
+
+    // Паролата е проверена срещу хеша от началото; ако междувременно е сменена
+    // (паралелна смяна/нулиране), не презаписваме — същата проверка и запис са
+    // в един синхронен участък, без await между тях (атомарно спрямо другите).
+    const current = selectAccountByIdStatement.get(input.accountId) as AccountRow | undefined
+    if (current === undefined || current.password_hash !== account.password_hash) {
+      return { ok: false, message: 'Паролата беше променена междувременно. Опитайте отново.' }
+    }
+    updatePasswordHashStatement.run(newHash, input.accountId)
+
+    return { ok: true }
+  }
+
   function logout(sessionToken: string | null): void {
     if (sessionToken === null) {
       return
@@ -3051,6 +3234,12 @@ export async function createAuthStore(
     return verifyPassword(password, account.password_hash)
   }
 
+  async function verifyAccountPasswordAsync(accountId: string, password: string): Promise<boolean> {
+    const account = selectAccountByIdStatement.get(accountId) as AccountRow | undefined
+    if (!account || typeof password !== 'string' || password.length === 0) return false
+    return verifyPasswordAsync(password, account.password_hash)
+  }
+
   function getPrimaryHumanProfileIdForAccount(accountId: string): string | null {
     const row = selectPrimaryHumanProfileStatement.get(accountId) as { profile_id: string } | undefined
     return row?.profile_id ?? null
@@ -3061,21 +3250,25 @@ export async function createAuthStore(
   // регистрацията — споделено между процесите, суровите имейл/IP не се пазят.
   // Без конфигуриран secret — не ограничаваме (fail-open), за да не се
   // счупи нормалният вход при липсваща конфигурация.
-  function isLoginFailureRateLimited(normalizedEmail: string, ipAddress: string | null): boolean {
+  function isLoginFailureRateLimited(
+    normalizedEmail: string,
+    ipAddress: string | null,
+    inFlight: LoginInFlight = NO_LOGIN_IN_FLIGHT,
+  ): boolean {
     if (!isRegistrationSecretConfigured) return false
     const emailCount = (countRegistrationRateLimitEventsStatement.get(
       'login-failure-email',
       hmacRateLimitSubject('login-failure-email', normalizedEmail, registrationSecret),
       `-${LOGIN_FAILURE_WINDOW_SECONDS}`,
     ) as { cnt: number } | undefined)?.cnt ?? 0
-    if (emailCount >= LOGIN_FAILURE_EMAIL_MAX_PER_WINDOW) return true
+    if (emailCount + inFlight.email >= LOGIN_FAILURE_EMAIL_MAX_PER_WINDOW) return true
     if (ipAddress === null) return false
     const ipCount = (countRegistrationRateLimitEventsStatement.get(
       'login-failure-ip',
       hmacRateLimitSubject('login-failure-ip', ipAddress, registrationSecret),
       `-${LOGIN_FAILURE_WINDOW_SECONDS}`,
     ) as { cnt: number } | undefined)?.cnt ?? 0
-    return ipCount >= LOGIN_FAILURE_IP_MAX_PER_WINDOW
+    return ipCount + inFlight.ip >= LOGIN_FAILURE_IP_MAX_PER_WINDOW
   }
 
   function recordLoginFailure(normalizedEmail: string, ipAddress: string | null): void {
@@ -3367,6 +3560,7 @@ export async function createAuthStore(
 
   return {
     register,
+    registerAsync,
     resendRegistrationVerificationCode,
     getPendingRegistrationVerificationStatus,
     verifyRegistrationEmail,
@@ -3374,12 +3568,15 @@ export async function createAuthStore(
     hasActivePendingRegistrationForDisplayName,
     cancelPendingRegistration,
     login,
+    loginAsync,
     changePassword,
+    changePasswordAsync,
     getSession,
     touchSession,
     logout,
     revokeAllSessionsForProfile,
     verifyAccountPassword,
+    verifyAccountPasswordAsync,
     getPrimaryHumanProfileIdForAccount,
     setSubadminRole,
     setChatAdminRole,
