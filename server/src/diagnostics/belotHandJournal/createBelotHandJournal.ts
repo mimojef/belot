@@ -31,9 +31,17 @@ import type {
 import type { BelotHandJournalStore } from './belotHandJournalStore.js'
 import { safeInvokeTimingHook, type MainThreadTimingHook } from '../../monitoring/mainThreadTimingMetrics.js'
 import { selectBelotJournalCompressionBackend } from './belotHandJournalCompression.js'
+import { startAlignedInterval, type AlignedInterval } from '../../utils/alignedInterval.js'
+import {
+  MAINTENANCE_SLOT_OFFSET_MS,
+  resolveScheduledMaintenanceMode,
+  type BelotHandJournalMaintenanceMode,
+} from './belotHandJournalSchedule.js'
 import {
   createBelotHandJournalStorageEvent,
+  DEFAULT_BELOT_HAND_JOURNAL_PACING,
   defaultBelotHandJournalStatfs,
+  getBelotHandJournalEmergencyRatio,
   measureBelotHandJournalStorage,
   resolveBelotHandJournalStorageConfig,
   runBelotHandJournalMaintenance,
@@ -52,6 +60,9 @@ const WARNING_REPEAT_MS = 6 * 60 * 60 * 1000
 // SQLite индекси/страници над чистия payload — консервативна оценка.
 const ESTIMATED_DB_OVERHEAD_FACTOR = 2
 const MAINTENANCE_FIRST_RUN_DELAY_MS = 2 * 60 * 1000
+// Аварийна пълна поддръжка (над аварийния праг или при спрян запис): веднага,
+// на малки порции с паузи, без чакане на нощта и на backup прозореца.
+const EMERGENCY_MAINTENANCE = { mode: 'full', paced: true, avoidBackupWindow: false } as const
 // Горни граници за паметта (стаи, видени от старта на процеса). При
 // изтриване на най-старите записи: източникът на картите става 'unknown', а
 // проверката за hand_started се прави отново с една заявка към базата.
@@ -80,12 +91,22 @@ export type BelotHandJournalStats = {
   lastFreeDiskBytes: number | null
 }
 
+export type BelotHandJournalMaintenanceRunOptions = {
+  // По подразбиране 'full' (явно извикване: тестове/CLI). Планираните и
+  // аварийните пътища подават режима изрично.
+  mode?: BelotHandJournalMaintenanceMode
+  // Малки порции с реални паузи (фоновата поддръжка в production).
+  paced?: boolean
+  // Само при paced: изчакване на минутите на backup-а (:40–:46). Аварийната не чака.
+  avoidBackupWindow?: boolean
+}
+
 export type BelotHandJournal = {
   observeRoomTransition: (prevRoom: ServerRoom | null, nextRoom: ServerRoom, origin: BelotHandJournalOrigin) => void
   recordSweepDecisionRejected: (room: ServerRoom, seat: Seat, decision: 'accept' | 'decline', reason: string) => void
   flushSync: () => void
   startMaintenance: () => void
-  runMaintenanceNow: () => Promise<BelotHandJournalMaintenanceReport | null>
+  runMaintenanceNow: (options?: BelotHandJournalMaintenanceRunOptions) => Promise<BelotHandJournalMaintenanceReport | null>
   checkStorageNow: () => Promise<void>
   getStats: () => BelotHandJournalStats
   close: () => void
@@ -141,9 +162,10 @@ export function createBelotHandJournal(options: {
   const retriedEvents = new WeakSet<BelotHandJournalEvent>()
   let flushScheduled = false
   let closed = false
-  let maintenanceTimer: ReturnType<typeof setInterval> | null = null
+  let maintenanceTimer: AlignedInterval | null = null
   let maintenanceFirstTimer: ReturnType<typeof setTimeout> | null = null
   let maintenancePromise: Promise<BelotHandJournalMaintenanceReport | null> | null = null
+  let maintenanceRunningMode: BelotHandJournalMaintenanceMode | null = null
   let storageTimer: ReturnType<typeof setInterval> | null = null
   let storageCheckPromise: Promise<void> | null = null
   // Оценка на размера между две измервания: последно измерено + записано.
@@ -463,8 +485,9 @@ export function createBelotHandJournal(options: {
       }
       if (usage.totalBytes >= storage.maxTotalBytes) {
         pauseWrites('size_limit', `${(usage.totalBytes / 1048576).toFixed(1)} MB ≥ ${(storage.maxTotalBytes / 1048576).toFixed(0)} MB`)
-        // Опит за освобождаване веднага (архивиране/почистване).
-        void runMaintenanceNow()
+        // Аварийно освобождаване веднага (архивиране/почистване), на порции,
+        // без да чака нощта и backup прозореца.
+        void runMaintenanceNow(EMERGENCY_MAINTENANCE)
         return
       }
       resumeWrites()
@@ -475,7 +498,23 @@ export function createBelotHandJournal(options: {
           { totalBytes: usage.totalBytes, percent },
           { rateLimitKey: 'usage_warning' },
         )
-        if (usage.totalBytes >= storage.maxTotalBytes * storage.startCleanupRatio) void runMaintenanceNow()
+        const ratio = usage.totalBytes / storage.maxTotalBytes
+        if (ratio >= getBelotHandJournalEmergencyRatio(storage)) {
+          // Аварийна защита през деня: пълна поддръжка веднага, преди записът да спре при 100%.
+          void runMaintenanceNow(EMERGENCY_MAINTENANCE)
+        } else if (ratio >= storage.startCleanupRatio) {
+          if (resolveScheduledMaintenanceMode(now()) === 'full') {
+            void runMaintenanceNow({ mode: 'full', paced: true })
+          } else {
+            // Между 95% и аварийния праг тежкото архивиране чака нощния прозорец.
+            recordStorageWarning(
+              'size_cleanup_deferred',
+              `журналът е ${percent}% от лимита — архивирането е отложено за нощния прозорец 03:00–06:00 (аварийно при ${Math.round(getBelotHandJournalEmergencyRatio(storage) * 100)}%)`,
+              { totalBytes: usage.totalBytes, percent },
+              { severity: 'info', rateLimitKey: 'size_cleanup_deferred' },
+            )
+          }
+        }
       }
     } catch (error) {
       logError('storage check failed', error)
@@ -513,23 +552,41 @@ export function createBelotHandJournal(options: {
   }
 
   // Ако поддръжката вече тече, връща същото обещание (никога две наведнъж).
-  function runMaintenanceNow(): Promise<BelotHandJournalMaintenanceReport | null> {
+  function runMaintenanceNow(runOptions: BelotHandJournalMaintenanceRunOptions = {}): Promise<BelotHandJournalMaintenanceReport | null> {
     if (store === null || closed) return Promise.resolve(null)
-    if (maintenancePromise !== null) return maintenancePromise
+    const mode = runOptions.mode ?? 'full'
+    if (maintenancePromise !== null) {
+      // Заявена пълна поддръжка при вече течаща лека: изчаква я и тръгва след нея
+      // (иначе аварийната би била изгубена). Иначе — същото обещание.
+      if (mode === 'full' && maintenanceRunningMode === 'light') {
+        return maintenancePromise.then(() => runMaintenanceNow(runOptions))
+      }
+      return maintenancePromise
+    }
     const maintenanceStartedAt = performance.now()
-    maintenancePromise = runMaintenanceOnce().finally(() => {
+    maintenanceRunningMode = mode
+    maintenancePromise = runMaintenanceOnce(runOptions).finally(() => {
       maintenancePromise = null
+      maintenanceRunningMode = null
       safeInvokeTimingHook(timingHook, 'maintenance', performance.now() - maintenanceStartedAt)
     })
     return maintenancePromise
   }
 
-  async function runMaintenanceOnce(): Promise<BelotHandJournalMaintenanceReport | null> {
+  async function runMaintenanceOnce(runOptions: BelotHandJournalMaintenanceRunOptions): Promise<BelotHandJournalMaintenanceReport | null> {
     if (store === null) return null
     try {
       flushSync()
       const maintenanceStore = timingHook === null ? store : withSyncStoreMethodTiming(store, timingHook)
-      const report = await runBelotHandJournalMaintenance(maintenanceStore, storage, now(), maintenanceDeps)
+      const runDeps: BelotHandJournalMaintenanceDeps = {
+        clock: now,
+        ...maintenanceDeps,
+        mode: runOptions.mode ?? 'full',
+        ...(runOptions.paced
+          ? { pacing: { ...DEFAULT_BELOT_HAND_JOURNAL_PACING, avoidBackupWindow: runOptions.avoidBackupWindow ?? true } }
+          : {}),
+      }
+      const report = await runBelotHandJournalMaintenance(maintenanceStore, storage, now(), runDeps)
       if (closed) return report
       for (const warning of report.warnings) {
         // Тези две се записват от checkStorageNow със собствена логика.
@@ -547,6 +604,8 @@ export function createBelotHandJournal(options: {
             reconciledRows: report.reconciledRows,
             usageBefore: report.usageBefore,
             usageAfter: report.usageAfter,
+            mode: report.mode,
+            backupWindowWaits: report.backupWindowWaits,
             deleteChunks: report.deleteChunks,
             maxDeleteChunkMs: Math.round(report.maxDeleteChunkMs * 1000) / 1000,
             reclaimFreedPages: report.reclaimFreedPages,
@@ -579,21 +638,24 @@ export function createBelotHandJournal(options: {
       void checkStorageNow()
     }, STORAGE_CHECK_INTERVAL_MS)
     storageTimer.unref?.()
-    maintenanceFirstTimer = setTimeout(() => {
-      void runMaintenanceNow()
-    }, MAINTENANCE_FIRST_RUN_DELAY_MS)
+    // Планирана поддръжка: пълна само в нощния прозорец (03:00–06:00 BG) и
+    // извън backup-а, иначе лека (без архивиране). Първото изпълнение след
+    // рестарт е със същото правило — дневен рестарт не стартира тежка работа.
+    const runScheduled = (): void => {
+      void runMaintenanceNow({ mode: resolveScheduledMaintenanceMode(now()), paced: true })
+    }
+    maintenanceFirstTimer = setTimeout(runScheduled, MAINTENANCE_FIRST_RUN_DELAY_MS)
     maintenanceFirstTimer.unref?.()
-    maintenanceTimer = setInterval(() => {
-      void runMaintenanceNow()
-    }, MAINTENANCE_INTERVAL_MS)
-    maintenanceTimer.unref?.()
+    // Слот :05 на всеки час (не съвпада с backup-а в :41 и с другите job-ове).
+    maintenanceTimer = startAlignedInterval(runScheduled, MAINTENANCE_INTERVAL_MS, MAINTENANCE_SLOT_OFFSET_MS)
+    maintenanceTimer.unref()
   }
 
   function close(): void {
     if (closed) return
     flushSync()
     closed = true
-    if (maintenanceTimer !== null) clearInterval(maintenanceTimer)
+    if (maintenanceTimer !== null) maintenanceTimer.stop()
     if (maintenanceFirstTimer !== null) clearTimeout(maintenanceFirstTimer)
     if (storageTimer !== null) clearInterval(storageTimer)
     // Прекъсната поддръжка (ако тече) оставя само .tmp файл и lock — и двете

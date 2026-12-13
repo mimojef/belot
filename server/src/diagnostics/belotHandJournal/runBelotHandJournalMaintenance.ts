@@ -44,6 +44,7 @@ import {
   type BelotHandJournalStore,
 } from './belotHandJournalStore.js'
 import { BELOT_HAND_JOURNAL_TIMING_LABELS } from './belotHandJournalTimingLabels.js'
+import { isInBackupWindow, type BelotHandJournalMaintenanceMode } from './belotHandJournalSchedule.js'
 import {
   BELOT_HAND_JOURNAL_SCHEMA,
   BELOT_HAND_JOURNAL_SCHEMA_VERSION,
@@ -61,8 +62,14 @@ export type BelotHandJournalStorageConfig = {
   // Предупреждение при достигане на този дял от лимита (0.8 = 80%).
   warnRatio: number
   // Почистване започва над startCleanupRatio и спира под targetRatio.
+  // Пълната поддръжка (архивиране) върви само нощем; над startCleanupRatio
+  // през деня почистването се отлага до нощния прозорец.
   startCleanupRatio: number
   targetRatio: number
+  // Аварийна защита през деня: над този дял от лимита (по подразбиране 98%)
+  // пълната поддръжка тръгва веднага, независимо от часа (по-тихо, на порции),
+  // за да не се стигне до спиране на записа при 100%.
+  emergencyRatio?: number
   // Критично малко свободно място на диска: спира записа и архивирането.
   minFreeDiskBytes: number
 }
@@ -84,8 +91,15 @@ export function resolveBelotHandJournalStorageConfig(): BelotHandJournalStorageC
     warnRatio: readNumberEnv('BELOT_HAND_JOURNAL_WARN_PERCENT', 80, 1) / 100,
     startCleanupRatio: 0.95,
     targetRatio: 0.9,
+    emergencyRatio: Math.max(0.95, readNumberEnv('BELOT_HAND_JOURNAL_EMERGENCY_PERCENT', 98, 1) / 100),
     minFreeDiskBytes: readNumberEnv('BELOT_HAND_JOURNAL_MIN_FREE_DISK_MB', 1024, 0) * MB,
   }
+}
+
+export const DEFAULT_BELOT_HAND_JOURNAL_EMERGENCY_RATIO = 0.98
+
+export function getBelotHandJournalEmergencyRatio(config: BelotHandJournalStorageConfig): number {
+  return config.emergencyRatio ?? DEFAULT_BELOT_HAND_JOURNAL_EMERGENCY_RATIO
 }
 
 // ─── Размер на диска ────────────────────────────────────────────────────────
@@ -161,6 +175,7 @@ export type BelotHandJournalStorageWarningKind =
   | 'compression_fallback_gzip'
   | 'events_dropped'
   | 'maintenance_failed'
+  | 'size_cleanup_deferred'
 
 export function createBelotHandJournalStorageEvent(params: {
   nowMs: number
@@ -194,6 +209,33 @@ export type BelotHandJournalMaintenanceHooks = BelotJournalCompressHooks & {
   failDeleteAfterChunks?: number
 }
 
+// Фонова поддръжка: малки порции с РЕАЛНИ паузи между тях. Пауза след порция =
+// max(minPauseMs, dutyFactor × времето на порцията), т.е. главната нишка е
+// заета най-много ~1/(1+dutyFactor) от времето, а между порциите игрите се
+// обработват. Измерено локално (130k реда): порция от 500 реда ≈ 11 ms
+// (макс. ≈ 120 ms при autocheckpoint), стъпка 256 страници ≈ 13 ms (макс. ≈ 85).
+export type BelotHandJournalMaintenancePacing = {
+  minPauseMs: number
+  dutyFactor: number
+  deleteChunkRows: number
+  vacuumPagesPerStep: number
+  // Планираната нощна поддръжка изчаква минутите на backup-а (:40–:46);
+  // аварийната не чака.
+  avoidBackupWindow: boolean
+}
+
+export const DEFAULT_BELOT_HAND_JOURNAL_PACING: BelotHandJournalMaintenancePacing = {
+  minPauseMs: 50,
+  dutyFactor: 4,
+  deleteChunkRows: 500,
+  vacuumPagesPerStep: 256,
+  avoidBackupWindow: true,
+}
+
+// Проверка на backup прозореца на всеки 5 s; най-много 10 минути чакане на run.
+const BACKUP_WINDOW_POLL_MS = 5_000
+const BACKUP_WINDOW_MAX_WAITS = 120
+
 export type BelotHandJournalMaintenanceDeps = {
   statfs?: BelotHandJournalStatfs
   disableNodeZstd?: boolean
@@ -203,6 +245,14 @@ export type BelotHandJournalMaintenanceDeps = {
   onTiming?: MainThreadTimingHook
   // Размер на порцията при изтриване (по подразбиране от store-а). Тестове/benchmark.
   deleteChunkRows?: number
+  // 'full' (по подразбиране) = цялата поддръжка; 'light' = без архивиране и
+  // без почистване по размер (виж runBelotHandJournalMaintenance).
+  mode?: BelotHandJournalMaintenanceMode
+  // Реални паузи между порциите (без него — setImmediate, досегашното поведение).
+  pacing?: BelotHandJournalMaintenancePacing
+  // Тестове: подмяна на паузата и на часовника, по който се пази backup прозорецът.
+  sleep?: (ms: number) => Promise<void>
+  clock?: () => number
 }
 
 export type BelotHandJournalArchivedDay = {
@@ -217,6 +267,9 @@ export type BelotHandJournalArchivedDay = {
 
 export type BelotHandJournalMaintenanceReport = {
   status: 'completed' | 'skipped_locked' | 'failed'
+  mode: BelotHandJournalMaintenanceMode
+  // Колко пъти паузата е изчаквала backup прозореца (5 s стъпки).
+  backupWindowWaits: number
   archived: BelotHandJournalArchivedDay[]
   reconciledRows: number
   expiredArchiveFiles: string[]
@@ -246,13 +299,37 @@ type MaintenanceRun = {
   store: BelotHandJournalStore
   deps: BelotHandJournalMaintenanceDeps
   report: BelotHandJournalMaintenanceReport
+  // Реална пауза след порция (само при deps.pacing).
+  pace: ((workMs: number) => Promise<void>) | undefined
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  // Нарочно НЕ е unref: паузата е част от await верига на поддръжката.
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function createPace(deps: BelotHandJournalMaintenanceDeps, report: BelotHandJournalMaintenanceReport): MaintenanceRun['pace'] {
+  const pacing = deps.pacing
+  if (pacing === undefined) return undefined
+  const sleep = deps.sleep ?? defaultSleep
+  const clock = deps.clock ?? Date.now
+  return async (workMs: number) => {
+    await sleep(Math.max(pacing.minPauseMs, workMs * pacing.dutyFactor))
+    if (!pacing.avoidBackupWindow) return
+    while (isInBackupWindow(clock()) && report.backupWindowWaits < BACKUP_WINDOW_MAX_WAITS) {
+      report.backupWindowWaits += 1
+      await sleep(BACKUP_WINDOW_POLL_MS)
+    }
+  }
 }
 
 // Броячите в report-а се обновяват след ВСЯКА commit-ната порция (не от
 // крайния резултат) — точни и при прекъснато изтриване.
 function deleteOptions(run: MaintenanceRun, extra: Partial<BelotHandJournalDeleteOptions> = {}): BelotHandJournalDeleteOptions {
+  const chunkRows = run.deps.deleteChunkRows ?? run.deps.pacing?.deleteChunkRows
   return {
-    ...(run.deps.deleteChunkRows !== undefined ? { chunkRows: run.deps.deleteChunkRows } : {}),
+    ...(chunkRows !== undefined ? { chunkRows } : {}),
+    ...(run.pace ? { pace: run.pace } : {}),
     ...(run.deps.onTiming ? { onTiming: run.deps.onTiming } : {}),
     onChunkCommitted: (chunk) => {
       run.report.deleteChunks += 1
@@ -275,7 +352,11 @@ async function timeWall<T>(run: MaintenanceRun, label: string, fn: () => Promise
 
 async function reclaim(run: MaintenanceRun, label: string): Promise<void> {
   const result = await timeWall(run, label, () =>
-    run.store.reclaimSpace(run.deps.onTiming ? { onTiming: run.deps.onTiming } : {}),
+    run.store.reclaimSpace({
+      ...(run.deps.onTiming ? { onTiming: run.deps.onTiming } : {}),
+      ...(run.pace ? { pace: run.pace } : {}),
+      ...(run.deps.pacing ? { pagesPerStep: run.deps.pacing.vacuumPagesPerStep } : {}),
+    }),
   )
   run.report.reclaimFreedPages += result.freedPages
 }
@@ -286,8 +367,11 @@ export async function runBelotHandJournalMaintenance(
   nowMs: number = Date.now(),
   deps: BelotHandJournalMaintenanceDeps = {},
 ): Promise<BelotHandJournalMaintenanceReport> {
+  const mode: BelotHandJournalMaintenanceMode = deps.mode ?? 'full'
   const report: BelotHandJournalMaintenanceReport = {
     status: 'completed',
+    mode,
+    backupWindowWaits: 0,
     archived: [],
     reconciledRows: 0,
     expiredArchiveFiles: [],
@@ -309,7 +393,7 @@ export async function runBelotHandJournalMaintenance(
   const warn = (kind: BelotHandJournalStorageWarningKind, detail: string, data?: Record<string, unknown>) => {
     report.warnings.push({ kind, detail, ...(data ? { data } : {}) })
   }
-  const run: MaintenanceRun = { store, deps, report }
+  const run: MaintenanceRun = { store, deps, report, pace: createPace(deps, report) }
 
   // Lock в процеса (две извиквания едновременно) + lock файл (два процеса).
   if (runningDirectories.has(store.directory)) {
@@ -369,26 +453,31 @@ export async function runBelotHandJournalMaintenance(
         report.expiredArchiveFiles.push(file.name)
       }
     }
-    const expired = await store.deleteDaysBefore(maxAgeCutoffDay, deleteOptions(run))
-    if (expired.deletedRows > 0) {
-      report.expiredActiveRows = expired.deletedRows
-      warn('expired_without_archive', `${expired.deletedRows} реда (дни ${expired.days.join(', ')}) достигнаха 30 дни без успешен архив и са изтрити`, {
-        days: expired.days,
-        rows: expired.deletedRows,
-      })
+    // Тежките стъпки (изтриване на цели дни, архивиране, лимит по размер) са
+    // само в режим 'full' (нощем/аварийно). 'light' (през деня) оставя дните
+    // в SQLite — нищо не се губи, работата чака следващия нощен прозорец.
+    if (mode === 'full') {
+      const expired = await store.deleteDaysBefore(maxAgeCutoffDay, deleteOptions(run))
+      if (expired.deletedRows > 0) {
+        report.expiredActiveRows = expired.deletedRows
+        warn('expired_without_archive', `${expired.deletedRows} реда (дни ${expired.days.join(', ')}) достигнаха 30 дни без успешен архив и са изтрити`, {
+          days: expired.days,
+          rows: expired.deletedRows,
+        })
+      }
     }
     await store.deleteScoredHandsBefore(nowMs - config.maxAgeDays * DAY_MS, deleteOptions(run))
 
     // 4) Архивиране на дните извън активния прозорец (7 дни).
     const activeCutoffDay = toUtcDay(nowMs - config.activeDays * DAY_MS)
-    if (!report.diskCritical) {
+    if (!report.diskCritical && mode === 'full') {
       for (const day of store.listDays().filter((item) => item < activeCutoffDay)) {
         await archiveDay(run, config, day, 'age', warn)
       }
     }
 
     // 5) Лимит на диска.
-    await enforceSizeLimit(run, config, nowMs, warn, readFreeDisk)
+    if (mode === 'full') await enforceSizeLimit(run, config, nowMs, warn, readFreeDisk)
 
     // 6) Физическо освобождаване на място (на порции, без VACUUM).
     await reclaim(run, BELOT_HAND_JOURNAL_TIMING_LABELS.reclaimFinal)
@@ -481,7 +570,10 @@ async function archiveDay(
   try {
     const result = await timeWall(run, BELOT_HAND_JOURNAL_TIMING_LABELS.archiveCompress, () =>
       compressBelotJournalLines({
-        lines: store.iterateDayArchiveLines(day, stats.minId, stats.maxId, onTiming ? { onTiming } : {}),
+        lines: store.iterateDayArchiveLines(day, stats.minId, stats.maxId, {
+          ...(onTiming ? { onTiming } : {}),
+          ...(run.pace ? { pace: run.pace } : {}),
+        }),
         targetPath: tmpPath,
         backend,
         zstdLevel: config.zstdLevel,

@@ -56,6 +56,9 @@ export type BelotHandJournalDeleteOptions = {
   onChunkCommitted?: (chunk: { deletedRows: number; durationMs: number }) => void
   // Пауза между порциите (по подразбиране setImmediate). Тестове.
   yieldControl?: () => Promise<void>
+  // Фонова поддръжка: реална пауза СЛЕД всяка порция; получава синхронното
+  // време на порцията (ms). Когато е зададена, замества yieldControl.
+  pace?: (workMs: number) => Promise<void>
   // Тестове: вика се след всяка commit-ната порция (може да хвърли, за да
   // имитира срив по средата на изтриването).
   afterChunk?: (chunksDone: number) => void
@@ -63,7 +66,17 @@ export type BelotHandJournalDeleteOptions = {
 
 export type BelotHandJournalDeleteResult = { deletedRows: number; chunks: number; maxChunkMs: number }
 
-export type BelotHandJournalTimingOptions = { onTiming?: MainThreadTimingHook }
+export type BelotHandJournalTimingOptions = {
+  onTiming?: MainThreadTimingHook
+  // Фонова поддръжка: реална пауза след всяка страница/стъпка (получава
+  // синхронното ѝ време). Без нея — setImmediate (досегашното поведение).
+  pace?: (workMs: number) => Promise<void>
+}
+
+export type BelotHandJournalReclaimOptions = BelotHandJournalTimingOptions & {
+  // Страници на стъпка на incremental_vacuum (по подразбиране VACUUM_PAGES_PER_STEP).
+  pagesPerStep?: number
+}
 
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolveImmediate) => setImmediate(resolveImmediate))
@@ -220,7 +233,7 @@ export type BelotHandJournalStore = {
   deleteDay: (day: string, options?: BelotHandJournalDeleteOptions) => Promise<BelotHandJournalDeleteResult>
   deleteScoredHandsBefore: (cutoffMs: number, options?: BelotHandJournalDeleteOptions) => Promise<BelotHandJournalDeleteResult>
   // Физическо освобождаване: incremental_vacuum на порции + съкращаване на WAL.
-  reclaimSpace: (options?: BelotHandJournalTimingOptions) => Promise<{ freedPages: number }>
+  reclaimSpace: (options?: BelotHandJournalReclaimOptions) => Promise<{ freedPages: number }>
   getDbFileUsage: () => Promise<BelotHandJournalDbFileUsage>
   getUsedBytes: () => number
   close: () => void
@@ -576,12 +589,15 @@ export async function createBelotHandJournalStore(options: {
     const onTiming = options.onTiming
     let lastId = minId - 1
     for (;;) {
+      const pageStartedAt = performance.now()
       const rows = timeSync(onTiming, BELOT_HAND_JOURNAL_TIMING_LABELS.archivePageRead, () => selectPage.all(day, lastId, maxId) as EventRow[])
       if (rows.length === 0) return
       const lines = timeSync(onTiming, BELOT_HAND_JOURNAL_TIMING_LABELS.archivePageEncode, () => rows.map(rowToArchiveLine))
+      const pageMs = performance.now() - pageStartedAt
       for (const line of lines) yield line
       lastId = rows[rows.length - 1]!.id
-      await yieldToEventLoop()
+      if (options.pace !== undefined) await options.pace(pageMs)
+      else await yieldToEventLoop()
     }
   }
 
@@ -634,7 +650,8 @@ export async function createBelotHandJournalStore(options: {
       recordCommittedChunk(result, options, label, deleted, chunkMs)
       afterId = Number(hi)
       options.afterChunk?.(result.chunks)
-      await yieldControl()
+      if (options.pace !== undefined) await options.pace(chunkMs)
+      else await yieldControl()
     }
     return result
   }
@@ -681,7 +698,8 @@ export async function createBelotHandJournalStore(options: {
       const chunkMs = performance.now() - startedAt
       recordCommittedChunk(result, options, BELOT_HAND_JOURNAL_TIMING_LABELS.deleteDayIdsChunk, deleted, chunkMs)
       options.afterChunk?.(result.chunks)
-      await yieldControl()
+      if (options.pace !== undefined) await options.pace(chunkMs)
+      else await yieldControl()
     }
     return result
   }
@@ -739,7 +757,8 @@ export async function createBelotHandJournalStore(options: {
       if (deleted === 0) break
       recordCommittedChunk(result, options, BELOT_HAND_JOURNAL_TIMING_LABELS.deleteScoredHandsChunk, deleted, chunkMs)
       options.afterChunk?.(result.chunks)
-      await yieldControl()
+      if (options.pace !== undefined) await options.pace(chunkMs)
+      else await yieldControl()
       if (deleted < chunkRows) break
     }
     return result
@@ -747,21 +766,26 @@ export async function createBelotHandJournalStore(options: {
 
   // Поведението е непроменено; timing label-ите само мерят синхронните
   // SQLite извиквания (freelist четене, vacuum стъпка, checkpoint).
-  async function reclaimSpace(options: BelotHandJournalTimingOptions = {}): Promise<{ freedPages: number }> {
+  async function reclaimSpace(options: BelotHandJournalReclaimOptions = {}): Promise<{ freedPages: number }> {
     const onTiming = options.onTiming
+    const pagesPerStep = options.pagesPerStep !== undefined && Number.isFinite(options.pagesPerStep) && options.pagesPerStep >= 1
+      ? Math.floor(options.pagesPerStep)
+      : VACUUM_PAGES_PER_STEP
     const readFreelist = () => timeSync(onTiming, BELOT_HAND_JOURNAL_TIMING_LABELS.reclaimFreelistRead, () => pragmaNumber('freelist_count'))
     let freedPages = 0
     if (autoVacuumIncremental) {
       for (let step = 0; step < 100000; step += 1) {
         const before = readFreelist()
         if (before === 0) break
+        const stepStartedAt = performance.now()
         timeSync(onTiming, BELOT_HAND_JOURNAL_TIMING_LABELS.reclaimVacuumStep, () => {
-          database.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES_PER_STEP});`)
+          database.exec(`PRAGMA incremental_vacuum(${pagesPerStep});`)
         })
         const after = readFreelist()
         freedPages += before - after
         if (after >= before) break
-        await yieldToEventLoop()
+        if (options.pace !== undefined) await options.pace(performance.now() - stepStartedAt)
+        else await yieldToEventLoop()
       }
     }
     try {
