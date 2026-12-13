@@ -20,19 +20,44 @@ export type EligiblePlayerForOrdering = {
   isBot: boolean
 }
 
-/** FNV-1a 32-bit хеш на `${seed}:${profileId}` — детерминиран, стабилен за дадена (seed, profileId) двойка. */
-function seededSortHash(seed: string, profileId: string): number {
-  let hash = 0x811c9dc5
-  const str = `${seed}:${profileId}`
+const FNV_OFFSET_BASIS = 0x811c9dc5
+const FNV_PRIME = 0x01000193
+
+/** Продължава FNV-1a състоянието `hash` със символите на `str`. */
+function fnv1aContinue(hash: number, str: string): number {
   for (let i = 0; i < str.length; i++) {
     hash ^= str.charCodeAt(i)
-    hash = Math.imul(hash, 0x01000193)
+    hash = Math.imul(hash, FNV_PRIME)
   }
-  return hash >>> 0
+  return hash
+}
+
+/**
+ * FNV-1a 32-bit хеш на `${seed}:${profileId}` — детерминиран, стабилен за дадена
+ * (seed, profileId) двойка. `seedState` е състоянието след `${seed}:` (изчислява
+ * се веднъж на shuffle); FNV-1a е инкрементален, така че резултатът е бит по бит
+ * същият като хеширането на целия низ.
+ */
+function seededSortHash(seedState: number, profileId: string): number {
+  return fnv1aContinue(seedState, profileId) >>> 0
 }
 
 function shuffleBySeed<T extends EligiblePlayerForOrdering>(items: readonly T[], seed: string): T[] {
-  return [...items].sort((a, b) => seededSortHash(seed, a.profileId) - seededSortHash(seed, b.profileId))
+  // Хешът се смята ВЕДНЪЖ за елемент (не два пъти при всяко сравнение в sort —
+  // при ~10 хил. профила това бяха стотици хиляди хеширания на ~60-символни
+  // низове и ~150 ms в главната нишка). Сортира се масив от индекси със
+  // стабилния Array.prototype.sort: равни хешове запазват първоначалния ред —
+  // точно като при сортиране на самите елементи.
+  const seedState = fnv1aContinue(FNV_OFFSET_BASIS, `${seed}:`)
+  const count = items.length
+  const hashes = new Uint32Array(count)
+  const indexes = new Array<number>(count)
+  for (let i = 0; i < count; i++) {
+    hashes[i] = seededSortHash(seedState, items[i]!.profileId)
+    indexes[i] = i
+  }
+  indexes.sort((a, b) => hashes[a]! - hashes[b]!)
+  return indexes.map((index) => items[index]!)
 }
 
 /**
