@@ -286,7 +286,8 @@ export function recordSvaraMatchForCampaign(deps: {
       eventAt: match.finishedAt,
       stakeAmount: match.entryFee,
       tableKind: SVARA_MATCH_TABLE_KIND,
-      participants: match.participants.map((profileId) => ({ profileId, didWin: profileId === match.winnerProfileId })),
+      // R23: победител, управляван от бот, не получава кампании (останалите — както досега).
+      participants: match.participants.filter((profileId) => !(match.winnerControlledByBot && profileId === match.winnerProfileId)).map((profileId) => ({ profileId, didWin: profileId === match.winnerProfileId })),
     })
     let allOk = true
     for (const { profileId, result } of results) {
@@ -1521,6 +1522,7 @@ export async function reconcileMissingSvaraCampaignCredits(
       winner_profile_id: string | null
       entry_fee: unknown
       finished_at: string
+      winner_controlled_by_bot: number
     }
 
     const svaraWindow = reconciliationEventWindowClause('s.finished_at', bounds.eventWindow)
@@ -1540,9 +1542,11 @@ export async function reconcileMissingSvaraCampaignCredits(
       CROSS JOIN svara_match_finance f ON f.match_id = s.match_id
       CROSS JOIN json_each(f.participants_json) je
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
-        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL`
+        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
+        AND NOT (f.winner_controlled_by_bot = 1 AND je.value = f.winner_profile_id)`
     const SVARA_COLUMNS_SQL = `s.match_id AS match_id, je.value AS participant_profile_id, f.participants_json AS participants_json,
-             f.winner_profile_id AS winner_profile_id, json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at`
+             f.winner_profile_id AS winner_profile_id, json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at,
+             f.winner_controlled_by_bot AS winner_controlled_by_bot`
 
     const selectMissingCreditsSinceStatement = database.prepare(`
       SELECT ${SVARA_COLUMNS_SQL}
@@ -1577,6 +1581,8 @@ export async function reconcileMissingSvaraCampaignCredits(
           console.error(`[campaign-game-hooks] svara reconciliation: invalid settled match row match=${row.match_id} — skipping`)
           return
         }
+        // R23 (втора защита след SQL филтъра): победител, управляван от бот, не получава кампании.
+        if (match.winnerControlledByBot && row.participant_profile_id === match.winnerProfileId) return
         const creditResult = campaignCreditStore.creditCampaignUnits({
           profileId: row.participant_profile_id,
           sourceType: 'svara_win',

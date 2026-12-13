@@ -7,7 +7,7 @@ import type { SvaraMatchRuntime, SvaraTrustedActor } from './svaraMatchRuntime.j
 export function createSvaraCommandExecutor(runtime: SvaraMatchRuntime) {
   return {
     execute(actor: SvaraTrustedActor, message: SvaraGameplayClientMessage) {
-      const result = runtime.executeParticipantCommand(message.matchId, actor, message.commandId, message.command, message.expectedRevision)
+      const result = runtime.executeParticipantCommand(message.matchId, actor, message.commandId, message.command, message.expectedRevision, undefined, message.context)
       return { type: 'svara_command_result' as const, matchId: message.matchId,
         commandId: message.commandId, status: result.status,
         revision: runtime.getMatchRevision(message.matchId), phase: result.phase }

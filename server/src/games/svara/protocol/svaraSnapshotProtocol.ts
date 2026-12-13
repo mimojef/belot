@@ -32,6 +32,7 @@ import {
   createSvaraMatchPlayerView,
   describeSvaraMatchOptions,
   describeSvaraLifecycle,
+  svaraExitForfeitsReward,
   svaraNextAnteIncreaseAt,
   type SvaraEntryPercent,
   type SvaraMatchState,
@@ -136,7 +137,25 @@ export type SvaraSnapshotSeat = {
    * само докато играчът „Липсва“ и бюджетът тече (иначе полето липсва).
    */
   absenceDeadlineAt?: number
+  /**
+   * Етап 4 (само мачове по новите правила; при старите полето липсва): участникът в момента се управлява от
+   * заместващ бот. Публично за всички на масата; без стратегия, семе или планиран ход.
+   */
+  botControlled?: boolean
 }
+
+/**
+ * Етап 4 (само новите правила): разпределянето на чиповете на напусналите по време на двусекундната пауза
+ * (анимацията на клиента). Чиповете вече са преместени и записани — това е само представяне.
+ */
+export type SvaraSnapshotExitDistribution = {
+  leaverId: string
+  free: number
+  transfers: Array<{ playerId: string; amount: number }>
+  remainder: number
+  remainderTo: string | null
+}
+export type SvaraSnapshotPause = { id: string; distributions: SvaraSnapshotExitDistribution[] }
 
 export type SvaraSnapshotAction = {
   playerId: string
@@ -292,7 +311,22 @@ export type SvaraMatchSnapshotMessage = {
     betting: SvaraBettingOptions | null
     /** 2Б.3.7.1: само за самия победител, докато изборът чака решение. */
     revealChoice: { canDecide: boolean } | null
+    /** Етап 4 (само новите правила): зрителят е заместен от бот — клиентът показва „Върни се в играта“. */
+    botControlled?: boolean
+    /**
+     * Етап 4 (само новите правила): отнема ли напускането сега наградата на зрителя (R25, R32, R39) — за
+     * предупреждението в диалога. Информативно: сървърът решава какво става при напускане.
+     */
+    exitForfeitsReward?: boolean
+    /**
+     * Етап 4 (само новите правила): идентичността на текущата възможност за действие — клиентът я връща в
+     * `submit_svara_command.context`, за да може командата му, закъсняла с остаряла ревизия (напр. при заместване от
+     * бот в същия миг), да бъде приета, ако нищо от нея не е променено (решение 6). null — няма отворен рунд.
+     */
+    commandContext?: { roundId: string; actionVersion: number } | null
   }
+  /** Етап 4 (само новите правила): двусекундната пауза след напускане; null — няма пауза. */
+  pause?: SvaraSnapshotPause | null
   round: SvaraSnapshotRound | null
   lockedPots: SvaraSnapshotLockedPot[]
   carriedTotal: number
@@ -300,7 +334,9 @@ export type SvaraMatchSnapshotMessage = {
   totalChips: number
   history: { totalRounds: number; showdownReveal: typeof SVARA_SNAPSHOT_SHOWDOWN_REVEAL; recent: SvaraSnapshotHistoryRecord[] }
   result: { finished: boolean; closed: boolean; winnerId: string | null;
-    aborted: boolean; reason: 'prolonged-absence' | 'all-absent' | 'opponent-left' | null; message: string | null }
+    aborted: boolean; reason: 'prolonged-absence' | 'all-absent' | 'opponent-left' | null; message: string | null
+    /** Етап 4 (само новите правила): кой е напуснал, когато мачът свърши с 'opponent-left'; иначе null. */
+    leftPlayerId?: string | null }
 }
 
 export class SvaraSnapshotAccessError extends Error {
@@ -414,6 +450,28 @@ function publicRound(state: SvaraMatchState): SvaraSnapshotRound | null {
   }
 }
 
+function publicCommandContext(state: SvaraMatchState): { roundId: string; actionVersion: number } | null {
+  const view = describeSvaraLifecycle(state)
+  return view.roundId === null ? null : { roundId: view.roundId, actionVersion: view.actionVersion }
+}
+
+/** Паузата след напускане: само публичните суми на разпределянето (без вътрешния `departures` и индексите му). */
+function publicPause(state: SvaraMatchState): SvaraSnapshotPause | null {
+  if (!state.pause) return null
+  const departures = state.departures ?? []
+  return {
+    id: state.pause.id,
+    distributions: state.pause.departureIndexes.flatMap((index) => {
+      const entry = departures[index]
+      return entry ? [{
+        leaverId: entry.playerId, free: entry.free,
+        transfers: entry.transfers.map((t) => ({ playerId: t.playerId, amount: t.amount })),
+        remainder: entry.remainder, remainderTo: entry.remainderTo,
+      }] : []
+    }),
+  }
+}
+
 /**
  * Строи индивидуалния snapshot. `viewerId` трябва да идва от доверен сървърен
  * контекст (автентикирана сесия). Резултатът е нов, дълбоко замразен обект —
@@ -468,6 +526,8 @@ export function createSvaraMatchSnapshotMessage(matchId: string, state: SvaraMat
       cardCount: withCards.get(playerId) ?? 0,
       roundContribution: betting ? betting.contributions[playerId] ?? 0 : 0,
       ...absenceField(state, playerId),
+      // Етап 4: само новите правила (старите мачове — непроменена форма на мястото).
+      ...(state.rulesVersion === 2 ? { botControlled: state.botControlled!.includes(playerId) } : {}),
     })),
     dealerId: view.dealerId,
     toActId: view.toAct,
@@ -497,7 +557,9 @@ export function createSvaraMatchSnapshotMessage(matchId: string, state: SvaraMat
           }
         : null,
       revealChoice: round?.kind === 'reveal-choice' && round.winnerId === viewerId ? { canDecide: round.decision === 'pending' } : null,
+      ...(state.rulesVersion === 2 ? { botControlled: state.botControlled!.includes(viewerId), exitForfeitsReward: svaraExitForfeitsReward(state, viewerId), commandContext: publicCommandContext(state) } : {}),
     },
+    ...(state.rulesVersion === 2 ? { pause: publicPause(state) } : {}),
     round: publicRound(state),
     lockedPots: state.lockedPots.map((pot) => ({ potId: pot.potId, kind: pot.kind, amount: pot.amount, eligible: [...pot.eligible], isMain: pot.isMain, continuation: pot.continuation })),
     carriedTotal: view.carriedTotal,
@@ -511,7 +573,8 @@ export function createSvaraMatchSnapshotMessage(matchId: string, state: SvaraMat
     result: { finished: state.phase === 'finished', closed: state.phase === 'closed', winnerId: state.winnerId,
       aborted: state.finishReason === 'all-absent', reason: state.finishReason ?? null,
       message: state.finishReason === 'prolonged-absence' ? 'Победа поради продължително отсъствие на противниците'
-        : state.finishReason === 'all-absent' ? 'Мачът е прекратен, защото всички играчи отсъстват' : null },
+        : state.finishReason === 'all-absent' ? 'Мачът е прекратен, защото всички играчи отсъстват' : null,
+      ...(state.rulesVersion === 2 ? { leftPlayerId: state.finishReason === 'opponent-left' ? state.departures?.at(-1)?.playerId ?? null : null } : {}) },
   }
   deepFreeze(message)
   builtSnapshots.add(message)
@@ -526,11 +589,15 @@ export const SVARA_SNAPSHOT_FORBIDDEN_KEYS: readonly string[] = Object.freeze([
   'botSeed', 'botStrategy', 'botControlled', 'botTurn', 'departures', 'decidedWinner',
 ])
 
-function findForbiddenKey(value: unknown, path: string): string | null {
+/** Първият забранен ключ (или null) — вътрешният помощник на сериализацията; изнесен за целевите тестове. */
+export function findSvaraForbiddenKey(value: unknown, path: string): string | null {
   if (!value || typeof value !== 'object') return null
   for (const key of Object.keys(value)) {
-    if (SVARA_SNAPSHOT_FORBIDDEN_KEYS.includes(key)) return `${path}.${key}`
-    const nested = findForbiddenKey((value as Record<string, unknown>)[key], `${path}.${key}`)
+    // Етап 4: `botControlled` е публичен САМО като булева стойност (seats[], you); вътрешният му вид е списък от
+    // идентификатори (state.botControlled) и остава забранен — така суровото състояние пак се хваща.
+    const publicBoolean = key === 'botControlled' && typeof (value as Record<string, unknown>)[key] === 'boolean'
+    if (!publicBoolean && SVARA_SNAPSHOT_FORBIDDEN_KEYS.includes(key)) return `${path}.${key}`
+    const nested = findSvaraForbiddenKey((value as Record<string, unknown>)[key], `${path}.${key}`)
     if (nested) return nested
   }
   return null
@@ -545,7 +612,7 @@ export function serializeSvaraSnapshotForClient(message: unknown): string {
   if (!message || typeof message !== 'object' || !builtSnapshots.has(message)) {
     throw new SvaraSnapshotAccessError('not-a-snapshot', 'only snapshots built by createSvaraMatchSnapshotMessage can be sent to clients')
   }
-  const leaked = findForbiddenKey(message, 'snapshot')
+  const leaked = findSvaraForbiddenKey(message, 'snapshot')
   if (leaked) throw new SvaraSnapshotAccessError('not-a-snapshot', `snapshot contains internal key ${leaked}`)
   return JSON.stringify(message)
 }
@@ -569,6 +636,8 @@ export type SvaraSpectatorSnapshotMessage = {
   seats: SvaraMatchSnapshotMessage['seats']
   dealerId: SvaraMatchSnapshotMessage['dealerId']
   toActId: SvaraMatchSnapshotMessage['toActId']
+  /** Етап 4 (само новите правила): общата пауза след напускане — публична, еднаква за всички. */
+  pause?: SvaraMatchSnapshotMessage['pause']
   round: SvaraMatchSnapshotMessage['round']
   lockedPots: SvaraMatchSnapshotMessage['lockedPots']
   carriedTotal: SvaraMatchSnapshotMessage['carriedTotal']
@@ -600,6 +669,7 @@ export function createSvaraSpectatorSnapshotMessage(matchId: string, state: Svar
     seats: full.seats,
     dealerId: full.dealerId,
     toActId: full.toActId,
+    ...(full.pause !== undefined ? { pause: full.pause } : {}),
     round: full.round,
     lockedPots: full.lockedPots,
     carriedTotal: full.carriedTotal,
@@ -619,7 +689,7 @@ export function serializeSvaraSpectatorSnapshotForClient(message: unknown): Svar
     throw new SvaraSnapshotAccessError('not-a-snapshot', 'only snapshots built by createSvaraSpectatorSnapshotMessage can be sent to spectators')
   }
   if ('you' in message) throw new SvaraSnapshotAccessError('not-a-snapshot', 'spectator snapshot must not contain you')
-  const leaked = findForbiddenKey(message, 'spectator')
+  const leaked = findSvaraForbiddenKey(message, 'spectator')
   if (leaked) throw new SvaraSnapshotAccessError('not-a-snapshot', `spectator snapshot contains internal key ${leaked}`)
   return message as SvaraSpectatorSnapshotMessage
 }

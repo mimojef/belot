@@ -15,6 +15,7 @@ import { parseSvaraLobbyMessage, type SvaraActiveGift, type SvaraFinishedMatch, 
 import { serializeSvaraSnapshotForClient, serializeSvaraSpectatorSnapshotForClient, type SvaraPublicTable } from './protocol/svaraSnapshotProtocol.js'
 import { participantsIfCommandStartsMatch, reconcileSvaraPaidMatches, type SvaraPaidEconomy } from './svaraPaidEconomy.js'
 import { getSvaraProgressionParticipants, type SvaraProgression } from './svaraProgression.js'
+import { formatSvaraBotSummaryLine, formatSvaraExitLine, newSvaraDepartures } from './svaraTakeoverDiagnostics.js'
 import { activeEntryFees, pinGameMatchFinancialTerms, SVARA_DEFAULT_FINANCIAL_CONFIG, type GameFinancialConfig } from '../../economy/gameFinancialConfig.js'
 import { tableWaitMs } from '../../tables/tableWaitTimeout.js'
 
@@ -150,6 +151,8 @@ export function createSvaraLobby(deps: {
   gifts?: SvaraGiftHooks
   /** Етап 13.5: ограничената диагностика на отказаните команди (по подразбиране console.warn). */
   writeCommandDiagnostics?: (line: string) => void
+  /** Етап 4: редовете `[svara-exit]` и `[svara-bots]` (само мачове по новите правила; по подразбиране console.warn). */
+  writeTakeoverDiagnostics?: (line: string) => void
 }) {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
@@ -221,8 +224,9 @@ export function createSvaraLobby(deps: {
     if (!paidEconomy || !runtime.hasMatch(matchId) || runtime.getPublicTable(matchId).phase !== 'finished') return
     try {
       if (paidEconomy.getFinance(matchId)?.status !== 'collected') return
-      const winnerId = runtime.exportInternalStateForServer(matchId).winnerId
-      const result = paidEconomy.settleMatch(matchId, winnerId)
+      const finished = runtime.exportInternalStateForServer(matchId)
+      // R22–R24: наградата отива при реалния профил и когато победителят е управляван от бот; признакът се записва в същата транзакция.
+      const result = paidEconomy.settleMatch(matchId, finished.winnerId, { winnerControlledByBot: finished.decidedWinner?.byBot === true })
       if (!result.ok) deps.onError?.(new Error(`[svara-paid] settlement failed match=${matchId}: ${result.message}`))
       else if (result.status === 'held') deps.onError?.(new Error(`[svara-paid] match=${matchId} HELD for review: ${result.heldReason}`))
     } catch (cause) { deps.onError?.(cause) }
@@ -313,6 +317,8 @@ export function createSvaraLobby(deps: {
     runtime.releaseMatch(matchId)
     finishedDismissals.delete(matchId)
     progressionDone.delete(matchId)
+    loggedDepartures.delete(matchId)
+    botSummaryLogged.delete(matchId)
     campaignSettledDone.delete(matchId)
     endTableChat(matchId)
     endAllSpectators(matchId, 'unavailable')
@@ -397,6 +403,30 @@ export function createSvaraLobby(deps: {
   // освобождаването на мача от RAM); рестарт по време на чакането се покрива
   // от recoverRecentProgression() при старта.
   const progressionDone = new Set<string>()
+  // Етап 4: колко напускания са вече записани като `[svara-exit]` и дали е записан обобщеният ред за ботовете (веднъж на мач).
+  const loggedDepartures = new Map<string, number>()
+  const botSummaryLogged = new Set<string>()
+  const writeTakeoverLine = (line: string) => { try { (deps.writeTakeoverDiagnostics ?? ((text: string) => console.warn(text)))(line) } catch (cause) { deps.onError?.(cause) } }
+  /** Нови напускания и край на мача по новите правила → оперативните редове. Чете състоянието без копиране; никога не хвърля. */
+  function logTakeoverDiagnostics(matchId: string): void {
+    try {
+      if (!runtime.hasMatch(matchId)) return
+      const lines = runtime.readStateForServer(matchId, (state) => {
+        if (state.rulesVersion !== 2) return []
+        const out: string[] = []
+        const done = loggedDepartures.get(matchId) ?? 0
+        const fresh = newSvaraDepartures(state, done)
+        if (fresh.length > 0) { loggedDepartures.set(matchId, done + fresh.length); for (const departure of fresh) out.push(formatSvaraExitLine(matchId, departure)) }
+        if (state.phase === 'finished' && !botSummaryLogged.has(matchId)) {
+          botSummaryLogged.add(matchId)
+          const summary = formatSvaraBotSummaryLine(matchId, state)
+          if (summary) out.push(summary)
+        }
+        return out
+      })
+      for (const line of lines) writeTakeoverLine(line)
+    } catch (cause) { deps.onError?.(cause) }
+  }
   const progressionRetries = new Map<string, () => void>()
   function recordProgression(matchId: string, playerIds: readonly string[], winnerId: string | null): boolean {
     const progression = deps.progression
@@ -475,7 +505,14 @@ export function createSvaraLobby(deps: {
       for (const match of persistence.listRecentFinished(SVARA_PROGRESSION_RECOVERY_HOURS)) {
         if (match.finishedAt < since || progressionDone.has(match.matchId)) continue
         if (progression.recordedCount(match.matchId) >= match.playerIds.length) { progressionDone.add(match.matchId); continue }
-        recordProgressionOnce(match.matchId, match.playerIds, match.winnerId, match.playerIds)
+        // R23: победа на бот не се отчита — признакът е в записания мач (само за още незавършени записи; рядък път).
+        let winnerId = match.winnerId
+        if (winnerId !== null) {
+          const stored = persistence.load(match.matchId)
+          if (!stored) continue // не може да се установи → без запис, ново опитване при следващ старт (затворено)
+          if (stored.state.decidedWinner?.byBot === true) winnerId = null
+        }
+        recordProgressionOnce(match.matchId, match.playerIds, winnerId, match.playerIds)
       }
     } catch (cause) { deps.onError?.(cause) }
   }
@@ -666,6 +703,8 @@ export function createSvaraLobby(deps: {
       insufficient_chips: 'Недостатъчно игрови чипове.', look_required: 'Първо погледни собствените си карти.',
       player_absent: 'Отсъстваш. Заяви връщане за следващото раздаване.',
       dealing_in_progress: 'Картите тепърва се раздават.',
+      player_bot_controlled: 'Ботът играе вместо теб. Върни се в играта, за да продължиш.',
+      match_paused: 'Разпределяне на чиповете. Изчакай малко.',
       insufficient_coins: 'Някой от играчите няма достатъчно жълтици за входа. Мачът не започна.',
       paid_unavailable: 'Платените игри временно не са достъпни.',
       insufficient_entry_balance: 'Нямаш достатъчно жълтици за входа на тази маса.',
@@ -758,6 +797,7 @@ export function createSvaraLobby(deps: {
     // Етап 3В.2: уреждането е преди всичко останало (вкл. по време на
     // възстановяването) — всеки преход към 'finished' минава оттук.
     settlePaidIfFinished(matchId)
+    logTakeoverDiagnostics(matchId)
     // Нивото/рангът — преди изпращането на 'finished': клиентът презарежда
     // профила (/api/auth/me) точно при тази фаза.
     recordProgressionIfFinished(matchId)
@@ -1125,6 +1165,12 @@ export function createSvaraLobby(deps: {
           }
         }
         runtime.restoreMatchesForServer(snapshots)
+        // Етап 4: вече записаните напускания не се повтарят в дневника на оператора след рестарт.
+        for (const snapshot of snapshots) {
+          if (snapshot.state.rulesVersion !== 2) continue
+          loggedDepartures.set(snapshot.matchId, snapshot.state.departures?.length ?? 0)
+          if (snapshot.state.phase === 'finished') botSummaryLogged.add(snapshot.matchId)
+        }
         // Every state and admission guard is now installed. Real Node callbacks
         // cannot run during this synchronous barrier. A failed expiry stops all
         // schedules; committed preceding transitions remain durable for next boot.
@@ -1137,7 +1183,7 @@ export function createSvaraLobby(deps: {
           const report = reconcileSvaraPaidMatches(paidEconomy, (matchId) => {
             try {
               const stored = persistence.load(matchId)
-              return stored ? { kind: 'state', phase: stored.state.phase, winnerId: stored.state.winnerId } : { kind: 'missing' }
+              return stored ? { kind: 'state', phase: stored.state.phase, winnerId: stored.state.winnerId, winnerControlledByBot: stored.state.decidedWinner?.byBot === true } : { kind: 'missing' }
             } catch { return { kind: 'unreadable' } }
           })
           if (report.refunded.length + report.settled.length + report.unrecoverable.length + report.failed.length > 0) {
@@ -1695,7 +1741,7 @@ export function createSvaraLobby(deps: {
             'wrong-phase': 'wrong_phase', 'command-id-conflict': 'command_id_conflict',
             'stale-action': 'stale_action', 'betting:not-your-turn': 'not_your_turn',
             'betting:insufficient-chips': 'insufficient_chips', 'betting:look-required': 'look_required',
-            'player-absent': 'player_absent', 'seat-taken': 'seat_taken', 'dealing-in-progress': 'dealing_in_progress',
+            'player-absent': 'player_absent', 'player-bot-controlled': 'player_bot_controlled', 'match-paused': 'match_paused', 'seat-taken': 'seat_taken', 'dealing-in-progress': 'dealing_in_progress',
             'table-locked': 'table_locked',
           }
           const code = codes[cause.code] ?? (cause.code.startsWith('betting:') ? 'invalid_action' : 'server_unavailable')

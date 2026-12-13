@@ -4,7 +4,9 @@
  * Правило: всеки участник в действително започнал и приключил мач получава
  * +1 изиграна игра; победителят — и +1 победа. Загубил, отпаднал и напуснал
  * — само игра; мач без победител — само игри. Незапочнати/закрити маси не се
- * броят. Без ELO. Нивото/рангът се изчисляват от общия брояч
+ * броят. Победа на заместващ бот (новите правила, R23): победа НЕ се отчита; победителят получава само +1
+ * изиграна игра, а загубилите — както досега (предложение 0.5 от архитектурния документ — чака потвърждение от
+ * собственика). Без ELO. Нивото/рангът се изчисляват от общия брояч
  * (rankProgression.ts) — тук няма собствени правила.
  *
  * Записът минава през playerProgressStore.recordCompletedGameForProfile
@@ -51,8 +53,9 @@ export type SvaraProgressionParticipants = { playerIds: string[]; winnerId: stri
  * 'eliminated' (премахване има само в чакалнята, преди старта). Затова
  * state.seats е пълният първоначален състав. null — не е приключил мач.
  */
-export function getSvaraProgressionParticipants(state: Pick<SvaraMatchState, 'phase' | 'seats' | 'winnerId'>): SvaraProgressionParticipants | null {
+export function getSvaraProgressionParticipants(state: Pick<SvaraMatchState, 'phase' | 'seats' | 'winnerId' | 'decidedWinner'>): SvaraProgressionParticipants | null {
   if (state.phase !== 'finished') return null
   const winnerId = state.winnerId !== null && state.seats.includes(state.winnerId) ? state.winnerId : null
-  return { playerIds: [...state.seats], winnerId }
+  // R23: победител, управляван от бот в мига на определянето му — без победа (всички записват само игра).
+  return { playerIds: [...state.seats], winnerId: state.decidedWinner?.byBot === true ? null : winnerId }
 }

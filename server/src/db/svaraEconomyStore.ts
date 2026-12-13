@@ -96,6 +96,8 @@ export type SvaraFinanceRow = {
   participants: string[]
   winnerProfileId: string | null
   heldReason: SvaraHeldReason | null
+  /** Етап 4 (R22–R24): победителят е бил управляван от заместващ бот в мига на определянето му; 0 за всички по-стари редове. */
+  winnerControlledByBot: boolean
 }
 
 export type SvaraCollectErrorCode =
@@ -150,7 +152,12 @@ export type SvaraEconomyStore = {
   hasEnoughBalance: (profileId: string, amount: number) => boolean
   /** Само за мач, който НЕ е започнал. Идемпотентно. */
   refundEntries: (matchId: string) => { ok: true; refunded: boolean; status: SvaraFinanceStatus | null } | { ok: false; message: string }
-  settleMatch: (matchId: string, winnerProfileId: string | null) => SvaraSettleResult
+  /**
+   * options.winnerControlledByBot (Етап 4): победителят е бил управляван от заместващ бот — наградата отива при реалния
+   * профил (R22), а признакът се записва в същата транзакция (за прогреса и кампаниите, R23). Идемпотентно: записва се
+   * само при първото уреждане. Ако колоната липсва (миграцията не е приложена), мач с победа на бот НЕ се урежда (затворено).
+   */
+  settleMatch: (matchId: string, winnerProfileId: string | null, options?: { winnerControlledByBot?: boolean }) => SvaraSettleResult
   markUnrecoverable: (matchId: string) => { ok: true; changed: boolean } | { ok: false; message: string }
   getFinance: (matchId: string) => SvaraFinanceRow | null
   listCollectedMatchIds: () => string[]
@@ -197,7 +204,8 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
   // Строг INSERT: дублиран ред хвърля и връща цялата транзакция.
   const insertLedger = database.prepare(`INSERT INTO svara_match_economy_ledger (ledger_id, match_id, profile_id, entry_type, amount, balance_after) VALUES (?, ?, ?, ?, ?, ?);`)
   const selectDebits = database.prepare(`SELECT profile_id, amount FROM svara_match_economy_ledger WHERE match_id = ? AND entry_type = 'svara_entry_debit' ORDER BY profile_id;`)
-  const selectFinance = database.prepare(`SELECT match_id, attempt, ledger_scope, status, terms_json, participants_json, winner_profile_id, held_reason FROM svara_match_finance WHERE match_id = ? LIMIT 1;`)
+  const hasBotColumn = (database.prepare('PRAGMA table_info(svara_match_finance)').all() as Array<{ name: string }>).some((c) => c.name === 'winner_controlled_by_bot')
+  const selectFinance = database.prepare(`SELECT match_id, attempt, ledger_scope, status, terms_json, participants_json, winner_profile_id, held_reason, ${hasBotColumn ? 'winner_controlled_by_bot' : '0 AS winner_controlled_by_bot'} FROM svara_match_finance WHERE match_id = ? LIMIT 1;`)
   const insertFinance = database.prepare(`INSERT INTO svara_match_finance (match_id, attempt, ledger_scope, status, terms_json, participants_json) VALUES (?, 1, ?, 'collected', ?, ?);`)
   // Нов опит за старт след технически неуспешен (върнат) — само от 'refunded'.
   const reopenFinance = database.prepare(`
@@ -209,6 +217,11 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
     UPDATE svara_match_finance SET status = ?, winner_profile_id = ?, held_reason = ?, updated_at = CURRENT_TIMESTAMP
     WHERE match_id = ? AND status = 'collected';
   `)
+  // Етап 4: същото уреждане, но със записан признак „победителят е управляван от бот“ (в същата транзакция и условие).
+  const updateFinanceWithBot = hasBotColumn ? database.prepare(`
+    UPDATE svara_match_finance SET status = ?, winner_profile_id = ?, held_reason = ?, winner_controlled_by_bot = ?, updated_at = CURRENT_TIMESTAMP
+    WHERE match_id = ? AND status = 'collected';
+  `) : null
 
   const hasResolutionColumns = (database.prepare('PRAGMA table_info(svara_match_finance)').all() as Array<{ name: string }>).some((c) => c.name === 'resolved_at')
   const caseColumns = `match_id, status, terms_json, participants_json, winner_profile_id, held_reason, ledger_scope, created_at, updated_at${hasResolutionColumns ? ', resolved_at, resolved_by, resolution_action, resolution_note, resolution_evidence, resolved_held_reason' : ''}`
@@ -221,9 +234,9 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
 
   const balanceOf = (profileId: string) => (selectBalance.get(profileId) as { b: number } | undefined)?.b ?? 0
   const rowOf = (matchId: string): SvaraFinanceRow | null => {
-    const row = selectFinance.get(matchId) as { match_id: string; attempt: number; ledger_scope: string; status: SvaraFinanceStatus; terms_json: string; participants_json: string; winner_profile_id: string | null; held_reason: SvaraHeldReason | null } | undefined
+    const row = selectFinance.get(matchId) as { match_id: string; attempt: number; ledger_scope: string; status: SvaraFinanceStatus; terms_json: string; participants_json: string; winner_profile_id: string | null; held_reason: SvaraHeldReason | null; winner_controlled_by_bot: number } | undefined
     if (!row) return null
-    return { matchId: row.match_id, attempt: row.attempt, ledgerScope: row.ledger_scope, status: row.status, termsJson: row.terms_json, participants: JSON.parse(row.participants_json) as string[], winnerProfileId: row.winner_profile_id, heldReason: row.held_reason }
+    return { matchId: row.match_id, attempt: row.attempt, ledgerScope: row.ledger_scope, status: row.status, termsJson: row.terms_json, participants: JSON.parse(row.participants_json) as string[], winnerProfileId: row.winner_profile_id, heldReason: row.held_reason, winnerControlledByBot: row.winner_controlled_by_bot === 1 }
   }
   function rollback(): void {
     try { database.exec('ROLLBACK;') } catch { /* already closed */ }
@@ -317,7 +330,12 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
     }
   }
 
-  function settleMatch(matchId: string, winnerProfileId: string | null): SvaraSettleResult {
+  function settleMatch(matchId: string, winnerProfileId: string | null, options: { winnerControlledByBot?: boolean } = {}): SvaraSettleResult {
+    const byBot = options.winnerControlledByBot === true
+    // Победа на бот без колоната за признака → нищо не се движи (иначе кампаниите биха начислили награда по R23 погрешно).
+    if (byBot && updateFinanceWithBot === null) return { ok: false, message: 'Липсва колоната winner_controlled_by_bot (миграцията не е приложена) — уреждането изчаква.' }
+    const settle = (status: 'paid' | 'held', winner: string | null, reason: SvaraHeldReason | null): { changes?: number } =>
+      (updateFinanceWithBot !== null ? updateFinanceWithBot.run(status, winner, reason, byBot ? 1 : 0, matchId) : updateFinance.run(status, winner, reason, matchId)) as { changes?: number }
     try {
       database.exec('BEGIN IMMEDIATE;')
       const row = rowOf(matchId)
@@ -327,7 +345,7 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
         return { ok: true, status: row.status, alreadySettled: true, heldReason: row.heldReason, prize: null }
       }
       const hold = (reason: SvaraHeldReason): SvaraSettleResult => {
-        const updated = updateFinance.run('held', null, reason, matchId) as { changes?: number }
+        const updated = settle('held', null, reason)
         if ((updated.changes ?? 0) !== 1) { rollback(); return { ok: false, message: 'Статусът се промени по време на уреждането.' } }
         database.exec('COMMIT;')
         return { ok: true, status: 'held', alreadySettled: false, heldReason: reason, prize: null }
@@ -344,7 +362,7 @@ export async function createSvaraEconomyStore(databaseFilePath: string): Promise
       ensureWallet.run(winnerProfileId)
       creditWallet.run(prize, winnerProfileId)
       insertLedger.run(randomUUID(), row.ledgerScope, winnerProfileId, 'svara_winner_payout', prize, balanceOf(winnerProfileId))
-      const updated = updateFinance.run('paid', winnerProfileId, null, matchId) as { changes?: number }
+      const updated = settle('paid', winnerProfileId, null)
       if ((updated.changes ?? 0) !== 1) { rollback(); return { ok: false, message: 'Статусът се промени по време на изплащането.' } }
       database.exec('COMMIT;')
       return { ok: true, status: 'paid', alreadySettled: false, heldReason: null, prize }

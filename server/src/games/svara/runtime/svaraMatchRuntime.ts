@@ -260,6 +260,11 @@ export type SvaraMatchRuntime = {
   getSpectatorSnapshot(matchId: string): SvaraSpectatorSnapshotMessage
   /** САМО сървърно: дълбоко копие на пълното състояние (за бъдеща persistence). Никога към клиент. */
   exportInternalStateForServer(matchId: string): SvaraMatchState
+  /**
+   * САМО сървърно, само за четене (Етап 4, диагностика): извиква `read` с живото състояние БЕЗ копиране (записът на
+   * дълъг мач е стотици kB). `read` не бива да променя състоянието, да запазва връзка към него или да го връща.
+   */
+  readStateForServer<T>(matchId: string, read: (state: Readonly<SvaraMatchState>) => T): T
   getMatchDiagnostics(matchId: string, options?: { measureBytes?: boolean }): SvaraMatchDiagnostics
   /** Изрично освобождаване; незавършен мач — само с allowUnfinished: true. */
   releaseMatch(matchId: string, options?: { allowUnfinished?: boolean }): { phase: SvaraMatchState['phase'] }
@@ -768,6 +773,10 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
 
     exportInternalStateForServer(matchId) {
       return structuredClone(entryOf(matchId).state)
+    },
+
+    readStateForServer(matchId, read) {
+      return read(entryOf(matchId).state)
     },
 
     getMatchDiagnostics(matchId, diagnosticsOptions = {}) {

@@ -43,7 +43,7 @@ export function participantsIfCommandStartsMatch(
 export type SvaraPersistedMatchView =
   | { kind: 'missing' }
   | { kind: 'unreadable' }
-  | { kind: 'state'; phase: 'lobby' | 'in-progress' | 'finished' | 'closed'; winnerId: string | null }
+  | { kind: 'state'; phase: 'lobby' | 'in-progress' | 'finished' | 'closed'; winnerId: string | null; /** Етап 4 (R22–R24): победителят е бил управляван от заместващ бот. */ winnerControlledByBot?: boolean }
 
 export type SvaraPaidReconcileReport = {
   refunded: string[]
@@ -82,7 +82,7 @@ export function reconcileSvaraPaidMatches(
       continue
     }
     if (view.phase === 'in-progress') { report.continuing.push(matchId); continue }
-    const r = economy.settleMatch(matchId, view.winnerId)
+    const r = economy.settleMatch(matchId, view.winnerId, { winnerControlledByBot: view.winnerControlledByBot === true })
     if (r.ok) report.settled.push({ matchId, status: r.status })
     else report.failed.push({ matchId, message: r.message })
   }

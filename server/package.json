@@ -36,6 +36,8 @@
     "check:svara-bot-lifecycle-stage3b": "tsx scripts/checkSvaraBotLifecycleStage3B.ts",
     "check:svara-bot-strategies-stage3v": "tsx scripts/checkSvaraBotStrategiesStage3V.ts",
     "check:svara-performance-stage3g": "tsx scripts/checkSvaraPerformanceStage3G.ts",
+    "check:svara-bot-winner-stage4": "tsx scripts/checkSvaraBotWinnerStage4.ts",
+    "check:svara-protocol-stage4": "tsx scripts/checkSvaraProtocolStage4.ts",
     "stress:svara-realtimers-stage3g": "tsx scripts/stressRealTimersSvara3G.ts",
     "measure:svara-recovery-stage3g": "tsx scripts/measureSvaraRecovery3G.ts",
     "profile:svara-save-stage3g": "tsx scripts/profileSvaraSave3G.ts",

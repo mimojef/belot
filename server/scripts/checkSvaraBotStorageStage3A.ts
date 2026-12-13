@@ -493,7 +493,18 @@ await scenario('7. Детерминистично планиране при по
 
 await scenario('8. Публичните построители не се чупят от новите състояния и не изтичат новите вътрешни полета', () => {
   const problems: string[] = []
-  const privateKeys = ['botTurn', 'botStrategy', 'botSeed', 'departures', 'decidedWinner', 'botControlled', 'pause', 'rulesVersion']
+  // Етап 4: `botControlled` (само булево) и `pause` (само null или {id, distributions}) са НАРОЧНО публични; останалото остава вътрешно.
+  const privateKeys = ['botTurn', 'botStrategy', 'botSeed', 'departures', 'decidedWinner', 'rulesVersion']
+  const shapeProblems = (value: unknown, path: string): string[] => {
+    if (!value || typeof value !== 'object') return []
+    const out: string[] = []
+    for (const [key, child] of Object.entries(value)) {
+      if (key === 'botControlled' && typeof child !== 'boolean') out.push(`${path}.botControlled не е булево`)
+      if (key === 'pause' && child !== null && (typeof child !== 'object' || Object.keys(child).sort().join() !== 'distributions,id')) out.push(`${path}.pause с непозволена форма`)
+      out.push(...shapeProblems(child, `${path}.${key}`))
+    }
+    return out
+  }
   let checked = 0
   for (const seed of [3, 7, 11, 14, 20, 26, 31, 40]) {
     playRandomMatch(seed, 2, (driver) => {
@@ -508,6 +519,8 @@ await scenario('8. Публичните построители не се чуп�
         // Забранените ключове са и работна защита на излизането към клиента: истинските съобщения я минават без отказ.
         for (const message of messages.slice(2)) serializeSvaraSnapshotForClient(message)
         for (const key of privateKeys) if (json.includes(`"${key}"`)) problems.push(`seed ${seed} rev ${driver.revision}: изтича ${key}`)
+        for (const problem of shapeProblems(messages, 'm')) problems.push(`seed ${seed} rev ${driver.revision}: ${problem}`)
+        if (JSON.stringify(messages[0]).includes('botControlled') || JSON.stringify(messages[0]).includes('"pause"')) problems.push(`seed ${seed} rev ${driver.revision}: публичната маса носи ново име`)
         if (driver.state.phase === 'finished' && driver.state.finishReason === 'opponent-left') {
           const result = (createSvaraMatchSnapshotMessage(matchId, driver.state, driver.state.seats[0]!) as any).result
           if (!result || result.finished !== true || result.aborted !== false) problems.push(`seed ${seed}: резултат при „противникът напусна“`)

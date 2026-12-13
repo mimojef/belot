@@ -58,6 +58,12 @@ export type SvaraGameplayClientMessage = {
   matchId: string
   commandId: string
   expectedRevision: number
+  /**
+   * Етап 4 (само мачове по новите правила): идентичността на възможността, за която е командата (от
+   * `you.commandContext`). Сървърът я ползва само за закъсняла команда с остаряла ревизия (решение 6);
+   * иначе се игнорира. Липсва → досегашното поведение.
+   */
+  context?: { roundId: string; actionVersion: number }
   command: Extract<SvaraParticipantCommand, { type: 'look' | 'act' | 'svara-join' | 'svara-decline' | 'request-return' | 'exit' | 'reveal-cards' | 'hide-cards' }>
 }
 
@@ -68,6 +74,8 @@ export type SvaraLobbyErrorCode =
   | 'other_game_commitment' | 'svara_commitment' | 'server_unavailable'
   | 'stale_action' | 'invalid_action' | 'not_your_turn' | 'insufficient_chips' | 'look_required'
   | 'player_absent' | 'dealing_in_progress'
+  // Етап 4 (новите правила): играчът е заместен от бот (трябва „Върни се“) / двусекундната пауза след напускане.
+  | 'player_bot_controlled' | 'match_paused'
   // Етап 3В.2 (платена „Свара“, изключена по подразбиране)
   | 'insufficient_coins' | 'paid_unavailable'
   // Недостатъчен баланс за входа: собственият (създаване/сядане/освободено място)
@@ -187,7 +195,14 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
         normalized = { type: 'act', action: { kind: a.kind } }
       } else return null
     } else return null
-    return { type: input.type, matchId: input.matchId, commandId: input.commandId, expectedRevision: input.expectedRevision as number, command: normalized }
+    // Етап 4: незадължителен контекст на закъсняла команда — само точната форма; всяка друга стойност → отказ.
+    let context: { roundId: string; actionVersion: number } | undefined
+    if (input.context !== undefined) {
+      const raw = input.context as Record<string, unknown> | null
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !validId(raw.roundId) || !Number.isSafeInteger(raw.actionVersion) || (raw.actionVersion as number) < 0) return null
+      context = { roundId: raw.roundId, actionVersion: raw.actionVersion as number }
+    }
+    return { type: input.type, matchId: input.matchId, commandId: input.commandId, expectedRevision: input.expectedRevision as number, ...(context ? { context } : {}), command: normalized }
   }
   if (input.type === 'request_svara_tables_list' || input.type === 'subscribe_svara_waiting_tables_count') return { type: input.type }
   if (input.type === 'request_svara_table_state') {

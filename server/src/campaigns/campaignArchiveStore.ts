@@ -372,6 +372,7 @@ export async function createCampaignArchiveStore(
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
         AND s.finished_at >= ? AND s.finished_at <= ?
         AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
+        AND NOT (f.winner_controlled_by_bot = 1 AND je.value = f.winner_profile_id)
         AND (je.value = f.winner_profile_id OR ?)
         AND ?
         AND EXISTS (

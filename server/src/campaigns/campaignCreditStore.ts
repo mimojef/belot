@@ -96,6 +96,11 @@ export type SvaraSettledMatchForCampaign = {
   participants: string[]
   winnerProfileId: string
   finishedAt: Date
+  /**
+   * R22–R24: победителят е бил управляван от заместващ бот. Наградата в жълтици е при реалния профил, но за
+   * победителя НЕ се начисляват кампании. Четат се САМО от svara_match_finance (не от snapshot-а).
+   */
+  winnerControlledByBot: boolean
 }
 
 /**
@@ -467,6 +472,7 @@ export function parseSvaraSettledMatchRow(row: {
   winner_profile_id: string | null
   entry_fee: unknown
   finished_at: string | null
+  winner_controlled_by_bot?: number | null
 }): SvaraSettledMatchForCampaign | null {
   let participants: unknown
   try {
@@ -484,7 +490,7 @@ export function parseSvaraSettledMatchRow(row: {
   if (row.finished_at === null) return null
   const finishedAt = new Date(dbDateToUtc(row.finished_at.includes('T') ? row.finished_at : row.finished_at.replace(' ', 'T')))
   if (!Number.isFinite(finishedAt.getTime())) return null
-  return { matchId: row.match_id, entryFee, participants: participants as string[], winnerProfileId, finishedAt }
+  return { matchId: row.match_id, entryFee, participants: participants as string[], winnerProfileId, finishedAt, winnerControlledByBot: row.winner_controlled_by_bot === 1 }
 }
 
 export async function createCampaignCreditStore(databaseFilePath: string): Promise<CampaignCreditStore> {
@@ -1229,7 +1235,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
   function readSvaraSettledMatch(matchId: string): SvaraSettledMatchForCampaign | null {
     selectSvaraSettledMatchStatement ??= database.prepare(`
       SELECT f.match_id AS match_id, f.participants_json AS participants_json, f.winner_profile_id AS winner_profile_id,
-             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at
+             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at, f.winner_controlled_by_bot AS winner_controlled_by_bot
       FROM svara_match_finance f
       JOIN svara_match_snapshots s ON s.match_id = f.match_id
       WHERE f.match_id = ? AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
@@ -1237,7 +1243,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
       LIMIT 1;
     `)
     const row = selectSvaraSettledMatchStatement.get(matchId) as
-      | { match_id: string; participants_json: string; winner_profile_id: string; entry_fee: unknown; finished_at: string }
+      | { match_id: string; participants_json: string; winner_profile_id: string; entry_fee: unknown; finished_at: string; winner_controlled_by_bot: number }
       | undefined
     if (row === undefined) return null
     return parseSvaraSettledMatchRow(row)
