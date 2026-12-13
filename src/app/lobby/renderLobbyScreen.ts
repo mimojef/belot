@@ -13002,6 +13002,8 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
     svaraAnteIncreaseIntervalMinutes: 10,
     // Fallback, консистентен със server DEFAULT_SETTINGS (изключено).
     svaraPublicAccessEnabled: false,
+    // Fallback, консистентен със server DEFAULT_SETTINGS (агресивна).
+    svaraBotStrategy: 'aggressive',
   }
   const adminPackages = state.adminCoinPackages
   const adminBundlePackages = state.adminBundlePackages
@@ -13207,6 +13209,17 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
               </select>
             </label>
           </div>
+          <div style="${settingsGridStyle}">
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Свара — стратегия на ботовете
+              <select name="svaraBotStrategy" data-admin-svara-bot-strategy="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="cautious" ${settings.svaraBotStrategy === 'cautious' ? 'selected' : ''}>Предпазлива стратегия</option>
+                <option value="normal" ${settings.svaraBotStrategy === 'normal' ? 'selected' : ''}>Нормална стратегия</option>
+                <option value="aggressive" ${settings.svaraBotStrategy === 'aggressive' || (settings.svaraBotStrategy !== 'cautious' && settings.svaraBotStrategy !== 'normal') ? 'selected' : ''}>Агресивна стратегия (по подразбиране)</option>
+              </select>
+            </label>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Определя как играе ботът, когато замести играч. Избраната стратегия се фиксира при старта на мача и се запазва и след рестарт; промяната важи само за нови мачове — започнатите пазят своята.</div>
           <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Важи веднага, без рестарт: секция „Игри“, страницата и всички сървърни проверки. При изключване започнатите мачове продължават до край и се изплащат; нови маси и присъединяване — само за служебните роли.</div>
         </div>
 
@@ -20233,6 +20246,13 @@ export function renderLobbyScreen(
         return
       }
 
+      // Етап 5: само една от трите стратегии (сървърът re-validate-ва); друго → submit-ът се отказва.
+      const svaraBotStrategyRaw = String(data.get('svaraBotStrategy') ?? '')
+      if (svaraBotStrategyRaw !== 'cautious' && svaraBotStrategyRaw !== 'normal' && svaraBotStrategyRaw !== 'aggressive') {
+        return
+      }
+      const svaraBotStrategy: AdminSettingsSnapshot['svaraBotStrategy'] = svaraBotStrategyRaw
+
       options.onAdminSettingsSubmit({
         signupBonusYellowCoins,
         profileNameChangePrice,
@@ -20248,6 +20268,7 @@ export function renderLobbyScreen(
         belotRandomTableWaitSeconds,
         svaraAnteIncreaseIntervalMinutes,
         svaraPublicAccessEnabled: String(data.get('svaraPublicAccessEnabled') ?? '0') === '1',
+        svaraBotStrategy,
       })
     })
 

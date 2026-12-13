@@ -550,6 +550,8 @@ export type AdminSettingsSnapshot = {
   svaraAnteIncreaseIntervalMinutes: number
   /** „Свара — Достъпна за всички“ — default false (само служебните роли). SERVER-AUTHORITATIVE; важи веднага. */
   svaraPublicAccessEnabled: boolean
+  /** „Свара — стратегия на заместващите ботове“ — default 'aggressive'. SERVER-AUTHORITATIVE; фиксира се при старта на мача, промяната важи само за НОВОзапочнати мачове. */
+  svaraBotStrategy: 'cautious' | 'normal' | 'aggressive'
 }
 
 export type AdminPaymentPeriodStats = {

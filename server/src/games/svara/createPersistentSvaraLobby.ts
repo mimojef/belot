@@ -23,6 +23,8 @@ export async function createPersistentSvaraLobby(deps: {
   testBots?: SvaraTestBotsFactory
   /** Етап 4Б: интервалът за увеличаване на антето (ms) — от админ настройката. */
   getAnteIncreaseIntervalMs?: () => number
+  /** Етап 5: стратегията на заместващите ботове (админ настройка) — само при реален старт на мач по новите правила. */
+  getBotStrategy?: () => import('./engine/svaraMatch.js').SvaraBotStrategy
   /** Нива и рангове при приключен мач (svaraProgression.ts). */
   progression?: SvaraProgression
   /** Кампании: успешно уреден (изплатен) платен мач (виж createSvaraLobby). */

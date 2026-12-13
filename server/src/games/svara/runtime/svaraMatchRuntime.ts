@@ -53,6 +53,7 @@ import {
   createSvaraMatchPlayerView,
   describeSvaraMatchOptions,
   describeSvaraLifecycle,
+  SVARA_BOT_STRATEGIES,
   type SvaraBotDecision,
   type SvaraBotStrategy,
   type SvaraEntryPercent,
@@ -209,6 +210,13 @@ export type SvaraRuntimeOptions = {
    * тази опция съществуващият мач продължава по новите правила (раздел 18, решение 4).
    */
   botRulesForTests?: { strategy?: SvaraBotStrategy }
+  /**
+   * Етап 5: източникът на стратегията на заместващите ботове (админ настройката). Чете се САМО докато мачът е в чакалнята,
+   * т.е. в мига на реалното му стартиране, и стойността се фиксира в състоянието му (R10): по-късна промяна не засяга
+   * започнал мач, нито мач, възстановен след рестарт. Неуспешно четене или невалидна стойност → стратегията по подразбиране
+   * (агресивна); никога не пречи на старта. Има ефект само за мач по новите правила.
+   */
+  getBotStrategy?: () => SvaraBotStrategy
 }
 
 export type SvaraRegisterMatchInput = {
@@ -493,6 +501,14 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     else throw new SvaraPersistenceError('write-failed', 'unknown')
   }
 
+  /** Стратегията за мач, който може да стартира с тази команда (Етап 5); празно, когато няма източник или правила v2. */
+  const startStrategy = (): { botStrategy?: SvaraBotStrategy } => {
+    if (env.rulesVersion !== 2 || !options.getBotStrategy) return {}
+    try {
+      const value = options.getBotStrategy()
+      return (SVARA_BOT_STRATEGIES as readonly string[]).includes(value) ? { botStrategy: value } : {}
+    } catch { return {} }
+  }
   /** Атомарно: новото състояние се приема само при успех; иначе остава старото. */
   const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult => {
     const matchId = entry.state.config.tableId
@@ -502,7 +518,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     try {
       // Етап 4Б: едно и също сървърно време за двигателя (динамично анте) и за часовниците.
       const at = now()
-      const result = applySvaraMatchCommand(entry.state, command, { ...env, now: at })
+      const result = applySvaraMatchCommand(entry.state, command, { ...env, ...(entry.state.phase === 'lobby' ? startStrategy() : {}), now: at })
       if (result.status === 'applied') {
         const revision = entry.revision + 1
         // Общият бюджет за отсъствие: отваря/затваря часовниците по новите статуси.

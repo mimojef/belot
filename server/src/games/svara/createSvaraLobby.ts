@@ -2,7 +2,7 @@
 // Deploy on one process; multi-process hosting requires affinity/shared coordination first.
 import { randomUUID } from 'node:crypto'
 import { evaluateSvaraAccess, isSvaraAllowedRole, type SvaraAccessSession } from './svaraAccess.js'
-import { SvaraMatchError } from './engine/svaraMatch.js'
+import { SvaraMatchError, type SvaraBotStrategy } from './engine/svaraMatch.js'
 import { createSvaraMatchRuntime, SvaraRuntimeError, type SvaraMatchRuntime } from './runtime/svaraMatchRuntime.js'
 import { createSvaraCommandExecutor } from './runtime/createSvaraCommandExecutor.js'
 import { createSvaraRejectedCommandLog } from './svaraRejectedCommandLog.js'
@@ -111,6 +111,8 @@ export function createSvaraLobby(deps: {
    * Чете се при създаване на маса и остава в мача. Липсва → фиксирано анте.
    */
   getAnteIncreaseIntervalMs?: () => number
+  /** Етап 5: стратегията на заместващите ботове (админ настройка) — само при реален старт на мач по новите правила. */
+  getBotStrategy?: () => SvaraBotStrategy
   /**
    * Етап 4В: активната конфигурация на входовете от базата (водещ източник и
    * във виртуалния режим). Липсва → началната конфигурация (само тестове без
@@ -157,7 +159,7 @@ export function createSvaraLobby(deps: {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
   if (!deps.runtime && !deps.persistence) throw new Error('Svara lobby requires durable persistence or an explicitly injected runtime')
-  const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now })
+  const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now, ...(deps.getBotStrategy ? { getBotStrategy: deps.getBotStrategy } : {}) })
   const commands = createSvaraCommandExecutor(runtime)
   const rejectedCommands = createSvaraRejectedCommandLog({ now: () => deps.clock?.now() ?? Date.now(), write: deps.writeCommandDiagnostics ?? ((line) => console.warn(line)) })
   const connections = new Map<string, Transport>()

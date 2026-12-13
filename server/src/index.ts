@@ -98,7 +98,7 @@ import { createProfileUploadReferenceReader } from './db/profileUploadReferenceR
 import { createPendingProfileModerationStore } from './db/pendingProfileModerationStore.js'
 import { createAdminProfileRiskStore } from './db/adminProfileRiskStore.js'
 import { dbDateToUtc } from './db/dbDate.js'
-import { createAdminSettingsStore } from './db/adminSettingsStore.js'
+import { createAdminSettingsStore, SVARA_BOT_STRATEGY_SETTING_VALUES, type SvaraBotStrategySetting } from './db/adminSettingsStore.js'
 import { createBelotVisualOverrideStore, isBelotVisualAssetKind, type BelotVisualAssetKind } from './belotVisual/belotVisualOverrideStore.js'
 import {
   createProfileCustomizationStore,
@@ -6111,6 +6111,9 @@ const svaraService = await createPersistentSvaraLobby({
   databaseFilePath: databaseBootstrap.databaseFilePath,
   // Етап 4Б: „Интервал за увеличаване на антето“ (Админ → Настройки), само за нови маси.
   getAnteIncreaseIntervalMs: () => adminSettingsStore.getSettings().svaraAnteIncreaseIntervalMinutes * 60_000,
+  // Етап 5: стратегията на заместващите ботове (Админ → Настройки) — чете се САМО при реалното стартиране на мач по
+  // новите правила и се фиксира в състоянието му. Новите правила остават изключени; това само подготвя източника.
+  getBotStrategy: () => adminSettingsStore.getSettings().svaraBotStrategy,
   getPublicProfile: (profileId) => playerProgressStore.getPublicProfile(profileId),
   // Нива и рангове: същият идемпотентен запис като „Не се сърди човече“
   // (recordCompletedGameForProfile, source 'svara_match'). Без ELO.
@@ -22289,6 +22292,17 @@ async function handleAdminSettingsRequest(
       nextPhysicalShuffleMode = rawPhysicalShuffleMode
     }
 
+    // „Свара — стратегия на ботовете“ (Етап 5): strict enum; важи само за НОВОзапочнати мачове (фиксира се при старта).
+    let nextSvaraBotStrategy: SvaraBotStrategySetting | undefined
+    if ('svaraBotStrategy' in body) {
+      const rawSvaraBotStrategy = body.svaraBotStrategy
+      if (typeof rawSvaraBotStrategy !== 'string' || !(SVARA_BOT_STRATEGY_SETTING_VALUES as readonly string[]).includes(rawSvaraBotStrategy)) {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "svaraBotStrategy" трябва да е "cautious", "normal" или "aggressive".' })
+        return true
+      }
+      nextSvaraBotStrategy = rawSvaraBotStrategy as SvaraBotStrategySetting
+    }
+
     // „Свара — Достъпна за всички“: само true/false.
     let nextSvaraPublicAccessEnabled: boolean | undefined
     if ('svaraPublicAccessEnabled' in body) {
@@ -22302,6 +22316,7 @@ async function handleAdminSettingsRequest(
     const previousAntiBadLuckConfig = antiBadLuckRuntimeConfig
     const result = adminSettingsStore.updateSettings({
       svaraPublicAccessEnabled: nextSvaraPublicAccessEnabled,
+      svaraBotStrategy: nextSvaraBotStrategy,
       signupBonusYellowCoins: getNumberField(body, 'signupBonusYellowCoins') ?? undefined,
       profileNameChangePrice: getNumberField(body, 'profileNameChangePrice') ?? undefined,
       vipPrice30DaysCents: getNumberField(body, 'vipPrice30DaysCents') ?? undefined,

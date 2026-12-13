@@ -103,7 +103,23 @@ export type AdminSettingsSnapshot = {
    * обновява при запис — важи веднага, без deploy/рестарт.
    */
   svaraPublicAccessEnabled: boolean
+  /**
+   * „Свара — стратегия на заместващите ботове“ (Етап 5) — SERVER-AUTHORITATIVE, default 'aggressive'.
+   * Чете се САМО при РЕАЛНОТО стартиране на мач по новите правила и се фиксира в състоянието му (R10); промяната важи
+   * само за новозапочнати мачове. Клиентът не я избира.
+   */
+  svaraBotStrategy: SvaraBotStrategySetting
 }
+
+/**
+ * Стратегиите на ботовете в „Свара“ — огледало на SVARA_BOT_STRATEGIES (engine/svaraMatch.ts), декларирано локално, за да
+ * остане този store отделен от двигателя; еднаквостта е пазена от тест.
+ */
+export type SvaraBotStrategySetting = 'cautious' | 'normal' | 'aggressive'
+export const SVARA_BOT_STRATEGY_SETTING_VALUES: readonly SvaraBotStrategySetting[] = Object.freeze(['cautious', 'normal', 'aggressive'])
+export const SVARA_BOT_STRATEGY_SETTING_DEFAULT: SvaraBotStrategySetting = 'aggressive'
+const isSvaraBotStrategySetting = (value: unknown): value is SvaraBotStrategySetting =>
+  typeof value === 'string' && (SVARA_BOT_STRATEGY_SETTING_VALUES as readonly string[]).includes(value)
 
 export type AdminSettingsStore = {
   getSettings: () => AdminSettingsSnapshot
@@ -184,6 +200,8 @@ const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   svaraAnteIncreaseIntervalMinutes: 10,
   // Липсващ ред (не е нужна seed migration) или невалидна стойност → изключено.
   svaraPublicAccessEnabled: false,
+  // Липсващ ред (не е нужна seed migration) или невалидна стойност → агресивна (R10).
+  svaraBotStrategy: 'aggressive',
 }
 
 const SETTING_KEYS = {
@@ -201,6 +219,7 @@ const SETTING_KEYS = {
   belotRandomTableWaitSeconds: 'belot_random_table_wait_seconds',
   svaraAnteIncreaseIntervalMinutes: 'svara_ante_increase_interval_minutes',
   svaraPublicAccessEnabled: 'svara_public_access_enabled',
+  svaraBotStrategy: 'svara_bot_strategy',
 } as const
 
 export const SVARA_ANTE_INTERVAL_MIN_MINUTES = 1
@@ -339,7 +358,8 @@ export async function createAdminSettingsStore(
       'physical_shuffle_mode',
       'belot_random_table_wait_seconds',
       'svara_ante_increase_interval_minutes',
-      'svara_public_access_enabled'
+      'svara_public_access_enabled',
+      'svara_bot_strategy'
     );
   `)
 
@@ -420,6 +440,8 @@ export async function createAdminSettingsStore(
       ),
       // Само точно '1' включва публичния достъп (fail-closed).
       svaraPublicAccessEnabled: values.get(SETTING_KEYS.svaraPublicAccessEnabled) === '1',
+      // Само точните три стойности; всичко друго (повреда, ръчна редакция) → агресивна, не тихо различна стратегия.
+      svaraBotStrategy: ((value) => (isSvaraBotStrategySetting(value) ? value : DEFAULT_SETTINGS.svaraBotStrategy))(values.get(SETTING_KEYS.svaraBotStrategy)),
     }
   }
 
@@ -573,6 +595,9 @@ export async function createAdminSettingsStore(
     if (input.svaraPublicAccessEnabled !== undefined && typeof input.svaraPublicAccessEnabled !== 'boolean') {
       return { ok: false, message: '„Свара — Достъпна за всички“ трябва да е включено или изключено.' }
     }
+    if (input.svaraBotStrategy !== undefined && !isSvaraBotStrategySetting(input.svaraBotStrategy)) {
+      return { ok: false, message: 'Стратегията на ботовете трябва да е „Предпазлива“, „Нормална“ или „Агресивна“.' }
+    }
     if (input.svaraAnteIncreaseIntervalMinutes !== undefined && nextSvaraAnteIntervalMinutes === null) {
       return {
         ok: false,
@@ -661,6 +686,10 @@ export async function createAdminSettingsStore(
 
       if (input.svaraPublicAccessEnabled !== undefined) {
         upsertSettingStatement.run(SETTING_KEYS.svaraPublicAccessEnabled, input.svaraPublicAccessEnabled ? '1' : '0')
+      }
+
+      if (input.svaraBotStrategy !== undefined) {
+        upsertSettingStatement.run(SETTING_KEYS.svaraBotStrategy, input.svaraBotStrategy)
       }
 
       database.exec('COMMIT;')
