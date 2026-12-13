@@ -2329,8 +2329,13 @@ const adminProfileDeletionCoordinator = await createAdminProfileDeletionCoordina
   log: (line) => console.log(line),
 })
 
+// Етап 5 — един пуск наведнъж: пуск с паузи между профилите не бива да се
+// застъпва със следващия 60-секунден тик (интервалът остава 60 s).
+let adminProfileDeletionRunnerRunning = false
+
 async function runAdminProfileDeletionRunner(): Promise<void> {
-  if (isServerShuttingDown) return
+  if (isServerShuttingDown || adminProfileDeletionRunnerRunning) return
+  adminProfileDeletionRunnerRunning = true
   try {
     const summary = await adminProfileDeletionCoordinator.runOnce({
       onExecuted: (pending) => {
@@ -2349,6 +2354,8 @@ async function runAdminProfileDeletionRunner(): Promise<void> {
     }
   } catch (error) {
     console.error('[admin-profile-delete] runner failed:', error)
+  } finally {
+    adminProfileDeletionRunnerRunning = false
   }
 }
 

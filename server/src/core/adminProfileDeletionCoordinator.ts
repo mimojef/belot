@@ -104,7 +104,19 @@ export type AdminProfileDeletionCoordinatorDeps = {
   historyGate?: () => { verified: boolean; restoreHold: boolean }
   now?: () => Date
   log?: (line: string) => void
+  /**
+   * Етап 5 — реална пауза между две изтривания в ЕДИН пуск (по подразбиране
+   * ADMIN_PROFILE_DELETION_PAUSE_BETWEEN_PROFILES_MS; 0 = без пауза). Всяко
+   * изтриване остава една цяла транзакция; паузата е МЕЖДУ тях, за да
+   * не се редят няколко синхронни SQLite транзакции подред в главната нишка.
+   */
+  pauseBetweenProfilesMs?: number
+  /** Само за тестове: подмяна на реалното чакане. */
+  sleep?: (ms: number) => Promise<void>
 }
+
+/** Етап 5 — пауза между два профила в един пуск на изпълнителя (ms). */
+export const ADMIN_PROFILE_DELETION_PAUSE_BETWEEN_PROFILES_MS = 250
 
 /** SQLite 'YYYY-MM-DD HH:MM:SS' -> каноничен UTC ISO (и обратно за replay). */
 export function sqliteDateTimeToCanonicalIso(value: string): string | null {
@@ -128,6 +140,8 @@ export async function createAdminProfileDeletionCoordinator(
   database.exec('PRAGMA busy_timeout = 5000;')
   const now = deps.now ?? (() => new Date())
   const log = deps.log ?? (() => {})
+  const pauseBetweenProfilesMs = Math.max(0, deps.pauseBetweenProfilesMs ?? ADMIN_PROFILE_DELETION_PAUSE_BETWEEN_PROFILES_MS)
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }))
   const appendRecord = deps.appendRecord ?? ((ledgerPath, record) => { ensureProfileDeletionLedgerRecord(ledgerPath, record) })
 
   const selectProfileIdentityStatement = database.prepare(`
@@ -347,9 +361,24 @@ export async function createAdminProfileDeletionCoordinator(
   async function runOnce(options: Parameters<AdminProfileDeletionCoordinator['runOnce']>[0] = {}): Promise<{ executed: number; waiting: number; refused: number; finalized: number; fileCleanupCompleted: number }> {
     const summary = { executed: 0, waiting: 0, refused: 0, finalized: 0, fileCleanupCompleted: 0 }
     summary.finalized = finalizeOperations()
+    // Етап 5 — след реално опитано изтриване (COMMIT/отказ) следващият профил
+    // чака реална пауза; така няколко профила не се изпълняват подред без
+    // нито един свободен тик за останалата работа на сървъра.
+    let pauseBeforeNext = false
     for (const pending of deps.pendingStore.listPendingDeletes()) {
       if (deps.isTargetInActiveGame(pending.targetProfileId)) continue
+      if (pauseBeforeNext) {
+        pauseBeforeNext = false
+        if (pauseBetweenProfilesMs > 0) {
+          await sleep(pauseBetweenProfilesMs)
+          // Списъкът е взет преди паузата: висящият ред може да е отменен/заменен,
+          // а профилът — да е влязъл в игра. Проверява се наново; нищо не се изпълнява по остаряла информация.
+          if (!deps.pendingStore.listPendingDeletes().some((current) => current.pendingId === pending.pendingId)) continue
+          if (deps.isTargetInActiveGame(pending.targetProfileId)) continue
+        }
+      }
       const outcome = await tryExecute(pending)
+      if (outcome.status === 'completed' || outcome.status === 'refused' || outcome.status === 'not_found') pauseBeforeNext = true
       if (outcome.status === 'completed') {
         summary.executed += 1
         options.onExecuted?.(pending)

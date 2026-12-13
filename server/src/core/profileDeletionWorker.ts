@@ -90,6 +90,10 @@ export type ProfileDeletionWorkerDeps = {
   isProfileInActiveGameLocally?: (profileId: string) => boolean
   log?: (message: string) => void
   maxRequestsPerRun?: number
+  /** Етап 5 — реална пауза между две заявки в един пуск (по подразбиране 250 ms; 0 = без). */
+  pauseBetweenRequestsMs?: number
+  /** Само за тестове: подмяна на реалното чакане. */
+  sleep?: (ms: number) => Promise<void>
   /** Само тези заявки (процедурата след restore); по подразбиране — всички с изтекъл срок. */
   onlyRequestIds?: readonly string[]
 }
@@ -148,9 +152,14 @@ export type ProfileDeletionWorkerRunSummary = {
   filesFailed: number
 }
 
+/** Етап 5 — пауза между два профила в един пуск на worker-а за самоизтриване (ms). */
+export const PROFILE_DELETION_WORKER_PAUSE_BETWEEN_REQUESTS_MS = 250
+
 export function createProfileDeletionWorker(deps: ProfileDeletionWorkerDeps): { runOnce: () => Promise<ProfileDeletionWorkerRunSummary> } {
   const log = deps.log ?? (() => {})
   const maxRequests = deps.maxRequestsPerRun ?? 5
+  const pauseBetweenRequestsMs = Math.max(0, deps.pauseBetweenRequestsMs ?? PROFILE_DELETION_WORKER_PAUSE_BETWEEN_REQUESTS_MS)
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms) }))
   let running = false
 
   async function processFiles(request: ClaimedProfileDeletionRequest, summary: ProfileDeletionWorkerRunSummary): Promise<boolean> {
@@ -343,6 +352,9 @@ export function createProfileDeletionWorker(deps: ProfileDeletionWorkerDeps): { 
         }
       } else {
         for (let index = 0; index < maxRequests; index += 1) {
+          // Етап 5 — реална пауза МЕЖДУ две изтривания (преди следващия claim, без
+          // държан lease); всяко изтриване остава една цяла транзакция.
+          if (index > 0 && pauseBetweenRequestsMs > 0) await sleep(pauseBetweenRequestsMs)
           const request = deps.executor.claimNextDueRequest(deps.workerId)
           if (request === null) break
           summary.claimed += 1
