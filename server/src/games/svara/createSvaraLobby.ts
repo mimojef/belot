@@ -16,7 +16,8 @@ import { parseSvaraLobbyMessage, type SvaraActiveGift, type SvaraFinishedMatch, 
 import { serializeSvaraSnapshotForClient, serializeSvaraSpectatorSnapshotForClient, type SvaraPublicTable } from './protocol/svaraSnapshotProtocol.js'
 import { participantsIfCommandStartsMatch, reconcileSvaraPaidMatches, type SvaraPaidEconomy } from './svaraPaidEconomy.js'
 import { getSvaraProgressionParticipants, type SvaraProgression } from './svaraProgression.js'
-import { formatSvaraBotSummaryLine, formatSvaraExitLine, newSvaraDepartures } from './svaraTakeoverDiagnostics.js'
+import { formatSvaraBotSummaryLine, formatSvaraExitLine, newSvaraDepartures, type SvaraStuckAdminView } from './svaraTakeoverDiagnostics.js'
+import type { SvaraStuckEvent, SvaraStuckInfo } from './runtime/createSvaraLifecycle.js'
 import { activeEntryFees, pinGameMatchFinancialTerms, SVARA_DEFAULT_FINANCIAL_CONFIG, type GameFinancialConfig } from '../../economy/gameFinancialConfig.js'
 import { tableWaitMs } from '../../tables/tableWaitTimeout.js'
 
@@ -91,6 +92,8 @@ export function createSvaraLobby(deps: {
   onError?: (error: unknown) => void
   /** Етап 9Д.6: мачът е продължил след серия неуспешни системни записи (един ред при възстановяване). */
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
+  /** Етап 7Б: диагностика на траен технически отказ на системно действие/бот (ред `[svara-stuck]`; с ограничение на честотата). */
+  onStuck?: (event: SvaraStuckEvent) => void
   onAdmission?: (profileId: string) => void
   /**
    * Ролята на профил по profileId (без сесия) — при старт на мач се проверява
@@ -183,7 +186,7 @@ export function createSvaraLobby(deps: {
   const finishedDismissals = new Map<string, Set<string>>()
   const currentViews = new WeakMap<Transport, string>()
   const lifecycle = createSvaraLifecycle(runtime, {
-    clock: deps.clock, onError: deps.onError, onSystemRetryRecovered: deps.onSystemRetryRecovered,
+    clock: deps.clock, onError: deps.onError, onSystemRetryRecovered: deps.onSystemRetryRecovered, ...(deps.onStuck ? { onStuck: deps.onStuck } : {}),
     onChange: (matchId, before) => publish(matchId, before.players.map((p) => p.playerId), JSON.stringify(before) !== JSON.stringify(runtime.getPublicTable(matchId))),
   })
   let stopped = false
@@ -1337,6 +1340,29 @@ export function createSvaraLobby(deps: {
     findCommitment,
     createCommitmentLookup,
     isContinuingParticipant,
+    /**
+     * Етап 7Б: админ изглед (САМО ЗА ЧЕТЕНЕ) на мачовете с траен технически отказ. Идентификатори, броячи и публични факти —
+     * без карти, чипове на играчи, семе или съдържание на записа. Не променя нищо и не решава вместо играта.
+     */
+    getStuckMatches(): SvaraStuckAdminView[] {
+      const out: SvaraStuckAdminView[] = []
+      for (const info of lifecycle.stuckMatches()) {
+        let facts: Omit<SvaraStuckAdminView, keyof SvaraStuckInfo> = { phase: null, rulesVersion: 1, revision: null, roundKind: null, toActId: null, botControlled: [], botTurnPlayerId: null, paused: false, deadlines: [] }
+        try {
+          if (runtime.hasMatch(info.matchId)) {
+            facts = runtime.readStateForServer(info.matchId, (state) => ({
+              phase: state.phase, rulesVersion: state.rulesVersion === 2 ? 2 : 1, revision: runtime.getMatchRevision(info.matchId),
+              roundKind: state.round?.kind ?? null,
+              toActId: state.round && (state.round.kind === 'ordinary' || state.round.kind === 'svara') ? state.round.betting.toAct ?? null : null,
+              botControlled: [...(state.botControlled ?? [])], botTurnPlayerId: state.botTurn?.playerId ?? null, paused: !!state.pause,
+              deadlines: lifecycle.exportDeadlines(info.matchId).map((d) => ({ kind: d.kind, deadlineAt: d.deadlineAt, playerId: d.playerId })),
+            }))
+          }
+        } catch { /* диагностика: непълните факти не пречат на списъка */ }
+        out.push({ ...info, ...facts })
+      }
+      return out
+    },
     // ── Етап 6: адаптерите на общия текстов и гласов чат (index.ts) ──
     /** Текстовият чат: масата на връзката и получателите (живите връзки на участниците в същата маса). */
     findChatMembership(connectionId: string): { tableId: string; member: { profileId: string; displayName: string }; recipientConnectionIds: string[] } | null {

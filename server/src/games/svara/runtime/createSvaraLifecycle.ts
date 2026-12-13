@@ -30,6 +30,10 @@ export class SvaraLifecycleError extends Error {
   /** Срокът, чието изпълнение е пропаднало (попълва се от цикъла); по него се блокира само този срок до следващия опит. */
   generation: number | null = null
   deadlineKind: SvaraDeadlineKind | null = null
+  /** Възможността, която не успя да се обслужи (попълва се от цикъла; идентификатори, без карти). */
+  playerId: string | null = null
+  roundId: string | null = null
+  actionVersion: number | null = null
   constructor(readonly code: 'unexpected-deadline' | 'inconsistent-deadline' | 'bot-decision-failed', message: string) {
     super(message)
     this.name = 'SvaraLifecycleError'
@@ -99,6 +103,32 @@ export function createSvaraRealClock(onTiming?: MainThreadTimingHook): SvaraCloc
   }
 }
 
+/**
+ * Етап 7Б: траен технически отказ на системно действие (напр. ботът няма позволен ход). Само идентификатори и броячи —
+ * никакви карти, чипове на играчи, семе или решения на стратегията. Не променя играта и не взема решение вместо нея.
+ */
+export type SvaraStuckInfo = {
+  matchId: string
+  code: 'unexpected-deadline' | 'inconsistent-deadline' | 'bot-decision-failed'
+  deadlineKind: SvaraDeadlineKind | null
+  playerId: string | null
+  roundId: string | null
+  actionVersion: number | null
+  /** Брой неуспешни опити в серията. */
+  failures: number
+  /** Първият неуспех / последният неуспех (по часовника на lifecycle-а, ms). */
+  sinceAt: number
+  lastAt: number
+  /** Съобщението на последната грешка — без карти и без семе (виж runBotAction). */
+  detail: string
+}
+export type SvaraStuckEvent = { kind: 'stuck' | 'resolved'; info: SvaraStuckInfo; /** Колко реда са пропуснати от защитата срещу спам от последния записан. */ suppressed: number }
+/** Кога се записва ред за серия: на 1-ия, 5-ия и на всеки 20-и неуспех (най-много ~12 реда за час на мач при таван на backoff 15 s). */
+export const svaraStuckShouldReport = (failures: number): boolean => failures === 1 || failures === 5 || (failures > 0 && failures % 20 === 0)
+/** Обща защита от спам: най-много толкова реда за прозорец (при много заседнали мачове едновременно). */
+export const SVARA_STUCK_REPORT_WINDOW_MS = 60_000
+export const SVARA_STUCK_REPORT_MAX_PER_WINDOW = 10
+
 /** The single server owner of deadlines and deterministic progression.
  * All mutations go through the existing runtime/engine, synchronously.
  * At the deadline, expiry wins: sync() runs before a newly received command,
@@ -109,6 +139,8 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   onError?: (cause: unknown) => void
   /** Етап 9Д.6: мачът е продължил след серия неуспешни системни записи (един ред при възстановяване). */
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
+  /** Етап 7Б: диагностика на траен технически отказ (ред `[svara-stuck]`): с ограничение на честотата; никога не хвърля. */
+  onStuck?: (event: SvaraStuckEvent) => void
   /**
    * Решението на заместващия бот за една възможност. Без него се ползват окончателните стратегии (Етап 3В,
    * `decideSvaraBot`, по записаната стратегия на мача). Хвърляне или непозволено решение → безопасният минимален
@@ -146,7 +178,38 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
   // Етап 9Д.6: най-много ЕДИН чакащ retry на мач; серията неуспехи се нулира при успех.
   const retries = new Map<string, () => void>()
   const failureStreaks = new Map<string, { failures: number; sinceMs: number }>()
+  // Етап 7Б: текущо заседналите (трайно отказали) мачове — само за диагностика/админ изглед, не влияе на играта.
+  const stuck = new Map<string, SvaraStuckInfo>()
+  let stuckWindowStartedAt = Number.NEGATIVE_INFINITY
+  let stuckWindowReports = 0
+  let stuckSuppressed = 0
   let stopped = false
+
+  /** Записва/обновява серията и, ако е уместно (и не е спам), я докладва. Диагностика: никога не хвърля и не променя състоянието. */
+  function noteStuck(matchId: string, cause: SvaraLifecycleError, failures: number): void {
+    try {
+      const now = clock.now()
+      const previous = stuck.get(matchId)
+      const info: SvaraStuckInfo = {
+        matchId, code: cause.code, deadlineKind: cause.deadlineKind, playerId: cause.playerId, roundId: cause.roundId, actionVersion: cause.actionVersion,
+        failures, sinceAt: previous?.sinceAt ?? now, lastAt: now, detail: String(cause.message).slice(0, 600),
+      }
+      stuck.set(matchId, info)
+      if (!svaraStuckShouldReport(failures)) return
+      if (now - stuckWindowStartedAt >= SVARA_STUCK_REPORT_WINDOW_MS) { stuckWindowStartedAt = now; stuckWindowReports = 0 }
+      if (stuckWindowReports >= SVARA_STUCK_REPORT_MAX_PER_WINDOW) { stuckSuppressed++; return }
+      stuckWindowReports++
+      const suppressed = stuckSuppressed
+      stuckSuppressed = 0
+      deps.onStuck?.({ kind: 'stuck', info: { ...info }, suppressed })
+    } catch { /* диагностика */ }
+  }
+  function noteStuckResolved(matchId: string): void {
+    const info = stuck.get(matchId)
+    if (!info) return
+    stuck.delete(matchId)
+    try { deps.onStuck?.({ kind: 'resolved', info: { ...info }, suppressed: 0 }) } catch { /* диагностика */ }
+  }
 
   function cancelRetry(matchId: string): void {
     retries.get(matchId)?.()
@@ -201,6 +264,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     const streak = failureStreaks.get(matchId)
     if (!streak) return
     failureStreaks.delete(matchId)
+    noteStuckResolved(matchId)
     try { deps.onSystemRetryRecovered?.({ matchId, failures: streak.failures, durationMs: clock.now() - streak.sinceMs }) } catch { /* диагностика */ }
   }
 
@@ -211,6 +275,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     blocks.delete(matchId)
     cancelRetry(matchId)
     failureStreaks.delete(matchId)
+    stuck.delete(matchId)
   }
 
   function refresh(matchId: string): void {
@@ -330,7 +395,9 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
     if (!decision || JSON.stringify(fallback) !== JSON.stringify(decision)) {
       try { return act(fallback) } catch (cause) { if (!isRuleRejection(cause)) throw cause }
     }
-    throw new SvaraLifecycleError('bot-decision-failed', `no allowed bot action for ${request.kind} of ${request.playerId}: ${rejections.join('; ')} | choices ${JSON.stringify({ ...choices, seed: undefined })}`)
+    // Само позволеното (суми/видове действия) — БЕЗ изгледа на бота (карти), семето и чужди данни: съобщението стига до журнала на сървъра.
+    const allowed = { kind: choices.kind, botMoves: choices.botMoves, looked: choices.looked, canLook: choices.canLook, strategy: choices.strategy, options: choices.options }
+    throw new SvaraLifecycleError('bot-decision-failed', `no allowed bot action for ${request.kind} of ${request.playerId}: ${rejections.join('; ')} | allowed ${JSON.stringify(allowed)}`)
   }
 
   function sync(matchId: string): void {
@@ -345,6 +412,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       if (!activeBlock(matchId)) noteSuccess(matchId)
     } catch (cause) {
       scheduleRetry(matchId, cause)
+      if (cause instanceof SvaraLifecycleError) noteStuck(matchId, cause, failureStreaks.get(matchId)?.failures ?? 1)
       // Грешките от lifecycle-а се докладват първия път и после на всеки 20-и опит (без спам); retry-ят е активен и мълчи.
       if (cause instanceof SvaraLifecycleError) {
         const failures = failureStreaks.get(matchId)?.failures ?? 1
@@ -370,7 +438,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
           if (expired.kind === 'bot-action') runBotAction(matchId, expired, commandId, facts.botRules)
           else system(matchId, commandForDeadline(matchId, expired, facts.botRules), commandId)
         } catch (cause) {
-          if (cause instanceof SvaraLifecycleError) { cause.generation = expired.generation; cause.deadlineKind = expired.kind }
+          if (cause instanceof SvaraLifecycleError) { cause.generation = expired.generation; cause.deadlineKind = expired.kind; cause.playerId = expired.playerId; cause.roundId = expired.roundId; cause.actionVersion = expired.actionVersion }
           throw cause
         }
         continue
@@ -407,6 +475,8 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       return { matches: schedules.size, deadlineTimers: timers, continuations: continuations.size, retries: retries.size, failureStreaks: failureStreaks.size,
         botDecisions: botDecisions.size, blocks: blocks.size, deferredFires }
     },
+    /** Етап 7Б: текущо заседналите мачове (копия; само идентификатори и броячи). */
+    stuckMatches(): SvaraStuckInfo[] { return [...stuck.values()].map((info) => ({ ...info })) },
     exportDeadlines(matchId: string): SvaraDeadline[] {
       return [...schedules.get(matchId)?.values() ?? []].map(({ cancel: _cancel, ...data }) => ({ ...data }))
     },
@@ -418,6 +488,7 @@ export function createSvaraLifecycle(runtime: SvaraMatchRuntime, deps: {
       for (const cancel of retries.values()) cancel()
       retries.clear()
       failureStreaks.clear()
+      stuck.clear()
       botDecisions.clear()
       blocks.clear()
     },

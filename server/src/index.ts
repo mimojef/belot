@@ -153,6 +153,7 @@ import { isCampaignsFeatureEnabled } from './campaigns/campaignsFeatureFlag.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
+import { formatSvaraStuckLine } from './games/svara/svaraTakeoverDiagnostics.js'
 import { createPrivateTableCreatedNotifier } from './notifications/privateTableCreatedNotice.js'
 import { createSvaraProgression } from './games/svara/svaraProgression.js'
 import { isSvaraPaidMatchesEnabled } from './games/svara/svaraPaidEconomy.js'
@@ -6198,6 +6199,8 @@ const svaraService = await createPersistentSvaraLobby({
       })
   },
   onError: (error) => console.error('[svara-lobby] request failed', error),
+  // Етап 7Б: траен технически отказ на бот/системно действие — един ред на серия, с ограничение на честотата (без карти).
+  onStuck: (event) => console.error(formatSvaraStuckLine(event, Date.now())),
   onSystemRetryRecovered: ({ matchId, failures, durationMs }) => console.warn(`[svara-lobby] system command recovered after ${failures} failed write(s) in ${durationMs} ms match=${matchId}`),
   onAdmission: (profileId) => endBelotSpectatingForProfile(profileId, 'game_commitment'),
   clock: createSvaraRealClock((label, durationMs) => mainThreadTimings.record('timer', label, durationMs)),
@@ -26970,6 +26973,22 @@ function svaraHeldPayoutsPayload(finance: NonNullable<typeof svaraService.financ
   return { paidMatchesEnabled: isSvaraPaidMatchesEnabled(), ...cases, names }
 }
 
+/** Етап 7Б: админ изглед САМО ЗА ЧЕТЕНЕ — мачове с траен технически отказ. Без действия, без карти, без промяна на играта. */
+async function handleAdminSvaraStuckMatchesRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
+  if (pathname !== '/api/admin/svara/stuck-matches') return false
+  const session = authStore.getSession(getSessionTokenFromCookieHeader(req.headers.cookie))
+  if (!isFullAdminSession(session)) {
+    sendJsonResponse(res, 403, { ok: false, message: 'Forbidden' })
+    return true
+  }
+  if (req.method !== 'GET') {
+    sendJsonResponse(res, 405, { ok: false, message: 'Method not allowed' })
+    return true
+  }
+  sendJsonResponse(res, 200, { ok: true, serverNow: Date.now(), stuck: svaraService.lobby.getStuckMatches() })
+  return true
+}
+
 async function handleAdminSvaraHeldPayoutsRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
   if (pathname !== '/api/admin/svara/held-payouts' && pathname !== '/api/admin/svara/held-payouts/settle') return false
   const session = authStore.getSession(getSessionTokenFromCookieHeader(req.headers.cookie))
@@ -28188,6 +28207,10 @@ async function handleHttpRequest(
   }
 
   if (await handleAdminSvaraHeldPayoutsRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (await handleAdminSvaraStuckMatchesRequest(req, res, requestUrl.pathname)) {
     return
   }
 

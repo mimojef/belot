@@ -40,6 +40,7 @@
     "check:svara-protocol-stage4": "tsx scripts/checkSvaraProtocolStage4.ts",
     "check:svara-bot-strategy-setting-stage5": "tsx scripts/checkSvaraBotStrategySettingStage5.ts",
     "check:svara-bot-rules-activation-stage7": "tsx scripts/checkSvaraBotRulesActivationStage7.ts",
+    "check:svara-stuck-diagnostics-stage7b": "tsx scripts/checkSvaraStuckDiagnosticsStage7B.ts",
     "stress:svara-realtimers-stage3g": "tsx scripts/stressRealTimersSvara3G.ts",
     "measure:svara-recovery-stage3g": "tsx scripts/measureSvaraRecovery3G.ts",
     "profile:svara-save-stage3g": "tsx scripts/profileSvaraSave3G.ts",
