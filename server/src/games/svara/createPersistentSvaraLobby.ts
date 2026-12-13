@@ -25,6 +25,8 @@ export async function createPersistentSvaraLobby(deps: {
   getAnteIncreaseIntervalMs?: () => number
   /** Етап 5: стратегията на заместващите ботове (админ настройка) — само при реален старт на мач по новите правила. */
   getBotStrategy?: () => import('./engine/svaraMatch.js').SvaraBotStrategy
+  /** Етап 7 (О5): изключвателят на новите правила; има ефект само в тестова среда (виж createSvaraMatchRuntime). */
+  getBotRulesEnabled?: () => boolean
   /** Нива и рангове при приключен мач (svaraProgression.ts). */
   progression?: SvaraProgression
   /** Кампании: успешно уреден (изплатен) платен мач (виж createSvaraLobby). */

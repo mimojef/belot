@@ -6114,6 +6114,8 @@ const svaraService = await createPersistentSvaraLobby({
   // Етап 5: стратегията на заместващите ботове (Админ → Настройки) — чете се САМО при реалното стартиране на мач по
   // новите правила и се фиксира в състоянието му. Новите правила остават изключени; това само подготвя източника.
   getBotStrategy: () => adminSettingsStore.getSettings().svaraBotStrategy,
+  // Етап 7 (О5): изключвателят на новите правила — важи само в тестова среда (изричен тестов флаг на runtime-а, NODE_ENV≠production).
+  getBotRulesEnabled: () => adminSettingsStore.getSettings().svaraBotRulesEnabled,
   getPublicProfile: (profileId) => playerProgressStore.getPublicProfile(profileId),
   // Нива и рангове: същият идемпотентен запис като „Не се сърди човече“
   // (recordCompletedGameForProfile, source 'svara_match'). Без ELO.
@@ -22303,6 +22305,16 @@ async function handleAdminSettingsRequest(
       nextSvaraBotStrategy = rawSvaraBotStrategy as SvaraBotStrategySetting
     }
 
+    // „Свара — нови правила“ (Етап 7, изключвател): само true/false; важи за НОВОзапочнати мачове и само в тестова среда.
+    let nextSvaraBotRulesEnabled: boolean | undefined
+    if ('svaraBotRulesEnabled' in body) {
+      if (typeof body.svaraBotRulesEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "svaraBotRulesEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextSvaraBotRulesEnabled = body.svaraBotRulesEnabled
+    }
+
     // „Свара — Достъпна за всички“: само true/false.
     let nextSvaraPublicAccessEnabled: boolean | undefined
     if ('svaraPublicAccessEnabled' in body) {
@@ -22317,6 +22329,7 @@ async function handleAdminSettingsRequest(
     const result = adminSettingsStore.updateSettings({
       svaraPublicAccessEnabled: nextSvaraPublicAccessEnabled,
       svaraBotStrategy: nextSvaraBotStrategy,
+      svaraBotRulesEnabled: nextSvaraBotRulesEnabled,
       signupBonusYellowCoins: getNumberField(body, 'signupBonusYellowCoins') ?? undefined,
       profileNameChangePrice: getNumberField(body, 'profileNameChangePrice') ?? undefined,
       vipPrice30DaysCents: getNumberField(body, 'vipPrice30DaysCents') ?? undefined,

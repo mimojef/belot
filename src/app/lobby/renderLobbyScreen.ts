@@ -13004,6 +13004,7 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
     svaraPublicAccessEnabled: false,
     // Fallback, консистентен със server DEFAULT_SETTINGS (агресивна).
     svaraBotStrategy: 'aggressive',
+    svaraBotRulesEnabled: false,
   }
   const adminPackages = state.adminCoinPackages
   const adminBundlePackages = state.adminBundlePackages
@@ -13221,6 +13222,16 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
             </label>
           </div>
           <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Определя как играе ботът, когато замести играч. Избраната стратегия се фиксира при старта на мача и се запазва и след рестарт; промяната важи само за нови мачове — започнатите пазят своята.</div>
+          <div style="${settingsGridStyle}">
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Свара — нови правила със заместващи ботове
+              <select name="svaraBotRulesEnabled" data-admin-svara-bot-rules="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="0" ${settings.svaraBotRulesEnabled ? '' : 'selected'}>Изключени (по подразбиране)</option>
+                <option value="1" ${settings.svaraBotRulesEnabled ? 'selected' : ''}>Включени за нови мачове (само тестова среда)</option>
+              </select>
+            </label>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Изключвател: важи само за мачове, които започват след промяната — започнатите продължават по правилата, по които са започнали (и след рестарт). Извън тестова среда новите правила остават изключени независимо от избора. Масите с тестови ботове винаги са по старите правила.</div>
         </div>
 
         ${state.adminSettingsErrorText ? `
@@ -20269,6 +20280,7 @@ export function renderLobbyScreen(
         svaraAnteIncreaseIntervalMinutes,
         svaraPublicAccessEnabled: String(data.get('svaraPublicAccessEnabled') ?? '0') === '1',
         svaraBotStrategy,
+        svaraBotRulesEnabled: String(data.get('svaraBotRulesEnabled') ?? '0') === '1',
       })
     })
 

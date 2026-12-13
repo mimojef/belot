@@ -123,7 +123,7 @@ await scenario('4. Връзки: сървър и панел', () => {
   check('index.ts отказва (400) невалидна стойност и подава валидната към хранилището', /'svaraBotStrategy' in body/.test(index) && /svaraBotStrategy: nextSvaraBotStrategy/.test(index))
   const panel = read('../../src/app/lobby/renderLobbyScreen.ts')
   check('панелът: избор с трите стратегии, „Агресивна“ по подразбиране', ['value="cautious"', 'value="normal"', 'value="aggressive"', 'Предпазлива стратегия', 'Нормална стратегия', 'Агресивна стратегия (по подразбиране)', 'name="svaraBotStrategy"'].every((part) => panel.includes(part)))
-  check('панелът изпраща избраната стойност (и отказва непозната)', /svaraBotStrategy,\s*\n\s*\}\)/.test(panel.replace(/\r/g, '')) && panel.includes("svaraBotStrategyRaw !== 'cautious'"))
+  check('панелът изпраща избраната стойност (и отказва непозната)', /svaraBotStrategy,\s*\n(\s*svaraBotRulesEnabled[^\n]*\n)?\s*\}\)/.test(panel.replace(/\r/g, '')) && panel.includes("svaraBotStrategyRaw !== 'cautious'"))
 })
 
 raw.close()

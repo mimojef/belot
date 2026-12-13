@@ -9,6 +9,7 @@ import { createSvaraRejectedCommandLog } from './svaraRejectedCommandLog.js'
 import { createSvaraLifecycle, createSvaraRealClock, svaraSystemRetryDelayMs, type SvaraClock } from './runtime/createSvaraLifecycle.js'
 import type { SvaraTestBotsFactory } from './testBots/createSvaraTestBots.js' // ВРЕМЕННО — тестови ботове
 import { exitAndAbortTestBotMatch, isLastHumanLeavingTestBotMatch } from './testBots/abortSvaraTestBotMatch.js' // ВРЕМЕННО — тестови ботове
+import { isSvaraTestBotId } from './testBots/svaraTestBotIdentity.js' // ВРЕМЕННО — тестови ботове
 import { SvaraPersistenceError, type SvaraMatchPersistence } from './runtime/svaraPersistence.js'
 import { isSvaraTestFeatureEnabled } from './svaraFeatureFlag.js'
 import { parseSvaraLobbyMessage, type SvaraActiveGift, type SvaraFinishedMatch, type SvaraLobbyClientMessage, type SvaraLobbyErrorCode, type SvaraLobbyServerMessage } from './protocol/svaraLobbyProtocol.js'
@@ -113,6 +114,8 @@ export function createSvaraLobby(deps: {
   getAnteIncreaseIntervalMs?: () => number
   /** Етап 5: стратегията на заместващите ботове (админ настройка) — само при реален старт на мач по новите правила. */
   getBotStrategy?: () => SvaraBotStrategy
+  /** Етап 7 (О5): изключвателят на новите правила (админ настройка); има ефект само в тестова среда. */
+  getBotRulesEnabled?: () => boolean
   /**
    * Етап 4В: активната конфигурация на входовете от базата (водещ източник и
    * във виртуалния режим). Липсва → началната конфигурация (само тестове без
@@ -159,7 +162,9 @@ export function createSvaraLobby(deps: {
   // An injected runtime is a test/server-owned dependency. Production always supplies persistence.
   if (deps.runtime && deps.persistence) throw new Error('Provide persistence through the injected Svara runtime')
   if (!deps.runtime && !deps.persistence) throw new Error('Svara lobby requires durable persistence or an explicitly injected runtime')
-  const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now, ...(deps.getBotStrategy ? { getBotStrategy: deps.getBotStrategy } : {}) })
+  const runtime = deps.runtime ?? createSvaraMatchRuntime({ persistence: deps.persistence, now: deps.clock?.now, ...(deps.getBotStrategy ? { getBotStrategy: deps.getBotStrategy } : {}),
+    // Етап 7: изключвател на новите правила; тестовите ботове никога не стартират мач по новите правила (решение 3, раздел 18.2).
+    ...(deps.getBotRulesEnabled ? { getBotRulesEnabled: deps.getBotRulesEnabled, isNewRulesExcludedParticipant: isSvaraTestBotId } : {}) })
   const commands = createSvaraCommandExecutor(runtime)
   const rejectedCommands = createSvaraRejectedCommandLog({ now: () => deps.clock?.now() ?? Date.now(), write: deps.writeCommandDiagnostics ?? ((line) => console.warn(line)) })
   const connections = new Map<string, Transport>()

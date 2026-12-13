@@ -217,6 +217,15 @@ export type SvaraRuntimeOptions = {
    * (агресивна); никога не пречи на старта. Има ефект само за мач по новите правила.
    */
   getBotStrategy?: () => SvaraBotStrategy
+  /**
+   * Етап 7 (О5): изключвателят на новите правила за НОВИ мачове (админ настройка). Решава се в мига на реалното стартиране на мача
+   * (команда в чакалнята) и се записва в състоянието му — започнатите мачове, и след рестарт, пазят версията си. Има ефект САМО в
+   * тестова среда: изрично SVARA_BOT_RULES_TEST=1 И NODE_ENV≠production; иначе — никога, независимо от настройката (fail-closed).
+   * Грешка при четене → изключено. Липсва → без промяна (новите правила само през `botRulesForTests`).
+   */
+  getBotRulesEnabled?: () => boolean
+  /** Етап 7: участник, с когото мач не може да започне по новите правила (тестовите ботове остават само при старите правила). */
+  isNewRulesExcludedParticipant?: (playerId: string) => boolean
 }
 
 export type SvaraRegisterMatchInput = {
@@ -503,11 +512,27 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
 
   /** Стратегията за мач, който може да стартира с тази команда (Етап 5); празно, когато няма източник или правила v2. */
   const startStrategy = (): { botStrategy?: SvaraBotStrategy } => {
-    if (env.rulesVersion !== 2 || !options.getBotStrategy) return {}
+    if (!options.getBotStrategy) return {}
     try {
       const value = options.getBotStrategy()
       return (SVARA_BOT_STRATEGIES as readonly string[]).includes(value) ? { botStrategy: value } : {}
     } catch { return {} }
+  }
+  /**
+   * Етап 7: версията на правилата за мач, който може да стартира с тази команда. Затворено по подразбиране: новите правила
+   * само при изрично тестово активиране, включен изключвател и участници без тестови ботове.
+   */
+  const newRulesAllowed = (state: SvaraMatchState): boolean => {
+    if (!options.getBotRulesEnabled) return false
+    if (process.env.NODE_ENV === 'production' || process.env.SVARA_BOT_RULES_TEST !== '1') return false
+    if (options.isNewRulesExcludedParticipant && state.seats.some((id) => options.isNewRulesExcludedParticipant!(id))) return false
+    try { return options.getBotRulesEnabled() === true } catch { return false }
+  }
+  /** Env за командата: само докато мачът е в чакалнята (там се решава версията); иначе — базовият. */
+  const envFor = (state: SvaraMatchState, at: number): SvaraMatchEnv => {
+    if (state.phase !== 'lobby') return { ...env, now: at }
+    const rules = env.rulesVersion === 2 || newRulesAllowed(state) ? { rulesVersion: 2 as const, ...startStrategy() } : {}
+    return { ...env, ...rules, now: at }
   }
   /** Атомарно: новото състояние се приема само при успех; иначе остава старото. */
   const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult => {
@@ -518,7 +543,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     try {
       // Етап 4Б: едно и също сървърно време за двигателя (динамично анте) и за часовниците.
       const at = now()
-      const result = applySvaraMatchCommand(entry.state, command, { ...env, ...(entry.state.phase === 'lobby' ? startStrategy() : {}), now: at })
+      const result = applySvaraMatchCommand(entry.state, command, envFor(entry.state, at))
       if (result.status === 'applied') {
         const revision = entry.revision + 1
         // Общият бюджет за отсъствие: отваря/затваря часовниците по новите статуси.

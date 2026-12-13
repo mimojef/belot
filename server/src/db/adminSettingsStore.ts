@@ -109,6 +109,12 @@ export type AdminSettingsSnapshot = {
    * само за новозапочнати мачове. Клиентът не я избира.
    */
   svaraBotStrategy: SvaraBotStrategySetting
+  /**
+   * „Свара — нови правила със заместващи ботове“ (Етап 7, О5) — ИЗКЛЮЧВАТЕЛ, SERVER-AUTHORITATIVE, default false. Чете се САМО при
+   * реалното стартиране на мач; започнатите мачове пазят версията си. Има ефект единствено в тестова среда
+   * (изричен тестов флаг на runtime-а и NODE_ENV≠production) — в production новите правила остават изключени независимо от избора.
+   */
+  svaraBotRulesEnabled: boolean
 }
 
 /**
@@ -202,6 +208,8 @@ const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   svaraPublicAccessEnabled: false,
   // Липсващ ред (не е нужна seed migration) или невалидна стойност → агресивна (R10).
   svaraBotStrategy: 'aggressive',
+  // Само точно '1' включва новите правила (fail-closed).
+  svaraBotRulesEnabled: false,
 }
 
 const SETTING_KEYS = {
@@ -220,6 +228,7 @@ const SETTING_KEYS = {
   svaraAnteIncreaseIntervalMinutes: 'svara_ante_increase_interval_minutes',
   svaraPublicAccessEnabled: 'svara_public_access_enabled',
   svaraBotStrategy: 'svara_bot_strategy',
+  svaraBotRulesEnabled: 'svara_bot_rules_enabled',
 } as const
 
 export const SVARA_ANTE_INTERVAL_MIN_MINUTES = 1
@@ -359,7 +368,8 @@ export async function createAdminSettingsStore(
       'belot_random_table_wait_seconds',
       'svara_ante_increase_interval_minutes',
       'svara_public_access_enabled',
-      'svara_bot_strategy'
+      'svara_bot_strategy',
+      'svara_bot_rules_enabled'
     );
   `)
 
@@ -442,6 +452,7 @@ export async function createAdminSettingsStore(
       svaraPublicAccessEnabled: values.get(SETTING_KEYS.svaraPublicAccessEnabled) === '1',
       // Само точните три стойности; всичко друго (повреда, ръчна редакция) → агресивна, не тихо различна стратегия.
       svaraBotStrategy: ((value) => (isSvaraBotStrategySetting(value) ? value : DEFAULT_SETTINGS.svaraBotStrategy))(values.get(SETTING_KEYS.svaraBotStrategy)),
+      svaraBotRulesEnabled: values.get(SETTING_KEYS.svaraBotRulesEnabled) === '1',
     }
   }
 
@@ -595,6 +606,9 @@ export async function createAdminSettingsStore(
     if (input.svaraPublicAccessEnabled !== undefined && typeof input.svaraPublicAccessEnabled !== 'boolean') {
       return { ok: false, message: '„Свара — Достъпна за всички“ трябва да е включено или изключено.' }
     }
+    if (input.svaraBotRulesEnabled !== undefined && typeof input.svaraBotRulesEnabled !== 'boolean') {
+      return { ok: false, message: 'Новите правила на „Свара“ трябва да са включени или изключени.' }
+    }
     if (input.svaraBotStrategy !== undefined && !isSvaraBotStrategySetting(input.svaraBotStrategy)) {
       return { ok: false, message: 'Стратегията на ботовете трябва да е „Предпазлива“, „Нормална“ или „Агресивна“.' }
     }
@@ -690,6 +704,10 @@ export async function createAdminSettingsStore(
 
       if (input.svaraBotStrategy !== undefined) {
         upsertSettingStatement.run(SETTING_KEYS.svaraBotStrategy, input.svaraBotStrategy)
+      }
+
+      if (input.svaraBotRulesEnabled !== undefined) {
+        upsertSettingStatement.run(SETTING_KEYS.svaraBotRulesEnabled, input.svaraBotRulesEnabled ? '1' : '0')
       }
 
       database.exec('COMMIT;')
