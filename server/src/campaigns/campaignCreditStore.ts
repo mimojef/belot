@@ -34,7 +34,7 @@
 // (валидно, преднамерено "admin не е задал ставка", не грешка) — ledger
 // редът ВСЕ ПАК се пише (с units_amount=0), за да е retry-идемпотентен.
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { addCalendarInterval, type VipInterval } from '../db/vipStore.js'
 import { dbDateToUtc } from '../db/dbDate.js'
 import { escapeSqlLikePattern } from '../db/normalizeProfileIdentityText.js'
@@ -44,6 +44,7 @@ import {
   campaignRuleTimelineSets,
   createCampaignRuleSetReader,
   decideCampaignGameCredit,
+  serializeCampaignEarnRuleSet,
   type CampaignGameKind,
 } from './campaignEarnRuleSet.js'
 import { describeCampaignEarnHint } from './campaignEarnHint.js'
@@ -333,6 +334,13 @@ export type CampaignCreditStore = {
   readSvaraSettledMatch: (matchId: string) => SvaraSettledMatchForCampaign | null
   /** Подсказка за сканирането (виж CampaignCreditScanHints). */
   getCreditScanHints: () => CampaignCreditScanHints
+  /**
+   * Отпечатък на всичко, от което зависи решението „начислява се / очакван отказ“
+   * за кандидат-кампаниите: период, статус, ефективен край и правилата по версии.
+   * Същият отпечатък = вече проверените редове дават същия резултат (виж
+   * ReconciliationVerification в campaignGameHooks.ts).
+   */
+  getCreditConfigFingerprint: () => string
   /**
    * Евтина проверка само върху campaigns (без игрови ledger таблици): има ли
    * поне една кампания, която resolveCampaignForEvent() изобщо би могъл да
@@ -1263,6 +1271,24 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     return hints
   }
 
+  function getCreditConfigFingerprint(): string {
+    const parts = (selectAllCreditCandidateCampaignsStatement.all() as CampaignRow[])
+      .map((campaign) => {
+        const timeline = ruleSetReader.loadTimeline(campaign.campaign_id)
+        return {
+          id: campaign.campaign_id,
+          status: campaign.status,
+          startsAt: campaign.starts_at,
+          endsAt: campaign.ends_at,
+          effectiveEnd: getEffectiveWindowEndIso(campaign),
+          versions: timeline.versions.map((version) => [version.effectiveFrom, serializeCampaignEarnRuleSet(version.rules)]),
+          live: timeline.live === null ? null : serializeCampaignEarnRuleSet(timeline.live),
+        }
+      })
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    return createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+  }
+
   const insertManualAdjustmentStatement = database.prepare(`
     INSERT INTO campaign_manual_adjustments (adjustment_id, campaign_id, profile_id, units_delta, reason, admin_profile_id)
     VALUES (?, ?, ?, ?, ?, ?);
@@ -1653,6 +1679,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     creditMatchParticipants,
     readSvaraSettledMatch,
     getCreditScanHints,
+    getCreditConfigFingerprint,
     hasCreditCandidateCampaign,
     listCreditCandidateWindows,
     applyManualAdjustment,

@@ -297,6 +297,7 @@ import { createSiteVisitStatsWorkerClient, SiteVisitStatsUnavailableError } from
 import { detectDeviceType } from './utils/detectDeviceType.js'
 import { detectOsType } from './utils/detectOsType.js'
 import { isPikaHostname } from './utils/isPikaHostname.js'
+import { startAlignedInterval, type AlignedInterval } from './utils/alignedInterval.js'
 import { ensureServerDatabaseReady, getServerDatabaseFilePath } from './db/ensureServerDatabaseReady.js'
 import { acquireServerDatabaseCoordinationLock, type DatabaseCoordinationLockHandle } from './db/databaseCoordinationLock.js'
 import { createFriendshipStore } from './db/friendshipStore.js'
@@ -792,7 +793,13 @@ const TOPIC_MUTE_EVIDENCE_ATTACHMENT_UPLOADS_PATH = join(UPLOADS_ROOT_PATH, 'top
 // Колко pending deletion записа обработва background cleanup job-ът на
 // един цикъл — ограничава worst-case I/O натоварването на един tick.
 const CHAT_ATTACHMENT_CLEANUP_BATCH_SIZE = 200
-const CHAT_ATTACHMENT_CLEANUP_INTERVAL_MS = 5 * 60 * 1000
+// Опашката е durable (friend_chat_attachment_deletions): файлът се трие най-късно
+// ~1 час след изтриването на съобщението; първото изпълнение е 30/45/60 s след
+// старта. Слотове (минута от часа, UTC): chat :12, support :27, topic :57.
+const CHAT_ATTACHMENT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000
+const CHAT_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS = 12 * 60 * 1000
+const SUPPORT_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS = 27 * 60 * 1000
+const TOPIC_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS = 57 * 60 * 1000
 const CHAT_ATTACHMENT_CLEANUP_STARTUP_DELAY_MS = 30_000
 // Orphan scan е по-рядък и по-скъп (directory listing + DB lookup за всеки
 // файл) — grace period предпазва in-flight upload-и (файлът вече е записан
@@ -1001,6 +1008,16 @@ function timedSetInterval(label: string, fn: () => unknown, ms: number): ReturnT
   return setInterval(() => {
     mainThreadTimings.timeSyncAndAsync('job', 'jobAsync', label, fn)
   }, ms)
+}
+
+// Като timedSetInterval, но първото изпълнение е в следващия слот на стенния
+// часовник (offsetMs + k·ms от UTC епохата) — виж utils/alignedInterval.ts.
+// Периодичните job-ове получават различни отмествания и никой слот не пада в
+// :41–:46 (почасовият backup). Интервали под 60 s остават обикновен setInterval.
+function timedStartAlignedInterval(label: string, fn: () => unknown, ms: number, offsetMs: number): AlignedInterval {
+  return startAlignedInterval(() => {
+    mainThreadTimings.timeSyncAndAsync('job', 'jobAsync', label, fn)
+  }, ms, offsetMs)
 }
 
 function timedSetTimeout(label: string, fn: () => unknown, ms: number): ReturnType<typeof setTimeout> {
@@ -4199,9 +4216,10 @@ let chatAttachmentCleanupStartupTimeout: ReturnType<typeof setTimeout> | null = 
   () => runChatAttachmentCleanup(),
   CHAT_ATTACHMENT_CLEANUP_STARTUP_DELAY_MS,
 )
-let chatAttachmentCleanupInterval: ReturnType<typeof setInterval> | null = timedSetInterval('chatAttachmentCleanup',
+let chatAttachmentCleanupInterval: AlignedInterval | null = timedStartAlignedInterval('chatAttachmentCleanup',
   () => runChatAttachmentCleanup(),
   CHAT_ATTACHMENT_CLEANUP_INTERVAL_MS,
+  CHAT_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS,
 )
 let chatAttachmentOrphanScanStartupTimeout: ReturnType<typeof setTimeout> | null = timedSetTimeout('chatAttachmentOrphanScan',
   () => runChatAttachmentOrphanScan(),
@@ -4449,6 +4467,8 @@ const campaignCreditStore = isCampaignsFeatureEnabled()
 // restart. Виж campaignGameHooks.ts doc коментара за пълния rationale
 // (durable cursor + row limit -> никога пълно историческо сканиране на tick;
 // delegira на campaignCreditStore за archived/window/idempotency проверки).
+const CAMPAIGN_CREDIT_RECONCILIATION_INTERVAL_MS = 15 * 60 * 1000
+const CAMPAIGN_CREDIT_RECONCILIATION_SLOT_OFFSET_MS = 3 * 60 * 1000
 const campaignCreditReconciliationJob = campaignCreditStore !== null
   ? createCampaignCreditReconciliationJob({
       databaseFilePath: databaseBootstrap.databaseFilePath,
@@ -4469,6 +4489,12 @@ const campaignCreditReconciliationJob = campaignCreditStore !== null
       // Етап 2 (кампании) — видовете маси, приемани от кандидат-кампаниите:
       // редове с вид, който никоя не приема, не се обработват (без запис).
       getCreditScanHints: () => campaignCreditStore.getCreditScanHints(),
+      // Верифицирани проходи вместо вечно въртене на cursor-а (campaignGameHooks.ts
+      // ReconciliationVerification) + tick на 15 минути в слотове :03 :18 :33 :48
+      // (никой в :41–:46, различни от останалите периодични job-ове).
+      getCreditConfigFingerprint: () => campaignCreditStore.getCreditConfigFingerprint(),
+      intervalMs: CAMPAIGN_CREDIT_RECONCILIATION_INTERVAL_MS,
+      intervalOffsetMs: CAMPAIGN_CREDIT_RECONCILIATION_SLOT_OFFSET_MS,
       onSlice: (durationMs) => mainThreadTimings.record('job', 'campaignCreditReconciliationSlice', durationMs),
       setInterval: (fn, ms) => timedSetInterval('campaignCreditReconciliation', fn, ms),
       // Отложеният първи tick (performance fix A) — същото Phase 0B timing.
@@ -4487,7 +4513,11 @@ const campaignArchiveStore: CampaignArchiveStore | null = campaignCreditStore !=
   ? await createCampaignArchiveStore(databaseBootstrap.databaseFilePath, campaignCreditStore)
   : null
 const CAMPAIGN_ARCHIVAL_SYSTEM_ACTOR = { type: 'system' as const }
-const CAMPAIGN_ARCHIVAL_JOB_INTERVAL_MS = 300_000
+// Работата е само при неархивирана finished/stopped кампания (иначе един лек
+// SELECT); интервалът е 15 минути, в слотове :07 :22 :37 :52 — малко СЛЕД tick-а
+// на reconciliation-а (:03 :18 :33 :48), за да вижда вече начислените редове.
+const CAMPAIGN_ARCHIVAL_JOB_INTERVAL_MS = 15 * 60 * 1000
+const CAMPAIGN_ARCHIVAL_JOB_SLOT_OFFSET_MS = 7 * 60 * 1000
 let campaignArchivalJobInFlight = false
 async function runCampaignArchivalJobTick(): Promise<void> {
   if (campaignArchiveStore === null || !isCampaignsFeatureEnabled() || campaignArchivalJobInFlight) return
@@ -4513,10 +4543,10 @@ async function runCampaignArchivalJobTick(): Promise<void> {
     campaignArchivalJobInFlight = false
   }
 }
-let campaignArchivalJobIntervalId: ReturnType<typeof globalThis.setInterval> | null = null
+let campaignArchivalJobIntervalId: AlignedInterval | null = null
 if (campaignArchiveStore !== null) {
   void runCampaignArchivalJobTick()
-  campaignArchivalJobIntervalId = timedSetInterval('campaignArchival', () => runCampaignArchivalJobTick(), CAMPAIGN_ARCHIVAL_JOB_INTERVAL_MS)
+  campaignArchivalJobIntervalId = timedStartAlignedInterval('campaignArchival', () => runCampaignArchivalJobTick(), CAMPAIGN_ARCHIVAL_JOB_INTERVAL_MS, CAMPAIGN_ARCHIVAL_JOB_SLOT_OFFSET_MS)
   campaignArchivalJobIntervalId.unref()
 }
 const vipStore = await createVipStore(databaseBootstrap.databaseFilePath)
@@ -4752,9 +4782,10 @@ let supportAttachmentCleanupStartupTimeout: ReturnType<typeof setTimeout> | null
   () => runSupportAttachmentCleanup(),
   SUPPORT_ATTACHMENT_CLEANUP_STARTUP_DELAY_MS,
 )
-let supportAttachmentCleanupInterval: ReturnType<typeof setInterval> | null = timedSetInterval('supportAttachmentCleanup',
+let supportAttachmentCleanupInterval: AlignedInterval | null = timedStartAlignedInterval('supportAttachmentCleanup',
   () => runSupportAttachmentCleanup(),
   SUPPORT_ATTACHMENT_CLEANUP_INTERVAL_MS,
+  SUPPORT_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS,
 )
 let supportAttachmentOrphanScanStartupTimeout: ReturnType<typeof setTimeout> | null = timedSetTimeout('supportAttachmentOrphanScan',
   () => runSupportAttachmentOrphanScan(),
@@ -4880,9 +4911,10 @@ let topicAttachmentCleanupStartupTimeout: ReturnType<typeof setTimeout> | null =
   () => runTopicAttachmentCleanup(),
   TOPIC_ATTACHMENT_CLEANUP_STARTUP_DELAY_MS,
 )
-let topicAttachmentCleanupInterval: ReturnType<typeof setInterval> | null = timedSetInterval('topicAttachmentCleanup',
+let topicAttachmentCleanupInterval: AlignedInterval | null = timedStartAlignedInterval('topicAttachmentCleanup',
   () => runTopicAttachmentCleanup(),
   TOPIC_ATTACHMENT_CLEANUP_INTERVAL_MS,
+  TOPIC_ATTACHMENT_CLEANUP_SLOT_OFFSET_MS,
 )
 let topicAttachmentOrphanScanStartupTimeout: ReturnType<typeof setTimeout> | null = timedSetTimeout('topicAttachmentOrphanScan',
   () => runTopicAttachmentOrphanScan(),
@@ -34498,7 +34530,7 @@ function clearMutationTimersForShutdown(): void {
   }
 
   if (chatAttachmentCleanupInterval !== null) {
-    clearInterval(chatAttachmentCleanupInterval)
+    chatAttachmentCleanupInterval.stop()
     chatAttachmentCleanupInterval = null
   }
 
@@ -34518,7 +34550,7 @@ function clearMutationTimersForShutdown(): void {
   }
 
   if (supportAttachmentCleanupInterval !== null) {
-    clearInterval(supportAttachmentCleanupInterval)
+    supportAttachmentCleanupInterval.stop()
     supportAttachmentCleanupInterval = null
   }
 
@@ -34538,7 +34570,7 @@ function clearMutationTimersForShutdown(): void {
   }
 
   if (topicAttachmentCleanupInterval !== null) {
-    clearInterval(topicAttachmentCleanupInterval)
+    topicAttachmentCleanupInterval.stop()
     topicAttachmentCleanupInterval = null
   }
 
@@ -34638,7 +34670,7 @@ function closeActiveRoomSnapshotStore(): boolean {
     closeStore('campaignScheduler', () => campaignScheduler.close())
   }
   if (campaignArchivalJobIntervalId !== null) {
-    globalThis.clearInterval(campaignArchivalJobIntervalId)
+    campaignArchivalJobIntervalId.stop()
   }
   if (campaignArchiveStore !== null) {
     closeStore('campaignArchiveStore', () => campaignArchiveStore.close())

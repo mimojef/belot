@@ -67,6 +67,7 @@ import { getRoomStakeLedgerScope } from '../db/matchEconomyStore.js'
 import { isCampaignsFeatureEnabled } from './campaignsFeatureFlag.js'
 import type { CampaignCreditScanHints, CampaignCreditStore } from './campaignCreditStore.js'
 import { isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
+import { msUntilNextSlot } from '../utils/alignedInterval.js'
 import { LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
 // type-only — campaignPurchaseHooks.ts самата ИМПОРТИРА cursor helper-ите
 // от тоя файл (виж по-долу); пълен VALUE import тук би създал circular
@@ -378,6 +379,57 @@ export type ReconciliationBounds = {
    * без запис). undefined -> всички (досегашното поведение).
    */
   scanHints?: CampaignCreditScanHints
+  /**
+   * Само durable режим (production job): проходи вместо вечно въртене. Виж
+   * ReconciliationVerification. undefined -> досегашното поведение (cursor + wrap).
+   */
+  verification?: ReconciliationVerification
+}
+
+// ─── Периодични таймери: верифицирани проходи вместо вечно въртене ───
+//
+// Проблем (production диагностика 11–12.12.2026): ред, който не се нуждае от
+// начисление, но НЕ записва нищо (губещ при „само при победа“, ред извън
+// периода, невалиден профил), остава „липсващ“ в campaign_unit_ledger
+// ЗАВИНАГИ. Cursor-ът + wrap-ът го връщаха на всеки цикъл: на всеки tick ~500
+// реда за Белот/Свара и всички за Ludo се обработваха отново (creditCampaignUnits
+// → няколко SQL) и пак завършваха с отказ — ~0,7 s синхронна работа на 5 минути,
+// без нито едно начисление (credited=0).
+//
+// Сега job-ът минава през историята в ПРОХОД: cursor-ът тръгва от началото,
+// върви напред до края на данните (без wrap) и след това проверява само
+// НОВИТЕ редове. Нов проход започва когато:
+//   - процесът е нов (състоянието е в паметта -> рестартът винаги прави проход);
+//   - отпечатъкът на кампаниите/правилата се е променил (нов период, статус,
+//     правило, приключване на кампания — проверените редове може да са вече
+//     начислими);
+//   - предишният проход е ЗАВЪРШЕН преди поне reverifyAfterMs (периодична
+//     защитна мрежа за закъснели редове);
+//   - в предишния tick е имало грешка при начисляване (повторен опит).
+// Начисляването остава същото и идемпотентно (creditCampaignUnits + UNIQUE
+// ledger): проходът само решава КОИ редове да се преглеждат.
+
+export type ReconciliationPassState = {
+  fingerprint: string
+  startedAtMs: number
+  completed: boolean
+}
+
+export type ReconciliationPassEvent = {
+  source: ReconciliationSourceType
+  kind: 'started' | 'completed'
+  reason?: 'initial' | 'config_changed' | 'periodic'
+}
+
+export type ReconciliationVerification = {
+  /** campaignCreditStore.getCreditConfigFingerprint() за този tick. */
+  fingerprint: string
+  nowMs: number
+  /** Нов проход най-рано толкова след началото на предходния ЗАВЪРШЕН проход. */
+  reverifyAfterMs: number
+  /** Състояние по източник; живее в паметта на job-а. */
+  state: Map<ReconciliationSourceType, ReconciliationPassState>
+  onPass?: (event: ReconciliationPassEvent) => void
 }
 
 /** 0/1 параметри за SQL флага needs_credit. */
@@ -805,6 +857,8 @@ export type BoundedReconciliationScan<Row> = {
   pageSize: number
   /** Най-много прегледани редове на tick за този източник. */
   maxExaminedRows: number
+  /** Проходи вместо cursor + wrap (виж ReconciliationVerification). */
+  verification?: ReconciliationVerification
   /** Редове в реда на cursor ключа, най-много pageLimit, в границите. */
   selectPage: (bounds: ReconciliationPageBounds, pageLimit: number) => Row[]
   keyOf: (row: Row) => ReconciliationCursor
@@ -812,14 +866,17 @@ export type BoundedReconciliationScan<Row> = {
   processRow: (row: Row) => void
 }
 
-export function resolveReconciliationPaging(bounds: { pageSize?: number; maxExaminedRows?: number }): { pageSize: number; maxExaminedRows: number } {
+export function resolveReconciliationPaging(
+  bounds: { pageSize?: number; maxExaminedRows?: number; verification?: ReconciliationVerification },
+): { pageSize: number; maxExaminedRows: number; verification: ReconciliationVerification | undefined } {
   const pageSize = bounds.pageSize !== undefined && Number.isFinite(bounds.pageSize) && bounds.pageSize >= 1
     ? Math.floor(bounds.pageSize)
     : DEFAULT_RECONCILIATION_PAGE_SIZE
   const maxExaminedRows = bounds.maxExaminedRows !== undefined && Number.isFinite(bounds.maxExaminedRows) && bounds.maxExaminedRows >= 1
     ? Math.floor(bounds.maxExaminedRows)
     : DEFAULT_RECONCILIATION_MAX_EXAMINED_ROWS
-  return { pageSize, maxExaminedRows }
+  // verification минава през същия spread (...paging) към runBoundedReconciliationScan.
+  return { pageSize, maxExaminedRows, verification: bounds.verification }
 }
 
 function reconciliationCursorParams(cursor: ReconciliationCursor | null): string[] {
@@ -858,7 +915,26 @@ export function createReconciliationPageSelector<Row>(
 export async function runBoundedReconciliationScan<Row>(
   scan: BoundedReconciliationScan<Row>,
 ): Promise<{ cursorWrapped: boolean }> {
-  const { database, slicer, rowSource, cursorSourceType } = scan
+  const { database, slicer, rowSource, cursorSourceType, verification } = scan
+  let passState: ReconciliationPassState | null = null
+  if (verification !== undefined) {
+    const previous = verification.state.get(cursorSourceType)
+    const reason: ReconciliationPassEvent['reason'] | null = previous === undefined
+      ? 'initial'
+      : previous.fingerprint !== verification.fingerprint
+        ? 'config_changed'
+        : previous.completed && verification.nowMs - previous.startedAtMs >= verification.reverifyAfterMs
+          ? 'periodic'
+          : null
+    if (reason !== null) {
+      timeReconciliationSql(slicer, `${rowSource}.cursorReset`, () => resetReconciliationCursor(database, cursorSourceType))
+      passState = { fingerprint: verification.fingerprint, startedAtMs: verification.nowMs, completed: false }
+      verification.state.set(cursorSourceType, passState)
+      verification.onPass?.({ source: cursorSourceType, kind: 'started', reason })
+    } else {
+      passState = previous ?? null
+    }
+  }
   const startCursor = timeReconciliationSql(slicer, `${rowSource}.cursorRead`, () => getReconciliationCursor(database, cursorSourceType))
   const hasStartCursor = startCursor.eventAt !== ''
   let frontier: ReconciliationCursor | null = null
@@ -867,6 +943,7 @@ export async function runBoundedReconciliationScan<Row>(
   let examined = 0
   let cursorWrapped = false
   let fullCycle = false
+  let reachedEnd = false
 
   const saveFrontier = (): void => {
     if (frontier === null || frontier === savedFrontier) return
@@ -876,7 +953,8 @@ export async function runBoundedReconciliationScan<Row>(
   }
 
   try {
-    const phases: Array<'after' | 'through'> = hasStartCursor ? ['after', 'through'] : ['after']
+    // Проход: само напред от cursor-а (без wrap) — виж ReconciliationVerification.
+    const phases: Array<'after' | 'through'> = hasStartCursor && verification === undefined ? ['after', 'through'] : ['after']
     scanLoop: for (const phase of phases) {
       let lower: ReconciliationCursor | null = phase === 'after' && hasStartCursor ? startCursor : null
       const upperInclusive = phase === 'through' ? startCursor : null
@@ -911,6 +989,7 @@ export async function runBoundedReconciliationScan<Row>(
         if (page.length < pageLimit) {
           // краят на фазата: при 'after' без начален cursor и при 'through' = пълен цикъл
           if (phase === 'through' || !hasStartCursor) fullCycle = true
+          reachedEnd = true
           break
         }
         lower = scan.keyOf(page[page.length - 1]!)
@@ -921,7 +1000,15 @@ export async function runBoundedReconciliationScan<Row>(
       }
     }
   } finally {
-    if (fullCycle && processed === 0) {
+    if (verification !== undefined) {
+      // Проход: cursor-ът остава на последния прегледан ред (без reset) —
+      // следващият tick проверява само редовете след него.
+      saveFrontier()
+      if (reachedEnd && passState !== null && !passState.completed) {
+        passState.completed = true
+        verification.onPass?.({ source: cursorSourceType, kind: 'completed' })
+      }
+    } else if (fullCycle && processed === 0) {
       // Пълен цикъл без нито един ред за обработка — както досега: cursor-ът
       // се връща в началото (или остава там, без излишен запис).
       if (hasStartCursor) {
@@ -1742,6 +1829,20 @@ export type CampaignCreditReconciliationJobDeps = {
    * или при грешка -> всички (fail-open, досегашното поведение).
    */
   getCreditScanHints?: () => CampaignCreditScanHints
+  /**
+   * index.ts подава campaignCreditStore.getCreditConfigFingerprint. С него job-ът
+   * работи с верифицирани проходи (виж ReconciliationVerification); без него
+   * или при грешка -> досегашният cursor + wrap (fail-open).
+   */
+  getCreditConfigFingerprint?: () => string
+  /** Нов пълен проход най-рано толкова след началото на предходния завършен (default 6 ч). */
+  reverifyAfterMs?: number
+  /**
+   * Подравняване на интервала към стенния часовник: tick-овете са в
+   * offsetMs + k·intervalMs (UTC епоха), след първия tick (initialDelayMs).
+   * Без него интервалът тръгва от start() (досегашното поведение).
+   */
+  intervalOffsetMs?: number
   /** Етап 2 (C) — бюджет на порция (default 50 реда / 20 ms). */
   maxRowsPerSlice?: number
   sliceBudgetMs?: number
@@ -1761,6 +1862,7 @@ export type CampaignCreditReconciliationJobDeps = {
 }
 
 const DEFAULT_RECONCILIATION_INTERVAL_MS = 300_000
+const DEFAULT_RECONCILIATION_REVERIFY_AFTER_MS = 6 * 60 * 60 * 1000
 const DEFAULT_RECONCILIATION_INITIAL_DELAY_MS = 30_000
 const DEFAULT_RECONCILIATION_LIMIT = 500
 const DEFAULT_RECONCILIATION_MAX_ROWS_PER_SLICE = 50
@@ -1798,6 +1900,19 @@ export function createCampaignCreditReconciliationJob(
   let lastSvaraResult: SvaraCampaignReconciliationResult | null = null
   let lastPurchaseResult: PurchaseCampaignReconciliationResult | null = null
   let lastSkipReason: CampaignCreditReconciliationHealth['lastSkipReason'] = null
+  let alignTimeoutId: ReturnType<typeof globalThis.setTimeout> | null = null
+  const reverifyAfterMs = deps.reverifyAfterMs ?? DEFAULT_RECONCILIATION_REVERIFY_AFTER_MS
+  // Верифицирани проходи (виж ReconciliationVerification): състоянието е в
+  // паметта — нов процес = нов проход; празнене = нов проход при следващия tick.
+  const passState = new Map<ReconciliationSourceType, ReconciliationPassState>()
+
+  function logPassEvent(event: ReconciliationPassEvent): void {
+    console.log(
+      event.kind === 'started'
+        ? `[campaign-credit-reconciliation] verification pass started source=${event.source} reason=${event.reason}`
+        : `[campaign-credit-reconciliation] verification pass completed source=${event.source}`,
+    )
+  }
 
   // Eligibility gate: без кандидат-кампания всеки сканиран ред би завършил с
   // no_eligible_campaign (credited=0), а самото сканиране (нова DatabaseSync
@@ -1895,28 +2010,42 @@ export function createCampaignCreditReconciliationJob(
       scanHints = undefined
       console.error('[campaign-credit-reconciliation] scan hints lookup failed; scanning all table kinds (fail-open)', error)
     }
+    let verification: ReconciliationVerification | undefined
+    if (deps.getCreditConfigFingerprint !== undefined) {
+      try {
+        verification = { fingerprint: deps.getCreditConfigFingerprint(), nowMs: now().getTime(), reverifyAfterMs, state: passState, onPass: logPassEvent }
+      } catch (error) {
+        verification = undefined
+        console.error('[campaign-credit-reconciliation] config fingerprint failed; using cursor + wrap scanning (fail-open)', error)
+      }
+    }
     const belotResult = await reconcileMissingBelotCampaignCredits(
-      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints, verification },
     )
     lastBelotResult = belotResult
     if (stopped) return
     await slicer.checkpoint()
     const ludoResult = await reconcileMissingLudoCampaignCredits(
-      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints, verification },
     )
     lastLudoResult = ludoResult
     if (stopped) return
     await slicer.checkpoint()
     const svaraResult = await reconcileMissingSvaraCampaignCredits(
-      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints },
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints, verification },
     )
     lastSvaraResult = svaraResult
     if (stopped) return
     await slicer.checkpoint()
     const purchaseResult = deps.reconcilePurchases
-      ? await deps.reconcilePurchases(deps.databaseFilePath, deps.campaignCreditStore, { limit, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows })
+      ? await deps.reconcilePurchases(deps.databaseFilePath, deps.campaignCreditStore, { limit, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, verification })
       : null
     lastPurchaseResult = purchaseResult
+    // Грешка при начисляване (напр. временен SQLITE_BUSY): cursor-ът вече е минал
+    // реда, затова следващият tick започва нов проход и опитва пак (идемпотентно).
+    const failedInTick = belotResult.failed + ludoResult.failed + svaraResult.failed
+      + (purchaseResult === null ? 0 : purchaseResult.coin.failed + purchaseResult.bundle.failed + purchaseResult.vip.failed)
+    if (failedInTick > 0) passState.clear()
     if (svaraResult.scanned > 0) {
       console.log(
         `[campaign-credit-reconciliation] svara scanned=${svaraResult.scanned} credited=${svaraResult.credited} skippedInvalid=${svaraResult.skippedInvalid} failed=${svaraResult.failed} wrapped=${svaraResult.cursorWrapped ? 1 : 0}`,
@@ -1972,7 +2101,7 @@ export function createCampaignCreditReconciliationJob(
   }
 
   function start(): void {
-    if (intervalId !== null) return
+    if (intervalId !== null || alignTimeoutId !== null) return
     stopped = false
     // Performance fix A — първият tick НЕ се изпълнява в startup event-loop
     // итерацията (production: ~7 s синхронна работа там блокираше worker
@@ -1990,9 +2119,25 @@ export function createCampaignCreditReconciliationJob(
     if (typeof initialTimeoutId === 'object' && initialTimeoutId !== null && 'unref' in initialTimeoutId) {
       ;(initialTimeoutId as { unref: () => void }).unref()
     }
-    intervalId = setTimer(() => runTick(), intervalMs)
-    if (typeof intervalId === 'object' && intervalId !== null && 'unref' in intervalId) {
-      ;(intervalId as { unref: () => void }).unref()
+    if (deps.intervalOffsetMs === undefined) {
+      intervalId = setTimer(() => runTick(), intervalMs)
+      if (typeof intervalId === 'object' && intervalId !== null && 'unref' in intervalId) {
+        ;(intervalId as { unref: () => void }).unref()
+      }
+    } else {
+      // Подравняване към стенния часовник: интервалът тръгва в следващия слот
+      // (offsetMs + k·intervalMs), не от момента на start().
+      alignTimeoutId = setInitialTimer(() => {
+        alignTimeoutId = null
+        intervalId = setTimer(() => runTick(), intervalMs)
+        if (typeof intervalId === 'object' && intervalId !== null && 'unref' in intervalId) {
+          ;(intervalId as { unref: () => void }).unref()
+        }
+        return runTick()
+      }, msUntilNextSlot(now().getTime(), intervalMs, deps.intervalOffsetMs))
+      if (typeof alignTimeoutId === 'object' && alignTimeoutId !== null && 'unref' in alignTimeoutId) {
+        ;(alignTimeoutId as { unref: () => void }).unref()
+      }
     }
   }
 
@@ -2001,6 +2146,10 @@ export function createCampaignCreditReconciliationJob(
     if (initialTimeoutId !== null) {
       clearInitialTimer(initialTimeoutId)
       initialTimeoutId = null
+    }
+    if (alignTimeoutId !== null) {
+      clearInitialTimer(alignTimeoutId)
+      alignTimeoutId = null
     }
     if (intervalId !== null) {
       clearTimer(intervalId)
@@ -2013,7 +2162,7 @@ export function createCampaignCreditReconciliationJob(
     stop,
     tickNow: () => runTick(),
     getHealth: () => ({
-      state: stopped ? 'stopped' : intervalId === null ? 'idle' : 'running',
+      state: stopped ? 'stopped' : intervalId === null && alignTimeoutId === null ? 'idle' : 'running',
       inFlight,
       lastTickAt,
       lastSuccessAt,

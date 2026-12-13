@@ -43,6 +43,7 @@ import {
   type ReconciliationRowSource,
   type ReconciliationSliceController,
   type ReconciliationSourceType,
+  type ReconciliationVerification,
 } from './campaignGameHooks.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
@@ -158,6 +159,8 @@ export type PurchaseReconciliationBounds = {
   slicer?: ReconciliationSliceController
   pageSize?: number
   maxExaminedRows?: number
+  /** Верифицирани проходи (виж ReconciliationVerification в campaignGameHooks.ts). */
+  verification?: ReconciliationVerification
 }
 
 // tableName/packageKeyColumn идват ИЗКЛЮЧИТЕЛНО от PURCHASE_LEDGER_CONFIGS
