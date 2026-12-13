@@ -28,6 +28,33 @@ VERIFY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pikabg-backup-verif
 LOCAL_ONLY="${PIKABG_BACKUP_LOCAL_ONLY:-0}"
 MAX_CONSISTENCY_ATTEMPTS=3
 
+# ─── Етап 1 оптимизация: временният SQLite snapshot (VACUUM INTO) се прави в
+# tmpfs (RAM), а не на диска — отпада записът на ~1.9 GB нескомпресиран файл
+# (dirty pages + журнален commit при IOWriteBandwidthMax), който спираше
+# главната нишка на играта (анализ 11–12.12.2026). Компресираният архив, всички
+# проверки, upload, retention и restore са непроменени.
+#
+#   PIKABG_BACKUP_SNAPSHOT_MODE=auto   (по подразбиране) tmpfs, ако ресурсите
+#                                      стигат; иначе досегашният дисков режим
+#   PIKABG_BACKUP_SNAPSHOT_MODE=disk   изцяло досегашното поведение (връщане)
+#
+# Останалите PIKABG_BACKUP_TMPFS_* / MEM_* / MEMINFO / CGROUP_* са за настройка
+# и изолирани тестове; production unit-ът не задава нито една.
+SNAPSHOT_MODE_REQUEST="${PIKABG_BACKUP_SNAPSHOT_MODE:-auto}"
+TMPFS_ROOT="${PIKABG_BACKUP_TMPFS_ROOT:-/dev/shm/pikabg-backup}"
+MEMINFO_FILE="${PIKABG_BACKUP_MEMINFO_FILE:-/proc/meminfo}"
+CGROUP_ROOT="${PIKABG_BACKUP_CGROUP_ROOT:-/sys/fs/cgroup}"
+CGROUP_DIR="${PIKABG_BACKUP_CGROUP_DIR:-}"
+num_or_default() { if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; else echo "$2"; fi; }
+# Резерв в tmpfs за snapshot-а над размера на базата (SQLite temp, WAL нарастване).
+TMPFS_MARGIN_MB="$(num_or_default "${PIKABG_BACKUP_TMPFS_MARGIN_MB:-}" 128)"
+# Памет, която ТРЯБВА да остане налична СЛЕД като snapshot-ът заеме RAM.
+MEM_RESERVE_MB="$(num_or_default "${PIKABG_BACKUP_MEM_RESERVE_MB:-}" 1536)"
+SNAPSHOT_MODE="disk"
+SNAPSHOT_REASON=""
+SNAP_DIR=""        # къде се пише snapshot-ът (tmpfs run директория или LOCAL_ROOT)
+TMPFS_RUN_DIR=""   # само когато SNAP_DIR е tmpfs; изтрива се от cleanup()
+
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     echo "[backup] Another backup is already running — skip."
@@ -55,7 +82,10 @@ REMOTE_UPLOADS_DIR="$REMOTE_UPLOADS_ROOT/$DAY"
 # атомарен `mv` към крайното име след пълна валидация премества файла на
 # мястото, което retention/upload логиката по-долу реално разглежда.
 cleanup() {
-    rm -f "$DB_SNAPSHOT" "$LOCAL_ROOT"/*.attempt.* 2>/dev/null || true
+    rm -f "$DB_SNAPSHOT" "$LOCAL_ROOT/${BASE}.sqlite" "$LOCAL_ROOT"/*.attempt.* 2>/dev/null || true
+    # tmpfs snapshot-ът държи RAM — освобождава се при всякакъв изход (успех,
+    # грешка, SIGTERM). При SIGKILL/OOM остава и се чисти от следващия старт.
+    if [ -n "$TMPFS_RUN_DIR" ]; then rm -rf -- "$TMPFS_RUN_DIR" 2>/dev/null || true; fi
     # Временната staging директория на журнала (само наше копие, никога живия журнал).
     rm -rf -- "$LOCAL_ROOT/${BASE}-journal-stage" 2>/dev/null || true
 }
@@ -108,6 +138,142 @@ snapshot_held_payout_journal() {
     fi
     rm -rf -- "$stage"
 }
+
+# ─── Етап 1: tmpfs snapshot — помощни функции ──────────────────────────────
+
+# MemAvailable в байтове (празно, ако не се чете).
+mem_available_bytes() {
+    awk '/^MemAvailable:/ { print $2 * 1024; exit }' "$MEMINFO_FILE" 2>/dev/null || true
+}
+
+# Най-малкият остатъчен лимит (memory.max / memory.high − memory.current) на
+# cgroup-а на backup-а и на предците му — tmpfs страниците се таксуват на
+# cgroup-а, който ги е създал. Печата байтове (може да е отрицателно) или "max".
+cgroup_memory_headroom() {
+    local dir="$CGROUP_DIR" path="" best="" current="" limit="" file="" parent=""
+    if [ -z "$dir" ]; then
+        path="$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null || true)"
+        if [ -n "$path" ]; then dir="$CGROUP_ROOT$path"; fi
+    fi
+    while [ -n "$dir" ] && [ -d "$dir" ]; do
+        current="$(cat "$dir/memory.current" 2>/dev/null || true)"
+        if [[ "$current" =~ ^[0-9]+$ ]]; then
+            for file in memory.max memory.high; do
+                limit="$(cat "$dir/$file" 2>/dev/null || true)"
+                if [[ "$limit" =~ ^[0-9]+$ ]]; then
+                    if [ -z "$best" ] || [ $(( limit - current )) -lt "$best" ]; then
+                        best=$(( limit - current ))
+                    fi
+                fi
+            done
+        fi
+        if [ "$dir" = "$CGROUP_ROOT" ]; then break; fi
+        parent="$(dirname "$dir")"
+        if [ "$parent" = "$dir" ]; then break; fi
+        dir="$parent"
+    done
+    echo "${best:-max}"
+}
+
+# Истинска директория (не symlink), собственост на текущия потребител.
+# /dev/shm е world-writable (sticky): чужда или symlink-ната TMPFS_ROOT може да
+# подмени run.* и да изтече копие на базата — такава директория не се ползва,
+# не се чисти и не се променя.
+tmpfs_dir_is_ours() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u "$1" 2>/dev/null || echo -1)" = "$(id -u)" ]
+}
+
+# Под flock-а друго изпълнение не върви → всяка run.* директория в tmpfs е
+# останка от убит (SIGKILL/OOM) backup и държи RAM. Чисти се винаги, и в
+# дисков режим. Пипа само run.* под собствения (наш) TMPFS_ROOT.
+sweep_stale_tmpfs() {
+    if tmpfs_dir_is_ours "$TMPFS_ROOT"; then
+        rm -rf -- "$TMPFS_ROOT"/run.* 2>/dev/null || true
+    fi
+}
+
+# Избира къде се пише DB snapshot-ът: tmpfs само ако ВСИЧКИ проверки минат,
+# иначе досегашният дисков режим (LOCAL_ROOT) с ясна причина в лога.
+select_snapshot_location() {
+    local wal_bytes required reserve fstype="" avail="" mem="" headroom=""
+    wal_bytes="$(stat -c %s "$DB-wal" 2>/dev/null || echo 0)"
+    required=$(( (DB_BYTES + wal_bytes) * 12 / 10 + TMPFS_MARGIN_MB * 1024 * 1024 ))
+    reserve=$(( MEM_RESERVE_MB * 1024 * 1024 ))
+    SNAPSHOT_MODE="disk"
+    SNAPSHOT_REASON=""
+    SNAP_DIR="$LOCAL_ROOT"
+
+    if [ "$SNAPSHOT_MODE_REQUEST" = "disk" ]; then
+        SNAPSHOT_REASON="forced_disk"
+    elif [ "$SNAPSHOT_MODE_REQUEST" != "auto" ]; then
+        SNAPSHOT_REASON="unknown_mode"
+    elif [ ! -d "$(dirname "$TMPFS_ROOT")" ]; then
+        SNAPSHOT_REASON="tmpfs_parent_missing"
+    elif [ ! -e "$TMPFS_ROOT" ] && [ ! -L "$TMPFS_ROOT" ] && ! mkdir "$TMPFS_ROOT" 2>/dev/null; then
+        SNAPSHOT_REASON="tmpfs_dir_unavailable"
+    elif ! tmpfs_dir_is_ours "$TMPFS_ROOT"; then
+        SNAPSHOT_REASON="tmpfs_dir_insecure"   # symlink / чужда собственост / не е директория
+    else
+        chmod 700 "$TMPFS_ROOT" 2>/dev/null || true
+        fstype="$(stat -f -c %T "$TMPFS_ROOT" 2>/dev/null || true)"
+        avail="$(df --output=avail -B1 "$TMPFS_ROOT" 2>/dev/null | tail -1 | tr -d ' ' || true)"
+        mem="$(mem_available_bytes)"
+        headroom="$(cgroup_memory_headroom)"
+        if [ "$fstype" != "tmpfs" ]; then
+            SNAPSHOT_REASON="not_tmpfs"   # напр. ramfs/devtmpfs/диск: без лимит или реален диск
+        elif ! [[ "$avail" =~ ^[0-9]+$ ]] || [ "$avail" -lt "$required" ]; then
+            SNAPSHOT_REASON="tmpfs_space"
+        elif ! [[ "$mem" =~ ^[0-9]+$ ]]; then
+            SNAPSHOT_REASON="meminfo_unreadable"
+        elif [ "$mem" -lt $(( required + reserve )) ]; then
+            SNAPSHOT_REASON="mem_available"
+        elif [[ "$headroom" =~ ^-?[0-9]+$ ]] && [ "$headroom" -lt "$required" ]; then
+            SNAPSHOT_REASON="cgroup_limit"
+        elif ! TMPFS_RUN_DIR="$(mktemp -d "$TMPFS_ROOT/run.XXXXXX" 2>/dev/null)"; then
+            TMPFS_RUN_DIR=""
+            SNAPSHOT_REASON="tmpfs_mktemp_failed"
+        else
+            SNAPSHOT_MODE="tmpfs"
+            SNAP_DIR="$TMPFS_RUN_DIR"
+            # SQLite временните файлове (ако има) също остават в RAM, не на диска.
+            export SQLITE_TMPDIR="$TMPFS_RUN_DIR"
+        fi
+    fi
+    DB_SNAPSHOT="$SNAP_DIR/${BASE}.sqlite"
+
+    local ctx="db_bytes=$DB_BYTES wal_bytes=$wal_bytes tmpfs_required_bytes=$required fstype=${fstype:-n/a} tmpfs_avail_bytes=${avail:-n/a} mem_available_bytes=${mem:-n/a} mem_reserve_bytes=$reserve cgroup_headroom=${headroom:-n/a}"
+    if [ "$SNAPSHOT_MODE" = "tmpfs" ]; then
+        echo "[backup] snapshot_mode=tmpfs dir=$TMPFS_RUN_DIR $ctx"
+    else
+        echo "[backup] snapshot_mode=disk reason=$SNAPSHOT_REASON $ctx"
+    fi
+}
+
+# Връщане към дисков режим по средата на изпълнението (tmpfs snapshot не
+# успя): освобождава RAM и пренасочва snapshot-а към LOCAL_ROOT.
+switch_snapshot_to_disk() {
+    echo "[backup] WARNING: snapshot_mode=disk reason=$1 (switching from tmpfs for the rest of this run)"
+    if [ -n "$TMPFS_RUN_DIR" ]; then rm -rf -- "$TMPFS_RUN_DIR" 2>/dev/null || true; fi
+    TMPFS_RUN_DIR=""
+    unset SQLITE_TMPDIR
+    SNAPSHOT_MODE="disk"
+    SNAPSHOT_REASON="$1"
+    SNAP_DIR="$LOCAL_ROOT"
+    DB_SNAPSHOT="$SNAP_DIR/${BASE}.sqlite"
+}
+
+# Същата команда като преди (timeout/ionice/nice/VACUUM INTO), само целта е параметър.
+create_db_snapshot() {
+    local target="$1"
+    timeout 300s \
+        ionice -c2 -n7 \
+        nice -n 10 \
+        sqlite3 -bail -batch "$DB" <<SQL
+PRAGMA busy_timeout=10000;
+VACUUM INTO '$target';
+SQL
+}
+
 trap cleanup EXIT
 
 echo "[backup] START $STAMP"
@@ -150,6 +316,11 @@ if [ "$AVAILABLE_BYTES" -lt "$REQUIRED_BYTES" ]; then
     exit 1
 fi
 
+# Етап 1: tmpfs (RAM) или досегашният дисков режим за DB snapshot-а. Дисковата
+# проверка по-горе остава непроменена и за двата режима (защита при fallback).
+sweep_stale_tmpfs
+select_snapshot_location
+
 # ─── §3 Consistency retry loop — tar на uploads/ ПЪРВО, DB snapshot ВТОРО
 # (виж README.md за пълния race-анализ): нов файл се пише на диск ПРЕДИ DB
 # commit-а във всичките upload route-ове (avatars/gift-items/campaign-
@@ -166,7 +337,7 @@ while [ "$attempt" -le "$MAX_CONSISTENCY_ATTEMPTS" ]; do
     echo "[backup] Consistency attempt $attempt/$MAX_CONSISTENCY_ATTEMPTS"
 
     UPLOADS_TMP="$LOCAL_ROOT/${BASE}-uploads.tar.zst.attempt.$attempt"
-    DB_SNAPSHOT_TMP="$LOCAL_ROOT/${BASE}.sqlite.attempt.$attempt"
+    DB_SNAPSHOT_TMP="$SNAP_DIR/${BASE}.sqlite.attempt.$attempt"
 
     echo "[backup] Archiving uploads/ (no symlink dereference, single filesystem)..."
     tar --one-file-system -cf - -C "$(dirname "$UPLOADS_DIR")" "$(basename "$UPLOADS_DIR")" \
@@ -195,14 +366,28 @@ while [ "$attempt" -le "$MAX_CONSISTENCY_ATTEMPTS" ]; do
         eval "$PIKABG_TEST_RACE_INJECT_CMD"
     fi
 
-    echo "[backup] Creating live SQLite snapshot..."
-    timeout 300s \
-        ionice -c2 -n7 \
-        nice -n 10 \
-        sqlite3 -bail -batch "$DB" <<SQL
-PRAGMA busy_timeout=10000;
-VACUUM INTO '$DB_SNAPSHOT_TMP';
-SQL
+    echo "[backup] Creating live SQLite snapshot (mode=$SNAPSHOT_MODE)..."
+    SNAPSHOT_STARTED_AT=$SECONDS
+    MEM_BEFORE_SNAPSHOT="$(mem_available_bytes)"
+    if ! create_db_snapshot "$DB_SNAPSHOT_TMP"; then
+        rm -f "$DB_SNAPSHOT_TMP"
+        if [ "$SNAPSHOT_MODE" != "tmpfs" ]; then
+            echo "[backup] ERROR: SQLite snapshot failed. Previous valid backups are UNTOUCHED."
+            rm -f "$UPLOADS_TMP" "$JOURNAL_TMP"
+            exit 1
+        fi
+        # tmpfs не стигна (място/памет/OOM) — един опит на диска, както досега.
+        switch_snapshot_to_disk "tmpfs_snapshot_failed"
+        DB_SNAPSHOT_TMP="$SNAP_DIR/${BASE}.sqlite.attempt.$attempt"
+        SNAPSHOT_STARTED_AT=$SECONDS
+        if ! create_db_snapshot "$DB_SNAPSHOT_TMP"; then
+            echo "[backup] ERROR: SQLite snapshot failed (tmpfs, then disk). Previous valid backups are UNTOUCHED."
+            rm -f "$UPLOADS_TMP" "$JOURNAL_TMP" "$DB_SNAPSHOT_TMP"
+            exit 1
+        fi
+    fi
+    SNAPSHOT_BYTES="$(stat -c %s "$DB_SNAPSHOT_TMP")"
+    echo "[backup] snapshot_created mode=$SNAPSHOT_MODE vacuum_seconds=$(( SECONDS - SNAPSHOT_STARTED_AT )) snapshot_bytes=$SNAPSHOT_BYTES mem_available_before_bytes=${MEM_BEFORE_SNAPSHOT:-n/a} mem_available_after_bytes=$(mem_available_bytes)"
 
     echo "[backup] Checking SQLite integrity..."
     INTEGRITY="$(sqlite3 -bail -batch -readonly "$DB_SNAPSHOT_TMP" 'PRAGMA integrity_check;')"
@@ -251,6 +436,13 @@ echo "[backup] Compressing DB snapshot with zstd..."
 zstd -q -3 -T2 "$DB_SNAPSHOT" -o "$DB_ARCHIVE"
 echo "[backup] db_archive_bytes=$(stat -c %s "$DB_ARCHIVE")"
 rm -f "$DB_SNAPSHOT"
+if [ -n "$TMPFS_RUN_DIR" ]; then
+    # RAM-ът се връща веднага след компресията, не чак в края на backup-а.
+    rm -rf -- "$TMPFS_RUN_DIR"
+    TMPFS_RUN_DIR=""
+    unset SQLITE_TMPDIR
+    echo "[backup] snapshot_released mode=tmpfs mem_available_bytes=$(mem_available_bytes)"
+fi
 
 echo
 echo "[backup] Validating archives (no partial writes survive)..."
@@ -312,6 +504,7 @@ if [ "$LOCAL_ONLY" = "1" ]; then
         -o -name 'belot-v2-*.manifest.json' \) \
         -mmin +1440 -print -delete
     echo
+    echo "[backup] snapshot_mode=$SNAPSHOT_MODE duration_seconds=$SECONDS"
     echo "[backup] SUCCESS (local-only)"
     exit 0
 fi
@@ -372,6 +565,7 @@ find "$LOCAL_ROOT" -maxdepth 1 -type f \
     -mmin +1440 -print -delete
 
 echo
+echo "[backup] snapshot_mode=$SNAPSHOT_MODE duration_seconds=$SECONDS"
 echo "[backup] SUCCESS"
 echo "[backup] db_local=$DB_ARCHIVE db_remote=$REMOTE_DB_DIR/$(basename "$DB_ARCHIVE")"
 echo "[backup] uploads_local=$UPLOADS_ARCHIVE uploads_remote=$REMOTE_UPLOADS_DIR/$(basename "$UPLOADS_ARCHIVE")"

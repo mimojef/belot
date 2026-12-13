@@ -48,7 +48,10 @@ restore them.
      `.tar.zst` (tar first — see "Consistency
      between DB and files" below).
   3. `VACUUM INTO` a live SQLite snapshot
-     (second, same as before).
+     (second, same as before). Written to
+     tmpfs (RAM) when resources allow, else
+     to disk as before — see "DB snapshot in
+     tmpfs" below.
   4. Integrity + foreign-key checks on the
      snapshot (same as before).
   5. Consistency check between the DB
@@ -119,6 +122,118 @@ restore them.
   the result to production is a separate,
   manual, reviewed step this script
   deliberately does not perform.
+
+## DB snapshot in tmpfs (Етап 1 optimization)
+
+Why: the 11–12.12.2026 monitoring showed that writing the ~1.9 GB
+uncompressed `VACUUM INTO` snapshot to disk (≈950 MB dirty pages
+drained at the 20 MB/s `IOWriteBandwidthMax`) froze the game's main
+thread for 67 s and 74 s in two runs, and 0.3–1.1 s in the rest. The
+snapshot is only a temporary input for `integrity_check`, the
+consistency check and `zstd`, so it now lives in RAM.
+
+What changed (only `scripts/pikabg-db-backup`): the snapshot is created
+in a per-run directory `/dev/shm/pikabg-backup/run.XXXXXX`, checked
+there, compressed from there to the normal `*.sqlite.zst` on disk and
+deleted right after compression. Hourly schedule, archives, SHA-256,
+manifest, validation, rclone upload, MD5 verify, retention and
+`pikabg-restore` are unchanged; the archive format is byte-identical.
+No global Linux setting, I/O limit or SQLite setting is touched.
+
+Mode (`PIKABG_BACKUP_SNAPSHOT_MODE`, default `auto`):
+
+| Value | Behavior |
+|---|---|
+| `auto` | tmpfs if **all** checks pass, else disk (the old behavior) |
+| `disk` | exactly the previous behavior; tmpfs is never used |
+
+`auto` checks (any failure → disk, with `reason=` in the log):
+
+| reason | check |
+|---|---|
+| `tmpfs_parent_missing` / `tmpfs_dir_unavailable` | `/dev/shm` exists and `/dev/shm/pikabg-backup` can be created |
+| `tmpfs_dir_insecure` | `/dev/shm/pikabg-backup` is a real directory (not a symlink) owned by the backup's user — `/dev/shm` is world-writable, so a pre-created foreign or symlinked directory could redirect the snapshot. Such a directory is never used, swept or modified; the run creates/uses the directory with mode 0700 |
+| `not_tmpfs` | `stat -f` says `tmpfs` (not `ramfs`, `devtmpfs` or a disk) |
+| `tmpfs_space` | free space in tmpfs ≥ `1.2 × (db + wal) + 128 MiB` |
+| `meminfo_unreadable` / `mem_available` | `MemAvailable` ≥ that size **+ 1536 MiB** reserve |
+| `cgroup_limit` | headroom of `memory.max`/`memory.high` of the backup's cgroup and its parents ≥ that size (tmpfs pages are charged to the cgroup that wrote them) |
+| `tmpfs_mktemp_failed` | the run directory could be created |
+
+Tunables (not set by the production unit): `PIKABG_BACKUP_TMPFS_ROOT`,
+`PIKABG_BACKUP_TMPFS_MARGIN_MB` (128), `PIKABG_BACKUP_MEM_RESERVE_MB`
+(1536). With today's numbers (DB ≈1.9 GB, WAL ≈44 MB, monitored
+`MemAvailable` ≥ 6.0 GB) the snapshot needs ≈2.4 GB of tmpfs and
+≈3.9 GB of `MemAvailable`. `SQLITE_TMPDIR` is pointed at the run
+directory so any SQLite temp spill also stays in RAM.
+
+Safety:
+- A failed run never touches earlier backups (same `*.attempt.N` rule);
+  the run directory is removed by the `EXIT` trap (success, error,
+  SIGTERM).
+- If creating the snapshot **in tmpfs** fails (e.g. ENOSPC, OOM kill of
+  `sqlite3`), the script releases the RAM and retries **once on disk**
+  (`reason=tmpfs_snapshot_failed`). A disk failure aborts as before.
+- A run killed with SIGKILL/OOM leaves `run.*` behind; the next run
+  (under the same `flock`) deletes every `run.*` in
+  `/dev/shm/pikabg-backup` — nothing else is touched. A reboot clears
+  tmpfs anyway.
+- The disk-space guard is unchanged and still applies to both modes.
+
+Log lines (`journalctl -u pikabg-db-backup`):
+
+```
+[backup] snapshot_mode=tmpfs dir=/dev/shm/pikabg-backup/run.Ab12Cd db_bytes=… wal_bytes=… tmpfs_required_bytes=… fstype=tmpfs tmpfs_avail_bytes=… mem_available_bytes=… mem_reserve_bytes=… cgroup_headroom=max
+[backup] snapshot_mode=disk reason=mem_available db_bytes=… (same fields)
+[backup] snapshot_created mode=tmpfs vacuum_seconds=… snapshot_bytes=… mem_available_before_bytes=… mem_available_after_bytes=…
+[backup] snapshot_released mode=tmpfs mem_available_bytes=…
+[backup] snapshot_mode=tmpfs duration_seconds=…
+```
+
+### VPS setup and controlled first run
+
+No unit, drop-in, sysctl or mount change is needed. `/dev/shm` is a
+tmpfs on Ubuntu (default size 50% of RAM). Before enabling:
+
+```bash
+findmnt -no FSTYPE,SIZE,AVAIL /dev/shm        # expect tmpfs and AVAIL ≥ ~2.5 GB
+grep -E 'MemAvailable|Shmem:' /proc/meminfo
+systemctl show pikabg-db-backup -p MemoryMax -p MemoryHigh   # infinity = no limit
+```
+
+1. Right after a `:41` run finishes (≈`:46`), install the new script:
+   `install -m 0755 pikabg-db-backup /usr/local/sbin/pikabg-db-backup`
+   (the timer and unit are untouched; Smart Deploy never installs it).
+2. Before the next `:41`, run it once by hand and watch it:
+   `systemctl start pikabg-db-backup.service` and, in a second shell,
+   `watch -n2 'du -sh /dev/shm/pikabg-backup; grep MemAvailable /proc/meminfo'`.
+3. Check: `journalctl -u pikabg-db-backup -n 100 --no-pager | grep -E 'snapshot_|duration_seconds|SUCCESS'`
+   shows `snapshot_mode=tmpfs`, `snapshot_released`, `SUCCESS`;
+   `ls /dev/shm/pikabg-backup` is empty afterwards.
+4. Compare with the monitoring baseline: dirty pages during the
+   snapshot (was ≈950 MB), `sdb` writes per backup (was ≈2.2 GB) and
+   the game's `[perf-minute]` `elMax` in the `:41–:45` minutes.
+5. Optionally verify the archive: `pikabg-restore` into a scratch dir.
+
+### Rollback to the previous mode
+
+- **Immediate, no file replaced** — a drop-in with
+  `Environment=PIKABG_BACKUP_SNAPSHOT_MODE=disk`:
+  ```bash
+  mkdir -p /etc/systemd/system/pikabg-db-backup.service.d
+  printf '[Service]\nEnvironment=PIKABG_BACKUP_SNAPSHOT_MODE=disk\n' \
+    > /etc/systemd/system/pikabg-db-backup.service.d/snapshot-mode.conf
+  systemctl daemon-reload
+  ```
+  The next run behaves exactly as before (`snapshot_mode=disk reason=forced_disk`).
+  To re-enable, delete the file and `daemon-reload`.
+- **Full** — reinstall the previous script from Git
+  (`git show 593c1118:ops/pikabg-backup/scripts/pikabg-db-backup`).
+- If a run was killed and RAM is held: `rm -rf /dev/shm/pikabg-backup/run.*`.
+
+Tests: `cd server && npx tsx scripts/checkBackupTmpfsSnapshot.ts`
+(real script with stubs: tmpfs backup + restore, fallbacks, failure
+safety). A real tmpfs cannot be exercised on the Windows dev machine —
+use the controlled first run above.
 
 ## Consistency between the DB and the uploads archive
 
