@@ -3,7 +3,7 @@ import { parseSvaraCardCode } from '../engine/svaraCards.js'
 import { svaraStartingChipsForEntry } from '../engine/svaraChips.js'
 import { planSvaraDeadlines } from './svaraDeadlines.js'
 import { svaraAbsenceLimitTarget } from './svaraAbsenceBudget.js'
-import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraStoredMatch } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SVARA_TABLE_REMOVED_MAX_PROFILES, SvaraPersistenceError, type SvaraStoredMatch } from './svaraPersistence.js'
 import { isTableTurnSeconds } from '../../../tables/tableTurnTime.js'
 
 const require = (condition: unknown): void => { if (!condition) throw new Error() }
@@ -262,6 +262,10 @@ export function validateSvaraStoredMatch(value: unknown, full = true): asserts v
     const waiting = (snapshot as { waitingDeadline?: unknown }).waitingDeadline
     require(waiting === undefined || (object(waiting) && exactKeys(waiting, ['minutes', 'expiresAt'])
       && [5, 10, 15, 30].includes(waiting.minutes) && integer(waiting.expiresAt) && waiting.expiresAt > 0))
+    // Отстранени от създателя (незадължително — по-старите записи го нямат): само уникални кратки низове, само чакаща маса.
+    const removed = (snapshot as { removedProfileIds?: unknown }).removedProfileIds
+    require(removed === undefined || (strings(removed) && removed.length >= 1 && removed.length <= SVARA_TABLE_REMOVED_MAX_PROFILES
+      && removed.every((id: string) => id.length <= 128) && new Set(removed).size === removed.length && state.phase === 'lobby'))
     if (full) validateStructure(state)
     assertSvaraMatchInvariants(state)
     const kinds = new Set<string>(), generations = new Set<number>(), view = describeSvaraLifecycle(state)

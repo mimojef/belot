@@ -185,6 +185,11 @@ export function createSvaraLobby(deps: {
   // Presentation membership only. Never part of the immutable finished state.
   const finishedDismissals = new Map<string, Set<string>>()
   const currentViews = new WeakMap<Transport, string>()
+  // Отстранени от създателя на чакаща маса: списъкът живее в записа (snapshot) на самата маса (runtime.removeTablePlayer) —
+  // вързан е към КОНКРЕТНАТА маса, оцелява рестарт, а със старта/закриването отпада; нова маса не го наследява.
+  function isRemovedFromTable(matchId: string, profileId: string): boolean {
+    try { return runtime.hasMatch(matchId) && runtime.getRemovedProfileIds(matchId).includes(profileId) } catch (cause) { deps.onError?.(cause); return false }
+  }
   const lifecycle = createSvaraLifecycle(runtime, {
     clock: deps.clock, onError: deps.onError, onSystemRetryRecovered: deps.onSystemRetryRecovered, ...(deps.onStuck ? { onStuck: deps.onStuck } : {}),
     onChange: (matchId, before) => publish(matchId, before.players.map((p) => p.playerId), JSON.stringify(before) !== JSON.stringify(runtime.getPublicTable(matchId))),
@@ -724,6 +729,7 @@ export function createSvaraLobby(deps: {
       table_locked: 'Масата е заключена — нужна е покана.',
       table_expired: 'Времето за изчакване на масата изтече.',
       vip_required: 'Наблюдението е VIP функция.',
+      removed_from_table: 'Създателят на масата Ви отстрани. Не можете да се присъедините повторно към тази маса.',
       voice_unavailable: 'Гласовият чат не е достъпен. Можете да създадете масата без гласов чат.',
     }
     if (gameplay) deliver(transport, { type: 'svara_command_error', code, message: messages[code], ...(commandId ? { commandId } : {}) })
@@ -1139,13 +1145,16 @@ export function createSvaraLobby(deps: {
     try {
       const table = runtime.getPublicTable(matchId)
       const access = runtime.getTableAccess(matchId)
+      const removed = new Set(runtime.getRemovedProfileIds(matchId))
       return {
         tableId: matchId,
         locked: access !== null,
         waiting: table.phase === 'lobby',
         seatedProfileIds: table.players.filter((p) => p.status !== 'exited').map((p) => p.playerId),
-        authorizedProfileIds: access?.authorizedProfileIds ?? [],
+        // Отстраненият няма право за сядане и не се кани отново (дори да е бил в списъка преди това).
+        authorizedProfileIds: (access?.authorizedProfileIds ?? []).filter((id) => removed?.has(id) !== true),
         freeSeats: Math.max(0, table.capacity - table.players.length),
+        ...(removed.size > 0 ? { removedProfileIds: [...removed] } : {}),
       }
     } catch (cause) { deps.onError?.(cause); return null }
   }
@@ -1428,6 +1437,7 @@ export function createSvaraLobby(deps: {
     /** Приета покана → право за сядане (записва се в чакащата маса, оцелява рестарт). */
     authorizeTableInvitee(matchId: string, profileId: string): boolean {
       if (stopped || recoveryState !== 'ready' || !runtime.hasMatch(matchId)) return false
+      if (isRemovedFromTable(matchId, profileId)) return false // отстранен от създателя — без право за сядане
       try { return runtime.authorizeTablePlayer(matchId, profileId) } catch (cause) { deps.onError?.(cause); return false }
     },
     /** Има ли профилът (по роля, без сесия) достъп до Свара — поканата не заобикаля ограничения достъп. */
@@ -1693,6 +1703,32 @@ export function createSvaraLobby(deps: {
           finishedLeft(transport, message.matchId, playerId, requestId)
           return
         }
+        // Отстраняване от създателя: всичко се проверява тук, синхронно, непосредствено преди
+        // промяната (старт, отстраняване и сядане не могат да се разминат — един процес, без await).
+        if (message.type === 'remove_svara_table_player') {
+          if (before.phase !== 'lobby') { reject('wrong_phase'); return }
+          if (before.creatorId !== playerId || !before.players.some((p) => p.playerId === playerId && p.status !== 'exited')) { reject('not_allowed'); return }
+          if (before.startMode !== 'manual') { reject('not_allowed'); return }
+          const targetId = message.targetProfileId
+          if (targetId === playerId) { reject('not_allowed'); return } // създателят не може да отстрани себе си
+          if (testBots?.isBot(targetId)) { reject('not_allowed'); return } // ВРЕМЕННО — тестовите ботове не се отстраняват
+          if (!before.players.some((p) => p.playerId === targetId && p.status !== 'exited')) { reject('not_a_participant'); return }
+          const seatedBefore = before.players.map((p) => p.playerId)
+          // Освобождаване на мястото (като при собствено напускане — без удържане/наказание, входът се взема едва при
+          // старт) И забраната — в един атомарен запис на snapshot-а; при лимит от забрани/неуспех — отказ без промяна.
+          if (!runtime.removeTablePlayer(message.matchId, targetId, `removed-by-creator:${randomUUID()}`)) { reject('not_allowed'); return }
+          lifecycle.refresh(message.matchId)
+          for (const [, other] of connections) {
+            if (other.profileId !== targetId) continue
+            if (currentViews.get(other) === message.matchId) currentViews.delete(other)
+            // Известието е преди svara_table_left, което publish() праща на всички връзки на отстранения.
+            deliver(other, { type: 'svara_table_removed', matchId: message.matchId })
+          }
+          deliver(transport, { type: 'svara_table_updated', table: runtime.getPublicTable(message.matchId), requestId })
+          publish(message.matchId, seatedBefore)
+          progress(message.matchId)
+          return
+        }
         if (message.type === 'request_svara_table_state') {
           if (!before.players.some((p) => p.playerId === playerId && p.status !== 'exited')) {
             error(transport, 'not_a_participant'); return
@@ -1701,6 +1737,11 @@ export function createSvaraLobby(deps: {
           deliverSpectatorViewers(transport, message.matchId)
           deliverActiveGifts(transport, message.matchId)
           return
+        }
+        // Отстранен от създателя на ТАЗИ маса — забраната важи за директна заявка, покана,
+        // презареждане и reconnect (всичко минава оттук), преди баланса и удържането.
+        if (message.type === 'join_svara_table' && isRemovedFromTable(message.matchId, playerId)) {
+          error(transport, 'removed_from_table', requestId); return
         }
         // Етап 3А: заключена маса — само създателят и профилите с приета покана
         // (преди мястото, баланса и удържането; runtime-ът проверява отново

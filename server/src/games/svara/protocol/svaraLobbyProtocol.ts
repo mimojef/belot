@@ -28,6 +28,11 @@ export type SvaraLobbyClientMessage =
   /** seat — избраното свободно място (0..capacity-1); без него — първото свободно. */
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table' | 'start_svara_table'; matchId: string; requestId: string }
+  /**
+   * Отстраняване на играч от чакаща маса с РЪЧЕН старт — само създателят, само преди старта.
+   * Забраната за повторно сядане важи за тази маса до закриването ѝ (в паметта на lobby-то).
+   */
+  | { type: 'remove_svara_table_player'; matchId: string; requestId: string; targetProfileId: string }
   | { type: 'request_svara_table_state'; matchId: string }
   /** Наблюдение („Гледай“): достъп до „Свара“; заключена маса — само с право за сядане (проверка в lobby-то). Начало/край на абонамента за започнал мач. */
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
@@ -91,6 +96,8 @@ export type SvaraLobbyErrorCode =
   | 'table_expired'
   // Наблюдение („Гледай“) — VIP функция: без активен VIP наблюдението се отказва.
   | 'vip_required'
+  // Отстранен от създателя на тази маса — не може да седне отново, докато масата съществува.
+  | 'removed_from_table'
 
 /** Приключил мач за раздела „Приключили“ — без карти и вътрешно състояние. */
 export type SvaraFinishedMatch = {
@@ -116,6 +123,12 @@ export type SvaraLobbyServerMessage =
    */
   | { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
   | { type: 'svara_table_left'; matchId: string; requestId?: string }
+  /**
+   * Само към отстранения играч: създателят го е отстранил от чакащата маса.
+   * Праща се преди обичайното svara_table_left (което го връща в списъка) — клиентът
+   * показва еднократно известие. Стар клиент го игнорира и излиза с svara_table_left.
+   */
+  | { type: 'svara_table_removed'; matchId: string }
   /**
    * Етап 6Б6Б: броят чакащи маси (фаза „lobby“) — същото като броя на масите
    * във фаза „lobby“ в svara_tables_list (общ за всички с достъп). Само към
@@ -166,7 +179,7 @@ export type SvaraLobbyServerMessage =
 
 export const SVARA_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_svara_tables_list', 'subscribe_svara_waiting_tables_count', 'create_svara_table', 'join_svara_table',
-  'leave_svara_table', 'start_svara_table', 'request_svara_table_state',
+  'leave_svara_table', 'start_svara_table', 'remove_svara_table_player', 'request_svara_table_state',
   'submit_svara_command',
   'watch_svara_table', 'unwatch_svara_table', // административно наблюдение
   'fill_svara_table_with_bots', // ВРЕМЕННО — тестови ботове
@@ -238,6 +251,10 @@ export function parseSvaraLobbyMessage(input: Record<string, unknown>): SvaraLob
   if (input.type === 'send_svara_gift') {
     if (!validId(input.matchId) || !validId(input.recipientProfileId) || !validId(input.giftItemId)) return null
     return { type: input.type, matchId: input.matchId, recipientProfileId: input.recipientProfileId.trim(), giftItemId: input.giftItemId.trim(), requestId: input.requestId }
+  }
+  if (input.type === 'remove_svara_table_player') {
+    if (!validId(input.matchId) || !validId(input.targetProfileId)) return null
+    return { type: input.type, matchId: input.matchId, requestId: input.requestId, targetProfileId: input.targetProfileId.trim() }
   }
   if (input.type === 'leave_svara_table' || input.type === 'start_svara_table' || input.type === 'fill_svara_table_with_bots'
     || input.type === 'watch_svara_table' || input.type === 'unwatch_svara_table') {

@@ -7895,6 +7895,7 @@ lobby = createLobbyFlowController({
   onSvaraTableJoin: (matchId, seat) => { client.joinSvaraTable(matchId, seat) },
   onSvaraTableLeave: (matchId) => { client.leaveSvaraTable(matchId) },
   onSvaraTableStart: (matchId) => { client.startSvaraTable(matchId) },
+  onSvaraTableRemovePlayer: (matchId, targetProfileId) => { client.removeSvaraTablePlayer(matchId, targetProfileId) },
   // Етап 5: общите покани от чакалните на Свара/Човече (сървърът — tableInviteService.ts).
   onTableInvite: (gameId, tableId, toProfileIds) => { client.inviteToTable(gameId, tableId, toProfileIds) },
   onTableInviteCancel: (gameId, inviteId) => { client.cancelTableInvite(gameId, inviteId) },
@@ -11597,7 +11598,8 @@ function resolveVoiceContext(): VoiceContext {
     return {
       kind: 'table',
       voiceTableId: svaraTable.voiceTableId,
-      screen: svaraTable.phase === 'lobby' ? 'waiting' : 'game',
+      // Чакалня само докато масата е отворена; в списъка „Чакащи“ (без напускане на масата) — като „Изчакай в лоби“ в Белот.
+      screen: svaraTable.phase !== 'lobby' ? 'game' : lobby.isSvaraOwnTableOpen() ? 'waiting' : 'off_table',
       selfProfileId,
       seats: svaraTable.players.map((player) => ({ profileId: player.isBot ? null : player.playerId, isBot: player.isBot === true })),
     }
@@ -11610,7 +11612,8 @@ function resolveVoiceContext(): VoiceContext {
     return {
       kind: 'table',
       voiceTableId: ludoVoice.voiceTableId,
-      screen: ludoVoice.phase === 'game' ? 'game' : lobby.getCurrentScreen() === 'ludo-lobby' ? 'waiting' : 'off_table',
+      // Чакалня само докато стаята е отворена; в списъка „Чакащи“ (без напускане на стаята) — като „Изчакай в лоби“ в Белот.
+      screen: ludoVoice.phase === 'game' ? 'game' : lobby.getCurrentScreen() === 'ludo-lobby' && lobby.isLudoOwnRoomOpen() ? 'waiting' : 'off_table',
       selfProfileId,
       seats: ludoVoice.seats.map((seat) => ({ profileId: seat.profileId, isBot: false })),
     }

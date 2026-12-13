@@ -1169,6 +1169,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'join_svara_table':
     case 'leave_svara_table':
     case 'start_svara_table':
+    case 'remove_svara_table_player':
     case 'request_svara_table_state':
     case 'watch_svara_table':
     case 'unwatch_svara_table':

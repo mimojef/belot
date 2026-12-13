@@ -1122,6 +1122,8 @@ export type ClientMessage =
   | { type: 'join_svara_table'; matchId: string; requestId: string; seat?: number }
   | { type: 'leave_svara_table'; matchId: string; requestId: string }
   | { type: 'start_svara_table'; matchId: string; requestId: string }
+  /** Отстраняване на играч от чакаща маса с ръчен старт — само създателят; сървърът проверява всичко. */
+  | { type: 'remove_svara_table_player'; matchId: string; requestId: string; targetProfileId: string }
   // Етап 5: общите покани за заключени маси (Етап 3А, сървърът — tableInviteService.ts).
   | { type: 'invite_to_table'; gameId: TableInviteGameId; tableId: string; toProfileIds: string[] }
   | { type: 'cancel_table_invite'; gameId: TableInviteGameId; inviteId: string }
@@ -1624,6 +1626,8 @@ export type SvaraLobbyErrorCode =
   | 'voice_unavailable'
   // Наблюдение („Гледай“) — VIP функция: без активен VIP сървърът отказва.
   | 'vip_required'
+  // Отстранен от създателя на тази маса — без повторно сядане, докато масата съществува.
+  | 'removed_from_table'
 
 export type PrivateRoomSnapshot = {
   id: string
@@ -2534,6 +2538,8 @@ export type SvaraWaitingTablesCountMessage = { type: 'svara_waiting_tables_count
 /** voiceSpeak (Етап 6) — решението за говорене преди включване; само към участник с право на глас. */
 export type SvaraTableUpdatedMessage = { type: 'svara_table_updated'; table: SvaraPublicTable; requestId?: string; voiceSpeak?: { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null } | null }
 export type SvaraTableLeftMessage = { type: 'svara_table_left'; matchId: string; requestId?: string }
+/** Създателят отстрани този играч от чакащата маса (идва преди svara_table_left). */
+export type SvaraTableRemovedMessage = { type: 'svara_table_removed'; matchId: string }
 /**
  * Наблюдение („Гледай“): отделният публичен snapshot на зрителя — същите
  * публични полета като участническия, но БЕЗ `you` (без карти/опции/място).
@@ -3865,6 +3871,7 @@ export type ServerMessage =
   | SvaraWaitingTablesCountMessage
   | SvaraTableUpdatedMessage
   | SvaraTableLeftMessage
+  | SvaraTableRemovedMessage
   | SvaraSpectatorUpdateMessage
   | SvaraSpectatorEndedMessage
   | SvaraSpectatorsMessage
@@ -4160,6 +4167,7 @@ export type GameServerClient = {
   joinSvaraTable: (matchId: string, seat?: number) => void
   leaveSvaraTable: (matchId: string) => void
   startSvaraTable: (matchId: string) => void
+  removeSvaraTablePlayer: (matchId: string, targetProfileId: string) => void
   inviteToTable: (gameId: TableInviteGameId, tableId: string, toProfileIds: string[]) => void
   cancelTableInvite: (gameId: TableInviteGameId, inviteId: string) => void
   respondTableInvite: (gameId: TableInviteGameId, inviteId: string, accept: boolean) => void
@@ -4659,6 +4667,7 @@ export function createGameServerClient(
   }
   function leaveSvaraTable(matchId: string): void { send({ type: 'leave_svara_table', matchId, requestId: crypto.randomUUID() }) }
   function startSvaraTable(matchId: string): void { send({ type: 'start_svara_table', matchId, requestId: crypto.randomUUID() }) }
+  function removeSvaraTablePlayer(matchId: string, targetProfileId: string): void { send({ type: 'remove_svara_table_player', matchId, requestId: crypto.randomUUID(), targetProfileId }) }
   function inviteToTable(gameId: TableInviteGameId, tableId: string, toProfileIds: string[]): void { send({ type: 'invite_to_table', gameId, tableId, toProfileIds }) }
   function cancelTableInvite(gameId: TableInviteGameId, inviteId: string): void { send({ type: 'cancel_table_invite', gameId, inviteId }) }
   function respondTableInvite(gameId: TableInviteGameId, inviteId: string, accept: boolean): void { send({ type: 'respond_table_invite', gameId, inviteId, accept }) }
@@ -4897,6 +4906,7 @@ export function createGameServerClient(
     joinSvaraTable,
     leaveSvaraTable,
     startSvaraTable,
+    removeSvaraTablePlayer,
     inviteToTable,
     cancelTableInvite,
     respondTableInvite,

@@ -200,6 +200,7 @@ import { createTableInviteController, type TableInviteController } from '../tabl
 import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
+import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
 import { createDefaultTableCreateDraft } from '../tables/tableCreateForm'
@@ -1127,6 +1128,8 @@ export type CreateLobbyFlowControllerOptions = {
   onSvaraTableJoin?: (matchId: string, seat?: number) => void
   onSvaraTableLeave?: (matchId: string) => void
   onSvaraTableStart?: (matchId: string) => void
+  /** Създателят отстранява играч от чакаща маса с ръчен старт (сървърът проверява всичко). */
+  onSvaraTableRemovePlayer?: (matchId: string, targetProfileId: string) => void
   /** Етап 5: общите покани за заключени маси на Свара/Човече (Етап 3А; сървърът проверява всичко). */
   onTableInvite?: (gameId: 'svara' | 'ludo', tableId: string, toProfileIds: string[]) => void
   onTableInviteCancel?: (gameId: 'svara' | 'ludo', inviteId: string) => void
@@ -1799,6 +1802,10 @@ export type LobbyFlowController = {
   hasSvaraTableView: () => boolean
   /** Етап 6: собствената маса на „Свара“ (само на екрана „Свара“) — за гласовия контекст. */
   getSvaraMyTable: () => SvaraPublicTable | null
+  /** Собствената чакаща маса на „Свара“ е отворена (чакалнята), не списъкът „Чакащи“ — за гласовия контекст. */
+  isSvaraOwnTableOpen: () => boolean
+  /** Собствената чакаща стая на „Човече“ е отворена (чакалнята), не списъкът „Чакащи“ — за гласовия контекст. */
+  isLudoOwnRoomOpen: () => boolean
   /**
    * Реалното съществуване на активния Ludo gameplay controller-a (mirror на
    * getPwaUpdateSafetySnapshot's hasActiveLudoMatch поле, вече изложен и
@@ -4029,7 +4036,11 @@ export function createLobbyFlowController(
     requestExit: () => void
     refreshInvites: () => void
     focusInvitedRoom: (roomId: string) => void
+    /** Собствената чакаща стая е отворена (чакалнята), не списъкът „Чакащи“. */
+    isOwnRoomOpen: () => boolean
   } | null = null
+  // Remount на екрана на „Човече“: собствената чакаща стая да остане отворена, ако е била.
+  let _ludoRemountOwnRoomOpen = false
   // TOCTOU guard за openLudoLobbyOverlay() (виж task-а "Ludo games-list
   // lifecycle fix" — доказан от одита race): guard-ът "if (_ludoLobbyController)
   // return" е в началото на функцията, но самото присвояване на
@@ -4047,12 +4058,14 @@ export function createLobbyFlowController(
   let _svaraLobbyController: {
     destroy: (options?: { keepSpectating?: boolean }) => void
     setTables: (tables: SvaraPublicTable[], finished?: import("../network/createGameServerClient").SvaraFinishedMatch[]) => void
-    setMyTable: (table: SvaraPublicTable | null) => void
+    setMyTable: (table: SvaraPublicTable | null, ack?: { explicit?: boolean }) => void
     setSnapshot: (snapshot: SvaraMatchSnapshotMessage | null) => void
     setTiming: (timing: SvaraMatchTimingMessage | null) => void
     showMessage: (message: string) => void
     getMyTableId: () => string | null
     getMyTable: () => SvaraPublicTable | null
+    /** Собствената чакаща маса е отворена (чакалнята), не списъкът „Чакащи“. */
+    isOwnTableOpen: () => boolean
     isInActiveMatch: () => boolean
     isSpectating: () => boolean
     onCommandResult: (commandId: string) => void
@@ -4243,6 +4256,7 @@ export function createLobbyFlowController(
     _svaraLastSnapshot = null
     _svaraLastTiming = null
     _svaraRemountMyTable = null
+    _svaraRemountOwnTableOpen = false
     _svaraLobbyController?.setMyTable(null)
     setSvaraActiveGame(false)
   }
@@ -4375,6 +4389,8 @@ export function createLobbyFlowController(
   // рамката или несвързан full-root render): новият instance я получава веднага,
   // вместо за миг да покаже списъка до следващия svara_tables_list.
   let _svaraRemountMyTable: SvaraPublicTable | null = null
+  // …и дали собствената чакаща маса е била отворена (чакалнята) — remount-ът не връща в списъка.
+  let _svaraRemountOwnTableOpen = false
   // Балансът след платен мач: сървърът удържа входовете преди старта и
   // урежда мача преди да публикува 'finished' → при всяка нова фаза
   // 'in-progress'/'finished' на собствената маса (и при напускането ѝ)
@@ -4469,9 +4485,12 @@ export function createLobbyFlowController(
         ? mountRoot
         : options.root.querySelector<HTMLElement>('[data-ludo-lobby-mount="1"]')
       if (!liveMountRoot || _ludoLobbyController || state.currentScreen !== 'ludo-lobby') return
+      const ownRoomWasOpen = _ludoRemountOwnRoomOpen
+      _ludoRemountOwnRoomOpen = false
       _ludoLobbyController = createLudoLobbyController({
         root: liveMountRoot,
         localProfileId: profileId,
+        initialOwnRoomOpen: ownRoomWasOpen,
         stakes: state.matchRooms.filter((room) => room.isEnabled).map((room) => room.stakeAmount),
         // Етап 4: наградите — сървърните (ludoPrizes); нивото — от общия каталог (сървърът го проверява при създаване).
         prizesByStake: Object.fromEntries(state.ludoPrizes.map((entry) => [entry.stakeAmount, { 2: entry.byPlayerCount['2'] ?? null, 4: entry.byPlayerCount['4'] ?? null }])),
@@ -4541,6 +4560,8 @@ export function createLobbyFlowController(
         onJoin: (matchId, seat) => options.onSvaraTableJoin?.(matchId, seat),
         onLeave: (matchId) => options.onSvaraTableLeave?.(matchId),
         onStart: (matchId) => options.onSvaraTableStart?.(matchId),
+        initialOwnTableOpen: _svaraRemountMyTable !== null && _svaraRemountOwnTableOpen,
+        onRemovePlayer: (matchId, targetProfileId) => options.onSvaraTableRemovePlayer?.(matchId, targetProfileId),
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         getConnectionEpoch: () => _svaraConnectionEpoch,
         onSubmitCommand: (matchId, commandId, expectedRevision, command, context) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command, context),
@@ -4597,6 +4618,7 @@ export function createLobbyFlowController(
       // изрично сверява snapshot.matchId === table.matchId, преди да го ползва.
       if (_svaraRemountMyTable) _svaraLobbyController.setMyTable(_svaraRemountMyTable)
       _svaraRemountMyTable = null
+      _svaraRemountOwnTableOpen = false
       if (_svaraLastSnapshot) {
         _svaraLastSnapshotRevision = { matchId: _svaraLastSnapshot.matchId, revision: _svaraLastSnapshot.revision }
         _svaraLobbyController.setSnapshot(_svaraLastSnapshot)
@@ -4631,6 +4653,7 @@ export function createLobbyFlowController(
     _svaraLobbyController?.destroy({ keepSpectating })
     _svaraLobbyController = null
     _svaraRemountMyTable = null
+    _svaraRemountOwnTableOpen = false
     if (!keepSpectating && _svaraRemountSpectating) {
       const carried = _svaraRemountSpectating
       _svaraRemountSpectating = null
@@ -9358,6 +9381,7 @@ export function createLobbyFlowController(
       const mountRoot = options.root.querySelector<HTMLElement>('[data-ludo-lobby-mount="1"]')
       if (mountRoot && mountRoot.childElementCount === 0) {
         if (_ludoLobbyController) {
+          _ludoRemountOwnRoomOpen = _ludoLobbyController.isOwnRoomOpen()
           _ludoLobbyController.destroy()
           _ludoLobbyController = null
         }
@@ -9383,8 +9407,10 @@ export function createLobbyFlowController(
           const carriedMyTable = _svaraLobbyController.getMyTable()
           // Гледането („Гледай“) се пренася — remount-ът не е изход от него.
           const carriedSpectating = carriedMyTable === null ? _svaraLobbyController.getSpectatingMatchId() : null
+          const carriedOwnTableOpen = _svaraLobbyController.isOwnTableOpen()
           closeSvaraLobbyOverlay(carriedSpectating !== null)
           _svaraRemountMyTable = carriedMyTable
+          _svaraRemountOwnTableOpen = carriedOwnTableOpen
           _svaraRemountSpectating = carriedSpectating
           void openSvaraLobbyOverlay()
         }
@@ -23087,7 +23113,8 @@ export function createLobbyFlowController(
       if (message.requestId && message.table.players.some((p) => p.playerId === options.getAuthSession?.()?.profile.profileId && p.status !== 'exited')) {
         _svaraDismissedMatches.delete(message.table.matchId)
       }
-      _svaraLobbyController?.setMyTable(message.table)
+      // requestId — отговор на моя заявка (създаване/сядане): чакалнята се отваря; пасивно обновяване — изгледът не се сменя.
+      _svaraLobbyController?.setMyTable(message.table, { explicit: typeof message.requestId === 'string' && message.requestId !== '' })
       if (!_svaraLobbyController && _svaraRemountMyTable) _svaraRemountMyTable = message.table
       setSvaraActiveGame(message.table.phase !== 'lobby')
       refreshSvaraWalletOnPhase(message.table.matchId, message.table.phase)
@@ -23122,6 +23149,12 @@ export function createLobbyFlowController(
       const busyInMatch = _ludoController !== null || _svaraLobbyController?.isInActiveMatch() === true
       if (message.type === 'table_invite_received' && busyInMatch) return true
       if (invites && invites.isTableInviteMessage(message)) invites.handleServerMessage(message)
+      return true
+    }
+    if (message.type === 'svara_table_removed') {
+      // Създателят отстрани този играч от чакащата маса. Известието е еднократно и не се затваря
+      // автоматично; връщането към списъка идва със svara_table_left, който следва веднага.
+      showSvaraRemovedNotice()
       return true
     }
     if (message.type === 'svara_table_expired') {
@@ -26504,6 +26537,8 @@ export function createLobbyFlowController(
     requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
+    isSvaraOwnTableOpen: () => state.currentScreen === 'svara' && (_svaraLobbyController?.isOwnTableOpen() ?? false),
+    isLudoOwnRoomOpen: () => state.currentScreen === 'ludo-lobby' && (_ludoLobbyController?.isOwnRoomOpen() ?? false),
     getPwaUpdateSafetySnapshot: () => ({
       isSearching: state.isSearching,
       hasPrivateRoomInvite: state.privateRoomInvite !== null,

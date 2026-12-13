@@ -14,6 +14,8 @@ const LUDO_PLAYER_COUNTS = [2, 4] as const
 const LUDO_CREATE_PENDING_TIMEOUT_MS = 15_000
 
 type Options = {
+  /** Remount на екрана: собствената чакаща стая вече е била отворена — не се връща в списъка. */
+  initialOwnRoomOpen?: boolean
   root: HTMLElement
   localProfileId: string
   stakes: MatchStake[]
@@ -183,6 +185,16 @@ const LIGHT_CSS = `
 export function createLudoLobbyController(options: Options) {
   let rooms: LudoRoomSnapshot[] = []
   let myRoom: LudoRoomSnapshot | null = null
+  // Седя в чакаща стая: или съм в нейната чакалня, или разглеждам списъка „Чакащи“ (където стаята е най-отгоре с
+  // „ТВОЯТА МАСА“ и „ВЛЕЗ“). Само изглед — участието на сървъра не се променя; нова/присъединена стая се отваря,
+  // презареждане/повторно отваряне на „Чакащи“ — списъкът.
+  let ownRoomOpen = false
+  let restoreOwnRoomOpen = options.initialOwnRoomOpen === true
+  let joinPendingRoomId: string | null = null
+  function shouldOpenOwnRoom(room: LudoRoomSnapshot): boolean {
+    if (restoreOwnRoomOpen) { restoreOwnRoomOpen = false; return true }
+    return createPending || joinPendingRoomId === room.id
+  }
   let playingGames: LudoRoomMatchSnapshot[] = []
   let finishedGames: LudoRoomMatchSnapshot[] = []
   let lifecycleTab: LifecycleTab = 'waiting'
@@ -292,7 +304,7 @@ export function createLudoLobbyController(options: Options) {
   function render(): void {
     const chatFocus = captureChatFocus()
     light = options.root.closest('[data-lobby-member-mobile-light="1"]') !== null
-    const body = myRoom ? renderWaiting(myRoom) : renderTabbedList()
+    const body = myRoom && ownRoomOpen ? renderWaiting(myRoom) : renderTabbedList()
     if (light) {
       commitPage(`<section data-ludo-lobby="1" data-ludo-light="1" class="ludo-lobby-page" style="background:transparent;color:#111827;font-family:inherit;box-sizing:border-box;overflow-x:hidden;">
       <style>
@@ -441,6 +453,10 @@ export function createLudoLobbyController(options: Options) {
    * покана“ (сървърът също отказва). Мястото и цветът се определят от сървъра.
    */
   function roomJoinButtonHtml(room: LudoRoomSnapshot, style: string): string {
+    // Вече участвам в собствена чакаща стая → в другите не се сяда (сървърът също отказва: ludo_room_duplicate_member).
+    if (myRoom !== null && myRoom.id !== room.id) {
+      return `<button type="button" data-ludo-room-busy="${esc(room.id)}" disabled aria-disabled="true" aria-label="Вече участваш в друга маса" title="Вече участваш в друга маса" style="${style}cursor:not-allowed;opacity:.55;">+</button>`
+    }
     if (room.locked === true && !hasRoomInvite(room.id)) {
       return `<button type="button" data-ludo-room-locked="${esc(room.id)}" disabled aria-disabled="true" aria-label="Необходима е покана" title="Необходима е покана" style="${style}cursor:not-allowed;opacity:.55;">🔒</button>`
     }
@@ -448,6 +464,7 @@ export function createLudoLobbyController(options: Options) {
   }
 
   function waitingRoomCardHtml(room: LudoRoomSnapshot): string {
+    if (myRoom?.id === room.id) return plainWaitingRoomCardHtml(room, true)
     const invited = myRoom === null && (invitedRoomId === room.id || (room.locked === true && hasRoomInvite(room.id)))
     if (!invited) return plainWaitingRoomCardHtml(room)
     // Етап 5: приета покана — същата карта, отбелязана, с подкана за влизане.
@@ -455,8 +472,17 @@ export function createLudoLobbyController(options: Options) {
     return `<div data-ludo-invited-room="${esc(room.id)}" style="border-radius:14px;padding:3px;${light ? 'background:#D9CCFF;' : 'background:linear-gradient(135deg,#f6d27a,#8b5cf6);'}"><div style="border-radius:12px;${light ? 'background:#FFFFFF;' : 'background:#090909;'}padding:10px 10px 0;">${note}</div>${plainWaitingRoomCardHtml(room)}</div>`
   }
 
-  function plainWaitingRoomCardHtml(room: LudoRoomSnapshot): string {
+  function plainWaitingRoomCardHtml(room: LudoRoomSnapshot, own = false): string {
     const host = room.players.find((player) => player.isHost)
+    // Собствена стая най-отгоре (както в Белот): „ТВОЯТА МАСА“ + „ВЛЕЗ“ вместо „+“ — чиста навигация към същата чакалня.
+    const ownLabel = own
+      ? `<div data-ludo-own-label="1" style="${light ? 'font-size:10.5px;font-weight:800;letter-spacing:0.04em;color:#6941C6;margin-bottom:3px;' : 'font-size:10px;font-weight:800;letter-spacing:0.04em;color:#f4c95b;margin-bottom:2px;'}">ТВОЯТА МАСА</div>`
+      : ''
+    const actionHtml = (lightStyle: string, darkStyle: string): string => own
+      ? (light
+        ? `<button type="button" data-ludo-own-room-enter="${esc(room.id)}" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" style="${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;height:36px;padding:0 18px;font-size:13px;">ВЛЕЗ</button>`
+        : `<button type="button" data-ludo-own-room-enter="${esc(room.id)}" style="flex:0 0 auto;padding:7px 20px;border:0;background:linear-gradient(180deg,#f4c95b 0%,#c98f13 100%);border-radius:9px;color:#101010;font-size:13px;font-weight:900;cursor:pointer;white-space:nowrap;font-family:inherit;">ВЛЕЗ</button>`)
+      : roomJoinButtonHtml(room, light ? lightStyle : darkStyle)
     const slotsHtml = Array.from({ length: room.playerCount }, (_, index) => {
       const player = room.players[index]
       if (!player) return `<div class="ludo-slot-empty">Свободно място</div>`
@@ -469,27 +495,29 @@ export function createLudoLobbyController(options: Options) {
       })
     }).join('')
     if (light) {
-      return `<article style="${LIGHT_PANEL_STYLE}">
+      return `<article ${own ? 'data-ludo-own-room="1" ' : ''}style="${LIGHT_PANEL_STYLE}${own ? 'border:1px solid #B9A6F3;background:#FCFBFF;' : ''}">
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:12px;">
         <div style="flex:1;min-width:0;">
+          ${ownLabel}
           <div style="display:flex;align-items:center;gap:6px;min-width:0;">
             <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(host?.displayName ?? 'Играч')}</strong>
             ${voiceBadgeHtml(room.voiceChat === true)}
           </div>
           <div style="${LIGHT_META_STYLE}margin-top:3px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
-        ${roomJoinButtonHtml(room, `${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;width:44px;height:44px;padding:0;font-size:24px;line-height:1;`)}
+        ${actionHtml(`${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;width:44px;height:44px;padding:0;font-size:24px;line-height:1;`, '')}
       </div>
       <div class="ludo-slots">${slotsHtml}</div>
     </article>`
     }
-    return `<article style="${panel}">
+    return `<article ${own ? 'data-ludo-own-room="1" ' : ''}style="${panel}${own ? 'border:1px solid rgba(244,201,91,0.35);' : ''}">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start;margin-bottom:12px;">
         <div>
+          ${ownLabel}
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>${esc(host?.displayName ?? 'Играч')}</strong>${voiceBadgeHtml(room.voiceChat === true)}</div>
           <div style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${room.players.length}/${room.playerCount} · Вход ${room.stake} · ${room.manualStart ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(room)}</div>
         </div>
-        ${roomJoinButtonHtml(room, `${button}width:46px;padding:0;font-size:25px;`)}
+        ${actionHtml('', `${button}width:46px;padding:0;font-size:25px;`)}
       </div>
       <div class="ludo-slots">${slotsHtml}</div>
     </article>`
@@ -583,19 +611,21 @@ export function createLudoLobbyController(options: Options) {
   }
 
   function renderTabbedList(): string {
+    // Собствената чакаща стая е най-отгоре („ТВОЯТА МАСА“ + „ВЛЕЗ“) и се брои веднъж — по най-пресните данни.
+    const waitingRooms = myRoom === null ? rooms : [myRoom, ...rooms.filter((room) => room.id !== myRoom!.id)]
     const createButton = light
       ? `<button data-ludo-create-open="1" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" style="${LIGHT_PRIMARY_BUTTON_STYLE}display:inline-flex;align-items:center;justify-content:center;gap:8px;height:42px;padding:0 14px;flex:1 1 auto;min-width:0;font-size:14px;line-height:normal;">${createPlusSvg}<span>Създай игра</span></button>`
       : `<button data-ludo-create-open="1" style="${createButtonStyle}">${createPlusSvg}<span>Създай игра</span></button>`
     const tabsHtml = `<div class="ludo-tabs-row" style="margin-bottom:${light ? '12px' : '16px'};" role="tablist">
-      ${lifecycleTabButtonHtml('waiting', 'Чакащи', rooms.length)}
+      ${lifecycleTabButtonHtml('waiting', 'Чакащи', waitingRooms.length)}
       ${lifecycleTabButtonHtml('playing', 'Играещи', playingGames.length)}
       ${lifecycleTabButtonHtml('finished', 'Приключили', finishedGames.length)}
     </div>`
 
     const content = lifecycleTab === 'waiting'
-      ? (rooms.length === 0
+      ? (waitingRooms.length === 0
         ? renderEmptyState('В момента няма чакащи игри.')
-        : `<div style="display:grid;gap:10px;">${rooms.map(waitingRoomCardHtml).join('')}</div>`)
+        : `<div style="display:grid;gap:10px;">${waitingRooms.map(waitingRoomCardHtml).join('')}</div>`)
       : lifecycleTab === 'playing'
         ? (playingGames.length === 0
           ? renderEmptyState('В момента няма играещи игри.')
@@ -668,6 +698,7 @@ export function createLudoLobbyController(options: Options) {
       leavePending,
       leaveAttributes: 'data-ludo-room-leave="1"',
       startAttributes: 'data-ludo-room-start="1"',
+      waitInLobbyAttributes: 'data-ludo-wait-in-lobby="1"',
       invite: options.tableInvites ? { available: invite.available, pendingCount: options.tableInvites.pendingCount(room.id) } : null,
       serverNow: sharedServerClock.getServerNow(),
       // Етап 7: гласът (лентата на общия voiceMobileUi — само при стая с глас и
@@ -740,9 +771,22 @@ export function createLudoLobbyController(options: Options) {
       const invite = waitingInviteRoom(myRoom)
       if (invite.available) options.tableInvites.open(invite)
     })
+    // „Назад“ е само в списъка: излиза от екрана, БЕЗ да напуска собствената чакаща стая (тя остава активна).
     options.root.querySelector('[data-ludo-lobby-back]')?.addEventListener('click', () => {
-      requestExit()
+      options.onBack()
     })
+    // „Изчакай в лоби“ / „ВЛЕЗ“ — чиста клиентска навигация между чакалнята и списъка: нищо не се изпраща,
+    // участието, входът и мястото на сървъра не се променят (нова стая, второ участие и ново удържане няма).
+    options.root.querySelector('[data-ludo-wait-in-lobby]')?.addEventListener('click', () => {
+      if (!myRoom || !ownRoomOpen) return
+      ownRoomOpen = false
+      render()
+    })
+    options.root.querySelectorAll<HTMLElement>('[data-ludo-own-room-enter]').forEach((el) => el.addEventListener('click', () => {
+      if (!myRoom || el.dataset.ludoOwnRoomEnter !== myRoom.id) return
+      ownRoomOpen = true
+      render()
+    }))
     options.root.querySelectorAll<HTMLElement>('[data-ludo-lifecycle-tab]').forEach((el) => el.addEventListener('click', () => {
       const tab = el.dataset.ludoLifecycleTab as LifecycleTab
       if (tab === lifecycleTab) return
@@ -757,7 +801,7 @@ export function createLudoLobbyController(options: Options) {
       render()
       void loadVoiceVisibility()
     })
-    options.root.querySelectorAll<HTMLElement>('[data-ludo-room-join]').forEach((el) => el.addEventListener('click', () => options.onJoin(el.dataset.ludoRoomJoin!)))
+    options.root.querySelectorAll<HTMLElement>('[data-ludo-room-join]').forEach((el) => el.addEventListener('click', () => { joinPendingRoomId = el.dataset.ludoRoomJoin!; options.onJoin(el.dataset.ludoRoomJoin!) }))
     options.root.querySelector('[data-ludo-room-leave]')?.addEventListener('click', () => {
       requestExit()
     })
@@ -809,7 +853,7 @@ export function createLudoLobbyController(options: Options) {
    * чата запазва фокуса и курсора при преместването на постоянния възел.
    */
   function notifyCommunication(focused: { element: HTMLInputElement | HTMLTextAreaElement; start: number | null; end: number | null } | null = null): void {
-    try { options.onCommunicationRendered?.({ root: options.root, room: myRoom, light }) } catch { /* чатът/гласът никога не спират играта */ }
+    try { options.onCommunicationRendered?.({ root: options.root, room: myRoom !== null && ownRoomOpen ? myRoom : null, light }) } catch { /* чатът/гласът никога не спират играта */ }
     if (focused !== null && focused.element.isConnected && document.activeElement !== focused.element) {
       try {
         focused.element.focus({ preventScroll: true })
@@ -843,10 +887,18 @@ export function createLudoLobbyController(options: Options) {
       rooms = next
       const listed = next.find((room) => room.players.some((player) => player.profileId === options.localProfileId)) ?? null
       // Етап 7: списъкът никога не съдържа гласовата маса — пази се от последния ludo_room_updated за същата стая.
+      const previousRoomId = myRoom?.id ?? null
       myRoom = listed !== null && myRoom?.id === listed.id && myRoom.voiceTableId ? { ...listed, voiceTableId: myRoom.voiceTableId } : listed
+      // Списъкът може да изпревари ludo_room_updated след създаване/сядане по моя заявка.
+      if (myRoom === null) ownRoomOpen = false
+      else if (myRoom.id !== previousRoomId) ownRoomOpen = shouldOpenOwnRoom(myRoom)
       render()
     },
     setMyRoom(room: LudoRoomSnapshot | null) {
+      // Нова стая (създаване/сядане по моя заявка) → чакалнята се отваря; обновяване на същата — изгледът не се променя.
+      if (room === null) ownRoomOpen = false
+      else if (room.id !== myRoom?.id) ownRoomOpen = shouldOpenOwnRoom(room)
+      if (room === null) joinPendingRoomId = null
       // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (чакащата стая).
       if (room !== null && createOpen) closeCreate()
       if (room === null) setStartPending(false)
@@ -866,6 +918,7 @@ export function createLudoLobbyController(options: Options) {
         else { setCreatePending(false, next); render(); return }
       }
       setStartPending(false)
+      joinPendingRoomId = null // отказ на присъединяване освобождава намерението за отваряне на чакалнята
       message = next
       messageKind = kind
       render()
@@ -884,6 +937,8 @@ export function createLudoLobbyController(options: Options) {
       options.onRefresh()
     },
     requestExit,
+    /** Собствената чакаща стая е отворена (чакалнята), не списъкът — за гласа и за пренасянето при remount. */
+    isOwnRoomOpen(): boolean { return myRoom !== null && ownRoomOpen },
     destroy() {
       if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
       if (startPendingTimer !== null) { clearTimeout(startPendingTimer); startPendingTimer = null }

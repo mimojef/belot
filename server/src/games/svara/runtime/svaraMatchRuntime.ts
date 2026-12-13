@@ -39,7 +39,7 @@ import { performance } from 'node:perf_hooks'
 import { createHash } from 'node:crypto'
 import { planSvaraDeadlines, svaraEpochNow, type SvaraDeadline } from './svaraDeadlines.js'
 import { updateSvaraAbsenceClocks } from './svaraAbsenceBudget.js'
-import { SVARA_TABLE_ACCESS_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraSaveOptions, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
+import { SVARA_TABLE_ACCESS_MAX_PROFILES, SVARA_TABLE_REMOVED_MAX_PROFILES, SvaraPersistenceError, type SvaraMatchPersistence, type SvaraSaveOptions, type SvaraStoredMatch, type SvaraTableAccess, type SvaraWaitingDeadline } from './svaraPersistence.js'
 import { validateSvaraStoredMatch } from './svaraStoredMatchValidation.js'
 import { SvaraInvalidInputError } from '../engine/svaraCards.js'
 import type { SvaraBotChoices } from './svaraBotMinimalDecision.js'
@@ -293,6 +293,18 @@ export type SvaraMatchRuntime = {
    * false — масата не е чакаща/заключена или е достигнат таванът.
    */
   authorizeTablePlayer(matchId: string, playerId: string): boolean
+  /**
+   * Профилите, отстранени от създателя на ЧАКАЩАТА маса (копие). След старта/закриването — празен списък:
+   * забраната важи само докато масата е чакаща и не се наследява от друга маса.
+   */
+  getRemovedProfileIds(matchId: string): string[]
+  /**
+   * Отстранява седнал играч от чакаща маса: освобождава мястото (leave-seat) И го добавя към забраните В ЕДИН
+   * атомарен запис на snapshot-а (без SQL миграция) — рестарт не може да остави отстранения като участник без забрана
+   * или обратното. false — масата не е чакаща, целта е създателят или е достигнат таванът от забрани (по-ранните
+   * забрани никога не отпадат). Хвърля при неуспешен запис (нищо не се променя).
+   */
+  removeTablePlayer(matchId: string, playerId: string, clientCommandId: string): boolean
   /** Етап 3Б: крайният срок за изчакване (копие); null — без срок (вкл. стари записи). */
   getWaitingDeadline(matchId: string): SvaraWaitingDeadline | null
   /** Етап 6: гласовата маса на мача (config); null — масата е без глас. */
@@ -417,6 +429,8 @@ type MatchEntry = {
   access?: SvaraTableAccess
   /** Етап 3Б: краен срок за изчакване (липсва → без срок). Извън игровото състояние. */
   waitingDeadline?: SvaraWaitingDeadline
+  /** Отстранени от създателя на чакащата маса (липсва → никой). Извън игровото състояние; пази се в snapshot-а. */
+  removedProfileIds?: string[]
   stats: { applied: number; duplicate: number; rejected: number; totalMs: number; maxMs: number; lastMs: number }
 }
 
@@ -483,9 +497,11 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   // revision+1 с друго съдържание → вечен revision-conflict). Потвърдено 'written' →
   // кандидатът се приема (както при успешен запис); 'not-written' → забравя се.
   const unconfirmed = new Map<string, { snapshot: SvaraStoredMatch; expectedRevision: number }>()
-  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access' | 'waitingDeadline'>): SvaraStoredMatch =>
+  const stored = (matchId: string, entry: Pick<MatchEntry, 'state' | 'revision' | 'deadlines' | 'deadlineSequence' | 'access' | 'waitingDeadline' | 'removedProfileIds'>): SvaraStoredMatch =>
     ({ formatVersion: 1, matchId, state: entry.state, revision: entry.revision, deadlines: entry.deadlines, deadlineSequence: entry.deadlineSequence,
       ...(entry.access ? { access: entry.access } : {}),
+      // Забраните важат само докато масата е чакаща — със старта/закриването отпадат от записа.
+      ...(entry.removedProfileIds && entry.removedProfileIds.length > 0 && entry.state.phase === 'lobby' ? { removedProfileIds: entry.removedProfileIds } : {}),
       ...(entry.waitingDeadline ? { waitingDeadline: entry.waitingDeadline } : {}) })
 
   const entryOf = (matchId: string): MatchEntry => {
@@ -505,6 +521,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
       entry.revision = pending.snapshot.revision
       entry.deadlines = pending.snapshot.deadlines
       entry.deadlineSequence = pending.snapshot.deadlineSequence
+      if (pending.snapshot.removedProfileIds) entry.removedProfileIds = [...pending.snapshot.removedProfileIds]
       unconfirmed.delete(matchId)
     } else if (outcome === 'not-written') unconfirmed.delete(matchId)
     else throw new SvaraPersistenceError('write-failed', 'unknown')
@@ -534,7 +551,7 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
     return { ...env, ...rules, now: at }
   }
   /** Атомарно: новото състояние се приема само при успех; иначе остава старото. */
-  const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions): SvaraRuntimeCommandResult => {
+  const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions, removedOverride?: string[]): SvaraRuntimeCommandResult => {
     const matchId = entry.state.config.tableId
     if (writing.has(matchId)) throw new SvaraPersistenceError('revision-conflict')
     writing.add(matchId)
@@ -550,12 +567,13 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         const planned = planSvaraDeadlines(result.state, revision, entry.deadlines, entry.deadlineSequence, at, delaySource(matchId, revision, result.state.botSeed))
         // The candidate remains private until the synchronous SQLite COMMIT returns.
         // Failure leaves state, revision, IDs and absolute deadlines untouched.
-        const candidate = stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline })
+        const candidate = stored(matchId, { state: result.state, revision, ...planned, access: entry.access, waitingDeadline: entry.waitingDeadline, removedProfileIds: removedOverride ?? entry.removedProfileIds })
         try { options.persistence?.save(candidate, entry.revision, writeOptions) } catch (error) {
           if (error instanceof SvaraPersistenceError && error.outcome === 'unknown') unconfirmed.set(matchId, { snapshot: candidate, expectedRevision: entry.revision })
           throw error
         }
         entry.state = result.state
+        if (removedOverride) entry.removedProfileIds = removedOverride
         entry.revision = revision
         entry.deadlines = planned.deadlines
         entry.deadlineSequence = planned.deadlineSequence
@@ -593,6 +611,8 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
           ...(snapshot.access ? { access: structuredClone(snapshot.access) } : {}),
           // Етап 3Б: абсолютният срок се пази (без нови минути след рестарт); стар запис → без срок.
           ...(snapshot.waitingDeadline ? { waitingDeadline: { ...snapshot.waitingDeadline } } : {}),
+          // Отстранените от създателя оцеляват рестарт заедно с чакащата маса.
+          ...(snapshot.removedProfileIds && snapshot.state.phase === 'lobby' ? { removedProfileIds: [...snapshot.removedProfileIds] } : {}),
           stats: { applied: 0, duplicate: 0, rejected: 0, totalMs: 0, maxMs: 0, lastMs: 0 } })
       }
       for (const [matchId, entry] of prepared) matches.set(matchId, entry)
@@ -718,6 +738,26 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
         }
         entry.access = next
       } finally { writing.delete(matchId) }
+      return true
+    },
+
+    getRemovedProfileIds(matchId) {
+      const entry = entryOf(matchId)
+      return entry.state.phase === 'lobby' && entry.removedProfileIds ? [...entry.removedProfileIds] : []
+    },
+
+    removeTablePlayer(matchId, playerId, clientCommandId) {
+      const entry = entryOf(matchId)
+      resolveUnconfirmed(entry, matchId)
+      const id = requireId(playerId, SVARA_RUNTIME_LIMITS.maxPlayerIdLength, 'playerId')
+      const clientId = requireId(clientCommandId, SVARA_RUNTIME_LIMITS.maxClientCommandIdLength, 'clientCommandId')
+      if (entry.state.phase !== 'lobby' || id === entry.state.config.creatorId) return false
+      if (!entry.state.seats.includes(id) || entry.state.status[id] === 'exited') fail('not-a-participant', `${id} is not a participant of ${matchId}`)
+      const current = entry.removedProfileIds ?? []
+      const next = current.includes(id) ? current : [...current, id]
+      if (next.length > SVARA_TABLE_REMOVED_MAX_PROFILES) return false
+      // Командата е на отстранения; ключът е уникален (клиентски id на създателя), затова не е повторение.
+      apply(entry, normalizeParticipantCommand({ type: 'leave-seat' }, svaraParticipantCommandKey(id, clientId), id), undefined, [...next])
       return true
     },
 

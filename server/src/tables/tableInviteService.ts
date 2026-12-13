@@ -47,6 +47,11 @@ export type TableInviteTableView = {
   /** Профилите с право за сядане (създателят + приелите покана). */
   authorizedProfileIds: readonly string[]
   freeSeats: number
+  /**
+   * Профилите, отстранени от създателя на ТАЗИ маса (Свара) — не се канят и не
+   * получават право за сядане, докато масата съществува. Липсва → никой.
+   */
+  removedProfileIds?: readonly string[]
 }
 
 export type TableInviteGameAdapter = {
@@ -200,6 +205,7 @@ export function createTableInviteService(deps: TableInviteServiceDeps) {
     for (const toProfileId of new Set(input.toProfileIds)) {
       if (typeof toProfileId !== 'string' || toProfileId.trim() === '' || toProfileId === profileId) { reject(String(toProfileId), 'invalid_target'); continue }
       if (table.seatedProfileIds.includes(toProfileId)) { reject(toProfileId, 'already_seated'); continue }
+      if (table.removedProfileIds?.includes(toProfileId)) { reject(toProfileId, 'invalid_target'); continue }
       if (pending.some((item) => item.toProfileId === toProfileId)) { reject(toProfileId, 'already_invited'); continue }
       if (!safe(() => deps.areFriends(profileId, toProfileId), false)) { reject(toProfileId, 'not_friend'); continue }
       if (safe(() => deps.isBlockedEitherWay(profileId, toProfileId), true)) { reject(toProfileId, 'blocked'); continue }
@@ -294,7 +300,7 @@ export function createTableInviteService(deps: TableInviteServiceDeps) {
     }
 
     const table = safe(() => adapter.getTable(invite.tableId), null)
-    if (table === null || !table.waiting || !table.locked) {
+    if (table === null || !table.waiting || !table.locked || table.removedProfileIds?.includes(profileId)) {
       remove(invite.inviteId)
       error(connectionId, input.gameId, 'table_unavailable', input.inviteId)
       return

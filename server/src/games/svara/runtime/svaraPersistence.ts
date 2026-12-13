@@ -14,6 +14,8 @@ export type SvaraTableAccess = {
 
 /** Таван на профилите с право за сядане на една маса (ограничава размера на записа). */
 export const SVARA_TABLE_ACCESS_MAX_PROFILES = 64
+/** Таван на отстранените профили на една маса (ограничава размера на записа). */
+export const SVARA_TABLE_REMOVED_MAX_PROFILES = 64
 
 /**
  * Етап 3Б: време за изчакване на чакащата маса — абсолютен краен срок от
@@ -39,6 +41,11 @@ export type SvaraStoredMatch = {
   access?: SvaraTableAccess
   /** Етап 3Б — незадължително (по-стар запис го няма → без срок). */
   waitingDeadline?: SvaraWaitingDeadline
+  /**
+   * Отстранени от създателя играчи на ТАЗИ чакаща маса — не могат да седнат отново, докато масата е чакаща.
+   * Незадължително (по-стар запис го няма → никой); извън игровото състояние и revision, както access.
+   */
+  removedProfileIds?: string[]
 }
 
 /**

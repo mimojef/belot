@@ -29,6 +29,11 @@ export type TableWaitingOccupant = {
   statusText?: string | null
   /** Действие към мястото (напр. „Премахни“ в „Човече“) — готов HTML от контролера. */
   actionHtml?: string
+  /**
+   * Малко действие в горния десен ъгъл на аватара (напр. червеното „−“ за отстраняване в „Свара“) —
+   * готов HTML от контролера (renderTableWaitingAvatarAction). Не е вътре в бутона с профила.
+   */
+  avatarActionHtml?: string
   /** Атрибути на контейнера на мястото (досегашните data-* на играта). */
   attributes?: string
 }
@@ -70,6 +75,8 @@ export type TableWaitingRoomConfig = {
   leavePending: boolean
   leaveAttributes: string
   startAttributes: string
+  /** Атрибути на „Изчакай в лоби“ (излизане към списъка без напускане на масата); липсва → без бутон. */
+  waitInLobbyAttributes?: string
   invite: TableWaitingInvite | null
   /** Сървърното „сега“ за първоначалния текст на отброяването. */
   serverNow: number
@@ -132,7 +139,7 @@ const CSS = `
 .twr[data-twr-theme="dark"] .twr-chip-urgent .twr-chip-value { color:#fca5a5; }
 .twr[data-twr-theme="light"] .twr-chip-urgent .twr-chip-value { color:#B42318; }
 .twr-seats { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin-top:16px; }
-.twr-seat { min-width:0; min-height:76px; border-radius:14px; padding:10px; display:flex; flex-direction:column; justify-content:center; gap:8px; }
+.twr-seat { position:relative; min-width:0; min-height:76px; border-radius:14px; padding:10px; display:flex; flex-direction:column; justify-content:center; gap:8px; }
 .twr[data-twr-theme="dark"] .twr-seat-taken { background:linear-gradient(180deg,rgba(139,92,246,.14) 0%,rgba(255,255,255,.03) 100%); border:1px solid rgba(167,139,250,.35); }
 .twr[data-twr-theme="dark"] .twr-seat-self { border-color:rgba(212,165,32,.65); }
 .twr[data-twr-theme="light"] .twr-seat-taken { background:#F9FAFB; border:1px solid #E4E7EC; }
@@ -163,6 +170,11 @@ const CSS = `
 .twr[data-twr-theme="dark"] .twr-role-creator { color:#f4c95b; }
 .twr[data-twr-theme="light"] .twr-role { color:#667085; }
 .twr[data-twr-theme="light"] .twr-role-creator { color:#6941C6; }
+.twr-avatar-action { position:absolute; left:calc(10px + 46px - 12px); top:50%; margin-top:calc(-23px - 12px); width:24px; height:24px; padding:0; border-radius:50%; border:2px solid #fff; background:#D92D20; color:#fff; display:flex; align-items:center; justify-content:center; font:inherit; font-size:18px; font-weight:900; line-height:1; cursor:pointer; z-index:4; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+.twr-avatar-action::after { content:''; position:absolute; inset:-10px; border-radius:50%; }
+.twr-avatar-action:hover { background:#B42318; }
+.twr-avatar-action[disabled] { cursor:not-allowed; opacity:.55; }
+.twr[data-twr-theme="dark"] .twr-avatar-action { border-color:#0e0818; }
 .twr-comm:empty { display:none; }
 .twr-comm { margin-top:14px; }
 .twr-actions { display:flex; flex-wrap:wrap; gap:10px; margin-top:16px; }
@@ -174,6 +186,8 @@ const CSS = `
 .twr[data-twr-theme="light"] .twr-btn-invite { border:1px solid #D0D5DD; background:#FFFFFF; color:#6941C6; }
 .twr[data-twr-theme="dark"] .twr-btn-leave { border:1px solid rgba(248,113,113,.45); background:rgba(127,29,29,.12); color:#fecaca; }
 .twr[data-twr-theme="light"] .twr-btn-leave { border:1px solid #FECDCA; background:#FFFFFF; color:#B42318; }
+.twr[data-twr-theme="dark"] .twr-btn-lobby { border:1px solid rgba(255,255,255,.28); background:rgba(255,255,255,.06); color:#f8fafc; }
+.twr[data-twr-theme="light"] .twr-btn-lobby { border:1px solid #D0D5DD; background:#FFFFFF; color:#344054; }
 .twr-invite-count { display:inline-flex; align-items:center; justify-content:center; min-width:20px; height:20px; padding:0 6px; border-radius:999px; font-size:11px; font-weight:900; }
 .twr[data-twr-theme="dark"] .twr-invite-count { background:rgba(212,165,32,.9); color:#1a1200; }
 .twr[data-twr-theme="light"] .twr-invite-count { background:#7950E8; color:#fff; }
@@ -184,6 +198,7 @@ const CSS = `
   .twr-chips { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .twr-seats { gap:8px; }
   .twr-avatar { width:40px; height:40px; flex-basis:40px; }
+  .twr-avatar-action { left:calc(10px + 40px - 12px); margin-top:calc(-20px - 12px); }
   .twr-name { font-size:12.5px; }
 }
 `
@@ -261,8 +276,17 @@ function seatHtml(seat: TableWaitingSeat, theme: TableWaitingTheme, compat: Tabl
         <span class="twr-avatar"><span class="twr-avatar-inner">${avatar}</span>${voiceSpeaking ? renderVoiceSpeakingSlot(occupant.profileId, { sizePx: 18, insetPx: -6, corner: 'top-left', zIndex: 3, force: true }) : ''}${occupant.isCreator ? `<span class="twr-crown" aria-hidden="true">${theme === 'dark' ? '♛' : '★'}</span>` : ''}</span>
         <span class="twr-person-text"><span class="twr-name" title="${esc(name)}" data-table-waiting-name="1" ${compat.name ?? ''}>${esc(name)}</span>${occupant.badgeHtml ?? ''}${role}${status}</span>
       </button>
+      ${occupant.avatarActionHtml ?? ''}
       ${occupant.actionHtml ?? ''}
     </div>`
+}
+
+/**
+ * Малкото червено кръгло бутонче с бял знак „−“ в горния десен ъгъл на аватара (отстраняване на играч).
+ * Позиционира се спрямо мястото (.twr-seat), не е вътре в бутона с профила; attributes — data-* на играта.
+ */
+export function renderTableWaitingAvatarAction(input: { attributes: string; label: string; disabled?: boolean }): string {
+  return `<button type="button" class="twr-avatar-action" data-table-waiting-avatar-action="1" ${input.attributes} aria-label="${esc(input.label)}" title="${esc(input.label)}"${input.disabled ? ' disabled aria-busy="true"' : ''}><span aria-hidden="true">−</span></button>`
 }
 
 /** Чакалнята — HTML за mount-а на играта (стиловете — ensureTableWaitingRoomStyles). */
@@ -291,6 +315,9 @@ export function renderTableWaitingRoom(config: TableWaitingRoomConfig): string {
     ? `<button type="button" class="twr-btn twr-btn-invite" data-table-waiting-invite-open="1">Покани приятели${config.invite.pendingCount > 0 ? ` <span class="twr-invite-count" data-table-waiting-invite-count="1">${config.invite.pendingCount}</span>` : ''}</button>`
     : ''
   const leaveButton = `<button type="button" class="twr-btn twr-btn-leave" data-table-waiting-leave="1" ${config.leaveAttributes} ${config.leavePending ? 'disabled aria-busy="true"' : ''}>${config.leavePending ? 'Напускане…' : 'Напусни масата'}</button>`
+  const waitInLobbyButton = config.waitInLobbyAttributes === undefined
+    ? ''
+    : `<button type="button" class="twr-btn twr-btn-lobby" data-table-waiting-lobby="1" ${config.waitInLobbyAttributes}>Изчакай в лоби</button>`
   const hint = config.startMode === 'manual' && config.viewerIsCreator && !config.canStart
     ? '<div class="twr-hint" data-table-waiting-hint="1">„Стартирай“ става активен, когато всички места са заети.</div>'
     : ''
@@ -305,7 +332,7 @@ export function renderTableWaitingRoom(config: TableWaitingRoomConfig): string {
     <div class="twr-chips">${chips}</div>
     <div class="twr-seats" data-table-waiting-seats="${config.capacity}">${config.seats.map((seat) => seatHtml(seat, config.theme, config.compat ?? {}, config.voiceSpeaking === true)).join('')}</div>
     <div class="twr-comm" data-table-waiting-communication="1">${config.communicationHtml ?? ''}</div>
-    <div class="twr-actions">${startButton}${inviteButton}${leaveButton}</div>
+    <div class="twr-actions">${startButton}${inviteButton}${waitInLobbyButton}${leaveButton}</div>
     ${hint}
   </section>`
 }

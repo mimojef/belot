@@ -228,6 +228,8 @@ try {
   await check('[S3] Свара: refresh на създателя → същата чакалня, същият абсолютен срок', async () => {
     const before = await c.page.locator('[data-table-waiting-countdown]').getAttribute('data-expires-at')
     await c.page.reload({ waitUntil: 'domcontentloaded' })
+    // Белот като образец: след презареждане чакалнята не се отваря сама — собствената маса е най-отгоре в „Чакащи“, „ВЛЕЗ“ я отваря.
+    await c.page.locator('[data-svara-own-table-enter]').click()
     await c.page.locator('[data-table-waiting][data-svara-waiting="1"]').waitFor({ timeout: 15_000 })
     assert.equal(await c.page.locator('[data-table-waiting-countdown]').getAttribute('data-expires-at'), before)
     assert.equal(await occupancy(c), '2/3 заети')
@@ -320,6 +322,8 @@ try {
     const sentExpires = await h.page.locator(`[data-table-invite-friend="${f.id}"] [data-table-invite-expires]`).getAttribute('data-table-invite-expires')
     // Refresh на създателя: висящата покана се възстановява от сървъра (значка + „Изпратена“, същият срок).
     await h.page.reload({ waitUntil: 'domcontentloaded' })
+    // Белот като образец: след презареждане чакалнята не се отваря сама — собствената маса е най-отгоре в „Чакащи“, „ВЛЕЗ“ я отваря.
+    await h.page.locator('[data-svara-own-table-enter]').click()
     await h.page.locator('[data-table-waiting][data-svara-waiting="1"]').waitFor({ timeout: 15_000 })
     await wait('badge restored after refresh', async () => await inviteBadge(h) === 1, 10_000)
     assert((await sentOfType(h, 'request_table_invite_state')) >= 1, 'state requested after refresh')
@@ -371,6 +375,8 @@ try {
     assert((await received<{ inviteId: string }>(k, 'table_invite_expired')).length >= 1, 'expired event to the invitee')
     assert.equal(await k.page.locator(`[data-svara-seat-join^="${locked!.matchId}:"]`).count(), 0, 'expiry gives no +')
     await h.page.reload({ waitUntil: 'domcontentloaded' })
+    // Белот като образец: след презареждане чакалнята не се отваря сама — собствената маса е най-отгоре в „Чакащи“, „ВЛЕЗ“ я отваря.
+    await h.page.locator('[data-svara-own-table-enter]').click()
     await h.page.locator('[data-table-waiting][data-svara-waiting="1"]').waitFor({ timeout: 15_000 })
     await wait('state after refresh', async () => (await received(h, 'table_invite_state')).length >= 1, 10_000)
     assert.equal(await inviteBadge(h), 0, 'no pending invites after expiry + refresh')
@@ -386,6 +392,8 @@ try {
   async function createLudo(p: Peer, fields: Record<string, unknown>): Promise<LudoRoom> {
     await send(p, { type: 'create_ludo_room', stake, waitMinutes: 15, turnSeconds: 15, ...fields })
     await wait('ludo room created', async () => (await received(p, 'ludo_room_updated')).length > 0, 10_000)
+    // Суровото създаване (без формата) не отваря чакалнята сама — като при презареждане, „ВЛЕЗ“ я отваря.
+    await p.page.locator('[data-ludo-own-room-enter]').click()
     await p.page.locator('[data-table-waiting][data-ludo-waiting="1"]').waitFor({ timeout: 10_000 })
     return (await received<{ room: LudoRoom }>(p, 'ludo_room_updated'))[0]!.room
   }
@@ -425,6 +433,8 @@ try {
     await wait('2/4 again', async () => await occupancy(lc) === '2/4 заети', 5_000)
     const expires = await lc.page.locator('[data-table-waiting-countdown]').getAttribute('data-expires-at')
     await lc.page.reload({ waitUntil: 'domcontentloaded' })
+    // Белот като образец: след презареждане чакалнята не се отваря сама — собствената маса е най-отгоре в „Чакащи“, „ВЛЕЗ“ я отваря.
+    await lc.page.locator('[data-ludo-own-room-enter]').click()
     await lc.page.locator('[data-table-waiting][data-ludo-waiting="1"]').waitFor({ timeout: 15_000 })
     assert.equal(await lc.page.locator('[data-table-waiting-countdown]').getAttribute('data-expires-at'), expires)
     assert.equal(await lc.page.locator('[data-table-waiting-start]').isDisabled(), true)
@@ -461,6 +471,8 @@ try {
     await lh.page.locator('[data-table-waiting-leave]').click()
     await lh.page.locator('[data-table-waiting]').waitFor({ state: 'detached', timeout: 10_000 })
     await send(lh, { type: 'create_ludo_room', stake, playerCount: 2, manualStart: false, locked: true, waitMinutes: 15, turnSeconds: 15 })
+    // Суровото създаване (без формата) не отваря чакалнята сама — като при презареждане, „ВЛЕЗ“ я отваря.
+    await lh.page.locator('[data-ludo-own-room-enter]').click()
     await lh.page.locator('[data-table-waiting][data-ludo-waiting="1"]').waitFor({ timeout: 10_000 })
     const room = (await received<{ room: LudoRoom & { locked?: true } }>(lh, 'ludo_room_updated')).at(-1)!.room
     assert(room.id !== open.id && room.locked === true)
@@ -479,6 +491,8 @@ try {
     await li.page.locator('[data-table-invite-accept]').waitFor({ timeout: 5_000 })
     // Refresh на създателя → висящата покана се възстановява от сървъра.
     await lh.page.reload({ waitUntil: 'domcontentloaded' })
+    // Белот като образец: след презареждане чакалнята не се отваря сама — собствената маса е най-отгоре в „Чакащи“, „ВЛЕЗ“ я отваря.
+    await lh.page.locator('[data-ludo-own-room-enter]').click()
     await lh.page.locator('[data-table-waiting][data-ludo-waiting="1"]').waitFor({ timeout: 15_000 })
     await wait('ludo badge restored after refresh', async () => await inviteBadge(lh) === 1, 10_000)
     await li.page.locator('[data-table-invite-accept]').click()

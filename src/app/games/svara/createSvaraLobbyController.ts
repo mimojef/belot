@@ -33,7 +33,7 @@ import { resolveSvaraMatchEndOutcome, SVARA_MATCH_END_ANIMATION_MS } from './tab
 import { detectSvaraAnteChange, formatSvaraAnteCountdown, SVARA_ANTE_FLASH_MS, type SvaraAnteSeen } from './table/svaraAnteIndicator'
 import { DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
 import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, type MobileEntryPickerState } from '../../lobby/mobileEntryPicker'
-import { bindTableWaitingCountdown, ensureTableWaitingRoomStyles, renderTableWaitingRoom, type TableWaitingSeat } from '../../tables/tableWaitingRoom'
+import { bindTableWaitingCountdown, ensureTableWaitingRoomStyles, renderTableWaitingAvatarAction, renderTableWaitingRoom, type TableWaitingSeat } from '../../tables/tableWaitingRoom'
 import { createDefaultTableCreateDraft, formatTableWaitUntil, readTableCreateDraft, readTableCreateForm, renderTableCreateForm, type TableCreateDraft, type TableCreateFormConfig } from '../../tables/tableCreateForm'
 import { isGameSoundsEnabled, setGameSoundsEnabled } from '../../audio/gameSoundSettings'
 import {
@@ -110,6 +110,10 @@ type Options = {
   onJoin: (matchId: string, seat: number) => void
   onLeave: (matchId: string) => void
   onStart: (matchId: string) => void
+  /** Създателят отстранява играч от чакаща маса с ръчен старт — сървърът проверява всичко (создател, режим, фаза). */
+  onRemovePlayer?: (matchId: string, targetProfileId: string) => void
+  /** Remount на екрана: собствената чакаща маса вече е била отворена — не се връща в списъка. */
+  initialOwnTableOpen?: boolean
   onRequestTableState: (matchId: string) => void
   /** Етап 13.1: поредният номер на WS връзката — расте при всяко ново свързване. */
   getConnectionEpoch?: () => number
@@ -211,6 +215,21 @@ export function createSvaraLobbyController(options: Options) {
   let finishedMatches: SvaraFinishedMatch[] = []
   let lifecycleTab: SvaraLifecycleTab = 'waiting'
   let myTable: SvaraPublicTable | null = null
+  // Седя на чакаща маса: или съм в нейната чакалня, или разглеждам списъка „Чакащи“ (където масата е най-отгоре
+  // с „ТВОЯТА МАСА“ и „ВЛЕЗ“). Само изглед — мястото на сървъра не се променя при прехвърлянето; започнала маса
+  // винаги се показва. Нова/присъединена маса се отваря; презареждане/повторно отваряне на „Чакащи“ — списъкът.
+  let ownTableOpen = false
+  // Remount: първата получена собствена чакаща маса се отваря в чакалнята, ако е била отворена преди remount-а.
+  let restoreOwnTableOpen = options.initialOwnTableOpen === true
+  function shouldOpenOwnTable(table: SvaraPublicTable, explicit = false): boolean {
+    if (table.phase !== 'lobby') return false
+    if (restoreOwnTableOpen) { restoreOwnTableOpen = false; return true }
+    // explicit — сървърният отговор на МОЯ заявка (носи requestId): създаване или сядане.
+    return explicit || (createOpen && dialogState.pending === true) || joinPendingMatchId === table.matchId
+  }
+  const showsOwnWaitingRoom = (): boolean => myTable !== null && myTable.phase === 'lobby' && ownTableOpen
+  // Отстраняване: профилите, за които заявката е изпратена (бутонът е заключен до обновяване на масата).
+  const removePendingProfileIds = new Set<string>()
   let snapshot: SvaraMatchSnapshotMessage | null = null
   let timing: SvaraMatchTimingMessage | null = null
   // Наблюдение („Гледай“): наблюдаваната маса (само когато няма собствена).
@@ -423,7 +442,7 @@ export function createSvaraLobbyController(options: Options) {
     const isActiveTable = viewTable() !== null && viewTable()!.phase !== 'lobby'
     light = !isActiveTable && options.root.closest('[data-lobby-member-mobile-light="1"]') !== null
     ensureTick()
-    const body = myTable ? (myTable.phase === 'lobby' ? renderWaiting(myTable) : renderActiveTable(myTable))
+    const body = myTable ? (myTable.phase !== 'lobby' ? renderActiveTable(myTable) : ownTableOpen ? renderWaiting(myTable) : renderTableList())
       : spectatorTable ? renderActiveTable(spectatorTable) : renderTableList()
     if (light) {
       options.root.innerHTML = `<section data-svara-lobby="1" data-svara-light="1" style="background:transparent;color:#111827;font-family:inherit;box-sizing:border-box;padding:0;overflow-x:hidden;">
@@ -514,7 +533,7 @@ export function createSvaraLobbyController(options: Options) {
 
   /** Етап 6: чатът и гласът се закачат към местата си след всяко рендериране. */
   function notifyCommunication(): void {
-    try { options.onCommunicationRendered?.({ root: options.root, table: myTable, light }) } catch { /* чатът/гласът никога не спират играта */ }
+    try { options.onCommunicationRendered?.({ root: options.root, table: myTable !== null && myTable.phase === 'lobby' && !ownTableOpen ? null : myTable, light }) } catch { /* чатът/гласът никога не спират играта */ }
   }
 
   // Светъл ред с действия (като Ludo): „Назад“ към „Игри“ (същият
@@ -706,7 +725,7 @@ export function createSvaraLobbyController(options: Options) {
     return `<div data-svara-invited-table="${esc(table.matchId)}" style="border-radius:14px;padding:3px;${light ? 'background:#D9CCFF;' : 'background:linear-gradient(135deg,#f6d27a,#8b5cf6);'}"><div style="border-radius:12px;${light ? 'background:#FFFFFF;padding:10px 10px 0;' : 'background:#090909;padding:10px 10px 0;'}">${note}</div>${plainTableCardHtml(table)}</div>`
   }
 
-  function plainTableCardHtml(table: SvaraPublicTable): string {
+  function plainTableCardHtml(table: SvaraPublicTable, own = false): string {
     const joining = joinPendingMatchId === table.matchId
     const full = table.players.length >= table.capacity
     // Присъединяване само през „+“ на избраното място; статусът е в реда с капацитета.
@@ -714,10 +733,20 @@ export function createSvaraLobbyController(options: Options) {
     // „+“ само на чакаща, непълна маса, когато играчът още няма маса и няма чакаща заявка.
     const canJoinSeat = table.phase === 'lobby' && !full && myTable === null && joinPendingMatchId === null
     const seatsHtml = listSeatsHtml(table, canJoinSeat, table.locked === true && !hasTableInvite(table.matchId))
+    // Собствена маса най-отгоре (както в Белот): „ТВОЯТА МАСА“ + „ВЛЕЗ“ — чиста навигация към същата чакалня.
+    const ownLabel = own
+      ? `<div data-svara-own-label="1" style="${light ? 'font-size:10.5px;font-weight:800;letter-spacing:0.04em;color:#6941C6;margin-bottom:3px;' : 'font-size:10px;font-weight:800;letter-spacing:0.04em;color:#f4c95b;margin-bottom:2px;'}">ТВОЯТА МАСА</div>`
+      : ''
+    const enterButton = own
+      ? (light
+        ? `<button type="button" data-svara-own-table-enter="${esc(table.matchId)}" class="${LIGHT_PRIMARY_CLASS}" style="${LIGHT_PRIMARY_BUTTON_STYLE}flex:0 0 auto;height:36px;padding:0 18px;font-size:13px;">ВЛЕЗ</button>`
+        : `<button type="button" data-svara-own-table-enter="${esc(table.matchId)}" style="flex:0 0 auto;padding:7px 20px;border:0;background:linear-gradient(180deg,#f4c95b 0%,#c98f13 100%);border-radius:9px;color:#101010;font-size:13px;font-weight:900;cursor:pointer;white-space:nowrap;font-family:inherit;">ВЛЕЗ</button>`)
+      : ''
     if (light) {
-      return `<article style="${LIGHT_PANEL_STYLE}">
+      return `<article ${own ? 'data-svara-own-table="1" ' : ''}style="${LIGHT_PANEL_STYLE}${own ? 'border:1px solid #B9A6F3;background:#FCFBFF;' : ''}">
       <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start;">
         <div style="flex:1;min-width:0;">
+          ${ownLabel}
           <div style="display:flex;align-items:center;gap:6px;min-width:0;">
             <strong style="display:block;min-width:0;font-size:15px;font-weight:800;line-height:1.3;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">Маса ${esc(table.matchId.slice(0, 8))}</strong>
             ${voiceBadgeHtml(table)}
@@ -725,24 +754,29 @@ export function createSvaraLobbyController(options: Options) {
           <div data-svara-list-meta="1" style="${LIGHT_META_STYLE}margin-top:3px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
+        ${enterButton}
       </div>
       ${seatsHtml}
     </article>`
     }
-    return `<article style="${panel}">
+    return `<article ${own ? 'data-svara-own-table="1" ' : ''}style="${panel}${own ? 'border:1px solid rgba(244,201,91,0.35);' : ''}">
       <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;">
         <div>
+          ${ownLabel}
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><strong>Маса ${esc(table.matchId.slice(0, 8))}</strong>${voiceBadgeHtml(table)}</div>
           <div data-svara-list-meta="1" style="margin-top:6px;color:rgba(255,255,255,.62);font-size:13px;">${table.players.length}/${table.capacity} · ${table.startMode === 'manual' ? 'Ръчен старт' : 'При запълване'}${waitingMetaSuffix(table)}${status}</div>
           ${tableAmountsHtml(table)}
         </div>
+        ${enterButton}
       </div>
       ${seatsHtml}
     </article>`
   }
 
   function renderTableList(): string {
-    const waiting = tables.filter((table) => table.phase === 'lobby')
+    // Собствената чакаща маса е най-отгоре („ТВОЯТА МАСА“ + „ВЛЕЗ“) и се брои веднъж — по най-пресните данни.
+    const own = myTable !== null && myTable.phase === 'lobby' ? myTable : null
+    const waiting = [...(own ? [own] : []), ...tables.filter((table) => table.phase === 'lobby' && table.matchId !== own?.matchId)]
     const playing = tables.filter((table) => table.phase === 'in-progress')
     const tabsHtml = `<div class="svara-tabs-row" style="${light ? 'display:flex;gap:6px;margin-bottom:12px;' : 'margin-bottom:16px;'}" role="tablist">
       ${lifecycleTabButtonHtml('waiting', 'Чакащи', waiting.length)}
@@ -751,7 +785,7 @@ export function createSvaraLobbyController(options: Options) {
     </div>`
     const list = (cards: string[]) => `<div style="display:grid;gap:10px;">${cards.join('')}</div>`
     const content = lifecycleTab === 'waiting'
-      ? (waiting.length === 0 ? renderEmptyState('В момента няма чакащи маси за Свара.') : list(waiting.map(tableCardHtml)))
+      ? (waiting.length === 0 ? renderEmptyState('В момента няма чакащи маси за Свара.') : list(waiting.map((table) => (table.matchId === own?.matchId ? plainTableCardHtml(table, true) : tableCardHtml(table)))))
       : lifecycleTab === 'playing'
         ? (playing.length === 0 ? renderEmptyState('В момента няма играещи маси за Свара.') : list(playing.map(playingCardHtml)))
         : (finishedMatches.length === 0 ? renderEmptyState('В момента няма приключили маси за Свара.') : list(finishedMatches.map(finishedCardHtml)))
@@ -797,12 +831,18 @@ export function createSvaraLobbyController(options: Options) {
     ensureTableWaitingRoomStyles()
     const isHost = table.creatorId === options.localProfileId
     const prize = typeof table.prizeAmount === 'number' && Number.isSafeInteger(table.prizeAmount) && table.prizeAmount > 0 ? table.prizeAmount : null
+    // Отстраняване: само създателят, само при ръчен старт (чакащата маса е по определение преди старта);
+    // не върху собствения му аватар; ботовете (временни) не се отстраняват. Сървърът проверява всичко отново.
+    const canRemovePlayers = isHost && table.phase === 'lobby' && table.startMode === 'manual' && !!options.onRemovePlayer
     const seats: TableWaitingSeat[] = Array.from({ length: table.capacity }, (_, index) => {
       const player = playerAtSeat(table, index)
       if (!player) return { index, occupant: null }
+      const displayNameForLabel = player.displayName?.trim() || 'Профилът не е достъпен'
+      const removable = canRemovePlayers && player.playerId !== options.localProfileId && player.playerId !== table.creatorId && player.isBot !== true
       return {
         index,
         occupant: {
+          ...(removable ? { avatarActionHtml: renderTableWaitingAvatarAction({ attributes: `data-svara-remove-player="${esc(player.playerId)}"`, label: `Отстрани ${displayNameForLabel}`, disabled: removePendingProfileIds.has(player.playerId) }) } : {}),
           profileId: player.playerId,
           displayName: player.displayName?.trim() || 'Профилът не е достъпен',
           avatarUrl: player.avatarUrl ?? null,
@@ -838,6 +878,7 @@ export function createSvaraLobbyController(options: Options) {
       leavePending,
       leaveAttributes: 'data-svara-table-leave="1"',
       startAttributes: 'data-svara-table-start="1"',
+      waitInLobbyAttributes: 'data-svara-wait-in-lobby="1"',
       invite: options.tableInvites ? { available: invite.available, pendingCount: options.tableInvites.pendingCount(table.matchId) } : null,
       serverNow: sharedServerClock.getServerNow(),
       // Етап 6: гласът (лентата на общия voiceMobileUi — само при маса с глас и
@@ -1674,6 +1715,29 @@ export function createSvaraLobbyController(options: Options) {
       const invite = waitingInviteTable(myTable)
       if (invite.available) options.tableInvites.open(invite)
     })
+    // „Изчакай в лоби“ / „ВЛЕЗ“ — чиста клиентска навигация между чакалнята и списъка: нищо не се изпраща,
+    // мястото, входът и участието на сървъра не се променят (нова маса, второ участие и ново удържане няма).
+    on(options.root.querySelector('[data-svara-wait-in-lobby]'), 'click', () => {
+      if (!myTable || myTable.phase !== 'lobby' || !ownTableOpen) return
+      ownTableOpen = false
+      render()
+    })
+    options.root.querySelectorAll<HTMLElement>('[data-svara-own-table-enter]').forEach((el) => on(el, 'click', () => {
+      if (!myTable || myTable.phase !== 'lobby' || el.dataset.svaraOwnTableEnter !== myTable.matchId) return
+      ownTableOpen = true
+      render()
+    }))
+    // Отстраняване на играч (само създателят вижда бутона; сървърът проверява правото, режима и фазата).
+    options.root.querySelectorAll<HTMLElement>('[data-svara-remove-player]').forEach((el) => on(el, 'click', (event) => {
+      event.stopPropagation()
+      const targetProfileId = el.dataset.svaraRemovePlayer ?? ''
+      if (!targetProfileId || !myTable || myTable.phase !== 'lobby' || removePendingProfileIds.has(targetProfileId) || !options.onRemovePlayer) return
+      if (myTable.creatorId !== options.localProfileId || targetProfileId === options.localProfileId) return
+      removePendingProfileIds.add(targetProfileId)
+      message = ''
+      render()
+      options.onRemovePlayer(myTable.matchId, targetProfileId)
+    }))
     on(options.root.querySelector('[data-svara-table-refresh]'), 'click', () => { if (myTable) options.onRequestTableState(myTable.matchId) })
     on(options.root.querySelector('[data-svara-spectator-back]'), 'click', () => stopWatching())
     options.root.querySelectorAll<HTMLElement>('[data-svara-watch-match]').forEach((el) => on(el, 'click', () => {
@@ -1809,6 +1873,8 @@ export function createSvaraLobbyController(options: Options) {
       if (myTable === null) {
         const owned = next.find((table) => table.players.some((p) => p.playerId === options.localProfileId && p.status !== 'exited'))
         if (owned) {
+          // Списъкът може да изпревари svara_table_updated след създаване/сядане по моя заявка.
+          ownTableOpen = shouldOpenOwnTable(owned)
           myTable = owned
           leavePending = false
           joinPendingMatchId = null
@@ -1820,8 +1886,14 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     /** myTable===null напуска локално (lobby list); иначе актуализира текущата маса (lobby или активна фаза). */
-    setMyTable(table: SvaraPublicTable | null) {
+    setMyTable(table: SvaraPublicTable | null, ack: { explicit?: boolean } = {}) {
       if (table?.matchId !== myTable?.matchId) { settingsOpen = false; exitConfirmOpen = false; stopResync() }
+      // Нова маса (успешно създаване) или сядане по моя заявка → чакалнята се отваря; иначе (обновяване на
+      // същата маса, възстановяване) изгледът не се променя. Без маса → списъкът.
+      if (table === null) ownTableOpen = false
+      else if (table.matchId !== myTable?.matchId) ownTableOpen = shouldOpenOwnTable(table, ack.explicit === true)
+      if (table === null || table.phase !== 'lobby') removePendingProfileIds.clear()
+      else for (const pendingId of [...removePendingProfileIds]) if (!table.players.some((player) => player.playerId === pendingId && player.status !== 'exited')) removePendingProfileIds.delete(pendingId)
       // Етап 4: успешно създаване (или сядане) — формата се затваря; навигацията е досегашната (собствената маса).
       if (table !== null && createOpen) closeCreateDialog()
       // Собствена маса → наблюдението приключва (никога двата изгледа заедно).
@@ -1934,6 +2006,7 @@ export function createSvaraLobbyController(options: Options) {
     // което при приключил мач никога не идва.
     showMessage(next: string) {
       joinPendingMatchId = null
+      removePendingProfileIds.clear() // отказ на отстраняване (или друга грешка) освобождава бутоните
       // Отказ на „Гледай“ (напр. без право/мачът приключи) освобождава бутона.
       if (spectatorTable === null) watchPendingMatchId = null
       leavePending = false
@@ -1986,6 +2059,8 @@ export function createSvaraLobbyController(options: Options) {
       render()
     },
     getMyTableId(): string | null { return myTable?.matchId ?? null },
+    /** Собствената чакаща маса е отворена (чакалнята), не списъкът — за гласа и за пренасянето при remount. */
+    isOwnTableOpen(): boolean { return showsOwnWaitingRoom() },
     /** Етап 5: броят висящи покани се е променил — обновява значката в чакалнята. */
     refreshInvites() { if (myTable === null || myTable.phase === 'lobby') render() },
     /** Етап 5: приета покана — отбелязва масата в „Чакащи“, за да избере свободно място. */
