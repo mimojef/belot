@@ -36,6 +36,8 @@ export function resolveSvaraMatchEndOutcome(input: {
   table: SvaraPublicTable
   localProfileId: string
   eliminatedEarlier?: boolean
+  /** Етап 6 (R26): името на напусналия, когато мачът е свършил с 'opponent-left' по новите правила; иначе null. */
+  leaverName?: string | null
 }): SvaraMatchEndOutcome | null {
   const { snapshot, table, localProfileId } = input
   if (!snapshot || snapshot.matchId !== table.matchId) return null
@@ -43,7 +45,10 @@ export function resolveSvaraMatchEndOutcome(input: {
   const eliminated = snapshot.you.status === 'eliminated'
   if (!snapshot.result.finished) return eliminated ? { kind: 'eliminated' } : null
   const message = snapshot.result.message?.trim() || null
-  if (snapshot.result.winnerId === me) return { kind: 'winner', prize: winnerPrize(table, me), note: message }
+  if (snapshot.result.winnerId === me) {
+    const prize = winnerPrize(table, me)
+    return { kind: 'winner', prize, note: leaverNote(snapshot, input.leaverName ?? null, prize) ?? message }
+  }
   // Отпаднал по-рано (не е участвал в последното раздаване или вече е видял
   // прозореца за отпадане) — без втори прозорец за загуба.
   const lastRound = snapshot.history.recent.at(-1) ?? null
@@ -52,6 +57,17 @@ export function resolveSvaraMatchEndOutcome(input: {
   // Прекратен мач без победител — реалната причина вместо „не успяхте да победите“.
   if (snapshot.result.aborted && message) return { kind: 'loss', body: message, note: null }
   return { kind: 'loss', body: LOSS_TEXT, note: message }
+}
+
+/**
+ * R26: „Х напусна играта. Вие печелите Х жълтици.“ — когато наградата е изплатена; иначе (неплатен мач, неуредено/задържано
+ * изплащане) само „Х напусна играта.“ — сумата никога не се смята от клиента.
+ */
+function leaverNote(snapshot: SvaraMatchSnapshotMessage, leaverName: string | null, prize: SvaraMatchEndPrize): string | null {
+  if (snapshot.result.reason !== 'opponent-left' || !snapshot.result.leftPlayerId || !leaverName) return null
+  return prize?.status === 'paid'
+    ? `${leaverName} напусна играта. Вие печелите ${amountFormatter.format(prize.amount)} жълтици.`
+    : `${leaverName} напусна играта.`
 }
 
 function winnerPrize(table: SvaraPublicTable, me: string): SvaraMatchEndPrize {

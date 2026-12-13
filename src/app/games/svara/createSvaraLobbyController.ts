@@ -13,6 +13,7 @@ import type {
   SvaraMatchTimingMessage,
   SvaraPlayerLookedMessage,
   SvaraParticipantCommand,
+  SvaraCommandContext,
   SvaraFinishedMatch,
   SvaraPublicTable,
   SvaraSeatStatus,
@@ -24,6 +25,8 @@ import type {
 import { renderTableListVoiceBadge } from '../../tables/tableListVoiceBadge'
 import { sharedServerClock } from '../../network/serverClock'
 import { playSvaraSound } from './table/svaraSound'
+import { createSvaraExitChipFlight } from './table/svaraExitChipFlight'
+import { svaraVisualNow } from './table/svaraPauseClock'
 /** Звукът при появата на зрител — същият като в Белот. */
 const SVARA_SPECTATOR_VIEWER_APPEARS_SOUND_SRC = '/audio/game-sounds/spectator-viewer-appears.mp3'
 import { resolveSvaraMatchEndOutcome, SVARA_MATCH_END_ANIMATION_MS } from './table/svaraMatchEndPopup'
@@ -112,7 +115,7 @@ type Options = {
   getConnectionEpoch?: () => number
   onOpenProfile?: (profileId: string, displayName: string | null) => void
   /** Задание 2Б.3.7.4 §15 — реалните участнически команди (bet/fold/look/all-in/request-return/...). */
-  onSubmitCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
+  onSubmitCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand, context?: SvaraCommandContext) => void
   /**
    * Етап 5: общите покани от чакалнята (Етап 3А) — само за заключена чакаща
    * маса; сървърът проверява всичко. Липсва → без бутон за покани.
@@ -352,6 +355,7 @@ export function createSvaraLobbyController(options: Options) {
       svaraGifts.open(playerId, player?.displayName ?? 'Играч')
     },
   })
+  const exitChipFlight = createSvaraExitChipFlight()
   // ── Подаръци в играта (като „Не се сърди човече“) ──
   // Същото правило като на сървъра (send_svara_gift): само участник в
   // СОБСТВЕНИЯ течащ мач, активен или „Липсва“, към друг такъв участник (не
@@ -912,7 +916,7 @@ export function createSvaraLobbyController(options: Options) {
 
   function currentDecision() {
     if (!myTable || snapshot?.matchId !== myTable.matchId) return null
-    return getSvaraDecisionWindow(snapshot, timing, sharedServerClock.getServerNow(), options.localProfileId)
+    return getSvaraDecisionWindow(snapshot, timing, svaraVisualNow(sharedServerClock.getServerNow(), snapshot, timing), options.localProfileId)
   }
 
   function patchDecision(): void {
@@ -1113,7 +1117,8 @@ export function createSvaraLobbyController(options: Options) {
   }
 
   function activeTableInput(table: SvaraPublicTable): RenderSvaraActiveTableInput {
-    const serverNow = sharedServerClock.getServerNow()
+    // Етап 6 (R47): по време на паузата след напускане представянето (пръстени, показ, срокове) е замразено.
+    const serverNow = svaraVisualNow(sharedServerClock.getServerNow(), snapshot, timing)
     const dealingDeadlineAt = timing?.deadlines.find((deadline) => deadline.kind === 'dealing')?.deadlineAt ?? null
     const dealingVisual = computeSvaraDealingVisualState(snapshot?.round ?? null, dealingDeadlineAt, serverNow, snapshot?.seats ?? [])
     const activeFoldEffectsInput: SvaraActiveFoldEffect[] = activeFoldEffects.map((effect) => ({
@@ -1170,8 +1175,9 @@ export function createSvaraLobbyController(options: Options) {
   function syncTableMotion(): void {
     const host = options.root.querySelector<HTMLElement>('[data-svara-scene-host]')
     const table = viewTable()
-    if (!table || table.phase === 'lobby' || !snapshot || snapshot.matchId !== table.matchId || !host) { tableScene.reset(); return }
-    const serverNow = sharedServerClock.getServerNow()
+    if (!table || table.phase === 'lobby' || !snapshot || snapshot.matchId !== table.matchId || !host) { tableScene.reset(); exitChipFlight.reset(); return }
+    const realNow = sharedServerClock.getServerNow()
+    const serverNow = svaraVisualNow(realNow, snapshot, timing)
     const liveTiming = timing?.matchId === snapshot.matchId ? timing : null
     const tableInput = activeTableInput(table)
     tableScene.update(host, {
@@ -1182,6 +1188,8 @@ export function createSvaraLobbyController(options: Options) {
       potTotal: svaraScenePotTotal(tableInput),
     })
     animateFoldBubbles(serverNow)
+    // Етап 6 (R30): чиповете на напусналия към получателите — само представяне, най-много веднъж на напускане.
+    exitChipFlight.sync(host, snapshot, liveTiming, realNow)
   }
 
   // Балончето „Бягам!“/„Времето изтече!“ — една WAAPI анимация спрямо
@@ -1213,6 +1221,8 @@ export function createSvaraLobbyController(options: Options) {
   }
   const isPersistentNode = (el: Element) => (el as HTMLElement).dataset.svaraSceneStage !== undefined || (el as HTMLElement).dataset.svaraBetFlash !== undefined
     || (el as HTMLElement).dataset.svaraTableNotice !== undefined
+    // Етап 6: слоят с чиповете на напусналия (живее ~2 s в сукното; не е рендериран регион).
+    || (el as HTMLElement).dataset.svaraExitChips !== undefined
     || (el as HTMLElement).dataset.svaraAnteFlash !== undefined
     // Подаръците на цял екран (прозорец, toast, полет, известие за блокиране) — закачени към масата, не са регион.
     || (el as HTMLElement).dataset.svaraGiftModalHost !== undefined || (el as HTMLElement).dataset.svaraGiftToast !== undefined
@@ -1715,6 +1725,8 @@ export function createSvaraLobbyController(options: Options) {
     on(options.root.querySelector('[data-svara-settings-toggle]'), 'click', () => setSettingsOpen(!settingsOpen))
     on(options.root.querySelector('[data-svara-settings-close]'), 'click', () => setSettingsOpen(false))
     on(options.root.querySelector('[data-svara-settings-backdrop]'), 'click', () => setSettingsOpen(false))
+    // Етап 6 (R11): „Върни се в играта“ — единственият начин ботът да отстъпи управлението (идемпотентна команда).
+    on(options.root.querySelector('[data-svara-bot-return]'), 'click', () => submitParticipantCommand({ type: 'request-return' }))
     on(options.root.querySelector('[data-svara-spectator-viewers-toggle]'), 'click', () => setSpectatorViewersOpen(!spectatorViewersOpen))
     on(options.root.querySelector('[data-svara-spectator-viewers-backdrop]'), 'click', () => setSpectatorViewersOpen(false))
     // Общата настройка „Звуци в играта“ (запазва се в gameSoundSettings.ts;
@@ -1738,7 +1750,9 @@ export function createSvaraLobbyController(options: Options) {
     pendingCommandEpoch = options.getConnectionEpoch?.() ?? 0
     if (decisionKey) pendingDecision = { key: decisionKey, commandId }
     render()
-    options.onSubmitCommand(myTable.matchId, commandId, snapshot.revision, command)
+    // Етап 6: идентичността на възможността от същия snapshot (само новите правила) — сървърът я ползва само за закъсняла команда.
+    const context = snapshot.you.commandContext ?? undefined
+    options.onSubmitCommand(myTable.matchId, commandId, snapshot.revision, command, context)
   }
 
   // Етап 2Б.3.7.3, задание §13 — бутонът само отразява/предизвиква реалния

@@ -13209,6 +13209,7 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
               </select>
             </label>
           </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Важи веднага, без рестарт: секция „Игри“, страницата и всички сървърни проверки. При изключване започнатите мачове продължават до край и се изплащат; нови маси и присъединяване — само за служебните роли.</div>
           <div style="${settingsGridStyle}">
             <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
               Свара — стратегия на ботовете
@@ -13220,7 +13221,6 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
             </label>
           </div>
           <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Определя как играе ботът, когато замести играч. Избраната стратегия се фиксира при старта на мача и се запазва и след рестарт; промяната важи само за нови мачове — започнатите пазят своята.</div>
-          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Важи веднага, без рестарт: секция „Игри“, страницата и всички сървърни проверки. При изключване започнатите мачове продължават до край и се изплащат; нови маси и присъединяване — само за служебните роли.</div>
         </div>
 
         ${state.adminSettingsErrorText ? `

@@ -163,6 +163,8 @@ export type SvaraSceneSeatHud = {
   infoHtml: string
   /** Сумата на текущия залог (вноската в раздаването) — до чиповете; 0 = няма. */
   bet: number
+  /** Етап 6: мястото се управлява от заместващ бот (R21) — надпис „БОТ“ при запазени име и аватар; изчезва веднага при връщане. */
+  botControlled: boolean
   /** Отпаднал/отсъстващ — аватарът се затъмнява вместо надпис. */
   dim: 'eliminated' | 'absent' | null
   /** Общият бюджет за отсъствие: сървърният момент на изчерпване (MM:SS върху карето), само докато тече. */
@@ -265,6 +267,7 @@ export function renderSvaraSceneSeatHuds(rawInput: RenderSvaraActiveTableInput):
       name: playerName(input, seat.playerId),
       avatarSrc: (isBot ? player?.avatarUrl : null) || player?.avatarUrl || svaraPlaceholderAvatarSrc(seat.playerId),
       isBot,
+      botControlled: seat.botControlled === true && !snapshot.result.finished && seat.status === 'active',
       isLocal,
       isDealer: seat.isDealer,
       isToAct: seat.isToAct,
@@ -552,14 +555,19 @@ function settingsToggleHtml(row: SvaraSettingsRow): string {
  * Потвърждение за напускане (стилът на потвърдителните прозорци в Pika.bg,
  * виж renderLudoExitConfirmPopup.ts); затворено — празен контейнер.
  */
+export const SVARA_EXIT_FORFEIT_TEXT = 'Ако напуснете играта, ще загубите мача и правото си на награда. Сигурни ли сте, че искате да напуснете?'
+
 function exitConfirmMountHtml(input: RenderSvaraActiveTableInput): string {
   if (input.exitConfirmOpen !== true) return '<div data-svara-exit-confirm-mount="1"></div>'
   const leaving = input.leavePending
+  // Етап 6 (R25, R32, R39): предупреждението за загуба на мача и наградата — само когато сървърът казва, че изходът наистина отнема
+  // нещо (участник „в играта“, който още не е определен победител). Иначе — обичайното потвърждение без твърдение за загуба.
+  const forfeits = input.snapshot?.matchId === input.table.matchId && input.snapshot.you.exitForfeitsReward === true && input.snapshot.result.finished !== true
   return `<div data-svara-exit-confirm-mount="1">
     <div data-svara-exit-confirm-backdrop="1" style="position:fixed;inset:0;z-index:70;background:rgba(2,6,23,0.68);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;">
       <div role="dialog" aria-modal="true" aria-labelledby="svara-exit-confirm-title" aria-describedby="svara-exit-confirm-text" data-svara-exit-confirm-dialog="1" style="width:min(390px, 100%);box-sizing:border-box;background:rgba(15,23,42,0.98);border:1px solid rgba(212,165,32,0.4);border-radius:20px;padding:26px 22px 22px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,0.55);">
         <div id="svara-exit-confirm-title" style="color:#f4f8ff;font-size:18px;font-weight:800;line-height:1.45;">Напускане на масата</div>
-        <div id="svara-exit-confirm-text" style="margin-top:12px;color:rgba(248,250,252,0.82);font-size:14px;font-weight:600;line-height:1.5;">Сигурни ли сте, че искате да напуснете масата?</div>
+        <div id="svara-exit-confirm-text" data-svara-exit-forfeit="${forfeits ? '1' : '0'}" style="margin-top:12px;color:rgba(248,250,252,0.82);font-size:14px;font-weight:600;line-height:1.5;">${forfeits ? SVARA_EXIT_FORFEIT_TEXT : 'Сигурни ли сте, че искате да напуснете масата?'}</div>
         <div style="display:flex;justify-content:center;gap:10px;margin-top:24px;flex-wrap:wrap;">
           <button type="button" data-svara-exit-cancel="1" ${leaving ? 'disabled' : ''} style="min-width:112px;min-height:42px;padding:10px 20px;border:1px solid rgba(255,255,255,0.18);border-radius:8px;background:#080808;color:#f8fafc;font-size:14px;font-weight:800;cursor:${leaving ? 'default' : 'pointer'};opacity:${leaving ? '0.55' : '1'};">Отказ</button>
           <button type="button" data-svara-exit-confirm="1" ${leaving ? 'disabled' : ''} style="min-width:112px;min-height:42px;padding:10px 20px;border:1px solid rgba(248,113,113,0.7);border-radius:8px;background:rgba(127,29,29,0.88);color:#fee2e2;font-size:14px;font-weight:900;cursor:${leaving ? 'wait' : 'pointer'};opacity:${leaving ? '0.7' : '1'};">${leaving ? 'Напускане...' : 'Напусни'}</button>
@@ -587,6 +595,34 @@ function settingsMountHtml(input: RenderSvaraActiveTableInput): string {
   </div>`
 }
 
+/**
+ * Етап 6 (R27, R30): съобщението по време на двусекундната пауза след напускане при трима/четирима — „Х напусна играта.
+ * Разпределение на чиповете му.“ Публично за всички на масата (и за зрителя); изчезва със сървърния край на паузата.
+ */
+function exitPauseNoticeHtml(input: RenderSvaraActiveTableInput, snapshot: SvaraMatchSnapshotMessage | null): string {
+  const pause = snapshot?.pause
+  if (!snapshot || !pause || pause.distributions.length === 0 || snapshot.result.finished) return ''
+  const text = pause.distributions.map((entry) => `${playerName(input, entry.leaverId)} напусна играта. Разпределение на чиповете му.`).join(' ')
+  return `<div data-svara-exit-pause-notice="1" role="status" style="position:absolute;left:50%;top:${SVARA_TOP_BAR_HEIGHT_PX + 8}px;transform:translateX(-50%);z-index:42;width:max-content;max-width:calc(100% - 24px);box-sizing:border-box;padding:9px 16px;border-radius:12px;border:1px solid rgba(244,201,91,0.7);background:rgba(15,10,3,0.9);color:#fde68a;font-size:14px;font-weight:800;line-height:1.35;text-align:center;box-shadow:0 8px 24px rgba(0,0,0,0.5);pointer-events:none;">${esc(text)}</div>`
+}
+
+/**
+ * Етап 6 (R11, R21): когато ботът играе вместо локалния участник — съобщение и бутон „Върни се в играта“ (текстът и видът
+ * на съобщението на Белот/„Човече“). Само над сукното, под горния бар (изходът остава достъпен — напускането е позволено), прилепено към долния ръб, за да остане масата видима;
+ * изчезва веднага щом сървърът махне заместването. Единственият начин за връщане е бутонът (не възстановяването на връзката).
+ */
+function botTakeoverHtml(input: RenderSvaraActiveTableInput, snapshot: SvaraMatchSnapshotMessage | null, endShown: boolean): string {
+  if (input.spectator || !snapshot || endShown || snapshot.result.finished || snapshot.you.botControlled !== true || snapshot.you.status !== 'active') return ''
+  const disabled = input.actionPending || snapshot.pause != null
+  return `<div data-svara-bot-takeover="1" style="position:absolute;inset:${SVARA_TOP_BAR_HEIGHT_PX + 2}px 0 0 0;z-index:44;display:grid;place-items:end center;padding:12px 12px 14px;box-sizing:border-box;pointer-events:none;">
+    <div role="dialog" aria-live="polite" aria-labelledby="svara-bot-takeover-text" style="pointer-events:auto;width:min(340px, 100%);box-sizing:border-box;background:rgba(15,23,42,0.97);border:1px solid rgba(212,165,32,0.45);border-radius:18px;padding:20px 18px 16px;text-align:center;box-shadow:0 18px 50px rgba(0,0,0,0.6);">
+      <div aria-hidden="true" style="font-size:38px;line-height:1;margin-bottom:10px;">&#129302;</div>
+      <div id="svara-bot-takeover-text" style="color:#f4f8ff;font-size:15px;font-weight:600;line-height:1.5;margin-bottom:16px;">Поради изтичане на времето за реакция,<br>играта беше поета от робот.</div>
+      <button type="button" data-svara-bot-return="1" ${disabled ? 'disabled' : ''} style="min-height:44px;padding:11px 26px;border:none;border-radius:10px;background:linear-gradient(135deg,#f4c95b 0%,#c98f13 100%);color:#000000;font-size:14px;font-weight:900;letter-spacing:0.02em;text-transform:uppercase;cursor:pointer;${disabled ? 'opacity:.55;cursor:not-allowed;' : ''}">Върни се в играта</button>
+    </div>
+  </div>`
+}
+
 export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): string {
   const { table } = input
   // Defensive matchId consistency guard: snapshot/timing се кешират и
@@ -598,7 +634,7 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
   // Отпадане / край на мача (27.11.2026): прозорец над цялата маса с
   // „Към лобито“ (същият изход data-svara-result-exit); изходът — само от
   // сървърните данни (виж resolveSvaraMatchEndOutcome).
-  const matchEndOutcome = resolveSvaraMatchEndOutcome({ snapshot, table, localProfileId: input.localProfileId, eliminatedEarlier: input.matchEnd?.eliminatedEarlier ?? false })
+  const matchEndOutcome = resolveSvaraMatchEndOutcome({ snapshot, table, localProfileId: input.localProfileId, eliminatedEarlier: input.matchEnd?.eliminatedEarlier ?? false, leaverName: snapshot?.result.leftPlayerId ? playerName(input, snapshot.result.leftPlayerId) : null })
   const resultBanner = matchEndOutcome
     ? renderSvaraMatchEndPopupHtml(matchEndOutcome, { animate: input.matchEnd?.animate ?? false, leavePending: input.leavePending, campaignCredit: input.matchEnd?.campaignCredit ?? null })
     : ''
@@ -608,13 +644,15 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
   const actionButtons = deriveSvaraActionButtons(snapshot?.you.betting ?? null, snapshot?.you.looked ?? false, snapshot?.table.entryChips)
   // Приключил мач: няма към какво да се върнеш — само „Изход“.
   const showReturnButton = snapshot?.result.finished !== true && snapshot?.you.status === 'absent' && snapshot?.you.returnPending === false
-  const panel = renderSvaraActionPanelHtml(actionButtons, input.actionPending, showReturnButton)
+  // Етап 6 (R48): по време на двусекундната пауза игровите действия са неактивни (сървърът ги отказва с match_paused).
+  const paused = snapshot?.pause != null
+  const panel = renderSvaraActionPanelHtml(actionButtons, input.actionPending || paused, showReturnButton)
   // Зрител: лентата пази мястото си (същото оформление), но е невидима и неактивна.
   const actionBar = input.spectator
     ? panel.replace('<div data-svara-action-bar="1" style="', '<div data-svara-action-bar="1" data-svara-spectator-hidden="1" aria-hidden="true" style="visibility:hidden;pointer-events:none;')
     : panel
   const decisionWindow = getSvaraDecisionWindow(snapshot, timing, input.serverNow, input.localProfileId)
-  const decisionPending = input.decisionPending ?? input.actionPending
+  const decisionPending = (input.decisionPending ?? input.actionPending) || paused
   const decisionMessage = input.decisionMessage ?? ''
 
   // Без рамка: компактен горен бар и зелено сукно през цялата ширина (като
@@ -629,6 +667,8 @@ export function renderSvaraActiveTable(input: RenderSvaraActiveTableInput): stri
     ${actionBar}
     <div data-svara-decision-mount="1" data-structure-key="${esc(svaraDecisionStructureKey(decisionWindow, decisionPending, decisionMessage))}" style="position:absolute;inset:${SVARA_TOP_BAR_HEIGHT_PX + 2}px 6px 6px;display:grid;place-items:center;pointer-events:none;z-index:40;">${renderSvaraDecisionWindow(decisionWindow, decisionPending, decisionMessage)}</div>
     ${resultBanner}
+    ${exitPauseNoticeHtml(input, snapshot)}
+    ${botTakeoverHtml(input, snapshot, resultBanner !== '')}
     ${settingsMountHtml(input)}
     ${exitConfirmMountHtml(input)}
   </div>`

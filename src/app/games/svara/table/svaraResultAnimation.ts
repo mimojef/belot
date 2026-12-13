@@ -62,12 +62,15 @@ export function computeSvaraResultVisualState(
   // for a removed remainder. Never divide a bank in the client.
   const amount = step.share ?? (step.winners.length === 1 ? step.amount : null)
   if (amount === null || amount <= 0) return { ...base, remainingSteps }
+  // Етап 6 (Р11): плащане към вече напуснал участник (празно място) не се рисува — нито чипове, нито „Печеля X!“.
+  const recipients = [...new Set(step.winners)].filter((playerId) => snapshot.seats.find((seat) => seat.playerId === playerId)?.status !== 'exited')
+  if (recipients.length === 0) return { ...base, remainingSteps }
   return {
     ...base, remainingSteps,
     payout: {
       key: JSON.stringify([snapshot.matchId, round.roundId, step.stepId]),
       step, progress: (elapsed - index * SVARA_PAYOUT_STEP_MS) / SVARA_PAYOUT_STEP_MS,
-      recipients: [...new Set(step.winners)].map((playerId) => ({ playerId, amount })),
+      recipients: recipients.map((playerId) => ({ playerId, amount })),
     },
   }
 }

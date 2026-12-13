@@ -15,6 +15,7 @@ dist-ssr
 # Local Chromium component QA artifacts.
 /tmp/svara-result-browser/
 /tmp/svara-decision-browser/
+/tmp/svara-bot-takeover-browser/
 
 # scripts/deployFrontendAtomic.sh runtime artifacts — DEPLOY_ROOT по
 # подразбиране съвпада с repo checkout-а (/var/www/belot-v2), значи тези

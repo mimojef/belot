@@ -13,7 +13,7 @@
 
 import type { RoomSeatSnapshot, Seat } from '../../../network/createGameServerClient'
 import { renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
-import { createCuttingSeatPanelHtml, renderBidBubble } from '../../../activeRoom/cutting/renderCuttingSeatPanels'
+import { createCuttingSeatPanelHtml, renderBidBubble, renderTournamentBotBadge } from '../../../activeRoom/cutting/renderCuttingSeatPanels'
 import {
   ACTIVE_ROOM_MAX_STAGE_SCALE,
   ACTIVE_ROOM_MIN_STAGE_SCALE,
@@ -61,6 +61,8 @@ export type SvaraBelotSeatCardInput = {
   name: string
   avatarSrc: string
   isBot: boolean
+  /** Етап 6 (R21): заместващ бот управлява мястото — същата жълта значка „БОТ“ като при заместването в Белот; името и аватарът остават. */
+  botControlled?: boolean
   isLocal: boolean
   isDealer: boolean
   /** Таймерът за хода (само при активния играч); key — сменя се с всеки нов ход. */
@@ -178,6 +180,8 @@ export function renderSvaraBelotSeatCardHtml(input: SvaraBelotSeatCardInput): st
       Object.assign(child.style, { left: `${badgeLeft}px`, top: `${badgeTop}px`, right: 'auto', bottom: 'auto' })
     }
   }
+  // Етап 6: значката „БОТ“ (същият компонент като в Белот) — изчезва веднага, щом мястото не е заместено (новото каре е без нея).
+  if (input.botControlled) anchor.insertAdjacentHTML('beforeend', renderTournamentBotBadge(input.slot === 'bottom').replace('data-tournament-bot-badge="1"', 'data-svara-bot-badge="1"'))
   // Ботовете нямат профил — без показалец „ръка“ над аватара.
   const avatarButton = anchor.querySelector<HTMLElement>('[data-profile-seat-btn]')
   if (avatarButton && input.isBot) avatarButton.style.cursor = 'default'

@@ -7906,7 +7906,7 @@ lobby = createLobbyFlowController({
   onSvaraUnwatch: (matchId) => { client.unwatchSvaraTable(matchId) },
   // Подарък в играта на „Свара“ (като onSendLudoGift).
   onSvaraGiftSend: (matchId, recipientProfileId, giftItemId, requestId) => { client.sendSvaraGift(matchId, recipientProfileId, giftItemId, requestId) },
-  onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command) },
+  onSvaraSubmitCommand: (matchId, commandId, expectedRevision, command, context) => { client.submitSvaraCommand(matchId, commandId, expectedRevision, command, context) },
   // Етап 6: текстовият чат и гласът на „Свара“ — след всяко рендериране.
   onSvaraCommunicationRendered: (input) => syncSvaraCommunication(input),
   // Етап 7: текстовият чат и гласът на „Човече“ — чакалнята и долната лента на играта.

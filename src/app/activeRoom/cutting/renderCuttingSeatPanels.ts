@@ -346,7 +346,7 @@ function resolveSeatIdentityForRender(
   }
 }
 
-function renderTournamentBotBadge(isBottomSeat: boolean): string {
+export function renderTournamentBotBadge(isBottomSeat: boolean): string {
   return `
     <div
       data-tournament-bot-badge="1"

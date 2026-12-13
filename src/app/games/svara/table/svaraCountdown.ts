@@ -29,6 +29,8 @@ export const SVARA_DEADLINE_TOTAL_MS: Record<SvaraDeadlineKind, number> = {
   'reveal-display': 3_000,
   'showdown-display': 3_000,
   'payout-display': 1_200,
+  // Етап 6: двусекундната пауза след напускане (R30) — само за общия текст „друг срок“.
+  'exit-pause': 2_000,
 }
 
 /**
@@ -49,6 +51,7 @@ export const SVARA_DEADLINE_LABEL: Record<SvaraDeadlineKind, string> = {
   'reveal-display': 'Публичен показ',
   'showdown-display': 'Сравняване',
   'payout-display': 'Изплащане',
+  'exit-pause': 'Разпределение на чиповете',
 }
 
 /** Последните 5 секунди (или целия срок, ако е по-кратък от 5s) стават червени. */

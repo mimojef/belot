@@ -191,6 +191,7 @@ import type {
   SvaraMatchTimingMessage,
   SvaraPlayerLookedMessage,
   SvaraParticipantCommand,
+  SvaraCommandContext,
 } from '../network/createGameServerClient'
 import type { NicknameHighlightRole } from './roleNicknameColor'
 import { setProfileCustomizationExpiryHandler, type ProfileCustomizationDisplay } from '../profileCustomization/customizationDisplay'
@@ -1138,7 +1139,7 @@ export type CreateLobbyFlowControllerOptions = {
   onSvaraUnwatch?: (matchId: string) => void
   /** Подарък в играта на „Свара“ (като onSendLudoGift) — сървърът проверява участниците и плащането. */
   onSvaraGiftSend?: (matchId: string, recipientProfileId: string, giftItemId: string, requestId: string) => void
-  onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
+  onSvaraSubmitCommand?: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand, context?: SvaraCommandContext) => void
   /** Етап 6: след всяко рендериране на „Свара“ — текстовият чат и гласът се закачат (main.ts). */
   onSvaraCommunicationRendered?: (input: { root: HTMLElement; table: SvaraPublicTable | null; light: boolean }) => void
   /** Етап 7: след всяко рендериране на лобито/чакалнята на „Човече“ — текстовият чат и гласовата лента (main.ts). */
@@ -4542,7 +4543,7 @@ export function createLobbyFlowController(
         onStart: (matchId) => options.onSvaraTableStart?.(matchId),
         onRequestTableState: (matchId) => options.onSvaraTableStateRequest?.(matchId),
         getConnectionEpoch: () => _svaraConnectionEpoch,
-        onSubmitCommand: (matchId, commandId, expectedRevision, command) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command),
+        onSubmitCommand: (matchId, commandId, expectedRevision, command, context) => options.onSvaraSubmitCommand?.(matchId, commandId, expectedRevision, command, context),
         tableInvites: tableInvitesFor('svara'),
         // Наблюдение („Гледай“): за влязъл профил (сървърът проверява достъпа и заключените маси).
         canWatch: () => (options.getAuthSession?.()?.profile?.profileId ?? null) !== null,

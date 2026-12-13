@@ -1132,7 +1132,7 @@ export type ClientMessage =
   | { type: 'watch_svara_table' | 'unwatch_svara_table'; matchId: string; requestId: string }
   /** Подарък в играта — сървърът проверява участниците и плащането (общата услуга). */
   | { type: 'send_svara_gift'; matchId: string; recipientProfileId: string; giftItemId: string; requestId: string }
-  | { type: 'submit_svara_command'; matchId: string; commandId: string; expectedRevision: number; command: SvaraParticipantCommand }
+  | { type: 'submit_svara_command'; matchId: string; commandId: string; expectedRevision: number; context?: SvaraCommandContext; command: SvaraParticipantCommand }
   | {
       // "Играещи"/"Приключили" табове — виж PrivateGamesListMessage.
       type: 'request_private_games_list'
@@ -1383,6 +1383,9 @@ export type SvaraBettingAction =
   | { kind: 'fold' | 'call' | 'all-in' | 'no-bet' | 'stay-blind' }
   | { kind: 'bet' | 'blind-bet'; total: number }
 
+/** Етап 6: идентичността на възможността, за която е командата (от snapshot.you.commandContext). */
+export type SvaraCommandContext = { roundId: string; actionVersion: number }
+
 /** Само тези участнически команди са позволени през submit_svara_command. */
 export type SvaraParticipantCommand =
   | { type: 'look' }
@@ -1423,7 +1426,19 @@ export type SvaraSnapshotSeat = {
   roundContribution: number
   /** Общият бюджет за отсъствие (6 мин за мача): сървърният момент на изчерпване, само докато тече. */
   absenceDeadlineAt?: number
+  /** Етап 6 (само мачове по новите правила): мястото се управлява от заместващ бот — публично за всички. Липсва при стари мачове/сървъри. */
+  botControlled?: boolean
 }
+
+/** Етап 6: разпределянето на чиповете на напусналия (двусекундната пауза) — само представяне; чиповете са вече преместени от сървъра. */
+export type SvaraSnapshotExitDistribution = {
+  leaverId: string
+  free: number
+  transfers: Array<{ playerId: string; amount: number }>
+  remainder: number
+  remainderTo: string | null
+}
+export type SvaraSnapshotPause = { id: string; distributions: SvaraSnapshotExitDistribution[] }
 
 export type SvaraSnapshotAction = {
   playerId: string
@@ -1563,7 +1578,15 @@ export type SvaraMatchSnapshotMessage = {
     betting: SvaraBettingOptions | null
     /** Само за самия победител, докато изборът „Покажи“/„Скрий“ чака. */
     revealChoice: { canDecide: boolean } | null
+    /** Етап 6 (само новите правила): ботът играе вместо играча — показва се „Върни се в играта“. */
+    botControlled?: boolean
+    /** Етап 6 (само новите правила): напускането сега отнема наградата на играча (предупреждението в диалога, R25). */
+    exitForfeitsReward?: boolean
+    /** Етап 6 (само новите правила): идентичността на текущата възможност — връща се в `context` на командата (закъсняла команда, решение 6). */
+    commandContext?: { roundId: string; actionVersion: number } | null
   }
+  /** Етап 6 (само новите правила): двусекундната пауза след напускане; null — няма. */
+  pause?: SvaraSnapshotPause | null
   round: SvaraSnapshotRound | null
   lockedPots: SvaraSnapshotLockedPot[]
   carriedTotal: number
@@ -1575,12 +1598,14 @@ export type SvaraMatchSnapshotMessage = {
     closed: boolean
     winnerId: string | null
     aborted: boolean
-    reason: 'prolonged-absence' | 'all-absent' | null
+    reason: 'prolonged-absence' | 'all-absent' | 'opponent-left' | null
     message: string | null
+    /** Етап 6 (само новите правила): кой е напуснал, когато мачът свърши с 'opponent-left'. */
+    leftPlayerId?: string | null
   }
 }
 
-export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display'
+export type SvaraDeadlineKind = 'dealing' | 'turn' | 'svara-joining' | 'presence-wait' | 'reveal-choice' | 'reveal-display' | 'showdown-display' | 'payout-display' | 'exit-pause'
 export type SvaraDeadlineInfo = { kind: SvaraDeadlineKind; deadlineAt: number; remainingMs: number; playerId: string | null }
 
 export type SvaraLobbyErrorCode =
@@ -1590,6 +1615,8 @@ export type SvaraLobbyErrorCode =
   | 'other_game_commitment' | 'svara_commitment' | 'server_unavailable'
   | 'stale_action' | 'invalid_action' | 'not_your_turn' | 'insufficient_chips' | 'look_required'
   | 'player_absent' | 'dealing_in_progress' | 'insufficient_coins' | 'paid_unavailable'
+  // Етап 6 (новите правила): заместен от бот / двусекундната пауза след напускане.
+  | 'player_bot_controlled' | 'match_paused'
   | 'insufficient_entry_balance' | 'seat_released_insufficient_balance' | 'table_closed_insufficient_balance'
   // Етап 6: гласова маса не може да бъде резервирана — масата не е създадена.
   | 'voice_unavailable'
@@ -4142,7 +4169,7 @@ export type GameServerClient = {
   watchSvaraTable: (matchId: string) => void
   unwatchSvaraTable: (matchId: string) => void
   sendSvaraGift: (matchId: string, recipientProfileId: string, giftItemId: string, requestId: string) => void
-  submitSvaraCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand) => void
+  submitSvaraCommand: (matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand, context?: SvaraCommandContext) => void
   subscribeTournamentMatches: (tournamentId: string, token: string) => void
   unsubscribeTournamentMatches: (tournamentId: string) => void
   requestPrivateGamesList: () => void
@@ -4642,8 +4669,8 @@ export function createGameServerClient(
   function sendSvaraGift(matchId: string, recipientProfileId: string, giftItemId: string, requestId: string): void {
     send({ type: 'send_svara_gift', matchId, recipientProfileId, giftItemId, requestId })
   }
-  function submitSvaraCommand(matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand): void {
-    send({ type: 'submit_svara_command', matchId, commandId, expectedRevision, command })
+  function submitSvaraCommand(matchId: string, commandId: string, expectedRevision: number, command: SvaraParticipantCommand, context?: SvaraCommandContext): void {
+    send({ type: 'submit_svara_command', matchId, commandId, expectedRevision, ...(context ? { context } : {}), command })
   }
   function subscribeTournamentMatches(tournamentId: string, token: string): void {
     send({ type: 'subscribe_tournament_matches', tournamentId, token })
