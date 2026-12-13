@@ -418,6 +418,55 @@ function getWinningSeatEntries(room: ServerRoom, winnerTeam: Team): WinningSeatE
   return entries
 }
 
+/**
+ * Невърнатите queue:<id> дебити (range по индекса на room_id вместо LIKE).
+ * completed_room = има ли запис за завършен мач на свързаната маса за същия
+ * профил.
+ *
+ * Производителност (production 13.12.2026: 86 367 реда, десетки хиляди без
+ * връзка): has_completion е в SELECT списъка и се смята за ВСЕКИ ред.
+ *  - CASE: за ред без връзка (binding.room_id IS NULL) условието
+ *    `completion.room_id = NULL` никога не е истина → резултатът е винаги 0,
+ *    затова подзаявката се пропуска (същият резултат, без работа).
+ *  - INDEXED BY …_room: без статистики (без ANALYZE) SQLite избираше
+ *    idx_belot_match_completion_ledger_profile_id (profile_id=?) и за всеки
+ *    ред обхождаше ЦЯЛАТА история на профила (квадратично). Редовете на
+ *    една маса са единици. Индексът е от миграция 20261016_001; ако липсва,
+ *    prepare() хвърля „no such index“ (виж проверката в
+ *    scripts/checkQueueStakeReconcileQueryPlan.ts).
+ * Резултатите са идентични с предишната заявка (сверено в същия скрипт).
+ */
+export const QUEUE_STAKE_RECONCILE_SELECT_SQL = `
+      SELECT
+        debit.room_id AS queue_scope,
+        debit.profile_id AS profile_id,
+        debit.amount AS amount,
+        debit.created_at AS created_at,
+        binding.room_id AS bound_room_id,
+        CASE
+          WHEN binding.room_id IS NULL THEN 0
+          ELSE EXISTS (
+            SELECT 1 FROM belot_match_completion_ledger AS completion
+              INDEXED BY idx_belot_match_completion_ledger_room
+            WHERE completion.room_id = binding.room_id
+              AND completion.profile_id = debit.profile_id
+          )
+        END AS has_completion
+      FROM match_economy_ledger AS debit
+      LEFT JOIN matchmaking_stake_bindings AS binding
+        ON binding.queue_scope = debit.room_id
+       AND binding.profile_id = debit.profile_id
+      WHERE debit.room_id >= 'queue:' AND debit.room_id < 'queue;'
+        AND debit.entry_type = 'stake_debit'
+        AND NOT EXISTS (
+          SELECT 1 FROM match_economy_ledger AS settled
+          WHERE settled.room_id = debit.room_id
+            AND settled.profile_id IS debit.profile_id
+            AND settled.entry_type IN ('stake_refund', 'winner_payout')
+        )
+      ORDER BY debit.created_at ASC, debit.room_id ASC;
+    `
+
 export async function createMatchEconomyStore(
   databaseFilePath: string,
   options: {
@@ -1268,35 +1317,8 @@ export async function createMatchEconomyStore(
       input.activeRooms.flatMap((room) => room.queueStakes.map((stake) => `${stake.queueScope}\u0000${stake.profileId}`)),
     )
 
-    // Невърнати queue:<id> дебити (range по индекса на room_id вместо LIKE).
-    // completed_room = има ли запис за завършен мач на свързаната маса за
-    // същия профил.
-    const rows = database.prepare(`
-      SELECT
-        debit.room_id AS queue_scope,
-        debit.profile_id AS profile_id,
-        debit.amount AS amount,
-        debit.created_at AS created_at,
-        binding.room_id AS bound_room_id,
-        EXISTS (
-          SELECT 1 FROM belot_match_completion_ledger AS completion
-          WHERE completion.room_id = binding.room_id
-            AND completion.profile_id = debit.profile_id
-        ) AS has_completion
-      FROM match_economy_ledger AS debit
-      LEFT JOIN matchmaking_stake_bindings AS binding
-        ON binding.queue_scope = debit.room_id
-       AND binding.profile_id = debit.profile_id
-      WHERE debit.room_id >= 'queue:' AND debit.room_id < 'queue;'
-        AND debit.entry_type = 'stake_debit'
-        AND NOT EXISTS (
-          SELECT 1 FROM match_economy_ledger AS settled
-          WHERE settled.room_id = debit.room_id
-            AND settled.profile_id IS debit.profile_id
-            AND settled.entry_type IN ('stake_refund', 'winner_payout')
-        )
-      ORDER BY debit.created_at ASC, debit.room_id ASC;
-    `).all() as Array<{
+    // Невърнати queue:<id> дебити — виж QUEUE_STAKE_RECONCILE_SELECT_SQL.
+    const rows = database.prepare(QUEUE_STAKE_RECONCILE_SELECT_SQL).all() as Array<{
       queue_scope: string
       profile_id: ProfileId | null
       amount: number

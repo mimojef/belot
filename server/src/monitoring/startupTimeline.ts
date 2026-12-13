@@ -14,6 +14,9 @@
 // - Само фиксирани label-и; без roomId/profileId/user данни; без DB.
 
 export const STARTUP_TIMELINE_STEPS = [
+  // ПРЕДИ seed-а (module init, преди httpServer.listen): синхронната
+  // класификация на queue залозите. Не влиза в measuredAfterSeedMs.
+  'reconcileOrphanedQueueStakesOnBoot',
   'seedRestoredActiveRooms',
   'runMuteExpirySweep',
   'createTournamentScheduler',
@@ -152,7 +155,7 @@ export function createStartupTimeline(deps: StartupTimelineDeps = {}): StartupTi
     for (const step of STARTUP_TIMELINE_STEPS) {
       const value = stepsMs.get(step)
       steps[step] = value === undefined ? null : round(value)
-      if (value !== undefined && step !== 'seedRestoredActiveRooms') measuredAfterSeedMs += value
+      if (value !== undefined && step !== 'seedRestoredActiveRooms' && step !== 'reconcileOrphanedQueueStakesOnBoot') measuredAfterSeedMs += value
     }
     return {
       totalUntilFirstImmediateMs: totalUntilFirstImmediateMs === null ? null : round(totalUntilFirstImmediateMs),

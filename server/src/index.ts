@@ -5405,6 +5405,7 @@ function getQueueStakesOfRoom(room: ServerRoom): Array<{ queueScope: string; pro
 }
 
 function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
+  const startedAtMs = performance.now()
   try {
     const activeRooms = Object.values(state.rooms).map((room) => ({ roomId: room.id, queueStakes: getQueueStakesOfRoom(room) }))
     for (const room of activeRooms) {
@@ -5419,7 +5420,8 @@ function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
         + ` inActiveRoom=${report.inActiveRoom.length} consumed=${report.consumedByCompletedMatch.length}`
         + ` refundFailed=${report.refundFailed.length} ambiguous=${report.ambiguous.length}`
         + ` (preTracking=${countBy('pre-tracking-debit')} noEpoch=${countBy('no-tracking-epoch')}`
-        + ` boundRoomMissing=${countBy('bound-room-missing-without-completion')} deletedProfile=${countBy('deleted-profile')})`,
+        + ` boundRoomMissing=${countBy('bound-room-missing-without-completion')} deletedProfile=${countBy('deleted-profile')})`
+        + ` durationMs=${Math.round(performance.now() - startedAtMs)}`,
     )
     for (const item of report.refunded) {
       console.log(`[queue-stake-reconcile] refunded scope=${item.queueScope} profile=${item.profileId} amount=${item.amount} debitedAt=${item.debitedAt}`)
@@ -6128,7 +6130,7 @@ let serverState: ServerState = loadPersistedServerState()
 // Етап 3Б.1: СЛЕД възстановяването на активните маси (и техните
 // financialTerms) и ПРЕДИ опашката/връзките да тръгнат — синхронно, при
 // инициализацията. Връща само доказано осиротелите queue:<id> входове.
-reconcileOrphanedQueueStakesOnBoot(serverState)
+startupTimeline.measure('reconcileOrphanedQueueStakesOnBoot', () => reconcileOrphanedQueueStakesOnBoot(serverState))
 // Етап 3Б.2: възстановени, вече приключили маси с невалидни financialTerms,
 // чието задържане не е стигнало до регистъра преди рестарта.
 registerHeldPayoutsForRestoredRoomsOnBoot(serverState)

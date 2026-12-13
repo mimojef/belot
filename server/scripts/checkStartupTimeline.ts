@@ -50,7 +50,7 @@ function manualScheduler() {
 // ─── [1] labels ──────────────────────────────────────────────────────────────
 console.log('\n[1] fixed bounded labels')
 {
-  check('16 fixed labels, unique', STARTUP_TIMELINE_STEPS.length === 16 && new Set(STARTUP_TIMELINE_STEPS).size === 16)
+  check('17 fixed labels, unique', STARTUP_TIMELINE_STEPS.length === 17 && new Set(STARTUP_TIMELINE_STEPS).size === 17)
   check('labels are code identifiers (no IDs)', STARTUP_TIMELINE_STEPS.every((label) => /^[A-Za-z][A-Za-z0-9.]{2,63}$/.test(label)))
   const timeline = createStartupTimeline({ ...manualScheduler(), log: () => {} })
   timeline.measure('room-123' as never, () => 1)
