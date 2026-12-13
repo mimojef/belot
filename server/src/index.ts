@@ -6115,7 +6115,7 @@ const svaraService = await createPersistentSvaraLobby({
   // Етап 5: стратегията на заместващите ботове (Админ → Настройки) — чете се САМО при реалното стартиране на мач по
   // новите правила и се фиксира в състоянието му. Новите правила остават изключени; това само подготвя източника.
   getBotStrategy: () => adminSettingsStore.getSettings().svaraBotStrategy,
-  // Етап 7 (О5): изключвателят на новите правила — важи само в тестова среда (изричен тестов флаг на runtime-а, NODE_ENV≠production).
+  // Етап 7 (О5): изключвателят на новите правила (по подразбиране изключен); чете се наново при всяко стартиране на мач, засяга само новите мачове.
   getBotRulesEnabled: () => adminSettingsStore.getSettings().svaraBotRulesEnabled,
   getPublicProfile: (profileId) => playerProgressStore.getPublicProfile(profileId),
   // Нива и рангове: същият идемпотентен запис като „Не се сърди човече“
@@ -22308,7 +22308,7 @@ async function handleAdminSettingsRequest(
       nextSvaraBotStrategy = rawSvaraBotStrategy as SvaraBotStrategySetting
     }
 
-    // „Свара — нови правила“ (Етап 7, изключвател): само true/false; важи за НОВОзапочнати мачове и само в тестова среда.
+    // „Свара — нови правила“ (Етап 7, изключвател): само true/false; важи само за НОВОзапочнати мачове (започнатите пазят правилата си).
     let nextSvaraBotRulesEnabled: boolean | undefined
     if ('svaraBotRulesEnabled' in body) {
       if (typeof body.svaraBotRulesEnabled !== 'boolean') {

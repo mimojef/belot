@@ -552,7 +552,7 @@ export type AdminSettingsSnapshot = {
   svaraPublicAccessEnabled: boolean
   /** „Свара — стратегия на заместващите ботове“ — default 'aggressive'. SERVER-AUTHORITATIVE; фиксира се при старта на мача, промяната важи само за НОВОзапочнати мачове. */
   svaraBotStrategy: 'cautious' | 'normal' | 'aggressive'
-  /** „Свара — нови правила със заместващи ботове“ — изключвател, default false. SERVER-AUTHORITATIVE; важи за НОВОзапочнати мачове и има ефект само в тестова среда (в production остава изключено). */
+  /** „Свара — нови правила със заместващи ботове“ — изключвател, default false. SERVER-AUTHORITATIVE; важи само за НОВОзапочнати мачове (започнатите пазят правилата си). */
   svaraBotRulesEnabled: boolean
 }
 

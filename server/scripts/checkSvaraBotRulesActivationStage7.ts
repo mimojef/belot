@@ -1,10 +1,10 @@
 /**
- * checkSvaraBotRulesActivationStage7.ts — Етап 7: активиране на новите правила САМО в тестова среда (О5, раздел 25 на
+ * checkSvaraBotRulesActivationStage7.ts — Етап 7/8: активиране на новите правила през админ изключвателя, и в production (О5, раздел 27 на
  * docs/svara-bot-takeover-architecture.md). Реален SQLite, реално хранилище на мачове, реален adminSettingsStore.
  *
  *  [1] изключвателят в админ хранилището: по подразбиране изключен, само булево, само '1' включва, атомарно с останалите
- *  [2] вратата: новите правила само при SVARA_BOT_RULES_TEST=1 И NODE_ENV≠production И включен изключвател И без тестови
- *      ботове; грешка при четене и липсващ източник → старите правила; production runtime по подразбиране → старите
+ *  [2] вратата: новите правила само при включен изключвател (прочетен живо при всеки старт; средата не влияе) И без тестови
+ *      ботове; грешка при четене, различна стойност и липсващ източник → старите правила; runtime по подразбиране → старите
  *  [3] съвместимост: версията се определя при РЕАЛНОТО стартиране и се пази — изключвателят в двете посоки не засяга започнати
  *      мачове; чакаща маса при включване започва по новите (О3); рестарт с друго състояние на изключвателя пази версията и
  *      продължава всеки мач по своите правила (напускане по двете пътеки)
@@ -79,31 +79,39 @@ function start(runtime: ReturnType<typeof createSvaraMatchRuntime>, id: string, 
 await scenario('2. Вратата за новите правила', () => {
   let enabled = true
   const make = (extra: Record<string, unknown> = {}) => createSvaraMatchRuntime({ persistence, getBotRulesEnabled: () => enabled, ...extra })
-  check('тестова среда + включен изключвател → новите правила', withEnv(OPEN, () => start(make(), 'g1')) === 2)
+  const PRODUCTION = { SVARA_BOT_RULES_TEST: undefined, NODE_ENV: 'production' }
+  check('production + включен изключвател → новите правила', withEnv(PRODUCTION, () => start(make(), 'g1')) === 2)
   enabled = false
-  check('изключен изключвател → старите правила', withEnv(OPEN, () => start(make(), 'g2')) === undefined)
+  check('production + изключен изключвател (по подразбиране) → старите правила', withEnv(PRODUCTION, () => start(make(), 'g2')) === undefined)
   enabled = true
-  check('без SVARA_BOT_RULES_TEST → старите правила, дори при включен изключвател', withEnv({ SVARA_BOT_RULES_TEST: undefined, NODE_ENV: 'test' }, () => start(make(), 'g3')) === undefined)
-  check('SVARA_BOT_RULES_TEST=0 → старите правила', withEnv({ SVARA_BOT_RULES_TEST: '0', NODE_ENV: 'test' }, () => start(make(), 'g4')) === undefined)
-  check('NODE_ENV=production → старите правила, дори при SVARA_BOT_RULES_TEST=1 и включен изключвател', withEnv({ SVARA_BOT_RULES_TEST: '1', NODE_ENV: 'production' }, () => start(make(), 'g5')) === undefined)
-  let reads = 0
-  withEnv({ SVARA_BOT_RULES_TEST: '1', NODE_ENV: 'production' }, () => start(make({ getBotRulesEnabled: () => { reads++; return true } }), 'g5b'))
-  check('в production източникът изобщо не се чете', reads === 0, reads)
-  check('източник, който хвърля → старите правила; стартът не е блокиран', withEnv(OPEN, () => start(make({ getBotRulesEnabled: () => { throw new Error('база недостъпна') } }), 'g6')) === undefined)
-  check('източник с различна от булева стойност → старите правила', withEnv(OPEN, () => start(make({ getBotRulesEnabled: () => 1 as never }), 'g7')) === undefined)
-  check('production runtime по подразбиране (без опции) → старите правила', withEnv(OPEN, () => start(createSvaraMatchRuntime({ persistence }), 'g8')) === undefined)
+  check('тестовият флаг и NODE_ENV не влияят: включен изключвател → новите правила във всяка комбинация', [OPEN, { SVARA_BOT_RULES_TEST: undefined, NODE_ENV: 'test' }, { SVARA_BOT_RULES_TEST: '0', NODE_ENV: 'development' }, { SVARA_BOT_RULES_TEST: '1', NODE_ENV: 'production' }].every((env, i) => withEnv(env, () => start(make(), `g3-${i}`)) === 2))
+  enabled = false
+  check('изключен изключвател → старите правила във всяка комбинация на средата', [OPEN, PRODUCTION, { SVARA_BOT_RULES_TEST: '1', NODE_ENV: 'production' }].every((env, i) => withEnv(env, () => start(make(), `g4-${i}`)) === undefined))
+  // Действителната стойност се чете при всяко стартиране на мач (живо), не при създаване на runtime-а и не при други команди.
+  let reads = 0, live = false
+  const counting = make({ getBotRulesEnabled: () => { reads++; return live } })
+  const versions = withEnv(PRODUCTION, () => { const out: Array<2 | undefined> = []; for (const [i, value] of [false, true, false, true].entries()) { live = value; out.push(start(counting, `g5-${i}`)) } return out })
+  check('стойността се чете наново при всеки старт: false,true,false,true → старо,ново,старо,ново', versions.join() === ',2,,2', versions)
+  const readsAfterStarts = reads
+  withEnv(PRODUCTION, () => { counting.executeParticipantCommand('g5-1', { playerId: 'g5-1-b' }, 'noop', { type: 'request-return' }); counting.exportInternalStateForServer('g5-1') })
+  check('започнал мач не чете изключвателя при следващите си команди (версията е фиксирана)', reads === readsAfterStarts, { reads, readsAfterStarts })
+  check('създаването на runtime-а не чете изключвателя', (() => { let n = 0; createSvaraMatchRuntime({ persistence, getBotRulesEnabled: () => { n++; return true } }); return n === 0 })())
+  enabled = true
+  check('източник, който хвърля → старите правила; стартът не е блокиран (и в production)', withEnv(PRODUCTION, () => start(make({ getBotRulesEnabled: () => { throw new Error('база недостъпна') } }), 'g6')) === undefined)
+  check('източник с различна от булева стойност → старите правила', withEnv(PRODUCTION, () => start(make({ getBotRulesEnabled: () => 1 as never }), 'g7')) === undefined)
+  check('production runtime по подразбиране (без източник) → старите правила', withEnv(PRODUCTION, () => start(createSvaraMatchRuntime({ persistence }), 'g8')) === undefined)
   const [bot] = createSvaraTestBotIds(['h1'], 1)
   check('тестов бот на масата → старите правила, дори при включен изключвател', bot !== undefined && isSvaraTestBotId(bot)
-    && withEnv(OPEN, () => start(make({ isNewRulesExcludedParticipant: isSvaraTestBotId }), 'g9', ['h1', bot!])) === undefined)
-  check('без тестови ботове с предиката → новите правила', withEnv(OPEN, () => start(make({ isNewRulesExcludedParticipant: isSvaraTestBotId }), 'g10')) === 2)
-  const withStrategy = withEnv(OPEN, () => { const r = make({ getBotStrategy: () => 'cautious' }); start(r, 'g11'); return r.exportInternalStateForServer('g11') })
+    && withEnv(PRODUCTION, () => start(make({ isNewRulesExcludedParticipant: isSvaraTestBotId }), 'g9', ['h1', bot!])) === undefined)
+  check('без тестови ботове с предиката → новите правила', withEnv(PRODUCTION, () => start(make({ isNewRulesExcludedParticipant: isSvaraTestBotId }), 'g10')) === 2)
+  const withStrategy = withEnv(PRODUCTION, () => { const r = make({ getBotStrategy: () => 'cautious' }); start(r, 'g11'); return r.exportInternalStateForServer('g11') })
   check('стратегията от Етап 5 се фиксира при старта, когато новите правила са включени', withStrategy.rulesVersion === 2 && withStrategy.botStrategy === 'cautious' && typeof withStrategy.botSeed === 'string')
-  const oldState = withEnv(OPEN, () => { enabled = false; const r = make({ getBotStrategy: () => 'cautious' }); start(r, 'g12'); return r.exportInternalStateForServer('g12') })
+  const oldState = withEnv(PRODUCTION, () => { enabled = false; const r = make({ getBotStrategy: () => 'cautious' }); start(r, 'g12'); return r.exportInternalStateForServer('g12') })
   check('старите правила нямат нито едно ново поле', oldState.rulesVersion === undefined && oldState.botStrategy === undefined && oldState.botSeed === undefined && oldState.botControlled === undefined && oldState.departures === undefined)
 })
 
-await scenario('3. Съвместимост със започнатите мачове, чакащите маси и рестарта', () => {
-  withEnv(OPEN, () => {
+await scenario('3. Съвместимост със започнатите мачове, чакащите маси и рестарта (production среда)', () => {
+  withEnv({ SVARA_BOT_RULES_TEST: undefined, NODE_ENV: 'production' }, () => {
     let enabled = false
     const options = () => ({ persistence, getBotRulesEnabled: () => enabled })
     const runtime = createSvaraMatchRuntime(options())
@@ -147,7 +155,7 @@ await scenario('4. Връзки: сървър и панел', () => {
   check('index.ts подава изключвателя от админ настройките', /getBotRulesEnabled:\s*\(\)\s*=>\s*adminSettingsStore\.getSettings\(\)\.svaraBotRulesEnabled/.test(index))
   check('index.ts отказва (400) не-булева стойност и подава валидната към хранилището', /'svaraBotRulesEnabled' in body/.test(index) && /svaraBotRulesEnabled: nextSvaraBotRulesEnabled/.test(index))
   const panel = read('../../src/app/lobby/renderLobbyScreen.ts')
-  check('панелът има избор „Изключени (по подразбиране)“ / „Включени … (само тестова среда)“', panel.includes('name="svaraBotRulesEnabled"') && panel.includes('Изключени (по подразбиране)') && panel.includes('само тестова среда'))
+  check('панелът има избор „Изключени (по подразбиране)“ / „Включени за нови мачове“ (без твърдението „само тестова среда“)', panel.includes('name="svaraBotRulesEnabled"') && panel.includes('Изключени (по подразбиране)') && panel.includes('Включени за нови мачове') && !panel.includes('само тестова среда'))
   const lobby = read('../src/games/svara/createSvaraLobby.ts')
   check('лобито подава предиката за тестовите ботове', /isNewRulesExcludedParticipant:\s*isSvaraTestBotId/.test(lobby))
 })

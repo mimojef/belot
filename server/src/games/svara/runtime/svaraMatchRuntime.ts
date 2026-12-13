@@ -219,9 +219,9 @@ export type SvaraRuntimeOptions = {
   getBotStrategy?: () => SvaraBotStrategy
   /**
    * Етап 7 (О5): изключвателят на новите правила за НОВИ мачове (админ настройка). Решава се в мига на реалното стартиране на мача
-   * (команда в чакалнята) и се записва в състоянието му — започнатите мачове, и след рестарт, пазят версията си. Има ефект САМО в
-   * тестова среда: изрично SVARA_BOT_RULES_TEST=1 И NODE_ENV≠production; иначе — никога, независимо от настройката (fail-closed).
-   * Грешка при четене → изключено. Липсва → без промяна (новите правила само през `botRulesForTests`).
+   * (команда в чакалнята) и се записва в състоянието му — започнатите мачове, и след рестарт, пазят версията си. Източникът е
+   * админ изключвателят (production и тестова среда); по подразбиране той е ИЗКЛЮЧЕН (fail-closed): грешка при четене, липсваща или
+   * различна от `true` стойност → старите правила. Липсва източник → без промяна (новите правила само през `botRulesForTests`).
    */
   getBotRulesEnabled?: () => boolean
   /** Етап 7: участник, с когото мач не може да започне по новите правила (тестовите ботове остават само при старите правила). */
@@ -520,11 +520,10 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   }
   /**
    * Етап 7: версията на правилата за мач, който може да стартира с тази команда. Затворено по подразбиране: новите правила
-   * само при изрично тестово активиране, включен изключвател и участници без тестови ботове.
+   * само при изрично включен админ изключвател (прочетен в мига на старта) и участници без тестови ботове.
    */
   const newRulesAllowed = (state: SvaraMatchState): boolean => {
     if (!options.getBotRulesEnabled) return false
-    if (process.env.NODE_ENV === 'production' || process.env.SVARA_BOT_RULES_TEST !== '1') return false
     if (options.isNewRulesExcludedParticipant && state.seats.some((id) => options.isNewRulesExcludedParticipant!(id))) return false
     try { return options.getBotRulesEnabled() === true } catch { return false }
   }
