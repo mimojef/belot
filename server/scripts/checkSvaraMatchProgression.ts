@@ -104,9 +104,11 @@ const ledgerRows = (matchId: string) => raw.prepare('SELECT profile_id AS id, so
   .all(matchId) as Array<{ id: string; source: string; win: number }>
 const errors: unknown[] = []
 
-function makeLobby(clock: Clock, progression: SvaraProgression | undefined, paid = true) {
+function makeLobby(clock: Clock, progression: SvaraProgression | undefined, paid = true, botRules?: () => boolean) {
   const lobby = createSvaraLobby({ persistence: store, clock, hasOtherGameCommitment: () => false, onError: (e) => errors.push(e),
-    ...(paid ? { paidEconomy: economy } : {}), ...(progression ? { progression } : {}) })
+    ...(paid ? { paidEconomy: economy } : {}), ...(progression ? { progression } : {}),
+    // Продукционният път към „bot rules“ (админ изключвател, прочетен само при старта на мача).
+    ...(botRules ? { getBotRulesEnabled: botRules } : {}) })
   const recovery = lobby.initializeRecovery()
   const frames = new Map<string, any[]>()
   const attach = (id: string) => {
@@ -371,6 +373,64 @@ try {
     t.lobby.shutdown()
     check('нито един запис и нула игри за участниците на стария мач', ledgerRows(oldMatch).length === 0
       && oldPlayers.every((id) => progressOf(id).completed === 0 && progressOf(id).won === 0))
+  }
+
+  console.log('\n[9] Етап 1 (статистика по игри): срив МЕЖДУ двама участници → без загубено начисляване; победа на бот — независимо от настройката за bot rules')
+  {
+    /** Записва точно един участник и после „срива“ (процесът умира между първия и втория запис). */
+    const crashAfterFirst = (): SvaraProgression => {
+      let recorded = 0
+      return {
+        ...realProgression,
+        record(matchId, profileId, didWin) {
+          if (recorded >= 1) throw new Error('process crash between participants (simulated)')
+          recorded++
+          return realProgression.record(matchId, profileId, didWin)
+        },
+      }
+    }
+    for (const mode of ['bot', 'human'] as const) {
+      const A = `x1-${mode}-a`, B = `x1-${mode}-b`
+      profile(A); profile(B)
+      let botRulesOn = true
+      const clock = new Clock()
+      const t1 = makeLobby(clock, crashAfterFirst(), true, () => botRulesOn)
+      t1.attach(A); t1.attach(B)
+      const m = t1.create(A, 2)!
+      t1.join(B, m)
+      check(`[${mode}] мачът е по новите правила (включени от настройката за bot rules при старта)`, store.load(m)?.state.rulesVersion === 2)
+      let winner = A, leaver = B
+      if (mode === 'bot') {
+        clock.advance(25_000) // първият на ход изтича → заместен от бот
+        const controlled = store.load(m)!.state.botControlled ?? []
+        check('[bot] един играч е заместен от бот', controlled.length === 1, controlled)
+        winner = controlled[0] ?? A
+        leaver = winner === A ? B : A
+      }
+      check(`[${mode}] ${leaver} напуска`, t1.command(leaver, m, { type: 'exit' }))
+      check(`[${mode}] мачът приключи`, t1.runUntilFinished(m))
+      const state = store.load(m)!.state
+      check(`[${mode}] победител ${mode === 'bot' ? 'под заместващ бот (byBot)' : 'човек'}`, state.winnerId === winner && state.decidedWinner?.byBot === (mode === 'bot'), { winner: state.winnerId, decided: state.decidedWinner })
+      check(`[${mode}] срив между участниците: записан е точно един, другият чака`, ledgerRows(m).length === 1, ledgerRows(m))
+
+      // „Рестарт“: настройката за bot rules е ИЗКЛЮЧЕНА, без тестов флаг — правилото се чете от записания мач.
+      botRulesOn = false
+      t1.lobby.shutdown()
+      const t2 = makeLobby(new Clock(), realProgression, true, () => false)
+      const rows = ledgerRows(m)
+      check(`[${mode}] след рестарта и двамата са записани точно веднъж`, t2.recovery === 'ready' && rows.length === 2 && progressOf(A).completed === 1 && progressOf(B).completed === 1, rows)
+      check(`[${mode}] победа: ${mode === 'bot' ? 'никой (R23, независимо от изключената настройка)' : 'победителят точно веднъж'}`,
+        progressOf(winner).won === (mode === 'bot' ? 0 : 1) && progressOf(leaver).won === 0
+          && rows.filter((r) => r.win === 1).map((r) => r.id).join() === (mode === 'bot' ? '' : winner), rows)
+      check(`[${mode}] per-game броячите: Свара +1 игра, общите в синхрон`, ['sc', 'c'].length === 2 && [A, B].every((id) => {
+        const r = raw.prepare('SELECT completed_games_count c, won_games_count w, svara_completed_games_count sc, svara_won_games_count sw, belot_completed_games_count bc, ludo_completed_games_count lc FROM profile_progress WHERE profile_id = ?').get(id) as Record<string, number>
+        return r.c === 1 && r.sc === 1 && r.bc === 0 && r.lc === 0 && r.w === r.sw
+      }))
+      t2.lobby.shutdown()
+      const t3 = makeLobby(new Clock(), realProgression, true)
+      check(`[${mode}] повторен рестарт (без настройка) → без промяна`, ledgerRows(m).length === 2 && progressOf(A).completed === 1 && progressOf(B).completed === 1 && progressOf(winner).won === (mode === 'bot' ? 0 : 1))
+      t3.lobby.shutdown()
+    }
   }
 
   check('без неочаквани грешки извън симулираните', errors.every((e) => String(e).includes('[svara-progression]') || String(e).includes('(simulated)')), errors.map(String))

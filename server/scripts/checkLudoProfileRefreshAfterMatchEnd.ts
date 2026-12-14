@@ -166,7 +166,11 @@ check('[S9] Persistence слоят (playerProgressStore.ts / migration / index.t
   const migrationPath = resolve(serverRoot, 'database/migrations/20260927_001_create_profile_completed_game_ledger.sql')
   assert.ok(existsSync(migrationPath), 'migration файлът трябва да продължава да съществува')
   // Call site-ът подава и didWin (виж task-а "Ludo wins" / checkLudoProgressionIntegration.ts [E1]).
-  assert.match(indexTsSrc, /playerProgressStore\.recordCompletedGameForProfile\(\s*snapshot\.matchId,\s*player\.profileId,\s*'ludo_match',\s*player\.color === snapshot\.state\.winnerColor,\s*\)/, 'index.ts-овия Ludo progression call site трябва да продължава да съществува')
+  // Етап 1: index.ts делегира към споделения модул game/ludoMatchProgression.ts, който прилага
+  // правилото за победа (winnerColor И не е бот-контролиран цвят).
+  assert.match(indexTsSrc, /function recordLudoMatchProgression\(snapshot: LudoMatchSnapshot\): boolean \{\s*return recordLudoMatchProgressionWithStore\(playerProgressStore, snapshot\)\s*\}/, 'index.ts-овия Ludo progression call site трябва да продължава да съществува')
+  const ludoProgressionModuleSrc = readFileSync(resolve(serverRoot, 'src/game/ludoMatchProgression.ts'), 'utf8')
+  assert.match(ludoProgressionModuleSrc, /store\.recordCompletedGameForProfile\(\s*snapshot\.matchId,\s*player\.profileId,\s*LUDO_PROGRESSION_SOURCE,\s*didLudoPlayerWinForStats\(snapshot, player\.color\),?\s*\)/, 'споделеният модул трябва да подава didWin')
 })
 
 console.log('\n' + '═'.repeat(75))

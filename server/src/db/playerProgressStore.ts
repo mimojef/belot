@@ -63,16 +63,49 @@ export type RegisteredProfileListRow = {
   email: string | null
 }
 
+// Етап 1 (статистика по игри): ledger source -> игра за отделните броячи. Непознат source
+// (напр. тестов) увеличава само общите броячи, както и преди.
+export type ProfileStatsGame = 'belot' | 'svara' | 'ludo'
+const PROFILE_STATS_GAME_BY_SOURCE: Readonly<Record<string, ProfileStatsGame>> = {
+  belot_match: 'belot',
+  svara_match: 'svara',
+  ludo_match: 'ludo',
+}
+export const BELOT_MATCH_LEDGER_SOURCE = 'belot_match'
+export const PROFILE_STATS_V2_CUTOVER_SETTING_KEY = 'profile_stats_v2_cutover_ms'
+
+/** Резултат от отчитането на Белот мач: кампанийният журнал и (отделно) статистиката. */
+export type BelotMatchRecordOutcome = {
+  /** belot_match_completion_ledger (кампании) — непроменена семантика. */
+  completionLedger: 'written' | 'skipped' | 'failed'
+  /**
+   * true = всички реални участници са трайно отчетени (сега или вече преди това) — безопасно е
+   * да се махне маркерът на финала; false = транзакцията е откатена, нужен е нов опит.
+   */
+  statsRecorded: boolean
+}
+
 export type LudoMatchWinReconciliationPreview = {
   profiles: Array<{ profileId: ProfileId; displayName: string | null; missingWins: number }>
   totalProfiles: number
   totalMissingWins: number
 }
 
-// Кандидати за Ludo win reconciliation — споделено между store-а и read-only
-// preview script-а (scripts/reconcileLudoMatchWins.ts). INNER JOIN към
+// Кандидати за Ludo win reconciliation — САМО read-only диагностика (store-ът и
+// scripts/reconcileLudoMatchWins.ts само ги показват). Решение на собственика: без корекции
+// със задна дата — никой код не променя исторически did_win/won_games_count по тях.
+// INNER JOIN към
 // ledger-а: мач без ledger ред (отпреди 007130f) никога не е кандидат;
 // winner_profile_id IS NULL не може да е равно на profile_id.
+//
+// Етап 1 (статистика по игри): от cutover границата (admin_settings
+// 'profile_stats_v2_cutover_ms') нататък did_win = 0 е ПРАВИЛНОТО състояние — победител,
+// управляван от заместващ бот при приключване, не получава победа, а ludo_room_matches
+// .winner_profile_id пази само кой е бил победител по цвят, не кой го е управлявал. Затова
+// кандидати са само редове, записани ПРЕДИ cutover (хардкоднатото didWin=false от 007130f).
+// Липсваща граница -> подзаявката е NULL -> сравнението не е истина -> 0 кандидати (безопасно).
+// recorded_at е UTC 'YYYY-MM-DD HH:MM:SS' (секундна точност): ред от същата секунда като
+// границата се изключва — неточността е само в посока „не възстановявай“.
 export const LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL = `
   SELECT l.scope_id, l.profile_id
   FROM profile_completed_game_ledger l
@@ -82,6 +115,11 @@ export const LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL = `
     AND l.did_win = 0
     AND m.status = 'finished'
     AND m.winner_profile_id = l.profile_id
+    AND l.recorded_at < strftime(
+      '%Y-%m-%d %H:%M:%S',
+      (SELECT CAST(setting_value AS INTEGER) FROM admin_settings WHERE setting_key = 'profile_stats_v2_cutover_ms') / 1000.0,
+      'unixepoch'
+    )
   ORDER BY l.profile_id, l.scope_id
 `
 
@@ -205,6 +243,14 @@ export type PlayerProgressStore = {
    */
   recordCompletedMatch: (room: ServerRoom) => 'written' | 'skipped' | 'failed'
   /**
+   * Същото отчитане като recordCompletedMatch, но връща и дали СТАТИСТИКАТА (profile_completed_game_ledger
+   * / profile_match_results + общи и per-game броячи + ниво + ELO) е трайно записана за всички
+   * участници. Всички участници на мача се отчитат в ЕДНА транзакция: ledger редът и броячите
+   * никога не се разделят, а при грешка нищо не остава записано (statsRecorded:false -> нов опит).
+   * Не хвърля при грешка в статистиката.
+   */
+  recordCompletedMatchWithStats: (room: ServerRoom) => BelotMatchRecordOutcome
+  /**
    * Минимален, game-agnostic idempotent completed/won game helper (виж
    * task-а "Ludo -> level/rank progression" + "Ludo wins"). За разлика от
    * recordCompletedMatch() (Belot-specific: team/did_win/is_guest_trial,
@@ -231,17 +277,12 @@ export type PlayerProgressStore = {
   /** Read-only: момент (ms, UTC) на най-ранния ledger запис от даден source; null — няма. */
   getEarliestCompletedGameRecordedAt: (source: string) => number | null
   /**
-   * Read-only: Ludo ledger редове (source='ludo_match', did_win=0), чийто
-   * ludo_room_matches ред е finished с winner_profile_id = ledger profile_id.
-   * Ludo мачове без ledger ред (отпреди 007130f) структурно не влизат.
+   * Read-only диагностика (без запис — корекции със задна дата няма): Ludo ledger редове
+   * ПРЕДИ cutover (source='ludo_match', did_win=0), чийто ludo_room_matches ред е finished с
+   * winner_profile_id = ledger profile_id. Ludo мачове без ledger ред (отпреди 007130f)
+   * структурно не влизат.
    */
   previewLudoMatchWinReconciliation: () => LudoMatchWinReconciliationPreview
-  /**
-   * Прилага preview-то: за всеки кандидат did_win 0->1 и won_games_count +1
-   * (completed_games_count не се пипа). Идемпотентно — повторно изпълнение
-   * намира 0 кандидата.
-   */
-  reconcileLudoMatchWins: () => { profilesAffected: number; winsReconciled: number }
   submitPartnerRating: (
     room: ServerRoom,
     raterSeat: Seat,
@@ -943,12 +984,14 @@ export async function createPlayerProgressStore(
 
   // did_win 0->1 guard (миграция 20260928_002) — changes=1 само при
   // първото маркиране; повторно извикване намира did_win=1 -> changes=0.
+  // RETURNING source: per-game печалбата се добавя към играта на САМИЯ ledger ред.
   const markCompletedGameLedgerWinStatement = database.prepare(`
     UPDATE profile_completed_game_ledger
     SET did_win = 1
     WHERE scope_id = ?
       AND profile_id = ?
-      AND did_win = 0;
+      AND did_win = 0
+    RETURNING source;
   `)
 
   const incrementWonGamesStatement = database.prepare(`
@@ -959,9 +1002,43 @@ export async function createPlayerProgressStore(
     WHERE profile_id = ?;
   `)
 
-  const selectLudoMatchWinReconciliationCandidatesStatement = database.prepare(
-    LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL,
-  )
+  // Етап 1: общ + per-game брояч в ЕДИН UPDATE (колоните идват само от фиксирания тип
+  // ProfileStatsGame — никога от вход). Общите стойности остават абсолютни (както преди);
+  // per-game са инкрементални.
+  const profileStatsGames: readonly ProfileStatsGame[] = ['belot', 'svara', 'ludo']
+  const updateProgressForGameStatements = Object.fromEntries(
+    profileStatsGames.map((game) => [
+      game,
+      database.prepare(`
+        UPDATE profile_progress
+        SET
+          completed_games_count = ?,
+          won_games_count = ?,
+          rank_level = ?,
+          ${game}_completed_games_count = ${game}_completed_games_count + 1,
+          ${game}_won_games_count = ${game}_won_games_count + ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE profile_id = ?;
+      `),
+    ]),
+  ) as Record<ProfileStatsGame, ReturnType<SqliteDatabase['prepare']>>
+  const incrementWonGamesForGameStatements = Object.fromEntries(
+    profileStatsGames.map((game) => [
+      game,
+      database.prepare(`
+        UPDATE profile_progress
+        SET
+          won_games_count = won_games_count + 1,
+          ${game}_won_games_count = ${game}_won_games_count + 1,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE profile_id = ?;
+      `),
+    ]),
+  ) as Record<ProfileStatsGame, ReturnType<SqliteDatabase['prepare']>>
+
+  const selectStatsCutoverStatement = database.prepare(`
+    SELECT setting_value FROM admin_settings WHERE setting_key = '${PROFILE_STATS_V2_CUTOVER_SETTING_KEY}' LIMIT 1;
+  `)
 
   const selectLudoMatchWinReconciliationPreviewStatement = database.prepare(
     LUDO_MATCH_WIN_RECONCILIATION_PREVIEW_SQL,
@@ -1843,9 +1920,14 @@ export async function createPlayerProgressStore(
     }
   }
 
+  // Единствената точка, която увеличава „изиграна игра“: общият брояч, per-game броячът (ако
+  // играта е позната), нивото и званието — заедно. Извиква се САМО вътре в отворена транзакция
+  // след успешен идемпотентен гейт (ledger ред / profile_match_results), затова никога не се
+  // вижда „гейт казва записано, броячът не е вдигнат“.
   function incrementCompletedGame(
     profileId: ProfileId,
     didWin: boolean,
+    game: ProfileStatsGame | null,
   ): void {
     ensureProgressStatement.run(profileId)
 
@@ -1856,31 +1938,47 @@ export async function createPlayerProgressStore(
     const wonGamesCount = (row?.won_games_count ?? 0) + (didWin ? 1 : 0)
     const rankLevel = createRankProgressSnapshot(completedGamesCount).rankLevel
 
-    updateProgressStatement.run(
-      completedGamesCount,
-      wonGamesCount,
-      rankLevel,
-      profileId,
-    )
+    if (game === null) {
+      updateProgressStatement.run(
+        completedGamesCount,
+        wonGamesCount,
+        rankLevel,
+        profileId,
+      )
+    } else {
+      updateProgressForGameStatements[game].run(
+        completedGamesCount,
+        wonGamesCount,
+        rankLevel,
+        didWin ? 1 : 0,
+        profileId,
+      )
+    }
     updateProfileRankStatement.run(rankLevel, getRankTitleForLevel(rankLevel), profileId)
   }
 
   // did_win 0->1 + won_games_count +1 за вече съществуващ ledger ред.
-  // Извиква се САМО вътре в отворена транзакция (recordCompletedGameForProfile
-  // / reconcileLudoMatchWins) — UPDATE-ът с `did_win = 0` guard е
-  // idempotency-то: втори път changes=0 и won_games_count не се пипа.
+  // Извиква се САМО вътре в отворена транзакция на recordCompletedGameForProfile
+  // (повторно отчитане на СЪЩИЯ мач) — UPDATE-ът с `did_win = 0` guard е
+  // idempotency-то: втори път няма върнат ред и won_games_count не се пипа.
   // completed_games_count/rank НЕ се пипат (рангът зависи само от completed).
+  // Per-game печалбата следва source-а на самия ledger ред.
   function markExistingLedgerRowAsWin(scopeId: string, profileId: ProfileId): boolean {
-    const markResult = markCompletedGameLedgerWinStatement.run(scopeId, profileId) as {
-      changes?: number
-    }
+    const marked = markCompletedGameLedgerWinStatement.get(scopeId, profileId) as
+      | { source: string }
+      | undefined
 
-    if ((markResult.changes ?? 0) === 0) {
+    if (marked === undefined) {
       return false
     }
 
     ensureProgressStatement.run(profileId)
-    incrementWonGamesStatement.run(profileId)
+    const game = PROFILE_STATS_GAME_BY_SOURCE[marked.source]
+    if (game === undefined) {
+      incrementWonGamesStatement.run(profileId)
+    } else {
+      incrementWonGamesForGameStatements[game].run(profileId)
+    }
     return true
   }
 
@@ -1923,7 +2021,7 @@ export async function createPlayerProgressStore(
       ) as { changes?: number }
 
       if ((insertResult.changes ?? 0) > 0) {
-        incrementCompletedGame(profileId, didWin)
+        incrementCompletedGame(profileId, didWin, PROFILE_STATS_GAME_BY_SOURCE[source] ?? null)
         database.exec('COMMIT;')
         return { ok: true, recorded: true, winRecorded: didWin }
       }
@@ -1967,41 +2065,6 @@ export async function createPlayerProgressStore(
     return toLudoMatchWinReconciliationPreview(rows)
   }
 
-  // Backfill за Ludo мачовете, отчетени от 007130f насам с hardcoded
-  // didWin=false. Кандидатите идват САМО от съществуващи ledger редове
-  // (LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL) — нов ledger ред /
-  // completed +1 тук никога не се създава, затова Ludo мачове отпреди
-  // 007130f остават извън progression-а. Едната транзакция + did_win guard
-  // правят повторното изпълнение no-op.
-  function reconcileLudoMatchWins(): { profilesAffected: number; winsReconciled: number } {
-    try {
-      database.exec('BEGIN IMMEDIATE;')
-      const candidates = selectLudoMatchWinReconciliationCandidatesStatement.all() as Array<{
-        scope_id: string
-        profile_id: string
-      }>
-      const affectedProfileIds = new Set<string>()
-      let winsReconciled = 0
-
-      for (const candidate of candidates) {
-        if (markExistingLedgerRowAsWin(candidate.scope_id, candidate.profile_id)) {
-          affectedProfileIds.add(candidate.profile_id)
-          winsReconciled += 1
-        }
-      }
-
-      database.exec('COMMIT;')
-      return { profilesAffected: affectedProfileIds.size, winsReconciled }
-    } catch (error) {
-      try {
-        database.exec('ROLLBACK;')
-      } catch {
-        // surface the original failure
-      }
-      throw error
-    }
-  }
-
   function getParticipantSkillRating(participant: ServerRoom['seats'][Seat]['participant']): number {
     if (participant === null) return 1000
     if (participant.kind === 'bot') return participant.identity.skillRating ?? 1000
@@ -2014,10 +2077,35 @@ export async function createPlayerProgressStore(
   const countCompletionRowsStatement = database.prepare('SELECT COUNT(*) AS n FROM belot_match_completion_ledger WHERE match_scope = ?;')
 
   function recordCompletedMatch(room: ServerRoom): 'written' | 'skipped' | 'failed' {
+    return recordCompletedMatchWithStats(room).completionLedger
+  }
+
+  // Границата между старото и новото отчитане (виж миграция 20261214_001). Кешира се щом е
+  // прочетена; липсваща/невалидна -> null (caller-ът пада на старите правила и логва).
+  let cachedStatsCutoverMs: number | null = null
+  let missingStatsCutoverLogged = false
+  function getStatsCutoverMs(): number | null {
+    if (cachedStatsCutoverMs !== null) return cachedStatsCutoverMs
+    const row = selectStatsCutoverStatement.get() as { setting_value: string } | undefined
+    const parsed = row === undefined ? Number.NaN : Number(row.setting_value)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      cachedStatsCutoverMs = parsed
+      return parsed
+    }
+    if (!missingStatsCutoverLogged) {
+      missingStatsCutoverLogged = true
+      console.error(
+        `[player-progress] admin_settings.${PROFILE_STATS_V2_CUTOVER_SETTING_KEY} липсва/е невалидна — Белот мачовете се отчитат по старите правила (profile_match_results)`,
+      )
+    }
+    return null
+  }
+
+  function recordCompletedMatchWithStats(room: ServerRoom): BelotMatchRecordOutcome {
     const matchEnded = getRuntimeMatchEnded(room)
 
     if (matchEnded === null) {
-      return 'skipped'
+      return { completionLedger: 'skipped', statsRecorded: true }
     }
     let completionLedger: 'written' | 'skipped' | 'failed' = 'skipped'
 
@@ -2066,8 +2154,21 @@ export async function createPlayerProgressStore(
         ? rawStakeAmount
         : null
 
-    type SeatOutcome = { profileId: ProfileId; team: Team; didWin: boolean; participant: RoomParticipant }
+    // didWin = резултатът на ОТБОРА (кампанийният журнал и ELO — непроменени).
+    // countsAsWin = победа за статистиката: победител, управляван от заместващ бот в мига на
+    // приключването, получава +1 игра, но НЕ победа (върнал се участник под собствен контрол
+    // има controlledByBot=false и получава победа). Каталожните ботове (kind 'bot') не са
+    // „заместващи“ — запазват досегашното третиране.
+    type SeatOutcome = {
+      profileId: ProfileId
+      team: Team
+      didWin: boolean
+      countsAsWin: boolean
+      participant: RoomParticipant
+    }
     const seatOutcomes: SeatOutcome[] = []
+    const finalState = room.game.authoritativeState
+    const finalPlayers = finalState !== null && 'players' in finalState ? finalState.players : null
     for (const seat of SERVER_SEAT_ORDER) {
       const participant = room.seats[seat].participant
       if (participant === null) continue
@@ -2078,7 +2179,10 @@ export async function createPlayerProgressStore(
       if (profileId === null) continue
       if (profileId.startsWith('temp-bot-')) continue
       const team = getTeamBySeat(seat)
-      seatOutcomes.push({ profileId, team, didWin: team === matchEnded.winnerTeam, participant })
+      const didWin = team === matchEnded.winnerTeam
+      const substitutedByBot =
+        participant.kind === 'human' && finalPlayers?.[seat]?.controlledByBot === true
+      seatOutcomes.push({ profileId, team, didWin, countsAsWin: didWin && !substitutedByBot, participant })
     }
 
     if (belotLedgerStakeAmount === null) {
@@ -2124,24 +2228,50 @@ export async function createPlayerProgressStore(
       }
     }
 
-    // ─── profile_match_results + ELO/completed-games — ИЗЦЯЛО непроменено
-    // спрямо pre-Фаза-6.2 кода (виж doc коментара най-отгоре за decoupling
-    // rationale-то). Всяко .run() тук autocommit-ва individually, точно
-    // както преди каквато и да е Фаза 6.2 промяна — "не нарушавай
-    // съществуващите ELO, win-count и economy операции".
-    for (const outcome of seatOutcomes) {
-      const { profileId, team, didWin, participant } = outcome
+    // ─── Статистика (Етап 1): ЕДНА транзакция за всички участници на мача. ───
+    // Гейтът „този мач вече е отчетен ли?“ и увеличаването на броячите (общ + per-game + ниво
+    // + ELO) са в същата транзакция — или всичко, или нищо; при грешка ROLLBACK и
+    // statsRecorded:false (маркерът на финала остава и мачът се довършва без рестарт).
+    //   * endedAt >= cutover: гейт = profile_completed_game_ledger (scope = matchScope на
+    //     КОНКРЕТНИЯ мач, source 'belot_match') -> всеки нов мач (вкл. „Играй пак“ и
+    //     „Преиграй“ в същата стая, където room.id е същото, но stateVersion — различен) се
+    //     отчита точно веднъж.
+    //   * endedAt <  cutover (или липсваща граница): старият гейт profile_match_results
+    //     (room_id, profile_id) — мач, приключил преди внедряването, не се дублира и не се губи.
+    // profile_match_results продължава да се пише (INSERT OR IGNORE) и за новите мачове —
+    // оставя историческата таблица пълна и прави връщане към старата версия безопасно (тя ще
+    // види реда и няма да отчете втори път). ELO е свързано със същия гейт както досега.
+    const cutoverMs = getStatsCutoverMs()
+    const useLedgerGate = cutoverMs !== null && matchEnded.endedAt >= cutoverMs
+    let statsRecorded = false
+    try {
+      database.exec('BEGIN IMMEDIATE;')
+      for (const outcome of seatOutcomes) {
+        const { profileId, team, didWin, countsAsWin, participant } = outcome
 
-      const result = insertMatchResultStatement.run(
-        room.id,
-        profileId,
-        team,
-        didWin ? 1 : 0,
-        room.config.isGuestTrial ? 1 : 0,
-      ) as { changes?: number }
+        // Изтрит (hard delete) профил: няма какво да се отчита; FK грешка би блокирала мача.
+        if (!profileExists(profileId)) continue
 
-      if ((result.changes ?? 0) > 0) {
-        incrementCompletedGame(profileId, didWin)
+        const legacyResult = insertMatchResultStatement.run(
+          room.id,
+          profileId,
+          team,
+          countsAsWin ? 1 : 0,
+          room.config.isGuestTrial ? 1 : 0,
+        ) as { changes?: number }
+
+        const counted = useLedgerGate
+          ? ((insertCompletedGameLedgerStatement.run(
+              matchScope,
+              profileId,
+              BELOT_MATCH_LEDGER_SOURCE,
+              countsAsWin ? 1 : 0,
+            ) as { changes?: number }).changes ?? 0) > 0
+          : (legacyResult.changes ?? 0) > 0
+
+        if (!counted) continue
+
+        incrementCompletedGame(profileId, countsAsWin, 'belot')
 
         if (participant.kind === 'human') {
           // Update ELO skill rating: individual vs opponent team average
@@ -2152,8 +2282,18 @@ export async function createPlayerProgressStore(
           updateSkillRatingStatement.run(newRating, profileId)
         }
       }
+      database.exec('COMMIT;')
+      statsRecorded = true
+    } catch (error) {
+      // Неясен COMMIT или неуспешен ROLLBACK -> 9Д.4В guard; повторният опит е безопасен,
+      // защото гейтът (ledger / profile_match_results) прескача вече отчетените участници.
+      rollbackAfterFailure(database, 'belot match stats', failStopProcess)
+      console.error(
+        `[player-progress] belot match statistics transaction failed, rolled back ENTIRE match room=${room.id} scope=${matchScope} gate=${useLedgerGate ? 'ledger' : 'legacy'}`,
+        error,
+      )
     }
-    return completionLedger
+    return { completionLedger, statsRecorded }
   }
 
   function refreshRatingAggregate(profileId: ProfileId): void {
@@ -2504,11 +2644,11 @@ export async function createPlayerProgressStore(
     seedCatalogBotsIfNeeded,
     refillCatalogBotWallets,
     recordCompletedMatch,
+    recordCompletedMatchWithStats,
     recordCompletedGameForProfile,
     countCompletedGameLedgerRows,
     getEarliestCompletedGameRecordedAt,
     previewLudoMatchWinReconciliation,
-    reconcileLudoMatchWins,
     submitPartnerRating,
     close,
   }

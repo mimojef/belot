@@ -58,6 +58,63 @@ const SMART_MIGRATION_HANDLERS: Record<string, (database: SqliteDatabase) => voi
     applyPendingRegistrationDisplayNameReservationMigration,
 }
 
+// Етап 1 (статистика по игри): миграцията инициализира шестте per-game брояча от вече
+// отчетеното. Тук (САМО в boot-а, в който е приложена) се показват профилите, на които общият
+// брояч не е равен на сбора по игри — стойности не се коригират и не се измислят, а проблемът не
+// се крие. Никога не хвърля: диагностиката не бива да спира стартирането, а миграцията вече е
+// комитната. Един групиран проход по profile_progress (еднократно, без индекси).
+const PROFILE_STATS_V2_MIGRATION_FILE_NAME = '20261214_001_add_per_game_profile_stats_counters.sql'
+
+function reportProfileStatsV2InitMismatches(database: SqliteDatabase): void {
+  try {
+    const rows = database
+      .prepare(`
+        SELECT profile_id, completed_games_count, won_games_count,
+               belot_completed_games_count + svara_completed_games_count + ludo_completed_games_count AS split_completed,
+               belot_won_games_count + svara_won_games_count + ludo_won_games_count AS split_won
+        FROM profile_progress
+        WHERE profile_id NOT LIKE 'temp-bot-%'
+          AND (completed_games_count <> belot_completed_games_count + svara_completed_games_count + ludo_completed_games_count
+            OR won_games_count <> belot_won_games_count + svara_won_games_count + ludo_won_games_count)
+        ORDER BY profile_id
+        LIMIT 20;
+      `)
+      .all() as Array<{
+      profile_id: string
+      completed_games_count: number
+      won_games_count: number
+      split_completed: number
+      split_won: number
+    }>
+    const total = (
+      database
+        .prepare(`
+          SELECT COUNT(*) AS n FROM profile_progress
+          WHERE profile_id NOT LIKE 'temp-bot-%'
+            AND (completed_games_count <> belot_completed_games_count + svara_completed_games_count + ludo_completed_games_count
+              OR won_games_count <> belot_won_games_count + svara_won_games_count + ludo_won_games_count);
+        `)
+        .get() as { n: number }
+    ).n
+    if (total === 0) {
+      console.log('[profile-stats-v2] per-game counters initialised: общите броячи = сбор по игри за всички профили')
+      return
+    }
+    console.error(
+      `[profile-stats-v2] ВНИМАНИЕ: ${total} профила имат общ брояч, различен от сбора по игри ` +
+        `(броячите НЕ са коригирани, виж admin_settings.profile_stats_v2_init_mismatch_profiles). Първите ${rows.length}:`,
+    )
+    for (const row of rows) {
+      console.error(
+        `[profile-stats-v2]   ${row.profile_id}: completed ${row.completed_games_count} vs по игри ${row.split_completed}; ` +
+          `won ${row.won_games_count} vs по игри ${row.split_won}`,
+      )
+    }
+  } catch (error) {
+    console.error('[profile-stats-v2] проверката на началните стойности не успя (миграцията е приложена)', error)
+  }
+}
+
 function getTableColumnTypes(
   database: SqliteDatabase,
   tableName: string,
@@ -641,6 +698,9 @@ export async function ensureServerDatabaseReady(
         insertAppliedMigrationStatement.run(migrationFileName)
         database.exec('COMMIT;')
         appliedCount += 1
+        if (migrationFileName === PROFILE_STATS_V2_MIGRATION_FILE_NAME) {
+          reportProfileStatsV2InitMismatches(database)
+        }
       } catch (error) {
         try {
           database.exec('ROLLBACK;')

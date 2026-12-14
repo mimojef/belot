@@ -917,19 +917,15 @@ await check('[S23] Атомарност на ЦЕЛИЯ мач: грешка н�
   const match1 = makeBelotRoom(`belot-room-${randomUUID()}`, seats, { stakeAmount: 100, winnerTeam: 'A' })
 
   // Същата "top няма profiles ред" причина ПРОВАЛЯ belot_match_completion_ledger's
-  // ВЪТРЕШНО-хванатата (само логната, НЕ препратена нагоре) транзакция И
-  // СЛЕД това profile_match_results's ОТДЕЛНИЯ, непротектиран ([S21]
-  // decoupling) втори loop — последният НЯМА try/catch (pre-съществуващо,
-  // НЕПРОМЕНЕНО поведение — "не нарушавай съществуващите ELO/economy
-  // операции" означава не добавям нова защита там) и затова throw-ва
-  // НАВЪН от recordCompletedMatch. Очакваме точно тоя throw тук — той НЕ е
-  // предмет на тоя тест (bmcl's atomicity вече е решен ПРЕДИ той да се
-  // случи, виж assertions по-долу).
-  assert.throws(
-    () => playerProgressStore.recordCompletedMatch(match1),
-    /FOREIGN KEY constraint failed/,
-    'очаквах FK violation throw от ВТОРИЯ (profile_match_results) loop, pre-съществуващо непротектирано поведение — top никога не е в profiles',
-  )
+  // ВЪТРЕШНО-хванатата (само логната, НЕ препратена нагоре) транзакция.
+  // Етап 1: статистиката (profile_match_results / ledger + броячи + ELO) вече е ЕДНА
+  // транзакция, която ПРЕСКАЧА профил, който не съществува (изтрит по време на мача), вместо
+  // да хвърля FK грешка по средата на отчитането (старото поведение оставяше частично
+  // записани участници и изключение навън). Затова тук НЕ се очаква throw; кампанийният
+  // журнал е 'failed' (за нов опит), а статистиката за останалите участници е записана.
+  const outcome = playerProgressStore.recordCompletedMatchWithStats(match1)
+  assert.equal(outcome.completionLedger, 'failed', 'кампанийният журнал на целия мач е откатен -> failed')
+  assert.equal(outcome.statsRecorded, true, 'статистиката за съществуващите участници е записана; несъществуващият се прескача')
 
   const scope = getRoomStakeLedgerScope(match1)
   const bottomRow = rawDb.prepare(`SELECT 1 FROM belot_match_completion_ledger WHERE match_scope = ? AND profile_id = ?;`).get(scope, seats.bottom)

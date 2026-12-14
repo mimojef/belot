@@ -85,14 +85,15 @@
  *   [E4] Source review — миграцията 20260928_002 добавя did_win
  *        INTEGER NOT NULL DEFAULT 0
  *
- *   [F1] Reconciliation "Shtura": 2 Ludo ledger реда (1 спечелен) ->
- *        preview 1 победа -> apply -> 2 completed / 1 won
- *   [F2] Второ reconciliation изпълнение -> 0 промени
- *   [F3] Finished Ludo мач БЕЗ ledger ред (pre-007130f) -> не се backfill-ва
- *   [F4] winner_profile_id=NULL -> не се пипа
- *   [F5] Loser ledger ред -> не получава win
- *   [F6] Не-Ludo source със същия scope_id -> не се пипа
- *   [F7] Preview е read-only (нищо не се променя)
+ *   [F1] Reconciliation е САМО read-only диагностика (решение на собственика: без корекции
+ *        със задна дата): store-ът няма писащ метод, а скриптът отказва --apply и не пипа базата
+ *   [F2] Прегледът е стабилен и не променя нищо
+ *   [F3] Finished Ludo мач БЕЗ ledger ред (pre-007130f) -> не е кандидат
+ *   [F4] winner_profile_id=NULL -> не е кандидат
+ *   [F5] Loser ledger ред -> не е кандидат
+ *   [F6] Не-Ludo source със същия scope_id -> не е кандидат
+ *   [F7] Прегледът показва точно пре-cutover липсващите победи (и е read-only)
+ *   [F8] Победа, неотчетена след cutover заради бот-контрол -> не е кандидат
  *
  *   [G1] Progression DB failure -> ok:false, rollback, finished snapshot
  *        остава в active_ludo_match_snapshots; следващ recovery записва
@@ -110,12 +111,14 @@ import { strict as assert } from 'node:assert'
 import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { readdirSync, readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
 import { join, resolve, dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { randomUUID } from 'node:crypto'
 import { createPlayerProgressStore } from '../src/db/playerProgressStore.js'
 import { createActiveLudoMatchSnapshotStore } from '../src/db/activeLudoMatchSnapshotStore.js'
+import { recordLudoMatchProgression } from '../src/game/ludoMatchProgression.js'
 import { createLudoMatchRuntime, type LudoMatchSnapshot } from '../src/game/ludoMatchRuntime.js'
 import type { LudoRoom } from '../src/game/ludoRoomsStore.js'
 import type { ServerRoom, Seat, Team } from '../src/core/serverTypes.js'
@@ -381,23 +384,13 @@ await check('[B2] След финала: reconnect()/requestState()/duplicate le
 // ═══════════════════════════════════════════════════════════════════════
 console.log('\n=== C1-C3: end-to-end wiring (runtime finished snapshot -> playerProgressStore) ===')
 
-// Mirror ТОЧНО на server/src/index.ts::recordLudoMatchProgression (викан от
-// onSnapshot И от boot recovery): итерира snapshot.players, вика
-// recordCompletedGameForProfile per player с didWin = color === winnerColor,
-// само когато snapshot.state.status === 'finished'.
+// Реалната реализация (server/src/game/ludoMatchProgression.ts), която index.ts::
+// recordLudoMatchProgression вика от onSnapshot И от boot recovery: итерира snapshot.players,
+// вика recordCompletedGameForProfile per player с didWin = color === winnerColor и цветът не е
+// под бот-контрол, само когато snapshot.state.status === 'finished'. (Преди Етап 1 тук имаше
+// огледално копие; сега се ползва самата функция.)
 function applyProgressionWiring(snapshot: LudoMatchSnapshot): boolean {
-  if (snapshot.state.status !== 'finished') return true
-  let allRecorded = true
-  for (const player of snapshot.players) {
-    const result = store.recordCompletedGameForProfile(
-      snapshot.matchId,
-      player.profileId,
-      'ludo_match',
-      player.color === snapshot.state.winnerColor,
-    )
-    if (!result.ok) allRecorded = false
-  }
-  return allRecorded
+  return recordLudoMatchProgression(store, snapshot)
 }
 
 // Реален forfeit-finished snapshot (loser напуска -> winner остава).
@@ -700,12 +693,19 @@ console.log('\n=== E1-E3: source review ===')
 const projectServerRoot = resolve(process.argv.slice(2).find((a) => a.startsWith('--project-root='))?.slice('--project-root='.length) ?? serverRoot)
 const indexSrc = readFileSync(resolve(projectServerRoot, 'src/index.ts'), 'utf8')
 
-await check('[E1] index.ts::recordLudoMatchProgression вика recordCompletedGameForProfile(..., player.color === winnerColor) само при status===finished', () => {
-  const helperMatch = /function recordLudoMatchProgression\(snapshot: LudoMatchSnapshot\): boolean \{\s*if \(snapshot\.state\.status !== 'finished'\) return true\s*let allRecorded = true\s*for \(const player of snapshot\.players\) \{\s*const result = playerProgressStore\.recordCompletedGameForProfile\(\s*snapshot\.matchId,\s*player\.profileId,\s*'ludo_match',\s*player\.color === snapshot\.state\.winnerColor,\s*\)/.exec(indexSrc)
-  assert.ok(helperMatch, 'очакван е helper, който итерира snapshot.players и подава didWin = player.color === winnerColor')
+const ludoProgressionSrc = readFileSync(resolve(projectServerRoot, 'src/game/ludoMatchProgression.ts'), 'utf8')
+
+await check('[E1] ludoMatchProgression::recordLudoMatchProgression вика recordCompletedGameForProfile(..., didWin) само при status===finished; победата = winnerColor И не е бот-контролиран цвят', () => {
   // [^\n]* strip на коментари — файлът е CRLF, виж коментара в E2.
+  const moduleCode = ludoProgressionSrc.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '')
+  const helperMatch = /export function recordLudoMatchProgression\(\s*store: LudoProgressionStore,\s*snapshot: LudoMatchSnapshot,?\s*\): boolean \{\s*if \(snapshot\.state\.status !== 'finished'\) return true\s*let allRecorded = true\s*for \(const player of snapshot\.players\) \{\s*const result = store\.recordCompletedGameForProfile\(\s*snapshot\.matchId,\s*player\.profileId,\s*LUDO_PROGRESSION_SOURCE,\s*didLudoPlayerWinForStats\(snapshot, player\.color\),?\s*\)/.exec(moduleCode)
+  assert.ok(helperMatch, 'очакван е helper, който итерира snapshot.players и подава didWin = didLudoPlayerWinForStats(...)')
+  assert.ok(/snapshot\.botControlledColors\.includes\(color\)/.test(moduleCode) && /return color === snapshot\.state\.winnerColor && !botControlled/.test(moduleCode), 'победата изисква winnerColor И цвят, който не е под бот-контрол')
+  assert.ok(/LUDO_PROGRESSION_SOURCE = 'ludo_match'/.test(moduleCode))
+  // index.ts само делегира (без собствена копие на правилото).
   const codeOnly = indexSrc.replace(/\/\/[^\n]*/g, '')
-  assert.ok(!/recordCompletedGameForProfile\([^)]*'ludo_match',\s*false\s*\)/.test(codeOnly), 'hardcoded didWin=false не бива да съществува')
+  assert.ok(/function recordLudoMatchProgression\(snapshot: LudoMatchSnapshot\): boolean \{\s*return recordLudoMatchProgressionWithStore\(playerProgressStore, snapshot\)\s*\}/.test(codeOnly), 'index.ts::recordLudoMatchProgression трябва да делегира към споделения модул')
+  assert.ok(!/recordCompletedGameForProfile\([^)]*'ludo_match',\s*false\s*\)/.test(codeOnly + moduleCode), 'hardcoded didWin=false не бива да съществува')
 })
 
 await check('[E2] onSnapshot И boot recovery викат recordLudoMatchProgression ПРЕДИ markMatchRemoved; единствен store call site', () => {
@@ -713,7 +713,9 @@ await check('[E2] onSnapshot И boot recovery викат recordLudoMatchProgress
   // специално.
   const codeOnly = indexSrc.replace(/\/\/[^\n]*/g, '')
   const storeCalls = codeOnly.match(/playerProgressStore\.recordCompletedGameForProfile\(/g) ?? []
-  assert.equal(storeCalls.length, 1, 'recordCompletedGameForProfile трябва да се вика само от recordLudoMatchProgression')
+  assert.equal(storeCalls.length, 0, 'index.ts не вика recordCompletedGameForProfile директно за Ludo — само през споделения модул')
+  const moduleStoreCalls = ludoProgressionSrc.replace(/\/\/[^\n]*/g, '').match(/store\.recordCompletedGameForProfile\(/g) ?? []
+  assert.equal(moduleStoreCalls.length, 1, 'recordCompletedGameForProfile трябва да се вика само от recordLudoMatchProgression (модула)')
 
   // Етап 9Д.3Г: onSnapshot, boot recovery и периодичното довършване минават през
   // completeLudoFinishedMatch — прогресът е ПРЕДИ почистването, а почистването е
@@ -732,7 +734,7 @@ await check('[E2] onSnapshot И boot recovery викат recordLudoMatchProgress
   const recoveryStart = codeOnly.indexOf('for (const persisted of restoredLudoMatches) {')
   assert.ok(recoveryStart >= 0 && codeOnly.indexOf('completeLudoFinishedMatch(persisted, null)', recoveryStart) > recoveryStart, 'boot recovery ползва общото довършване')
 
-  const helperBody = codeOnly.slice(codeOnly.indexOf('function recordLudoMatchProgression('), codeOnly.indexOf('function resolveLudoDurableFinishedAt('))
+  const helperBody = ludoProgressionSrc.replace(/\/\/[^\n]*/g, '')
   assert.ok(/if \(!result\.ok\) allRecorded = false/.test(helperBody), 'helper-ът трябва да връща false при ok:false')
 })
 
@@ -789,9 +791,14 @@ function reconInsertLudoMatch(matchId: string, playerIds: string[], winnerProfil
     .run(matchId, `room-${matchId}`, status, JSON.stringify(playerIds.map((profileId) => ({ profileId }))), winnerProfileId, status)
 }
 
-// Симулира 007130f поведението: ledger ред + completed +1, did_win=0.
+// Симулира 007130f поведението: ledger ред + completed +1, did_win=0 — и ред, записан ПРЕДИ
+// cutover границата на Етап 1 (единствените, които reconciliation-ът вижда; редове след
+// границата с did_win=0 са правилни, напр. бот-контролиран победител — виж [F8]).
 function reconRecordLegacyLudoCompletion(matchId: string, profileId: string, source = 'ludo_match'): void {
   reconStore.recordCompletedGameForProfile(matchId, profileId, source, false)
+  reconDb
+    .prepare(`UPDATE profile_completed_game_ledger SET recorded_at = '2026-01-01 00:00:00' WHERE scope_id = ? AND profile_id = ?`)
+    .run(matchId, profileId)
 }
 
 function reconGetProgress(profileId: string): ProgressRow {
@@ -838,8 +845,9 @@ reconRecordLegacyLudoCompletion('recon-match-null-winner', nullWinnerPlayerB)
 reconInsertLudoMatch('recon-match-other-source', [otherSourcePlayer], otherSourcePlayer)
 reconRecordLegacyLudoCompletion('recon-match-other-source', otherSourcePlayer, 'other_source')
 
-await check('[F7] Preview е read-only и показва точно липсващите победи', () => {
-  const before = reconSnapshotTables()
+const reconBefore = reconSnapshotTables()
+
+await check('[F7] Прегледът показва точно пре-cutover липсващите победи и е read-only', () => {
   const preview = reconStore.previewLudoMatchWinReconciliation()
   assert.deepEqual(preview, {
     profiles: [
@@ -849,45 +857,70 @@ await check('[F7] Preview е read-only и показва точно липсва
     totalProfiles: 2,
     totalMissingWins: 2,
   })
-  assert.equal(reconSnapshotTables(), before, 'preview не бива да променя DB')
+  assert.equal(reconSnapshotTables(), reconBefore, 'preview не бива да променя DB')
 })
 
-await check('[F1] Reconciliation "Shtura": 2 completed / 0 won -> 2 completed / 1 won', () => {
-  assert.deepEqual(reconGetProgress(shtura), { completed_games_count: 2, won_games_count: 0 }, 'изходно състояние като в production')
-  const result = reconStore.reconcileLudoMatchWins()
-  assert.deepEqual(result, { profilesAffected: 2, winsReconciled: 2 })
-  assert.deepEqual(reconGetProgress(shtura), { completed_games_count: 2, won_games_count: 1 })
-  assert.deepEqual(reconGetProgress(moriss), { completed_games_count: 1, won_games_count: 1 })
-  assert.deepEqual(reconGetProgress(trento), { completed_games_count: 1, won_games_count: 0 })
+await check('[F1] Няма писащ reconcile: store-ът не го предлага; --apply на скрипта отказва и не променя базата', () => {
+  assert.equal('reconcileLudoMatchWins' in (reconStore as object), false, 'store.reconcileLudoMatchWins трябва да не съществува')
+  assert.deepEqual(reconGetProgress(shtura), { completed_games_count: 2, won_games_count: 0 }, 'историческият брояч остава непроменен')
+  assert.deepEqual(reconGetProgress(moriss), { completed_games_count: 1, won_games_count: 0 })
+  // Реален процес: --apply (без работещ сървър заключването се получава) -> отказ, изход 1, DB непроменена.
+  const reconcileScript = resolve(serverRoot, 'scripts/reconcileLudoMatchWins.ts')
+  const run = spawnSync(process.execPath, ['--import', 'tsx', reconcileScript, `--db=${reconDbPath}`, '--apply'], { cwd: serverRoot, encoding: 'utf8', timeout: 120_000 })
+  assert.equal(run.status, 1, `изход 1, получен ${run.status}: ${run.stdout}${run.stderr}`)
+  assert.ok(`${run.stdout}${run.stderr}`.includes('--apply е изключен'), 'ясно съобщение за отказ')
+  assert.deepEqual(reconGetProgress(shtura), { completed_games_count: 2, won_games_count: 0 })
+  assert.equal(reconSnapshotTables(), reconBefore, 'таблиците са същите')
+  const pending = reconDb.prepare(`SELECT COUNT(*) n FROM profile_completed_game_ledger WHERE source = 'ludo_match' AND did_win = 0`).get() as { n: number }
+  assert.ok(pending.n >= 2, 'ledger редовете с did_win=0 са недокоснати')
+  // Прегледът (без --apply) през реален процес: изход 0 и пак без промяна.
+  const preview = spawnSync(process.execPath, ['--import', 'tsx', reconcileScript, `--db=${reconDbPath}`], { cwd: serverRoot, encoding: 'utf8', timeout: 120_000 })
+  assert.equal(preview.status, 0, `${preview.stdout}${preview.stderr}`)
+  assert.equal(reconSnapshotTables(), reconBefore)
 })
 
-await check('[F2] Второ reconciliation изпълнение -> 0 промени', () => {
-  const before = reconSnapshotTables()
-  assert.deepEqual(reconStore.reconcileLudoMatchWins(), { profilesAffected: 0, winsReconciled: 0 })
-  assert.equal(reconSnapshotTables(), before)
-  assert.equal(reconStore.previewLudoMatchWinReconciliation().totalMissingWins, 0)
+await check('[F2] Повторен преглед -> същият резултат, нищо не се променя', () => {
+  assert.equal(reconStore.previewLudoMatchWinReconciliation().totalMissingWins, 2)
+  assert.equal(reconSnapshotTables(), reconBefore)
 })
 
-await check('[F3] Finished Ludo мач без ledger ред (pre-007130f) -> НЕ се backfill-ва', () => {
+await check('[F3] Finished Ludo мач без ledger ред (pre-007130f) -> не е кандидат и не се създава ledger', () => {
   assert.deepEqual(reconGetProgress(preOldMatchPlayer), { completed_games_count: 0, won_games_count: 0 })
   const ledgerRows = reconDb.prepare(`SELECT COUNT(*) AS n FROM profile_completed_game_ledger WHERE scope_id = 'recon-match-pre-007130f'`).get() as { n: number }
-  assert.equal(ledgerRows.n, 0, 'reconciliation не бива да създава нови ledger редове')
+  assert.equal(ledgerRows.n, 0)
+  assert.ok(!reconStore.previewLudoMatchWinReconciliation().profiles.some((row) => row.profileId === preOldMatchPlayer))
 })
 
-await check('[F4] winner_profile_id = NULL -> не се пипа', () => {
-  assert.deepEqual(reconGetProgress(nullWinnerPlayerA), { completed_games_count: 1, won_games_count: 0 })
-  assert.deepEqual(reconGetProgress(nullWinnerPlayerB), { completed_games_count: 1, won_games_count: 0 })
+await check('[F4] winner_profile_id = NULL -> не е кандидат', () => {
+  const ids = reconStore.previewLudoMatchWinReconciliation().profiles.map((row) => row.profileId)
+  assert.ok(!ids.includes(nullWinnerPlayerA) && !ids.includes(nullWinnerPlayerB))
 })
 
-await check('[F5] Loser ledger ред -> не получава win', () => {
+await check('[F5] Loser ledger ред -> не е кандидат', () => {
   const loserRow = reconDb.prepare(`SELECT did_win FROM profile_completed_game_ledger WHERE scope_id = 'recon-match-1' AND profile_id = ?`).get(trento) as { did_win: number }
   assert.equal(loserRow.did_win, 0)
-  const shturaLoss = reconDb.prepare(`SELECT did_win FROM profile_completed_game_ledger WHERE scope_id = 'recon-match-2' AND profile_id = ?`).get(shtura) as { did_win: number }
-  assert.equal(shturaLoss.did_win, 0)
+  assert.ok(!reconStore.previewLudoMatchWinReconciliation().profiles.some((row) => row.profileId === trento))
 })
 
-await check('[F6] Не-Ludo source със същия scope_id -> не се пипа', () => {
-  assert.deepEqual(reconGetProgress(otherSourcePlayer), { completed_games_count: 1, won_games_count: 0 })
+await check('[F6] Не-Ludo source със същия scope_id -> не е кандидат', () => {
+  assert.ok(!reconStore.previewLudoMatchWinReconciliation().profiles.some((row) => row.profileId === otherSourcePlayer))
+})
+
+await check('[F8] Победа, неотчетена СЛЕД cutover заради бот-контрол (did_win=0, winner_profile_id = същият профил) -> не е кандидат; нищо не се променя', () => {
+  const botWinner = 'recon-bot-controlled-winner'
+  const other = 'recon-bot-controlled-other'
+  reconInsertProfile(botWinner, 'BotWinner')
+  reconInsertProfile(other, 'BotOther')
+  reconInsertLudoMatch('recon-match-bot-winner', [botWinner, other], botWinner)
+  const snapshot = {
+    matchId: 'recon-match-bot-winner',
+    players: [{ profileId: botWinner, color: 'red' }, { profileId: other, color: 'blue' }],
+    state: { status: 'finished', winnerColor: 'red' },
+    botControlledColors: ['red'],
+  } as unknown as LudoMatchSnapshot
+  assert.equal(recordLudoMatchProgression(reconStore, snapshot), true)
+  assert.deepEqual(reconGetProgress(botWinner), { completed_games_count: 1, won_games_count: 0 })
+  assert.equal(reconStore.previewLudoMatchWinReconciliation().totalMissingWins, 2, 'бот-победата след cutover не влиза в прегледа')
 })
 
 reconDb.close()
@@ -1004,6 +1037,37 @@ await check('[G3] Частичен fail (само победителят) -> г�
   assert.deepEqual(getProgress(profileLoser), { completed_games_count: 1, won_games_count: 0 }, 'губещият НЕ получава второ +1')
   assert.deepEqual(getProgress(profileWinner), { completed_games_count: 1, won_games_count: 1 })
   assert.ok(!isSnapshotRetained(finished.matchId))
+})
+
+await check('[G5] Срив между двамата участници + победител под заместващ бот: recovery от записания snapshot довършва липсващия БЕЗ победа и без второ +1', () => {
+  const profileWinner = `ludo-g5-winner-${randomUUID()}`
+  const profileLoser = `ludo-g5-loser-${randomUUID()}`
+  insertProfile(profileWinner, 'G5 Winner')
+  insertProfile(profileLoser, 'G5 Loser')
+  const real = createForfeitFinishedSnapshot('g5', profileWinner, profileLoser)
+  const winnerColor = real.state.winnerColor
+  assert.ok(winnerColor !== null)
+  // Победителят е под заместващ бот в мига на приключването (както го пази runtime-ът в snapshot-а).
+  const finished = { ...real, botControlledColors: [winnerColor!] } as LudoMatchSnapshot
+  const clearFailure = injectLedgerFailure(profileWinner)
+  try {
+    assert.equal(applyFinishedLifecycle(finished, { persist: true }), false, 'записът на победителя пропада')
+  } finally {
+    clearFailure()
+  }
+  assert.deepEqual(getProgress(profileLoser), { completed_games_count: 1, won_games_count: 0 }, 'първият участник е записан')
+  assert.deepEqual(getProgress(profileWinner), { completed_games_count: 0, won_games_count: 0 }, 'вторият още не')
+  assert.ok(isSnapshotRetained(finished.matchId), 'snapshot-ът остава за възстановяване')
+  const persisted = snapshotStore.loadActiveMatches().find((snapshot) => snapshot.matchId === finished.matchId)
+  assert.deepEqual([...(persisted?.botControlledColors ?? [])], [winnerColor], 'бот-контролът при край е записан в snapshot-а')
+
+  simulateBootRecovery()
+  assert.deepEqual(getProgress(profileLoser), { completed_games_count: 1, won_games_count: 0 }, 'без второ +1')
+  assert.deepEqual(getProgress(profileWinner), { completed_games_count: 1, won_games_count: 0 }, 'игра — да; победа — не (бот-управляван победител)')
+  assert.equal(getLedgerDidWin(finished.matchId, profileWinner), 0)
+  assert.ok(!isSnapshotRetained(finished.matchId))
+  simulateBootRecovery()
+  assert.deepEqual(getProgress(profileWinner), { completed_games_count: 1, won_games_count: 0 }, 'повторен boot -> без промяна')
 })
 
 await check('[G4] Изтрит (hard delete) profile -> ok:true no-op, не блокира премахването на snapshot-а', () => {

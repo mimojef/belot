@@ -539,6 +539,7 @@ import {
   PRIVATE_ROOM_CO_PLAY_REJECTION,
 } from './game/privateRoomsStore.js'
 import { createLudoRoomsStore, type LudoRoom } from './game/ludoRoomsStore.js'
+import { recordLudoMatchProgression as recordLudoMatchProgressionWithStore } from './game/ludoMatchProgression.js'
 import { createLudoMatchRuntime, type LudoMatchSnapshot, type LudoPersistOutcome, type LudoSettlementHold, type LudoSettlementHoldReason, type LudoVerifyOutcome } from './game/ludoMatchRuntime.js'
 import type {
   PrivateRoom,
@@ -5925,10 +5926,15 @@ function persistLeaveWithPenalty(candidate: ServerRoom, profileId: string, stake
 function completeBelotFinalSettlement(
   room: ServerRoom,
   completionLedger: 'written' | 'skipped' | 'failed',
+  statsRecorded: boolean,
   payoutSettled: boolean,
   source: 'live' | 'recovery',
 ): 'settled' | 'pending' {
-  if (completionLedger !== 'failed' && payoutSettled) {
+  // Етап 1: маркерът се маха само когато са трайно записани И кампанийният журнал, И
+  // статистиката (ledger + броячи, една транзакция) И финансовата част. Изплащането НЕ зависи
+  // от статистиката (вижте completeBelotFinalFromMarker) — провал в статистиката никога не
+  // задържа или дублира пари, само оставя маркера за нов опит.
+  if (completionLedger !== 'failed' && statsRecorded && payoutSettled) {
     try {
       activeRoomSnapshotStore.removeSettledFinal(room.id, room.game.stateVersion)
       if (source === 'recovery') console.warn(`[belot-settlement] final settled without restart scope=${room.id}:v${room.game.stateVersion}`)
@@ -5938,7 +5944,7 @@ function completeBelotFinalSettlement(
     }
   }
   if (source === 'live') {
-    console.error(`[belot-settlement] final NOT settled scope=${room.id}:v${room.game.stateVersion} completionLedger=${completionLedger} payoutSettled=${payoutSettled} — kept for completion without restart`)
+    console.error(`[belot-settlement] final NOT settled scope=${room.id}:v${room.game.stateVersion} completionLedger=${completionLedger} statsRecorded=${statsRecorded} payoutSettled=${payoutSettled} — kept for completion without restart`)
   }
   ensureHeldPayoutRegistrationRetryTimer()
   return 'pending'
@@ -5952,8 +5958,11 @@ function completeBelotFinalFromMarker(final: PendingRoomFinal): 'settled' | 'pen
     return 'pending'
   }
   let completionLedger: 'written' | 'skipped' | 'failed' = 'failed'
+  let statsRecorded = false
   try {
-    completionLedger = playerProgressStore.recordCompletedMatch(room)
+    const outcome = playerProgressStore.recordCompletedMatchWithStats(room)
+    completionLedger = outcome.completionLedger
+    statsRecorded = outcome.statsRecorded
   } catch (error) {
     console.error(`[belot-settlement] completion ledger failed scope=${final.roomId}:v${final.stateVersion}`, error)
   }
@@ -5965,7 +5974,7 @@ function completeBelotFinalFromMarker(final: PendingRoomFinal): 'settled' | 'pen
       enqueueHeldPayoutRegistrationRetry(payoutResult.held.record, payoutResult.held.error)
     }
   }
-  return completeBelotFinalSettlement(room, completionLedger, payoutSettled, 'recovery')
+  return completeBelotFinalSettlement(room, completionLedger, statsRecorded, payoutSettled, 'recovery')
 }
 
 const belotSettlementScanner = createBelotSettlementScanner({
@@ -8141,9 +8150,13 @@ function verifyLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoVerifyOutcom
 // от playerProgressStore.recordCompletedMatch()'s temp-bot-* skip.
 // Forfeit-нал играч (leftColors) остава в snapshot.players до собствения
 // си пост-финален "leave" ack (виж ludoMatchRuntime.ts::leave() doc
-// коментара "display roster != active membership") — по аналогия с
-// Belot's controlledByBot, умишлено НЕ филтрираме по leftColors/
-// botControlledColors тук. Победителят е winnerColor — при forfeit
+// коментара "display roster != active membership") — затова НЕ се филтрира
+// по leftColors: всеки реален участник получава +1 изиграна игра.
+// Етап 1 (статистика по игри): победител, чийто цвят е под управление на
+// заместващ бот В МИГА на приключването (snapshot.botControlledColors —
+// състоянието при финала, не се променя след него), получава +1 игра, но НЕ
+// победа; върнал се играч под собствен контрол (цветът не е в списъка)
+// получава победа. Победителят е winnerColor — при forfeit
 // ludoEngineReducer го задава на последния останал играч.
 // Вика се и от normal finish (onSnapshot), и от boot recovery за вече
 // finished snapshot — идемпотентно (ledger PRIMARY KEY + did_win), затова
@@ -8152,19 +8165,10 @@ function verifyLudoMatchCandidate(snapshot: LudoMatchSnapshot): LudoVerifyOutcom
 // caller-ите тогава НЕ махат finished snapshot-а (markMatchRemoved), за да
 // може следващият boot recovery да довърши записа. Всички участници се
 // опитват независимо от предишен fail.
+// Реализацията (вкл. правилото за победа) е в game/ludoMatchProgression.ts — споделена с
+// проверките, без огледално копие.
 function recordLudoMatchProgression(snapshot: LudoMatchSnapshot): boolean {
-  if (snapshot.state.status !== 'finished') return true
-  let allRecorded = true
-  for (const player of snapshot.players) {
-    const result = playerProgressStore.recordCompletedGameForProfile(
-      snapshot.matchId,
-      player.profileId,
-      'ludo_match',
-      player.color === snapshot.state.winnerColor,
-    )
-    if (!result.ok) allRecorded = false
-  }
-  return allRecorded
+  return recordLudoMatchProgressionWithStore(playerProgressStore, snapshot)
 }
 
 /**
@@ -9109,12 +9113,15 @@ async function tickRoomGameRuntimes(): Promise<void> {
 
           // Етап 9Д.4В: статусите на финансовата част — за махане на маркера.
           let completionLedgerStatus = 'failed' as 'written' | 'skipped' | 'failed'
+          let statsRecorded = false
           let payoutSettled = room.config.isGuestTrial === true || isTournamentMatchRoom(room)
           runMatchCompletionSideEffect(
             'record-completed-match',
             room.id,
             () => {
-              completionLedgerStatus = playerProgressStore.recordCompletedMatch(room)
+              const outcome = playerProgressStore.recordCompletedMatchWithStats(room)
+              completionLedgerStatus = outcome.completionLedger
+              statsRecorded = outcome.statsRecorded
             },
           )
           runMatchCompletionSideEffect(
@@ -9230,7 +9237,7 @@ async function tickRoomGameRuntimes(): Promise<void> {
           )
           // Етап 9Д.4В: маркерът на финала се маха САМО след completion ledger
           // + изплащане/задържане; иначе остава за довършване без рестарт.
-          completeBelotFinalSettlement(room, completionLedgerStatus, payoutSettled, 'live')
+          completeBelotFinalSettlement(room, completionLedgerStatus, statsRecorded, payoutSettled, 'live')
       }
 
       if (applyResult.kind === 'persist_failed' && workerPersistOutcome === 'unknown') {

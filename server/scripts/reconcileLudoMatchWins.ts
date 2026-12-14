@@ -1,29 +1,27 @@
 /**
- * reconcileLudoMatchWins.ts
+ * reconcileLudoMatchWins.ts — САМО read-only диагностика.
  *
- * Backfill за Ludo победите, пропуснати от 007130f (recordCompletedGameForProfile
- * записваше Ludo мачовете с hardcoded didWin=false).
+ * Показва Ludo победите, пропуснати от 007130f (recordCompletedGameForProfile записваше Ludo
+ * мачовете с hardcoded didWin=false). Решение на собственика (Етап 1, статистика по игри):
+ * БЕЗ корекции със задна дата — скриптът никога не променя исторически броячи; --apply
+ * отказва (изход 1). Новите мачове се отчитат правилно от самото начало (победител под
+ * заместващ бот: игра без победа), затова от cutover нататък did_win=0 не е пропуск.
  *
- * Кандидати (виж LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL в
- * playerProgressStore.ts): съществуващ profile_completed_game_ledger ред със
- * source='ludo_match', did_win=0, чийто ludo_room_matches ред е finished с
- * winner_profile_id = ledger.profile_id. Ludo мачове без ledger ред (отпреди
- * 007130f) не се добавят; completed_games_count не се пипа.
+ * Кандидати (виж LUDO_MATCH_WIN_RECONCILIATION_CANDIDATES_SQL в playerProgressStore.ts):
+ * ledger ред ПРЕДИ cutover със source='ludo_match', did_win=0, чийто ludo_room_matches ред е
+ * finished с winner_profile_id = ledger.profile_id.
  *
  * Употреба (от server/):
- *   tsx scripts/reconcileLudoMatchWins.ts --db=<path>          # read-only preview
- *   tsx scripts/reconcileLudoMatchWins.ts --db=<path> --apply  # прилага корекцията
+ *   tsx scripts/reconcileLudoMatchWins.ts --db=<path>   # read-only преглед (readOnly връзка)
  *
- * Preview режимът отваря базата readOnly — не може да модифицира DB.
- * --apply е идемпотентен: второ изпълнение -> 0 корекции.
- * Изисква приложена миграция 20260928_002 (did_win колона).
+ * Изисква приложена миграция 20260928_002 (did_win колона); без миграция 20261214_001
+ * прегледът показва 0 (няма cutover граница).
  */
 
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
-  createPlayerProgressStore,
   LUDO_MATCH_WIN_RECONCILIATION_PREVIEW_SQL,
   toLudoMatchWinReconciliationPreview,
   type LudoMatchWinReconciliationPreview,
@@ -81,22 +79,15 @@ function readPreviewReadOnly(): LudoMatchWinReconciliationPreview {
   }
 }
 
-// Етап 9Д.7: --apply изисква координационно заключване преди всякакъв достъп
-// до базата; прегледът (без --apply) остава readOnly.
-if (shouldApply) await acquireAdminWriterLockOrExit(databaseFilePath, 'reconcileLudoMatchWins')
+// Етап 9Д.7: --apply минава през същото координационно заключване като останалите писачи
+// (отказът при работещ сървър е непроменен), но след него НЕ записва нищо — корекции със
+// задна дата няма (решение на собственика). Прегледът остава readOnly.
+if (shouldApply) {
+  await acquireAdminWriterLockOrExit(databaseFilePath, 'reconcileLudoMatchWins')
+  console.error('ОТКАЗ: --apply е изключен — корекции със задна дата на Ludo победите не се правят. Базата НЕ е променена.')
+  process.exit(1)
+}
 
 const preview = readPreviewReadOnly()
 printPreview(`Ludo win reconciliation preview (${databaseFilePath})`, preview)
-
-if (!shouldApply) {
-  console.log('\nPreview режим — базата НЕ е променена. Добави --apply за корекция.')
-} else {
-  const store = await createPlayerProgressStore(databaseFilePath)
-  try {
-    const result = store.reconcileLudoMatchWins()
-    console.log(`\nПриложено: профили=${result.profilesAffected}, победи=${result.winsReconciled}`)
-    printPreview('Остатък след корекцията (очаква се 0):', store.previewLudoMatchWinReconciliation())
-  } finally {
-    store.close()
-  }
-}
+console.log('\nСамо преглед — базата НЕ е променена (корекции със задна дата няма).')
