@@ -352,10 +352,12 @@ function toPublicProfileSnapshot(row: {
   total_ratings_count: number
   yellow_coins_balance: number
   completed_games_count: number | null
+  // Етап 2: ефективни игри за нивото = completed + offset (реалните броячи не се променят).
+  rank_games_offset?: number | null
   won_games_count: number | null
   gender: string | null
 }, galleryImages: ProfileGalleryImageRow[] = []): PlayerPublicProfileSnapshot {
-  const rankProgress = createRankProgressSnapshot(row.completed_games_count ?? 0)
+  const rankProgress = createRankProgressSnapshot(row.completed_games_count ?? 0, row.rank_games_offset ?? 0)
   const gender = row.gender === 'male' || row.gender === 'female' ? row.gender : null
 
   return {
@@ -543,6 +545,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -585,6 +588,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -619,6 +623,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -674,6 +679,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -706,6 +712,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -739,6 +746,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -771,6 +779,7 @@ export async function createPlayerProgressStore(
       p.total_ratings_count,
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
+      pp.rank_games_offset,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -1093,7 +1102,7 @@ export async function createPlayerProgressStore(
   `)
 
   const selectProgressStatement = database.prepare(`
-    SELECT completed_games_count, won_games_count
+    SELECT completed_games_count, won_games_count, rank_games_offset
     FROM profile_progress
     WHERE profile_id = ?
     LIMIT 1;
@@ -1329,6 +1338,7 @@ export async function createPlayerProgressStore(
           p.total_ratings_count,
           COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
           pp.completed_games_count,
+          pp.rank_games_offset,
           pp.won_games_count,
           p.gender
         FROM profiles p
@@ -1445,6 +1455,7 @@ export async function createPlayerProgressStore(
         p.total_ratings_count,
         COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
         pp.completed_games_count,
+        pp.rank_games_offset,
         pp.won_games_count,
         p.gender
       FROM profiles p
@@ -1932,11 +1943,12 @@ export async function createPlayerProgressStore(
     ensureProgressStatement.run(profileId)
 
     const row = selectProgressStatement.get(profileId) as
-      | { completed_games_count: number; won_games_count: number }
+      | { completed_games_count: number; won_games_count: number; rank_games_offset: number }
       | undefined
     const completedGamesCount = (row?.completed_games_count ?? 0) + 1
     const wonGamesCount = (row?.won_games_count ?? 0) + (didWin ? 1 : 0)
-    const rankLevel = createRankProgressSnapshot(completedGamesCount).rankLevel
+    // Етап 2: нивото е от ефективните игри (реални + rank_games_offset); реалният брояч расте с 1.
+    const rankLevel = createRankProgressSnapshot(completedGamesCount, row?.rank_games_offset ?? 0).rankLevel
 
     if (game === null) {
       updateProgressStatement.run(

@@ -6,6 +6,7 @@ import {
   isLocalTournamentTestModeEnabled,
 } from '../localTournamentTest/localTournamentTestModeGuard.js'
 import { normalizeProfileDisplayName } from './normalizeProfileIdentityText.js'
+import { createRankProgressSnapshot } from '../progression/rankProgression.js'
 
 export type AppliedServerMigration = {
   filename: string
@@ -112,6 +113,56 @@ function reportProfileStatsV2InitMismatches(database: SqliteDatabase): void {
     }
   } catch (error) {
     console.error('[profile-stats-v2] проверката на началните стойности не успя (миграцията е приложена)', error)
+  }
+}
+
+// Етап 2 (нива): миграцията 20261214_002 записва rank_games_offset за профилите със старо ниво 50+.
+// Тук (САМО в boot-а, в който е приложена) се показва колко профила са мигрирани и дали нивото на
+// някой би било различно от записаното (rank_level) — информативно, НИКОГА не хвърля и не спира
+// стартирането: старите логически несъответствия в профилните данни не са причина за отказ, а
+// стойности не се коригират. Нива над 99 (няма такива в Етап 0.5) се ограничават до новия таван 99.
+// Един еднократен проход само по профилите с >= 1800 игри или с offset (без индекси).
+const RANK_GAMES_OFFSET_MIGRATION_FILE_NAME = '20261214_002_add_rank_games_offset.sql'
+
+function reportRankGamesOffsetMigration(database: SqliteDatabase): void {
+  try {
+    const rows = database
+      .prepare(`
+        SELECT profile_id, completed_games_count, rank_games_offset, rank_level
+        FROM profile_progress
+        WHERE profile_id NOT LIKE 'temp-bot-%'
+          AND (completed_games_count >= 1800 OR rank_games_offset > 0);
+      `)
+      .all() as Array<{
+      profile_id: string
+      completed_games_count: number
+      rank_games_offset: number
+      rank_level: number
+    }>
+    let migrated = 0
+    const changed: string[] = []
+    for (const row of rows) {
+      if (row.rank_games_offset > 0) migrated += 1
+      const level = createRankProgressSnapshot(row.completed_games_count, row.rank_games_offset).rankLevel
+      if (level !== row.rank_level) {
+        changed.push(
+          `${row.profile_id}: записано ниво ${row.rank_level} -> по новата скала ${level} ` +
+            `(игри ${row.completed_games_count}, offset ${row.rank_games_offset})`,
+        )
+      }
+    }
+    console.log(
+      `[rank-v2] rank_games_offset: ${migrated} профила с offset от ${rows.length} с >= 1800 игри; реалните броячи не са променяни`,
+    )
+    if (changed.length > 0) {
+      console.error(
+        `[rank-v2] ВНИМАНИЕ: ${changed.length} профила имат записано ниво, различно от изчисленото по новата скала ` +
+          `(нищо не е коригирано; нивото се обновява при следващата завършена игра). Първите ${Math.min(changed.length, 20)}:`,
+      )
+      for (const line of changed.slice(0, 20)) console.error(`[rank-v2]   ${line}`)
+    }
+  } catch (error) {
+    console.error('[rank-v2] проверката след миграцията не успя (миграцията е приложена)', error)
   }
 }
 
@@ -700,6 +751,9 @@ export async function ensureServerDatabaseReady(
         appliedCount += 1
         if (migrationFileName === PROFILE_STATS_V2_MIGRATION_FILE_NAME) {
           reportProfileStatsV2InitMismatches(database)
+        }
+        if (migrationFileName === RANK_GAMES_OFFSET_MIGRATION_FILE_NAME) {
+          reportRankGamesOffsetMigration(database)
         }
       } catch (error) {
         try {

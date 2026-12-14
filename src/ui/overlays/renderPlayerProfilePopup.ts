@@ -394,6 +394,31 @@ function getRankLevel(profile: PlayerPublicProfileSnapshot): number | null {
   return Math.max(1, Math.trunc(profile.level))
 }
 
+// Етап 2: прогресът е спрямо ТЕКУЩОТО ниво — „игри в нивото / игри за нивото“. Сървърът праща
+// реално-еквивалентни граници (currentRankGames/nextRankGames), затова разликите са точно
+// прогресът и дължината на нивото, без ефективните игри (реални + offset) да се показват като
+// изиграни. gamesUntilNextRank === 0 е само на максималното ниво — прогресът е 100%.
+function getRankProgressTexts(profile: PlayerPublicProfileSnapshot): { counter: string; remaining: string } {
+  if (profile.gamesUntilNextRank === 0) {
+    return { counter: '100%', remaining: 'Максимално ниво' }
+  }
+
+  const completed = profile.completedGamesCount
+  const current = profile.currentRankGames
+  const next = profile.nextRankGames
+  const hasLevelBounds =
+    typeof completed === 'number' && Number.isFinite(completed) &&
+    typeof current === 'number' && Number.isFinite(current) &&
+    typeof next === 'number' && Number.isFinite(next) && next > current
+
+  return {
+    counter: hasLevelBounds
+      ? `${formatInteger(Math.max(0, completed - current))} / ${formatInteger(next - current)}`
+      : `${formatInteger(completed)} / ${formatInteger(next)}`,
+    remaining: `Остават ${formatInteger(profile.gamesUntilNextRank)} игри до следващо ниво`,
+  }
+}
+
 // Собствен профил (светъл, телефон): картата "Ранг" с щита — нивото е HTML
 // текст върху декоративния щит; името, прогресът и оставащите игри вдясно.
 function renderOwnRankCard(profile: PlayerPublicProfileSnapshot): string {
@@ -405,6 +430,7 @@ function renderOwnRankCard(profile: PlayerPublicProfileSnapshot): string {
     typeof profile.rankProgressRatio === 'number' && Number.isFinite(profile.rankProgressRatio)
       ? Math.max(0, Math.min(1, profile.rankProgressRatio))
       : 0
+  const rankProgressTexts = getRankProgressTexts(profile)
 
   return `
     <div data-player-profile-rank-card="1" style="display:flex;align-items:center;gap:12px;border-radius:12px;background:#FFFFFF;border:1px solid ${LIGHT_VIOLET};padding:12px 14px 12px 10px;box-shadow:0 4px 14px rgba(34,30,80,0.06);">
@@ -418,12 +444,12 @@ function renderOwnRankCard(profile: PlayerPublicProfileSnapshot): string {
             <div style="font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:${LIGHT_VIOLET};">Ранг</div>
             <div style="margin-top:2px;font-size:18px;font-weight:900;color:${LIGHT_TEXT};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(profile.rankTitle ?? (rankLevel ? `Ранг ${rankLevel}` : 'Ранг'))}</div>
           </div>
-          <div style="font-size:14px;font-weight:900;color:${LIGHT_TEXT};white-space:nowrap;">${formatInteger(profile.completedGamesCount)} / ${formatInteger(profile.nextRankGames)}</div>
+          <div data-player-profile-rank-counter="1" style="font-size:14px;font-weight:900;color:${LIGHT_TEXT};white-space:nowrap;">${rankProgressTexts.counter}</div>
         </div>
         <div style="margin-top:8px;height:10px;border-radius:999px;background:#EEF0F6;border:1px solid ${LIGHT_BORDER};overflow:hidden;">
           <div style="width:${(ratio * 100).toFixed(2)}%;height:100%;border-radius:999px;background:linear-gradient(90deg, #8961F0 0%, #7950E8 100%);"></div>
         </div>
-        <div style="margin-top:6px;font-size:12px;font-weight:700;color:${LIGHT_MUTED};">Остават ${formatInteger(profile.gamesUntilNextRank)} игри до следващо ниво</div>
+        <div data-player-profile-rank-remaining="1" style="margin-top:6px;font-size:12px;font-weight:700;color:${LIGHT_MUTED};">${rankProgressTexts.remaining}</div>
       </div>
     </div>
   `
@@ -459,8 +485,7 @@ function renderOwnGameStatsCards(profile: PlayerPublicProfileSnapshot, successRa
 function renderRankProgress(profile: PlayerPublicProfileSnapshot): string {
   if (isOwnRichLayout || isForeignRichLayout) return renderOwnRankCard(profile)
   const rankLevel = getRankLevel(profile)
-  const completedGames = profile.completedGamesCount
-  const nextRankGames = profile.nextRankGames
+  const rankProgressTexts = getRankProgressTexts(profile)
   const ratio =
     typeof profile.rankProgressRatio === 'number' &&
     Number.isFinite(profile.rankProgressRatio)
@@ -506,7 +531,7 @@ function renderRankProgress(profile: PlayerPublicProfileSnapshot): string {
           </div>
         </div>
         <div style="font-size:14px;font-weight:900;color:${themed('#f8fafc', LIGHT_TEXT)};white-space:nowrap;">
-          ${formatInteger(completedGames)} / ${formatInteger(nextRankGames)}
+          ${rankProgressTexts.counter}
         </div>
       </div>
 
@@ -523,7 +548,7 @@ function renderRankProgress(profile: PlayerPublicProfileSnapshot): string {
       </div>
 
       <div style="margin-top:9px;font-size:12px;font-weight:800;color:${themed('rgba(226,232,240,0.70)', LIGHT_MUTED)};">
-        Остават ${formatInteger(profile.gamesUntilNextRank)} игри до следващо ниво
+        ${rankProgressTexts.remaining}
       </div>
     </div>
   `
