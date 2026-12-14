@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type {
+  PlayerGameStatsSnapshot,
   PlayerPublicProfileSnapshot,
   ProfileId,
   RoomParticipant,
@@ -340,6 +341,16 @@ function createTemporaryGuestFallbackDisplayName(
   return `Гост ${suffix}`
 }
 
+function toGameStatsSnapshot(row: Parameters<typeof toPublicProfileSnapshot>[0]): PlayerGameStatsSnapshot {
+  const count = (value: number | null | undefined): number =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0
+  return {
+    belot: { completedGamesCount: count(row.belot_completed_games_count), wonGamesCount: count(row.belot_won_games_count) },
+    svara: { completedGamesCount: count(row.svara_completed_games_count), wonGamesCount: count(row.svara_won_games_count) },
+    ludo: { completedGamesCount: count(row.ludo_completed_games_count), wonGamesCount: count(row.ludo_won_games_count) },
+  }
+}
+
 function toPublicProfileSnapshot(row: {
   profile_id: string
   profile_kind?: string
@@ -354,6 +365,13 @@ function toPublicProfileSnapshot(row: {
   completed_games_count: number | null
   // Етап 2: ефективни игри за нивото = completed + offset (реалните броячи не се променят).
   rank_games_offset?: number | null
+  // Етап 3: броячи по игра — идват от СЪЩИЯ ред на profile_progress (без допълнителна заявка).
+  belot_completed_games_count?: number | null
+  belot_won_games_count?: number | null
+  svara_completed_games_count?: number | null
+  svara_won_games_count?: number | null
+  ludo_completed_games_count?: number | null
+  ludo_won_games_count?: number | null
   won_games_count: number | null
   gender: string | null
 }, galleryImages: ProfileGalleryImageRow[] = []): PlayerPublicProfileSnapshot {
@@ -373,6 +391,7 @@ function toPublicProfileSnapshot(row: {
     nextRankGames: rankProgress.nextRankGames,
     gamesUntilNextRank: rankProgress.gamesUntilNextRank,
     rankProgressRatio: rankProgress.progressRatio,
+    gameStats: toGameStatsSnapshot(row),
     averageRating: row.average_rating,
     totalRatingsCount: row.total_ratings_count,
     yellowCoinsBalance: row.yellow_coins_balance,
@@ -546,6 +565,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -589,6 +614,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -624,6 +655,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -680,6 +717,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -713,6 +756,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -747,6 +796,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -780,6 +835,12 @@ export async function createPlayerProgressStore(
       COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
       pp.completed_games_count,
       pp.rank_games_offset,
+      pp.belot_completed_games_count,
+      pp.belot_won_games_count,
+      pp.svara_completed_games_count,
+      pp.svara_won_games_count,
+      pp.ludo_completed_games_count,
+      pp.ludo_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -1339,6 +1400,12 @@ export async function createPlayerProgressStore(
           COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
           pp.completed_games_count,
           pp.rank_games_offset,
+          pp.belot_completed_games_count,
+          pp.belot_won_games_count,
+          pp.svara_completed_games_count,
+          pp.svara_won_games_count,
+          pp.ludo_completed_games_count,
+          pp.ludo_won_games_count,
           pp.won_games_count,
           p.gender
         FROM profiles p
@@ -1456,6 +1523,12 @@ export async function createPlayerProgressStore(
         COALESCE(pw.yellow_coins_balance, 0) AS yellow_coins_balance,
         pp.completed_games_count,
         pp.rank_games_offset,
+        pp.belot_completed_games_count,
+        pp.belot_won_games_count,
+        pp.svara_completed_games_count,
+        pp.svara_won_games_count,
+        pp.ludo_completed_games_count,
+        pp.ludo_won_games_count,
         pp.won_games_count,
         p.gender
       FROM profiles p

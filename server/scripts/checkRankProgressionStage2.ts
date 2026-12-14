@@ -364,7 +364,7 @@ await check('[R4c] Таван 99: на 9100 игри ниво 99 с прогре
 await check('[R4d] Всички публични SELECT-и на профила носят rank_games_offset (мигриран профил се чете правилно и през списъчния път)', async () => {
   const src = (await import('node:fs')).readFileSync(resolve(__dirname, '../src/db/playerProgressStore.ts'), 'utf8')
   const selects = src.match(/pp\.completed_games_count,\s*\r?\n\s*pp\.won_games_count,/g) ?? []
-  const withOffset = src.match(/pp\.completed_games_count,\s*\r?\n\s*pp\.rank_games_offset,\s*\r?\n\s*pp\.won_games_count,/g) ?? []
+  const withOffset = src.match(/pp\.completed_games_count,\s*\r?\n\s*pp\.rank_games_offset,/g) ?? []
   assert.equal(selects.length, 0, 'няма SELECT без offset')
   assert.ok(withOffset.length >= 9, `SELECT-и с offset: ${withOffset.length}`)
   const byIds = store.getPublicProfilesByIds(['lv-4000', 'lv-3689'])

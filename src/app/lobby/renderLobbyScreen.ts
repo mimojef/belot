@@ -68,7 +68,7 @@ import { isBotsOnlyActiveRoom, isStaleActiveRoom } from '../adminServer/adminSer
 import { renderPeakCards, renderPeakMoments, renderHistoryInfoRow, getWindowLabel } from '../adminServer/renderAdminHistory'
 import { renderCpuIncidentsList } from '../adminServer/renderAdminCpuIncidents'
 import type { PlayerAccountRole, PlayerProfileFriendshipAction } from '../../ui/overlays/renderPlayerProfilePopup'
-import { renderPlayerProfilePopup } from '../../ui/overlays/renderPlayerProfilePopup'
+import { attachProfileStatsSelect, renderPlayerProfilePopup, resetProfileStatsSelection } from '../../ui/overlays/renderPlayerProfilePopup'
 import { renderProfileAccessBlockPopup, attachProfileAccessBlockPopupListeners, type ProfileAccessBlockPopupState } from '../../ui/overlays/renderProfileAccessBlockPopup'
 import { renderVipRequiredPopup } from '../../ui/overlays/renderVipRequiredPopup'
 import type { AdminRegisteredProfilesModalState } from '../adminInfo/renderAdminRegisteredProfilesModal'
@@ -2487,12 +2487,15 @@ export function syncProfilePopup(
   if (!popupState.isOpen) {
     popupRootEl?.remove()
     popupRootEl = null
+    resetProfileStatsSelection()
     return
   }
   const isFirstOpen = !popupRootEl
   if (isFirstOpen) {
     popupRootEl = document.createElement('div')
     document.body.appendChild(popupRootEl)
+    // Всяко ново отваряне на профила започва със статистика за Белот.
+    resetProfileStatsSelection()
   }
   const el = popupRootEl!
   el.innerHTML = renderPlayerProfilePopup({
@@ -2545,6 +2548,7 @@ export function syncProfilePopup(
     campaignHistoryOpen: popupState.campaignHistoryOpen ?? false,
   })
   attachPopupListeners(el, cb, popupState.profile?.profileId ?? null)
+  attachProfileStatsSelect(el, popupState.profile)
 }
 
 /**

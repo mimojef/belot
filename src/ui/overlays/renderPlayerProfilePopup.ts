@@ -455,28 +455,118 @@ function renderOwnRankCard(profile: PlayerPublicProfileSnapshot): string {
   `
 }
 
-// Собствен профил (светъл, телефон): "Статистика" — три еднакви карти.
-function renderOwnGameStatsCards(profile: PlayerPublicProfileSnapshot, successRate: string): string {
-  const card = (icon: string, label: string, value: string, valueColor = LIGHT_TEXT) => `
+// ─── Етап 3: статистика по игра ──────────────────────────────────────────────
+// Менюто сменя САМО Игри / Победи / Успех (нивото, рангът, прогресът и партньорската оценка не се
+// пипат). Данните на всички опции вече са в снимката на профила (gameStats + общите броячи), затова
+// смяната е чисто локална: без заявка, без презареждане и без нов render на целия профил.
+export type ProfileStatsGameKey = 'belot' | 'svara' | 'ludo' | 'all'
+
+const PROFILE_STATS_GAME_OPTIONS: ReadonlyArray<{ key: ProfileStatsGameKey; label: string }> = [
+  { key: 'belot', label: 'Белот' },
+  { key: 'svara', label: 'Свара' },
+  { key: 'ludo', label: 'Не се сърди човече' },
+  { key: 'all', label: 'Обща статистика' },
+]
+
+// Избраната игра живее само докато профилът е отворен (при async re-render не се губи) и е вързана
+// към конкретния профил; при всяко ново отваряне / друг профил по подразбиране е „Белот“.
+let selectedStatsGame: ProfileStatsGameKey = 'belot'
+let selectedStatsProfileKey: string | null = null
+
+export function resetProfileStatsSelection(): void {
+  selectedStatsGame = 'belot'
+  selectedStatsProfileKey = null
+}
+
+function getSelectedStatsGame(profile: PlayerPublicProfileSnapshot): ProfileStatsGameKey {
+  return selectedStatsProfileKey === (profile.profileId ?? '') ? selectedStatsGame : 'belot'
+}
+
+function normalizeStatsGame(value: string): ProfileStatsGameKey {
+  return PROFILE_STATS_GAME_OPTIONS.some((option) => option.key === value) ? (value as ProfileStatsGameKey) : 'belot'
+}
+
+export type ProfileGameStatsView = { games: string; wins: string; rate: string }
+
+function formatStatCount(value: number | null | undefined): string {
+  return typeof value === 'number' && Number.isFinite(value) ? new Intl.NumberFormat('bg-BG').format(Math.trunc(value)) : '—'
+}
+
+/** Игри / Победи / Успех (суров текст, без HTML) за избраната игра; „all“ = общите броячи. */
+export function getProfileGameStatsView(profile: PlayerPublicProfileSnapshot, game: ProfileStatsGameKey): ProfileGameStatsView {
+  const entry = game === 'all'
+    ? { completed: profile.completedGamesCount, won: profile.wonGamesCount }
+    : { completed: profile.gameStats?.[game]?.completedGamesCount, won: profile.gameStats?.[game]?.wonGamesCount }
+  const { completed, won } = entry
+  const rate =
+    typeof completed === 'number' && Number.isFinite(completed) && completed > 0 &&
+    typeof won === 'number' && Number.isFinite(won)
+      ? `${Math.round((won / completed) * 100)}%`
+      : '—'
+  return { games: formatStatCount(completed), wins: formatStatCount(won), rate }
+}
+
+/** След всеки render на попъпа: смяна на играта обновява само трите стойности (без нов render). */
+export function attachProfileStatsSelect(root: ParentNode, profile: PlayerPublicProfileSnapshot | null): void {
+  const select = root.querySelector<HTMLSelectElement>('[data-player-profile-stats-select="1"]')
+  if (select === null || profile === null) return
+  select.addEventListener('change', () => {
+    const game = normalizeStatsGame(select.value)
+    selectedStatsGame = game
+    selectedStatsProfileKey = profile.profileId ?? ''
+    const view = getProfileGameStatsView(profile, game)
+    for (const kind of ['games', 'wins', 'rate'] as const) {
+      const target = root.querySelector<HTMLElement>(`[data-player-profile-stat-kind="${kind}"]`)
+      if (target !== null) target.textContent = view[kind]
+    }
+  })
+}
+
+const LUCIDE_CHEVRON_DOWN = '<path d="m6 9 6 6 6-6"/>'
+
+// Компактно меню (роден <select>: на телефон отваря системния избор). На светлия/мобилния профил
+// шрифтът е 16px, за да не мащабира iOS страницата при фокус; на тъмния десктоп оформлението е по-дребно.
+function renderStatsGameSelect(selected: ProfileStatsGameKey, rich: boolean): string {
+  const optionStyle = rich ? '' : ` style="background:#0b0b0b;color:#f8fafc;"`
+  return `
+    <span style="position:relative;display:inline-flex;align-items:center;min-width:0;max-width:100%;flex:0 1 auto;">
+      <select
+        data-player-profile-stats-select="1"
+        aria-label="Статистика по игра"
+        style="appearance:none;-webkit-appearance:none;margin:0;height:${rich ? 34 : 28}px;max-width:100%;min-width:0;padding:0 ${rich ? 30 : 26}px 0 ${rich ? 12 : 10}px;border-radius:${rich ? '10px' : '8px'};border:1px solid ${themed('rgba(212,165,32,0.42)', '#D9CCFA')};background:${themed('rgba(255,255,255,0.05)', '#FFFFFF')};color:${themed('#f8fafc', LIGHT_TEXT)};font-family:inherit;font-size:${rich ? 16 : 13}px;font-weight:${rich ? 700 : 500};line-height:1;cursor:pointer;outline:none;text-overflow:ellipsis;"
+      >
+        ${PROFILE_STATS_GAME_OPTIONS.map((option) => `<option value="${option.key}"${option.key === selected ? ' selected' : ''}${optionStyle}>${escapeHtml(option.label)}</option>`).join('')}
+      </select>
+      <span style="position:absolute;right:${rich ? 10 : 8}px;top:50%;transform:translateY(-50%);pointer-events:none;color:${themed('#d4a520', LIGHT_VIOLET)};display:flex;">${lucideIcon(LUCIDE_CHEVRON_DOWN, rich ? 16 : 14, 3)}</span>
+    </span>
+  `
+}
+
+// Собствен профил (светъл, телефон): "Статистика" — менюто за игра + три еднакви карти.
+function renderOwnGameStatsCards(selected: ProfileStatsGameKey, view: ProfileGameStatsView): string {
+  const card = (icon: string, label: string, kind: keyof ProfileGameStatsView, value: string, valueColor = LIGHT_TEXT) => `
     <div data-player-profile-stat-card="1" style="min-width:0;border-radius:12px;background:#FFFFFF;border:1px solid ${LIGHT_VIOLET};box-shadow:0 4px 14px rgba(34,30,80,0.06);padding:12px 10px;display:flex;flex-direction:column;gap:8px;box-sizing:border-box;">
       <span style="display:flex;align-items:center;gap:6px;min-width:0;">
         <span style="color:${LIGHT_VIOLET};display:flex;">${lucideIcon(icon, 20)}</span>
         <span style="font-size:13px;line-height:1.2;font-weight:700;color:${LIGHT_MUTED};white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(label)}</span>
       </span>
-      <span style="margin-top:auto;font-size:20px;line-height:1;font-weight:900;color:${valueColor};">${value}</span>
+      <span data-player-profile-stat-kind="${kind}" style="margin-top:auto;font-size:20px;line-height:1;font-weight:900;color:${valueColor};">${escapeHtml(value)}</span>
     </div>
   `
 
   return `
     <div data-player-profile-game-stats="1" style="display:flex;flex-direction:column;gap:10px;">
-      <div style="display:flex;align-items:center;gap:8px;font-size:18px;font-weight:900;color:${LIGHT_TEXT};">
-        <span style="color:${LIGHT_VIOLET};display:flex;">${lucideIcon(LUCIDE_CHART, 20, 2.5)}</span>
-        Статистика
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;min-width:0;">
+        <div style="display:flex;align-items:center;gap:8px;font-size:18px;font-weight:900;color:${LIGHT_TEXT};flex:0 0 auto;">
+          <span style="color:${LIGHT_VIOLET};display:flex;">${lucideIcon(LUCIDE_CHART, 20, 2.5)}</span>
+          Статистика
+        </div>
+        ${renderStatsGameSelect(selected, true)}
       </div>
       <div style="display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:8px;">
-        ${card(LUCIDE_GAMEPAD, 'Игри', formatInteger(profile.completedGamesCount))}
-        ${card(LUCIDE_TROPHY, 'Победи', formatInteger(profile.wonGamesCount))}
-        ${card(LUCIDE_TARGET, 'Успех', escapeHtml(successRate), '#079455')}
+        ${card(LUCIDE_GAMEPAD, 'Игри', 'games', view.games)}
+        ${card(LUCIDE_TROPHY, 'Победи', 'wins', view.wins)}
+        ${card(LUCIDE_TARGET, 'Успех', 'rate', view.rate, '#079455')}
       </div>
     </div>
   `
@@ -555,43 +645,39 @@ function renderRankProgress(profile: PlayerPublicProfileSnapshot): string {
 }
 
 function renderGameStats(profile: PlayerPublicProfileSnapshot): string {
-  const completedGames = profile.completedGamesCount
-  const wonGames = profile.wonGamesCount
-  const successRate =
-    typeof completedGames === 'number' &&
-    Number.isFinite(completedGames) &&
-    completedGames > 0 &&
-    typeof wonGames === 'number' &&
-    Number.isFinite(wonGames)
-      ? `${Math.round((wonGames / completedGames) * 100)}%`
-      : '—'
+  const selectedGame = getSelectedStatsGame(profile)
+  const view = getProfileGameStatsView(profile, selectedGame)
 
-  if (isOwnRichLayout || isForeignRichLayout) return renderOwnGameStatsCards(profile, successRate)
+  if (isOwnRichLayout || isForeignRichLayout) return renderOwnGameStatsCards(selectedGame, view)
 
-  const statItem = (label: string, value: string, accent = themed('#f8fafc', LIGHT_TEXT)) => `
+  const statItem = (label: string, kind: keyof ProfileGameStatsView, value: string, accent = themed('#f8fafc', LIGHT_TEXT)) => `
     <span style="white-space:nowrap;color:${themed('rgba(148,163,184,0.80)', LIGHT_MUTED)};font-size:13px;font-weight:400;">
-      ${escapeHtml(label)}:&nbsp;<span style="color:${accent};font-weight:500;">${value}</span>
+      ${escapeHtml(label)}:&nbsp;<span data-player-profile-stat-kind="${kind}" style="color:${accent};font-weight:500;">${escapeHtml(value)}</span>
     </span>
   `
 
   const divider = `<span style="display:inline-block;width:1px;height:13px;background:${themed('rgba(212,165,32,0.35)', '#D0D5DD')};vertical-align:middle;flex:0 0 auto;"></span>`
 
   return `
-    <div
-      data-player-profile-game-stats="1"
-      style="
-        display:flex;
-        align-items:center;
-        gap:10px;
-        flex-wrap:nowrap;
-        overflow:hidden;
-      "
-    >
-      ${statItem('Игри', formatInteger(completedGames))}
-      ${divider}
-      ${statItem('Победи', formatInteger(wonGames), themed('#fde68a', LIGHT_VIOLET))}
-      ${divider}
-      ${statItem('Успех', escapeHtml(successRate), themed('#86efac', '#079455'))}
+    <div data-player-profile-game-stats="1" style="display:flex;flex-direction:column;align-items:flex-start;gap:8px;min-width:0;">
+      ${renderStatsGameSelect(selectedGame, false)}
+      <div
+        data-player-profile-game-stats-row="1"
+        style="
+          display:flex;
+          align-items:center;
+          gap:10px;
+          flex-wrap:nowrap;
+          overflow:hidden;
+          max-width:100%;
+        "
+      >
+        ${statItem('Игри', 'games', view.games)}
+        ${divider}
+        ${statItem('Победи', 'wins', view.wins, themed('#fde68a', LIGHT_VIOLET))}
+        ${divider}
+        ${statItem('Успех', 'rate', view.rate, themed('#86efac', '#079455'))}
+      </div>
     </div>
   `
 }

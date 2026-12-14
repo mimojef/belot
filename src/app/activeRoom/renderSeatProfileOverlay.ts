@@ -4,7 +4,9 @@ import type {
   Seat,
 } from '../network/createGameServerClient'
 import {
+  attachProfileStatsSelect,
   renderPlayerProfilePopup,
+  resetProfileStatsSelection,
   type PlayerProfileFriendshipAction,
 } from '../../ui/overlays/renderPlayerProfilePopup'
 
@@ -52,6 +54,8 @@ function rerender(onClose: () => void): void {
 }
 
 function attachListeners(host: HTMLDivElement, onClose: () => void): void {
+  attachProfileStatsSelect(host, _currentProfile)
+
   host
     .querySelector<HTMLButtonElement>('[data-player-profile-popup-close="1"]')
     ?.addEventListener('click', onClose)
@@ -139,6 +143,7 @@ export function showSeatProfileOverlay(
   _onBlockProfile = onBlockProfile ?? null
   _actionMessage = null
   removeSeatProfileOverlay()
+  resetProfileStatsSelection()
   _overlayIsOwnProfile = isOwnProfile
 
   const host = document.createElement('div')
@@ -167,5 +172,6 @@ export function removeSeatProfileOverlay(): void {
   _currentProfile = null
   _currentSeat = null
   _actionMessage = null
+  resetProfileStatsSelection()
   document.getElementById(HOST_ID)?.remove()
 }

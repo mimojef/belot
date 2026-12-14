@@ -63,6 +63,18 @@ export type PlayerGalleryImageSnapshot = {
 
 export type PlayerGender = 'male' | 'female'
 
+export type PlayerGameStatsEntry = {
+  completedGamesCount: number
+  wonGamesCount: number
+}
+
+/** Етап 3: отделните броячи по игра (Белот/Свара/Ludo). Общата статистика = completedGamesCount/wonGamesCount. */
+export type PlayerGameStatsSnapshot = {
+  belot: PlayerGameStatsEntry
+  svara: PlayerGameStatsEntry
+  ludo: PlayerGameStatsEntry
+}
+
 export type PlayerPublicProfileSnapshot = {
   profileId: string | null
   displayName: string
@@ -76,6 +88,8 @@ export type PlayerPublicProfileSnapshot = {
   nextRankGames: number | null
   gamesUntilNextRank: number | null
   rankProgressRatio: number | null
+  /** Етап 3: статистика по игра; липсва при стар сървър. */
+  gameStats?: PlayerGameStatsSnapshot | null
   averageRating: number | null
   totalRatingsCount: number | null
   yellowCoinsBalance: number | null
