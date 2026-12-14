@@ -29,6 +29,9 @@ import { failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.
 import { resolveBelotRoomTableKind } from '../campaigns/campaignTableKind.js'
 import { createProfileDeletionVisibilityReader, sqlProfileVisibleForDeletion } from './profileDeletionVisibility.js'
 import { buildProfileGalleryImageApiUrl } from '../uploads/profileGalleryImageAccess.js'
+// Етап 4: същото определяне на дневния период като при останалите мисии (Europe/Sofia).
+import { getTodayDate as getMissionDate } from './missionStore.js'
+import { dbDateToUtc } from './dbDate.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -1061,7 +1064,7 @@ export async function createPlayerProgressStore(
     WHERE scope_id = ?
       AND profile_id = ?
       AND did_win = 0
-    RETURNING source;
+    RETURNING source, recorded_at;
   `)
 
   const incrementWonGamesStatement = database.prepare(`
@@ -1108,6 +1111,25 @@ export async function createPlayerProgressStore(
 
   const selectStatsCutoverStatement = database.prepare(`
     SELECT setting_value FROM admin_settings WHERE setting_key = '${PROFILE_STATS_V2_CUTOVER_SETTING_KEY}' LIMIT 1;
+  `)
+
+  // Етап 4 (дневни мисии): общите play_games / win_games се начисляват от ЕДИНИЯ писач на
+  // статистиката — през тази връзка и в същата транзакция, точно когато се вдига броячът на
+  // играта (гейтът е ledger редът / profile_match_results, затова двойно начисляване няма).
+  // Условието за „активна мисия“ е същото като на missionStore.listActiveMissions.
+  const selectActiveGameMissionsStatement = database.prepare(`
+    SELECT mission_id, mission_type
+    FROM mission_templates
+    WHERE is_active = 1 AND is_staged = 0 AND mission_type IN ('play_games', 'win_games')
+    ORDER BY sort_order ASC, created_at ASC;
+  `)
+
+  const upsertGameMissionProgressStatement = database.prepare(`
+    INSERT INTO player_mission_progress (progress_id, profile_id, mission_id, date, progress_count)
+    VALUES (?, ?, ?, ?, 1)
+    ON CONFLICT(profile_id, mission_id, date) DO UPDATE SET
+      progress_count = player_mission_progress.progress_count + 1,
+      updated_at = CURRENT_TIMESTAMP;
   `)
 
   const selectLudoMatchWinReconciliationPreviewStatement = database.prepare(
@@ -2004,14 +2026,80 @@ export async function createPlayerProgressStore(
     }
   }
 
+  // Етап 4: защита срещу мисии със задна дата за Свара и Човече. Мач, приключил ПРЕДИ cutover (финал,
+  // довършван от възстановяване след рестарт, или късно маркирана победа върху стар ledger ред), се
+  // отчита в статистиката както досега, но не дава дневни мисии. Моментът на приключване се чете от
+  // ТРАЙНИЯ ред на мача (finished_at = UTC CURRENT_TIMESTAMP, записва се веднъж при приключването и
+  // оцелява рестарт) — защитата не зависи от нито един извикващ код. Не е известно (няма ред/таблица/
+  // време) → жив път: мачът приключва сега и дава мисии.
+  let svaraFinishedAtStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+  let ludoFinishedAtStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+
+  function parseDbTimestampMs(value: string | null | undefined): number | null {
+    if (typeof value !== 'string' || value.length === 0) return null
+    const parsed = Date.parse(dbDateToUtc(value.replace(' ', 'T')))
+    return Number.isFinite(parsed) ? parsed : null
+  }
+
+  function readMatchFinishedAtMs(game: ProfileStatsGame | null, scopeId: string): number | null {
+    try {
+      if (game === 'svara') {
+        svaraFinishedAtStatement ??= database.prepare(
+          `SELECT finished_at FROM svara_match_snapshots WHERE match_id = ? LIMIT 1;`,
+        )
+        const row = svaraFinishedAtStatement.get(scopeId) as { finished_at: string | null } | undefined
+        return parseDbTimestampMs(row?.finished_at)
+      }
+      if (game === 'ludo') {
+        ludoFinishedAtStatement ??= database.prepare(`
+          SELECT COALESCE(
+            (SELECT finished_at FROM ludo_room_matches WHERE match_id = ?),
+            (SELECT finished_at FROM active_ludo_match_snapshots WHERE match_id = ?)
+          ) AS finished_at;
+        `)
+        const row = ludoFinishedAtStatement.get(scopeId, scopeId) as { finished_at: string | null } | undefined
+        return parseDbTimestampMs(row?.finished_at)
+      }
+    } catch {
+      // липсваща таблица / грешка при четене → „не се знае“ (виж по-горе)
+    }
+    return null
+  }
+
+  // true = мач, приключил в endedAtMs, може да дава дневни мисии. Границата е по секунди (finished_at
+  // и recorded_at са CURRENT_TIMESTAMP, без милисекунди); липсваща граница → без мисии (както Белот).
+  function endedAfterMissionCutover(endedAtMs: number | null): boolean {
+    if (endedAtMs === null) return true
+    const cutoverMs = getStatsCutoverMs()
+    return cutoverMs !== null && endedAtMs >= Math.floor(cutoverMs / 1000) * 1000
+  }
+
+  // Начислява общите дневни мисии play_games (+1 за изиграна игра) и/или win_games (+1 за победа)
+  // за дадения профил. Дневният период е текущият (Europe/Sofia) — както при останалите мисии,
+  // без начисляване със задна дата. Извиква се САМО вътре в отворена транзакция на писача:
+  // грешка тук връща обратно и статистиката (всичко или нищо).
+  function accrueGameMissions(profileId: ProfileId, played: boolean, won: boolean): void {
+    if (!played && !won) return
+    const missions = selectActiveGameMissionsStatement.all() as Array<{ mission_id: string; mission_type: string }>
+    if (missions.length === 0) return
+    const missionDate = getMissionDate()
+    for (const mission of missions) {
+      if (!(mission.mission_type === 'play_games' ? played : won)) continue
+      upsertGameMissionProgressStatement.run(randomUUID(), profileId, mission.mission_id, missionDate)
+    }
+  }
+
   // Единствената точка, която увеличава „изиграна игра“: общият брояч, per-game броячът (ако
-  // играта е позната), нивото и званието — заедно. Извиква се САМО вътре в отворена транзакция
-  // след успешен идемпотентен гейт (ledger ред / profile_match_results), затова никога не се
-  // вижда „гейт казва записано, броячът не е вдигнат“.
+  // играта е позната), нивото и званието — заедно, а при accrueMissions и общите дневни мисии.
+  // Извиква се САМО вътре в отворена транзакция след успешен идемпотентен гейт (ledger ред /
+  // profile_match_results), затова никога не се вижда „гейт казва записано, броячът не е вдигнат“.
+  // accrueMissions решава викащият: допустим участник (виж recordCompletedMatchWithStats) и
+  // мач, отчетен по новите правила.
   function incrementCompletedGame(
     profileId: ProfileId,
     didWin: boolean,
     game: ProfileStatsGame | null,
+    accrueMissions: boolean,
   ): void {
     ensureProgressStatement.run(profileId)
 
@@ -2040,6 +2128,10 @@ export async function createPlayerProgressStore(
       )
     }
     updateProfileRankStatement.run(rankLevel, getRankTitleForLevel(rankLevel), profileId)
+
+    if (accrueMissions) {
+      accrueGameMissions(profileId, true, didWin)
+    }
   }
 
   // did_win 0->1 + won_games_count +1 за вече съществуващ ledger ред.
@@ -2050,7 +2142,7 @@ export async function createPlayerProgressStore(
   // Per-game печалбата следва source-а на самия ledger ред.
   function markExistingLedgerRowAsWin(scopeId: string, profileId: ProfileId): boolean {
     const marked = markCompletedGameLedgerWinStatement.get(scopeId, profileId) as
-      | { source: string }
+      | { source: string; recorded_at: string | null }
       | undefined
 
     if (marked === undefined) {
@@ -2063,6 +2155,15 @@ export async function createPlayerProgressStore(
       incrementWonGamesStatement.run(profileId)
     } else {
       incrementWonGamesForGameStatements[game].run(profileId)
+      // Етап 4: същата победа (и само тя — играта вече е начислена) върви и към win_games, но
+      // само ако и ledger редът, и самият мач са след cutover (късна победа върху стар мач не
+      // дава мисия със задна дата).
+      if (
+        endedAfterMissionCutover(parseDbTimestampMs(marked.recorded_at))
+        && endedAfterMissionCutover(readMatchFinishedAtMs(game, scopeId))
+      ) {
+        accrueGameMissions(profileId, false, true)
+      }
     }
     return true
   }
@@ -2106,7 +2207,16 @@ export async function createPlayerProgressStore(
       ) as { changes?: number }
 
       if ((insertResult.changes ?? 0) > 0) {
-        incrementCompletedGame(profileId, didWin, PROFILE_STATS_GAME_BY_SOURCE[source] ?? null)
+        const game = PROFILE_STATS_GAME_BY_SOURCE[source] ?? null
+        // Мисиите се начисляват само за познатите игри (Белот/Свара/Човече); участниците тук са
+        // реални профили (Свара/Човече нямат каталожни ботове в списъка си) и само ако мачът не е
+        // приключил преди cutover (възстановяване на стар финал не начислява със задна дата).
+        incrementCompletedGame(
+          profileId,
+          didWin,
+          game,
+          game !== null && endedAfterMissionCutover(readMatchFinishedAtMs(game, scopeId)),
+        )
         database.exec('COMMIT;')
         return { ok: true, recorded: true, winRecorded: didWin }
       }
@@ -2356,7 +2466,14 @@ export async function createPlayerProgressStore(
 
         if (!counted) continue
 
-        incrementCompletedGame(profileId, countsAsWin, 'belot')
+        // Етап 4: дневните мисии play_games/win_games вървят със същия гейт и същата победа
+        // (countsAsWin — победа чрез заместващ бот е игра без победа). Допустими са само
+        // досегашните участници в мисии: човек с профил (не каталожен бот) и само при ledger
+        // гейта (endedAt >= cutover) — стар финал, отчетен по profile_match_results, не начислява
+        // със задна дата (старата версия вече го е отчела или той е възстановяване след рестарт).
+        const accrueMissions =
+          useLedgerGate && participant.kind === 'human' && participant.identity.profileId !== null
+        incrementCompletedGame(profileId, countsAsWin, 'belot', accrueMissions)
 
         if (participant.kind === 'human') {
           // Update ELO skill rating: individual vs opponent team average

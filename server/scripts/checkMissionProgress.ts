@@ -346,7 +346,10 @@ async function run(): Promise<void> {
 
     // ── Match-level missions ─────────────────────────────────────────────────
 
-    await check('[1] 4 humans finish match → all get play_games +1', () => {
+    // Етап 4: play_games / win_games вече НЕ се начисляват от missionStore.recordMatchCompletion —
+    // идват от единния писач на статистиката (виж checkDailyMissionsStage4.ts). Тук се пази само
+    // границата: старият път не начислява и така няма дублиране.
+    await check('[1] recordMatchCompletion no longer accrues play_games (moved to the stats writer)', () => {
       const bySeat = createEmptyMatchDeclarationMissionCountsBySeat()
       const state = makeMatchEndedState('A', false, bySeat)
       const room = makeRoom({
@@ -358,13 +361,13 @@ async function run(): Promise<void> {
       room.game = { ...room.game, authoritativeState: state }
       missionStore.recordMatchCompletion(room)
 
-      assert(progress(pA1, 'play_games') >= 1, 'pA1 play_games')
-      assert(progress(pA2, 'play_games') >= 1, 'pA2 play_games')
-      assert(progress(pB1, 'play_games') >= 1, 'pB1 play_games')
-      assert(progress(pB2, 'play_games') >= 1, 'pB2 play_games')
+      assert(progress(pA1, 'play_games') === 0, 'pA1 play_games')
+      assert(progress(pA2, 'play_games') === 0, 'pA2 play_games')
+      assert(progress(pB1, 'play_games') === 0, 'pB1 play_games')
+      assert(progress(pB2, 'play_games') === 0, 'pB2 play_games')
     })
 
-    await check('[2] Team A wins → A players get win_games +1, B players get 0', () => {
+    await check('[2] recordMatchCompletion no longer accrues win_games for anyone', () => {
       const bySeat = createEmptyMatchDeclarationMissionCountsBySeat()
       const state = makeMatchEndedState('A', false, bySeat)
       const room = makeRoom({
@@ -379,13 +382,13 @@ async function run(): Promise<void> {
       missionStore.recordMatchCompletion(room)
       const after = { a1: progress(pA1, 'win_games'), a2: progress(pA2, 'win_games'), b1: progress(pB1, 'win_games'), b2: progress(pB2, 'win_games') }
 
-      assert(after.a1 - before.a1 === 1, 'pA1 win_games +1')
-      assert(after.a2 - before.a2 === 1, 'pA2 win_games +1')
+      assert(after.a1 - before.a1 === 0, 'pA1 win_games +0')
+      assert(after.a2 - before.a2 === 0, 'pA2 win_games +0')
       assert(after.b1 - before.b1 === 0, 'pB1 win_games +0')
       assert(after.b2 - before.b2 === 0, 'pB2 win_games +0')
     })
 
-    await check('[3] Human + bot win → human gets win_games +1, bot gets no record', () => {
+    await check('[3] Human + bot win → no win_games from recordMatchCompletion, and no error', () => {
       const pHuman = randomUUID()
       insertProfile(pHuman)
 
@@ -403,7 +406,7 @@ async function run(): Promise<void> {
       missionStore.recordMatchCompletion(room)
       const after = progress(pHuman, 'win_games')
 
-      assert(after - before === 1, 'human win_games +1')
+      assert(after - before === 0, 'human win_games +0 (accrual moved to the stats writer)')
       // bot has no profileId so no row exists — just verify no error thrown
     })
 
@@ -429,11 +432,9 @@ async function run(): Promise<void> {
       assert(after - before === 0, 'win_games not awarded mid-match')
     })
 
-    await check('[5] Repeated match completion call does not double-count (play_games idempotency via separate call check)', () => {
-      // The function itself is not idempotent at the store level — idempotency is guaranteed
-      // by shouldRunMatchCompletionSideEffects in index.ts (fires only once).
-      // Here we verify the second call WOULD add again (expected — caller must guard).
-      // This test just asserts the first call gives exactly +1.
+    await check('[5] Repeated recordMatchCompletion calls never touch play_games (no duplicate with the stats writer)', () => {
+      // play_games се начислява само от писача на статистиката, защитен от ledger-а; този път
+      // не бива да добавя нищо, колкото и пъти да бъде извикан.
       const p = randomUUID()
       insertProfile(p)
 
@@ -449,8 +450,9 @@ async function run(): Promise<void> {
 
       const before = progress(p, 'play_games')
       missionStore.recordMatchCompletion(room)
+      missionStore.recordMatchCompletion(room)
       const after = progress(p, 'play_games')
-      assert(after - before === 1, 'first call gives exactly +1')
+      assert(after - before === 0, 'play_games is not accrued by recordMatchCompletion')
     })
 
     // ── Contra round missions ─────────────────────────────────────────────────

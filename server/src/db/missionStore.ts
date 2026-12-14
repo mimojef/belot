@@ -138,7 +138,9 @@ function rowToPlayerMission(row: MissionProgressRow): PlayerMissionProgressSnaps
   }
 }
 
-function getTodayDate(): string {
+// Дневният период на мисиите (Europe/Sofia). Експортира се, за да го ползва и единният писач на
+// статистиката (playerProgressStore) при начисляването на play_games/win_games — без второ копие.
+export function getTodayDate(): string {
   return new Date().toLocaleDateString('sv-SE', { timeZone: 'Europe/Sofia' })
 }
 
@@ -184,6 +186,9 @@ function getSeatDeclarationCount(
   return bySeat[seat]?.[missionType] ?? 0
 }
 
+// Само декларационните мисии (announce_*) на Белот. Общите play_games / win_games НЕ се
+// начисляват тук (Етап 4): те идват от единния писач на статистиката в playerProgressStore —
+// в същата транзакция и през същата връзка, за Белот, Свара и Човече.
 function computeMatchMissionDeltas(room: ServerRoom): MatchMissionDeltas {
   const state = room.game.authoritativeState
 
@@ -197,23 +202,13 @@ function computeMatchMissionDeltas(room: ServerRoom): MatchMissionDeltas {
     return []
   }
 
-  const winnerTeam = state.matchEnded.winnerTeam
-
   const humansBySeat = getHumanProfilesBySeat(room)
   const result: MatchMissionDeltas = []
 
   const bySeat = (state as Partial<ServerAuthoritativeGameState>).matchDeclarationMissionCountsBySeat ?? null
 
   for (const [seat, profileId] of humansBySeat) {
-    const team = getTeamBySeat(seat)
-    const didWin = team === winnerTeam
     const deltas: Partial<Record<MissionType, number>> = {}
-
-    deltas['play_games'] = 1
-
-    if (didWin) {
-      deltas['win_games'] = 1
-    }
 
     for (const missionType of DECLARATION_MISSION_TYPES) {
       const count = getSeatDeclarationCount(bySeat, seat, missionType)
@@ -222,7 +217,9 @@ function computeMatchMissionDeltas(room: ServerRoom): MatchMissionDeltas {
       }
     }
 
-    result.push({ profileId, deltas })
+    if (Object.keys(deltas).length > 0) {
+      result.push({ profileId, deltas })
+    }
   }
 
   return result
