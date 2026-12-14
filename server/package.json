@@ -352,7 +352,6 @@
     "check:reconnect-contract": "tsx scripts/checkReconnectContractDisplay.ts",
     "check:shutdown-bid-submit-error-path": "tsx scripts/checkShutdownBidSubmitErrorPathSource.ts",
     "check:guest-trial-flow": "tsx scripts/checkGuestTrialFlow.ts",
-    "check:admin-games-played": "tsx scripts/checkAdminGamesPlayed.ts",
     "check:client-winning-bid": "tsx scripts/checkClientWinningBidHelpers.ts",
     "check:session-fast-lookup": "tsx scripts/checkSessionFastLookup.ts",
     "check:password-reset": "tsx scripts/checkPasswordReset.ts",

@@ -631,8 +631,15 @@ export type AdminProfileLinkedProfileRow = {
 }
 
 export type AdminGamesPlayedStats = {
+  /** Общо завършени мачове (Белот + Свара + Човече), без гост-пробните. */
   userGamesToday: number
   userGamesYesterday: number
+  belotGamesToday?: number
+  belotGamesYesterday?: number
+  svaraGamesToday?: number
+  svaraGamesYesterday?: number
+  ludoGamesToday?: number
+  ludoGamesYesterday?: number
   guestTrialGamesToday: number
   guestTrialGamesYesterday: number
 }

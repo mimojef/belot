@@ -26050,8 +26050,15 @@ async function handleAdminStatsRequest(
       visitors,
       viewLayout,
       gamesPlayed: {
-        userGamesToday: userGamesPlayed.today,
-        userGamesYesterday: userGamesPlayed.yesterday,
+        // userGames* = общо завършени мачове (всички игри); по игра — отделните полета.
+        userGamesToday: userGamesPlayed.today.total,
+        userGamesYesterday: userGamesPlayed.yesterday.total,
+        belotGamesToday: userGamesPlayed.today.belot,
+        belotGamesYesterday: userGamesPlayed.yesterday.belot,
+        svaraGamesToday: userGamesPlayed.today.svara,
+        svaraGamesYesterday: userGamesPlayed.yesterday.svara,
+        ludoGamesToday: userGamesPlayed.today.ludo,
+        ludoGamesYesterday: userGamesPlayed.yesterday.ludo,
         guestTrialGamesToday: guestTrialGamesPlayed.today,
         guestTrialGamesYesterday: guestTrialGamesPlayed.yesterday,
       },

@@ -59,6 +59,35 @@ export type HumanProfileCountStats = {
   yesterday: number
 }
 
+/** SQL на статистиката „Изиграни игри“ (по един диапазон [?, ?) на игра); експортиран и за проверка на query plans. */
+export const GAMES_PLAYED_SQL = {
+  belot: `SELECT COUNT(DISTINCT match_scope) AS count
+          FROM belot_match_completion_ledger
+          WHERE is_guest_trial = 0
+            AND ended_at >= ? AND ended_at < ?`,
+  svara: `SELECT COUNT(*) AS count
+          FROM svara_match_snapshots
+          WHERE match_status = 'finished'
+            AND finished_at >= ? AND finished_at < ?`,
+  ludo: `SELECT COUNT(*) AS count
+         FROM ludo_room_matches
+         WHERE status = 'finished'
+           AND finished_at >= ? AND finished_at < ?`,
+} as const
+
+/** Завършени мачове за един ден: общо и по игра. */
+export type UserGamesPlayedPeriod = {
+  total: number
+  belot: number
+  svara: number
+  ludo: number
+}
+
+export type UserGamesPlayedStats = {
+  today: UserGamesPlayedPeriod
+  yesterday: UserGamesPlayedPeriod
+}
+
 export type RegisteredProfileListRow = {
   profileId: ProfileId
   username: string | null
@@ -237,7 +266,7 @@ export type PlayerProgressStore = {
    * QUERY PLAN) — не е добавен нов индекс.
    */
   listAllRegisteredProfilesPaginated: (page: number) => { rows: RegisteredProfileListRow[]; totalCount: number }
-  getUserGamesPlayedStats: (now?: Date) => { today: number; yesterday: number }
+  getUserGamesPlayedStats: (now?: Date) => UserGamesPlayedStats
   seedCatalogBotsIfNeeded: () => void
   refillCatalogBotWallets: () => void
   /**
@@ -2664,22 +2693,47 @@ export async function createPlayerProgressStore(
     return { rows, totalCount: totalCountRow.count }
   }
 
-  function getUserGamesPlayedStats(now: Date = new Date()): { today: number; yesterday: number } {
+  // Завършени МАЧОВЕ (не участия) по игра за софийските „днес“/„вчера“.
+  //  * Белот: belot_match_completion_ledger, DISTINCT match_scope (`room:vN` — всеки нов
+  //    мач в същата стая, вкл. „Играй пак“/„Преиграй“, е отделен scope); гост-пробните
+  //    (is_guest_trial = 1) са изключени, турнирните са включени. ended_at е ISO
+  //    („YYYY-MM-DDTHH:MM:SS.sssZ“), затова границите се сравняват в „T“ формат — с интервал
+  //    вместо „T“ редовете в същия ден биха се сравнявали грешно.
+  //  * Свара: svara_match_snapshots с match_status = 'finished' (частичен индекс по
+  //    finished_at, match_id); 'closed' (закрита чакаща маса) не е изигран мач.
+  //  * Човече: ludo_room_matches със status = 'finished' (индекс по finished_at).
+  // Всички са полуотворени диапазони [start, end) върху съществуващи индекси.
+  let gamesPlayedStatements: {
+    belot: ReturnType<SqliteDatabase['prepare']>
+    svara: ReturnType<SqliteDatabase['prepare']>
+    ludo: ReturnType<SqliteDatabase['prepare']>
+  } | null = null
+
+  function getGamesPlayedStatements() {
+    if (gamesPlayedStatements === null) {
+      gamesPlayedStatements = {
+        belot: database.prepare(GAMES_PLAYED_SQL.belot),
+        svara: database.prepare(GAMES_PLAYED_SQL.svara),
+        ludo: database.prepare(GAMES_PLAYED_SQL.ludo),
+      }
+    }
+    return gamesPlayedStatements
+  }
+
+  function getUserGamesPlayedStats(now: Date = new Date()): UserGamesPlayedStats {
     const bounds = getSofiaDayBoundsUtc(now)
-    const countCompletedInRange = (start: string, end: string): number => {
-      const row = database.prepare(
-        `SELECT COUNT(DISTINCT room_id) AS count
-         FROM profile_match_results
-         WHERE is_guest_trial = 0
-           AND completed_at >= ?
-           AND completed_at < ?`,
-      ).get(start, end) as { count: number }
-      return row.count
+    const statements = getGamesPlayedStatements()
+    const toIsoBound = (sqliteUtc: string): string => sqliteUtc.replace(' ', 'T')
+    const countPeriod = (start: string, end: string): UserGamesPlayedPeriod => {
+      const belot = (statements.belot.get(toIsoBound(start), toIsoBound(end)) as { count: number }).count
+      const svara = (statements.svara.get(start, end) as { count: number }).count
+      const ludo = (statements.ludo.get(start, end) as { count: number }).count
+      return { total: belot + svara + ludo, belot, svara, ludo }
     }
 
     return {
-      today: countCompletedInRange(bounds.todayStart, bounds.tomorrowStart),
-      yesterday: countCompletedInRange(bounds.yesterdayStart, bounds.todayStart),
+      today: countPeriod(bounds.todayStart, bounds.tomorrowStart),
+      yesterday: countPeriod(bounds.yesterdayStart, bounds.todayStart),
     }
   }
 
