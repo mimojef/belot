@@ -1,4 +1,4 @@
-// Домино — игров двигател, Етап 1А: основи (чиста логика, без други зависимости).
+// Домино — игров двигател: основи (Етап 1А) и игрови действия на един рунд (Етап 1Б). Чиста логика без други зависимости.
 export * from './dominoTiles.js'
 export * from './dominoRandom.js'
 export * from './dominoDeal.js'
@@ -6,3 +6,6 @@ export * from './dominoChain.js'
 export * from './dominoLegalMoves.js'
 export * from './dominoOpening.js'
 export * from './dominoInvariants.js'
+export * from './dominoRound.js'
+export * from './dominoRoundCommands.js'
+export * from './dominoRoundView.js'

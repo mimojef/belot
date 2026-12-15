@@ -1173,13 +1173,16 @@ check('[10] JSON сериализация без загуба и еквивал�
 // ── [11] Изолация ───────────────────────────────────────────────────────────
 
 check('[11] двигателят има само вътрешни зависимости (без Белот, Свара, Човече, SQLite, WebSocket, index.ts)', () => {
-  const expectedFiles = [
+  // Етап 1А: осемте файла на основите; Етап 1Б добавя още три (състояние, команди и изглед на рунда) — те се проверяват от check:domino-engine-stage1b.
+  const stage1AFiles = [
     'dominoChain.ts', 'dominoDeal.ts', 'dominoInvariants.ts', 'dominoLegalMoves.ts', 'dominoOpening.ts', 'dominoRandom.ts', 'dominoTiles.ts', 'index.ts',
   ]
+  const stage1BFiles = ['dominoRound.ts', 'dominoRoundCommands.ts', 'dominoRoundView.ts']
+  const expectedFiles = [...stage1AFiles, ...stage1BFiles]
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   eq(readdirSync(dominoRoot).sort(), ['engine'], 'src/games/domino contains only the engine folder')
   const engineDir = join(dominoRoot, 'engine')
-  eq(readdirSync(engineDir).sort(), expectedFiles, 'exactly the approved engine files')
+  eq(readdirSync(engineDir).sort(), [...expectedFiles].sort(), 'exactly the approved engine files')
   const allowedBuiltins = new Set(['node:crypto'])
   const importPattern = /(?:^|\n)\s*(?:import|export)\s[^;'"]*?\bfrom\s*['"]([^'"]+)['"]|(?:^|\n)\s*import\s*['"]([^'"]+)['"]/g
   for (const file of expectedFiles) {
