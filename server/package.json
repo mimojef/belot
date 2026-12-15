@@ -15,6 +15,7 @@
     "check:tournament-beta-access-gate": "tsx scripts/checkTournamentBetaAccessGate.ts --server-root=.",
     "check:svara-stage1-access": "tsx scripts/checkSvaraStage1Access.ts --server-root=.",
     "check:svara-engine-2b1": "tsx scripts/checkSvaraEngine2B1.ts",
+    "check:domino-engine-stage1a": "tsx scripts/checkDominoEngineStage1A.ts",
     "check:svara-chips-2b2a": "tsx scripts/checkSvaraChips2B2A.ts",
     "check:svara-match-2b2b": "tsx scripts/checkSvaraMatch2B2B.ts",
     "check:svara-match-optimization": "tsx scripts/checkSvaraMatchOptimization.ts",
