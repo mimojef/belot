@@ -58,7 +58,11 @@ export type DominoRoundRejectionReason =
   | 'draw-forbidden-empty-boneyard'
   | 'unknown-slot'
 
-/** Събития на прехода, по ред. Тези тук са сървърни: `tile-drawn` носи плочката и позицията. */
+/**
+ * Събития на прехода, по ред. Тези тук са СЪРВЪРНИ: `tile-drawn` носи плочката и позицията на теглещия.
+ * Всяко е с неизброим `toJSON`, който хвърля: `JSON.stringify(events)` (напр. директно към клиент) се проваля шумно, вместо
+ * тихо да издаде скрити данни. Към клиента — само `projectDominoRoundEvents(events, viewerId)`; за сървърни логове — същата проекция.
+ */
 export type DominoRoundEvent =
   | { type: 'tile-placed'; playerId: string; tile: number; end: 'root' | DominoPlacementEnd; flipped: boolean; ends: { left: number; right: number }; handCount: number }
   | { type: 'tile-drawn'; playerId: string; slotId: string; slotIndex: number; tile: number; boneyardCount: number; handCount: number }
@@ -72,6 +76,13 @@ export type DominoRoundCommandResult =
   | { status: 'rejected'; reason: DominoRoundRejectionReason; message: string }
 
 type ParsedCommand = { ok: true; command: DominoRoundCommand & { end?: unknown } } | { ok: false; message: string }
+
+const SERVER_ONLY_MESSAGE = 'raw domino server events carry hidden data: send projectDominoRoundEvents(events, viewerId) to clients'
+
+function serverOnlyEvent<T extends DominoRoundEvent>(event: T): T {
+  Object.defineProperty(event, 'toJSON', { value: (): never => { throw new DominoEngineError('invalid-input', SERVER_ONLY_MESSAGE) }, enumerable: false })
+  return event
+}
 
 const PLACE_KEYS = ['type', 'playerId', 'roundNo', 'turnSeq', 'step', 'tile', 'end']
 const DRAW_KEYS = ['type', 'playerId', 'roundNo', 'turnSeq', 'step', 'slotId']
@@ -142,13 +153,13 @@ function applyPlace(state: DominoRoundState, cmd: DominoPlaceCommand & { end?: u
   state.consecutivePasses = 0
   state.lastAccepted = { playerId, turnSeq: cmd.turnSeq, step: cmd.step, action: 'place' }
   const placed = chain.tiles[chain.tiles.length - 1]!
-  events.push({ type: 'tile-placed', playerId, tile: cmd.tile, end: placedAt, flipped: placed.flipped, ends: { left: chain.ends!.left, right: chain.ends!.right }, handCount: hand.length })
+  events.push(serverOnlyEvent({ type: 'tile-placed', playerId, tile: cmd.tile, end: placedAt, flipped: placed.flipped, ends: { left: chain.ends!.left, right: chain.ends!.right }, handCount: hand.length }))
 
   if (hand.length === 0) {
     state.status = 'finished'
     state.currentPlayerId = null
     state.end = { reason: 'domino', winnerId: playerId }
-    events.push({ type: 'round-ended', reason: 'domino', winnerId: playerId })
+    events.push(serverOnlyEvent({ type: 'round-ended', reason: 'domino', winnerId: playerId }))
     return null
   }
   advanceTurns(state, events)
@@ -168,7 +179,7 @@ function applyDraw(state: DominoRoundState, cmd: DominoDrawCommand, events: Domi
   hand.push(slot!.tile)
   state.step += 1
   state.lastAccepted = { playerId, turnSeq: cmd.turnSeq, step: cmd.step, action: 'draw' }
-  events.push({ type: 'tile-drawn', playerId, slotId: slot!.slotId, slotIndex, tile: slot!.tile, boneyardCount: state.boneyard.length, handCount: hand.length })
+  events.push(serverOnlyEvent({ type: 'tile-drawn', playerId, slotId: slot!.slotId, slotIndex, tile: slot!.tile, boneyardCount: state.boneyard.length, handCount: hand.length }))
 
   // Играчът остава на ход. Ако купчината е изчерпана и пак няма ход — автоматичен пас.
   if (state.boneyard.length === 0 && listLegalDominoMoves(hand, state.chain).length === 0) {
@@ -194,7 +205,7 @@ function advanceTurns(state: DominoRoundState, events: DominoRoundEvent[]): void
       if (passCurrentTurn(state, events)) return
       continue
     }
-    events.push({ type: 'turn-started', playerId: nextId, turnSeq: state.turnSeq })
+    events.push(serverOnlyEvent({ type: 'turn-started', playerId: nextId, turnSeq: state.turnSeq }))
     return
   }
   throw new DominoEngineError('invariant-violation', 'automatic passes did not settle')
@@ -203,33 +214,55 @@ function advanceTurns(state: DominoRoundState, events: DominoRoundEvent[]): void
 /** Автоматичен пас на играча на ход. Връща true, когато рундът е блокиран (всички подред са пропуснали). */
 function passCurrentTurn(state: DominoRoundState, events: DominoRoundEvent[]): boolean {
   state.consecutivePasses += 1
-  events.push({ type: 'turn-passed', playerId: state.currentPlayerId!, turnSeq: state.turnSeq, consecutivePasses: state.consecutivePasses })
+  events.push(serverOnlyEvent({ type: 'turn-passed', playerId: state.currentPlayerId!, turnSeq: state.turnSeq, consecutivePasses: state.consecutivePasses }))
   if (state.consecutivePasses < state.playerOrder.length) return false
   state.status = 'finished'
   state.currentPlayerId = null
   state.end = { reason: 'blocked' }
-  events.push({ type: 'round-ended', reason: 'blocked' })
+  events.push(serverOnlyEvent({ type: 'round-ended', reason: 'blocked' }))
   return true
 }
 
+/**
+ * Недоверен вход: никога не хвърля. Полетата се четат ПО ВЕДНЪЖ в моментна снимка (акцесор или прокси, което връща различни
+ * стойности при всяко четене, не може да мине проверката с една стойност и да се използва с друга), а всяко изключение при
+ * четене (акцесор, прокси, `ownKeys` и т.н.) е 'malformed-command'. Съобщенията са постоянни — недоверен низ не се връща.
+ */
 function parseCommand(command: unknown): ParsedCommand {
+  try {
+    return parseCommandUnsafe(command)
+  } catch {
+    return { ok: false, message: 'command: unreadable' }
+  }
+}
+
+function parseCommandUnsafe(command: unknown): ParsedCommand {
   if (typeof command !== 'object' || command === null || Array.isArray(command)) return { ok: false, message: 'command: expected an object' }
   const prototype: unknown = Object.getPrototypeOf(command)
   if (prototype !== Object.prototype && prototype !== null) return { ok: false, message: 'command: expected a plain object' }
   const record = command as Record<string, unknown>
-  const allowed = record.type === 'place' ? PLACE_KEYS : record.type === 'draw' ? DRAW_KEYS : null
+  const type = record.type
+  const allowed = type === 'place' ? PLACE_KEYS : type === 'draw' ? DRAW_KEYS : null
   if (allowed === null) return { ok: false, message: 'command.type: expected "place" or "draw"' }
-  for (const key of Object.keys(record)) if (!allowed.includes(key)) return { ok: false, message: `command: unexpected field "${key}"` }
-  const { playerId, roundNo, turnSeq, step } = record
-  if (typeof playerId !== 'string' || playerId.trim() === '' || playerId.length > DOMINO_MAX_PLAYER_ID_LENGTH) return { ok: false, message: 'command.playerId: expected a non-empty string' }
+  const keys = Object.keys(record)
+  if (keys.length > allowed.length) return { ok: false, message: 'command: unexpected field' }
+  for (const key of keys) if (!allowed.includes(key)) return { ok: false, message: 'command: unexpected field' }
+  const playerId = record.playerId
+  const roundNo = record.roundNo
+  const turnSeq = record.turnSeq
+  const step = record.step
+  if (typeof playerId !== 'string' || playerId.length > DOMINO_MAX_PLAYER_ID_LENGTH || playerId.trim() === '') return { ok: false, message: 'command.playerId: expected a non-empty string' }
   if (!isPositiveSafeInt(roundNo) || !isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command: roundNo and turnSeq must be positive integers' }
   if (typeof step !== 'number' || !Number.isSafeInteger(step) || step < 0 || Object.is(step, -0)) return { ok: false, message: 'command.step: expected a non-negative integer' }
-  if (record.type === 'place') {
-    if (!isDominoTileId(record.tile)) return { ok: false, message: 'command.tile: expected a tile id' }
-    return { ok: true, command: { type: 'place', playerId, roundNo, turnSeq, step, tile: record.tile, end: record.end as DominoPlacementEnd | undefined } }
+  if (type === 'place') {
+    const tile = record.tile
+    const end = record.end
+    if (!isDominoTileId(tile)) return { ok: false, message: 'command.tile: expected a tile id' }
+    return { ok: true, command: { type: 'place', playerId, roundNo, turnSeq, step, tile, end: end as DominoPlacementEnd | undefined } }
   }
-  if (typeof record.slotId !== 'string' || !DOMINO_SLOT_ID_PATTERN.test(record.slotId)) return { ok: false, message: 'command.slotId: expected a boneyard slot id' }
-  return { ok: true, command: { type: 'draw', playerId, roundNo, turnSeq, step, slotId: record.slotId } }
+  const slotId = record.slotId
+  if (typeof slotId !== 'string' || !DOMINO_SLOT_ID_PATTERN.test(slotId)) return { ok: false, message: 'command.slotId: expected a boneyard slot id' }
+  return { ok: true, command: { type: 'draw', playerId, roundNo, turnSeq, step, slotId } }
 }
 
 function reject(reason: DominoRoundRejectionReason, message: string): DominoRoundCommandResult {

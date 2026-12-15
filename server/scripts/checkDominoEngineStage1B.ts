@@ -85,12 +85,22 @@ function eqFast<T>(actual: T, expected: T, message: string): void {
 }
 
 function canon(value: unknown): string {
-  return JSON.stringify(value, (_key, inner: unknown) => {
-    if (inner !== null && typeof inner === 'object' && !Array.isArray(inner)) {
-      return Object.fromEntries(Object.entries(inner as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-    }
-    return inner
-  })
+  return JSON.stringify(normalizeForCanon(value))
+}
+
+/** Дълбоко копие с подредени ключове; не вика toJSON (сървърните събития го отказват нарочно — Етап 1В). */
+function normalizeForCanon(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeForCanon)
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, inner]) => [key, normalizeForCanon(inner)]))
+  }
+  return value
+}
+
+/** JSON „кръгов път“ на резултат от команда: състоянието през JSON, събитията през структурно копие (JSON.stringify на сървърни събития е забранен). */
+function jsonResult<T>(result: T): T {
+  const events = (result as { events?: unknown }).events
+  return (events === undefined ? json(result) : { ...json({ ...result, events: undefined }), events: structuredClone(events) }) as T
 }
 
 function refuses(fn: () => unknown, code: 'invalid-input' | 'illegal-move' | 'invariant-violation', message: string): void {
@@ -1356,9 +1366,9 @@ check('[8] чистота: замразено състояние и команд
   const frozenState = deepFreeze(json(state))
   const frozenCommand = Object.freeze({ ...command })
   const frozen = applyDominoRoundCommand(frozenState, frozenCommand)
-  eq(json(frozen), json(plain))
+  eq(jsonResult(frozen), jsonResult(plain))
   const again = applyDominoRoundCommand(frozenState, frozenCommand)
-  eq(json(again), json(frozen), 'deterministic')
+  eq(jsonResult(again), jsonResult(frozen), 'deterministic')
   ok(plain.status === 'accepted' && frozen.status === 'accepted', 'the command is accepted')
   if (frozen.status === 'accepted') {
     const snapshot = JSON.stringify(frozen.state)
@@ -1403,9 +1413,9 @@ check('[8] JSON сериализация без загуба: състояние
       else if (options.kind === 'place') { const move = options.moves[Math.floor(rng() * options.moves.length)]!; command = { type: 'place', ...identity, tile: move.tile, end: move.end } } else break
       const live = applyDominoRoundCommand(state, command)
       const fromJson = applyDominoRoundCommand(restored, json(command))
-      eq(json(live), json(fromJson), `seed ${seed}: identical behaviour after a JSON round trip`)
+      eq(jsonResult(live), jsonResult(fromJson), `seed ${seed}: identical behaviour after a JSON round trip`)
       if (live.status !== 'accepted') throw new Error('a valid command was refused')
-      eq(json(live.events), live.events, 'events are plain JSON')
+      eq(structuredClone(live.events), live.events, 'events are plain data')
       for (const viewer of [identity.playerId, null]) { const view = createDominoRoundView(live.state, viewer); eq(json(view), view, 'the view is plain JSON') }
       state = live.state
     }
@@ -1542,7 +1552,7 @@ function simulateRound(seed: number, coverage: Coverage): void {
     if (JSON.stringify(state) !== before) assert.fail(`${context}: the input state was modified`)
     if (restored !== null) {
       // Състояние, възстановено от JSON, се държи точно както живото.
-      eqFast(json(applyDominoRoundCommand(restored, command)), json(result), `${context}: behaviour after a JSON round trip`)
+      eqFast(jsonResult(applyDominoRoundCommand(restored, command)), jsonResult(result), `${context}: behaviour after a JSON round trip`)
       coverage.jsonChecks += 1
     }
     if (expected !== 'accept') {

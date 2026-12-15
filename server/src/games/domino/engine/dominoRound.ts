@@ -111,13 +111,20 @@ const ROUND_KEYS = [
 const LAST_ACCEPTED_KEYS = ['playerId', 'turnSeq', 'step', 'action'] as const
 const MAX_STEP = dominoBoneyardSizeFor(2)
 
+/** Най-големият turnSeq на валидно състояние. Далеч под Number.MAX_SAFE_INTEGER: валидна команда никога не може да изкара броя извън безопасните цели. */
+export const DOMINO_MAX_TURN_SEQ = 2 ** 52
+/** Запас за ходовете на един рунд (най-много 28 поставяния × до 4 играчи + пасове — далеч под 1024). */
+export const DOMINO_ROUND_TURN_HEADROOM = 1024
+
 /** Рунд от готово раздаване (валидира всичко). Започва играчът `starterId`; на празна верига. */
 export function createDominoRound(init: DominoRoundInit): DominoRoundState {
   if (!isRecord(init)) throw new DominoEngineError('invalid-input', 'init: expected an object')
   const { roundNo, deal, starterId, mandatoryTile } = init
   const firstTurnSeq = init.firstTurnSeq === undefined ? 1 : init.firstTurnSeq
   if (!isPositiveSafeInt(roundNo)) throw new DominoEngineError('invalid-input', 'roundNo: expected a positive integer')
-  if (!isPositiveSafeInt(firstTurnSeq)) throw new DominoEngineError('invalid-input', 'firstTurnSeq: expected a positive integer')
+  if (!isIntBetween(firstTurnSeq, 1, DOMINO_MAX_TURN_SEQ - DOMINO_ROUND_TURN_HEADROOM)) {
+    throw new DominoEngineError('invalid-input', `firstTurnSeq: expected an integer in [1, ${DOMINO_MAX_TURN_SEQ - DOMINO_ROUND_TURN_HEADROOM}]`)
+  }
   if (!isRecord(deal)) throw new DominoEngineError('invalid-input', 'deal: expected an object')
   assertValidDominoPlayerIds(deal.playerOrder)
   const playerOrder = [...deal.playerOrder]
@@ -234,7 +241,7 @@ export function findDominoRoundViolations(input: unknown): DominoRoundViolation[
   const { roundNo, playerOrder, starterId, hands, boneyard, chain, mandatoryTile, status, currentPlayerId, turnSeq, step, consecutivePasses, lastAccepted, end } = input
 
   if (!isPositiveSafeInt(roundNo)) add('round-structure', 'roundNo: expected a positive integer')
-  if (!isPositiveSafeInt(turnSeq)) add('round-structure', 'turnSeq: expected a positive integer')
+  if (!isIntBetween(turnSeq, 1, DOMINO_MAX_TURN_SEQ)) add('round-structure', `turnSeq: expected an integer in [1, ${DOMINO_MAX_TURN_SEQ}]`)
   if (!isIntBetween(step, 0, MAX_STEP)) add('round-structure', `step: expected an integer in [0, ${MAX_STEP}]`)
   if (!isIntBetween(consecutivePasses, 0, DOMINO_MAX_DEAL_PLAYERS)) add('round-structure', `consecutivePasses: expected an integer in [0, ${DOMINO_MAX_DEAL_PLAYERS}]`)
   if (status !== 'playing' && status !== 'finished') add('round-structure', 'status: expected "playing" or "finished"')
@@ -261,6 +268,7 @@ export function findDominoRoundViolations(input: unknown): DominoRoundViolation[
   const movesOf = (playerId: string): DominoMove[] => listLegalDominoMoves(handsOf(playerId), typed.chain)
   const chainEmpty = typed.chain.ends === null
   if (!order.includes(starterId as string)) add('round-players', 'starterId: must be one of the players')
+  if (!chainEmpty && typed.mandatoryTile !== null) add('round-turn', 'the mandatory tile must be cleared once the first tile is placed')
 
   if (typed.status === 'playing') {
     if (typeof currentPlayerId !== 'string' || !order.includes(currentPlayerId)) {
@@ -276,7 +284,6 @@ export function findDominoRoundViolations(input: unknown): DominoRoundViolation[
         add('round-turn', 'the mandatory first tile must be in the starter\'s hand')
       }
     } else {
-      if (typed.mandatoryTile !== null) add('round-turn', 'the mandatory tile must be cleared once the first tile is placed')
       if (typeof currentPlayerId === 'string' && order.includes(currentPlayerId) && movesOf(currentPlayerId).length === 0 && typed.boneyard.length === 0) {
         add('round-turn', 'the current player has no move and the boneyard is empty: the turn should have been passed automatically')
       }
@@ -316,11 +323,56 @@ export function findDominoRoundViolations(input: unknown): DominoRoundViolation[
         const same = la.turnSeq === typed.turnSeq && la.step === typed.step
         // Докато рундът тече, следващата команда трябва да е СЛЕД последната приета; след края може да е същата.
         if (typed.status === 'playing' ? !before : !(before || same)) add('round-memory', 'lastAccepted: must be older than the current turn identity')
+        else if (typeof la.playerId === 'string' && order.includes(la.playerId)) checkRoundHistory(typed, order, add)
       }
     }
   } else if (typed.status === 'finished') add('round-memory', 'a finished round has accepted at least one command')
 
   return violations
+}
+
+/**
+ * Последната приета команда определя КОЙ е на ход, колко хода са минали, колко пасове има и коя е стъпката — всичко това се
+ * извежда точно от (playerId, turnSeq, step, action) и броя играчи, защото всяко предаване на реда е нов turnSeq:
+ *   • поставяне на ход T → следващите k предавания (k = turnSeq − T) са k − 1 пасове и един играч с ход; пасовете = k − 1;
+ *   • теглене на ход T → ако тегленият играч пасува, пасовете започват от него: пасовете = k; без предаване (k = 0) стъпката расте с 1;
+ *   • играчът на ход е на разстояние k по часовниковата стрелка от последно действалия;
+ *   • стъпката на последната команда е най-много колкото изтеглените плочки;
+ *   • пасовете са само при празна купчина, а последните `consecutivePasses` играча преди текущия нямат ход върху веригата.
+ * Край на рунда: последна плочка — поставяне от победителя без нова стъпка; блокиране — n пасове (след поставяне k = n, след теглене k = n − 1).
+ * Тези зависимости хващат повредено или подправено състояние, което иначе би изглеждало по отделно валидно.
+ * (Записът е по избор за „литерално“ състояние без история; ако го има, трябва да се съгласува.)
+ */
+function checkRoundHistory(state: DominoRoundState, order: readonly string[], add: (code: DominoRoundViolationCode, message: string) => void): void {
+  const la = state.lastAccepted!
+  const n = order.length
+  const k = state.turnSeq - la.turnSeq
+  const memory = (message: string): void => add('round-memory', message)
+  // Стъпката на последната команда не може да е повече от изтеглените плочки досега (тегленето, ако е то, също се брои).
+  const drawn = dominoBoneyardSizeFor(n) - state.boneyard.length
+  if (la.step + (la.action === 'draw' ? 1 : 0) > drawn) memory('lastAccepted.step: more draws on one turn than tiles taken from the boneyard')
+  if (state.status === 'playing') {
+    if (la.action === 'place' && k < 1) memory('lastAccepted: a placement always hands the turn over')
+    if (la.action === 'draw' && k === 0 && state.step !== la.step + 1) memory('lastAccepted: a draw on the current turn must be followed by the next step')
+    if (!(la.action === 'draw' && k === 0) && state.step !== 0) memory('step: a new turn starts at step 0')
+    const passes = la.action === 'place' ? k - 1 : k
+    if (state.consecutivePasses !== passes) memory('consecutivePasses: does not match the turns since the last accepted command')
+    const currentIndex = order.indexOf(state.currentPlayerId as string)
+    const expectedIndex = (order.indexOf(la.playerId) + k) % n
+    if (currentIndex !== expectedIndex) add('round-turn', 'currentPlayerId: does not follow the last accepted command')
+    else if (state.consecutivePasses > 0) {
+      if (state.boneyard.length !== 0) add('round-turn', 'passes are only possible with an empty boneyard')
+      for (let back = 1; back <= state.consecutivePasses && back < n; back += 1) {
+        const passer = order[(currentIndex - back + n * 2) % n]!
+        if (listLegalDominoMoves(state.hands[passer]!, state.chain).length !== 0) add('round-turn', 'a player who passed still has a legal move')
+      }
+    }
+  } else if (state.end !== null && state.end.reason === 'domino') {
+    if (la.action !== 'place' || la.playerId !== state.end.winnerId || k !== 0 || la.step !== state.step) memory('lastAccepted: the last placement must be the winner\'s, on the final turn identity')
+  } else if (state.end !== null && state.end.reason === 'blocked') {
+    if (state.step !== 0) memory('step: a blocked round ends on a new turn')
+    if (k !== (la.action === 'place' ? n : n - 1)) memory('lastAccepted: does not match the number of passes of a blocked round')
+  }
 }
 
 /** Хвърля 'invariant-violation' с всички нарушения. */
