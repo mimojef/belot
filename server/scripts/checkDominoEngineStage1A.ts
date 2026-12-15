@@ -1179,7 +1179,8 @@ check('[11] двигателят има само вътрешни зависим
   ]
   const stage1BFiles = ['dominoRound.ts', 'dominoRoundCommands.ts', 'dominoRoundView.ts']
   const stage2AFiles = ['dominoScoring.ts'] // Етап 2А: точкуване (проверява се и от check:domino-engine-stage2a)
-  const expectedFiles = [...stage1AFiles, ...stage1BFiles, ...stage2AFiles]
+  const stage2BFiles = ['dominoMatch.ts', 'dominoMatchCommands.ts', 'dominoMatchView.ts'] // Етап 2Б: мач (проверява се и от check:domino-engine-stage2b)
+  const expectedFiles = [...stage1AFiles, ...stage1BFiles, ...stage2AFiles, ...stage2BFiles]
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   eq(readdirSync(dominoRoot).sort(), ['engine'], 'src/games/domino contains only the engine folder')
   const engineDir = join(dominoRoot, 'engine')

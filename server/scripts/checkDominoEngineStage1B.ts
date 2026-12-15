@@ -1638,6 +1638,7 @@ check('[10] двигателят има само вътрешни зависим
     'dominoChain.ts', 'dominoDeal.ts', 'dominoInvariants.ts', 'dominoLegalMoves.ts', 'dominoOpening.ts', 'dominoRandom.ts', 'dominoTiles.ts', 'index.ts',
     'dominoRound.ts', 'dominoRoundCommands.ts', 'dominoRoundView.ts',
     'dominoScoring.ts', // Етап 2А
+    'dominoMatch.ts', 'dominoMatchCommands.ts', 'dominoMatchView.ts', // Етап 2Б
   ]
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   eq(readdirSync(dominoRoot).sort(), ['engine'], 'src/games/domino contains only the engine folder')
