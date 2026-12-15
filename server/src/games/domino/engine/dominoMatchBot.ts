@@ -102,7 +102,8 @@ export function isDominoTrustedBotCommand(value: unknown): value is DominoTruste
  */
 export function getDominoBotTurn(state: DominoMatchState): DominoBotTurn | null {
   assertDominoMatchState(state)
-  if (state.phase !== 'round-active') return null
+  // По време на раздаването (Етап 3Б) никой не играе — и ботът.
+  if (state.phase !== 'round-active' || state.timing === null || state.timing.kind !== 'turn') return null
   const playerId = state.round.currentPlayerId
   if (playerId === null || getDominoPlayerStatus(state.statuses, playerId) !== 'leaving') return null
   return { playerId, view: createDominoRoundView(state.round, playerId) }

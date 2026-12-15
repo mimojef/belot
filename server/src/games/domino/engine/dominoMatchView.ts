@@ -13,6 +13,9 @@
 // състояние на рунда (започващ, задължителна плочка, памет за последната команда), конфигурацията извън целта и паузата.
 // Наблюдател (всеки, който не е участник, или `null`) вижда само публичното.
 //
+// Време (Етап 3Б): изгледът носи публичните срокове на сървъра — раздаване, ход (с играча на ход и дали срокът е записан като изтекъл) и
+// пауза — като абсолютни времена на сървъра (`timing`), плюс `turnSeconds`. Клиентът ги ползва само за показване; изгледът не участва в логиката.
+//
 // Всички резултати са обикновени данни без общи обекти със състоянието (JSON без загуба).
 
 import { createDominoRoundView, projectDominoRoundEvents, type DominoRoundEventView, type DominoRoundView } from './dominoRoundView.js'
@@ -38,11 +41,21 @@ import { DominoEngineError } from './dominoTiles.js'
 /** Изгледът на рунда в мача: като `DominoRoundView`, но прекъснатият от победа на последния останал рунд е 'abandoned'. */
 export type DominoMatchRoundView = Omit<DominoRoundView, 'status'> & { status: DominoRoundStatus | 'abandoned' }
 
+/** Публичните срокове (абсолютни времена на сървъра в ms); null при приключил мач. */
+export type DominoMatchTimingView =
+  | { kind: 'deal'; roundNo: number; startedAt: number; endsAt: number }
+  | { kind: 'turn'; roundNo: number; turnSeq: number; playerId: string; startedAt: number; deadlineAt: number; expired: boolean }
+  | { kind: 'pause'; roundNo: number; startedAt: number; endsAt: number }
+
 export type DominoMatchView = {
   matchId: string
   phase: DominoMatchPhase
   roundNo: number
   targetScore: number
+  /** Времето за ход в секунди (фиксирано при старта). */
+  turnSeconds: number
+  /** Активният срок (раздаване, ход или пауза); null при приключил мач. */
+  timing: DominoMatchTimingView | null
   initialPlayerCount: 2 | 4
   /** Натрупаните точки по реда на масата (и на напусналите — като история). */
   scores: DominoMatchScoreEntry[]
@@ -88,6 +101,8 @@ export function createDominoMatchView(state: DominoMatchState, viewerId: string 
     phase: state.phase,
     roundNo: state.roundNo,
     targetScore: state.config.targetScore,
+    turnSeconds: state.config.turnSeconds,
+    timing: timingView(state),
     initialPlayerCount: state.initialPlayerCount,
     scores: listDominoMatchScores(state),
     players: listDominoMatchPlayers(state),
@@ -132,8 +147,22 @@ export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], vi
         return { type: 'player-left', playerId: event.playerId, status: event.status, nextStarterId: event.nextStarterId }
       case 'player-eliminated':
         return { type: 'player-eliminated', playerId: event.playerId }
+      case 'deal-ended':
+        return { type: 'deal-ended', roundNo: event.roundNo, turnSeq: event.turnSeq, playerId: event.playerId, deadlineAt: event.deadlineAt }
+      case 'turn-expired':
+        return { type: 'turn-expired', roundNo: event.roundNo, turnSeq: event.turnSeq, playerId: event.playerId }
       default:
         throw new DominoEngineError('invalid-input', 'event: unknown event type')
     }
   })
+}
+
+/** Публичните срокове: копие на записа на сървъра (без вътрешни полета) с играча на ход и дали срокът е записан като изтекъл. */
+function timingView(state: DominoMatchState): DominoMatchTimingView | null {
+  const timing = state.timing
+  if (timing === null) return null
+  if (timing.kind === 'turn') {
+    return { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId: state.round.currentPlayerId!, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expired: timing.expiredAt !== null }
+  }
+  return { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt }
 }

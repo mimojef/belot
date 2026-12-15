@@ -34,6 +34,16 @@
 // криптографски). Реалното изчакване на паузата (3Б), решението на бота (3Д) и автоматичното пускане на системните команди са Етап 3.
 //
 // Всеки отказ е без ефект: нищо не се променя, няма събития и случайният източник НЕ се ползва — всички проверки са преди разбъркването.
+//
+// ВРЕМЕ (Етап 3Б). Всеки вход получава доверено `now` от сървърния слой (клиентски — в контекста, системен — в средата, бот — в контекста) и
+// го проверява: цяло число милисекунди, не по-рано от `updatedAt` (последния приет преход) — иначе 'invalid-input'. Нови системни команди:
+//   • `deal-end` (мач, рунд) — след сървърния интервал за раздаване започва първия ход; преди `endsAt` → 'too-early';
+//   • `turn-timeout` (мач, рунд, turnSeq) — записва изтичането на човешкия срок (`expiredAt`); преди `deadlineAt` → 'too-early'. Поемането
+//     от бот е Етап 3В: дотогава изтеклият ход чака (напускането остава позволено);
+//   • `start-next-round` — само при `now >= pause.endsAt`, иначе 'too-early' без разбъркване.
+// Човешка игрова команда се приема само при `now < deadlineAt` и незаписано изтичане ('turn-expired'); по време на раздаването игрови
+// действия няма ('deal-in-progress'). Нов ход (нов turnSeq) получава нов срок; тегленето и всяка друга стъпка в същия ход — не.
+// `getDominoNextDueAction(state)` дава най-ранното необходимо системно действие (без реални таймери).
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH } from './dominoDeal.js'
 import {
@@ -59,6 +69,14 @@ import {
 } from './dominoMatch.js'
 import { isDominoTrustedBotCommand, readDominoCommandSnapshot } from './dominoMatchBot.js'
 import { countDominoStatuses, getDominoPlayerStatus, listDominoActivePlayerIds, resolveDominoNextStarter, type DominoRoundAward } from './dominoMatchPlayers.js'
+import {
+  assertDominoClockNotBackwards,
+  createDominoDealTiming,
+  createDominoPauseTiming,
+  createDominoTurnTiming,
+  isDominoTurnExpired,
+  readDominoNow,
+} from './dominoMatchTiming.js'
 
 /** Системната команда за следващ рунд: само за мача `matchId` и приключилия му рунд `roundNo`, чийто последен turnSeq е `turnSeq`. */
 export type DominoStartNextRoundCommand = {
@@ -68,8 +86,23 @@ export type DominoStartNextRoundCommand = {
   turnSeq: number
 }
 
+/** Край на сървърния интервал за раздаване на рунд `roundNo` на мача `matchId`: започва първия ход (Етап 3Б). */
+export type DominoDealEndCommand = {
+  type: 'deal-end'
+  matchId: string
+  roundNo: number
+}
+
+/** Изтичане на човешкия срок на хода `turnSeq` от рунд `roundNo` (Етап 3Б: записва изтичането; поемането от бот е Етап 3В). */
+export type DominoTurnTimeoutCommand = {
+  type: 'turn-timeout'
+  matchId: string
+  roundNo: number
+  turnSeq: number
+}
+
 /** Системните команди (само през `applyDominoSystemCommand`). */
-export type DominoSystemCommand = DominoStartNextRoundCommand
+export type DominoSystemCommand = DominoStartNextRoundCommand | DominoDealEndCommand | DominoTurnTimeoutCommand
 
 /** Доброволно напускане на мача. Не носи идентичност на хода: важи по всяко време, а повторената команда е отказана по състоянието. */
 export type DominoLeaveCommand = {
@@ -85,7 +118,10 @@ export type DominoClientCommand = (DominoPlaceCommand & { matchId: string }) | (
  * Доверен контекст на клиентския вход, подаден от runtime — НЕ от данните на командата. `actorId` е идентификаторът на участника
  * от автентикираната сесия на връзката, по която е дошла командата (автентикацията е задача на runtime).
  */
-export type DominoClientContext = { actorId: string }
+export type DominoClientContext = { actorId: string; now: number }
+
+/** Доверен контекст на канала на бота: само времето (Етап 3Б). */
+export type DominoBotContext = { now: number }
 
 /**
  * Причини за отказ. Игровите команди са отказани с причините на рунда, освен че всяка добре оформена команда по време на
@@ -97,6 +133,11 @@ export type DominoClientContext = { actorId: string }
  * Нови в Етап 3А:
  *   • 'wrong-match'       — командата е за друг мач (`matchId` не съвпада);
  *   • 'actor-mismatch'    — клиентската команда е от името на друг участник (`playerId` ≠ `actorId` на сесията).
+ * Нови в Етап 3Б:
+ *   • 'deal-in-progress'  — игрово действие по време на сървърния интервал за раздаване;
+ *   • 'turn-expired'      — човешко игрово действие при `now >= deadlineAt` или след записано изтичане;
+ *   • 'too-early'         — системна команда преди своя срок (deal-end, turn-timeout, start-next-round);
+ *   • 'not-human-turn'    — turn-timeout за ход, който не е на участник с право (мястото се довършва от бот).
  * (Непознат участник в `leave` е 'unknown-player'; системна команда през клиентския вход — 'malformed-command'.)
  */
 export type DominoMatchRejectionReason =
@@ -110,6 +151,10 @@ export type DominoMatchRejectionReason =
   | 'not-bot-seat'
   | 'wrong-match'
   | 'actor-mismatch'
+  | 'deal-in-progress'
+  | 'turn-expired'
+  | 'too-early'
+  | 'not-human-turn'
 
 /** Събития на мача (публични данни; не съдържат скрити плочки). Обобщението на рунда разкрива оставащите ръце — рундът е приключил. */
 export type DominoMatchLevelEvent =
@@ -119,6 +164,8 @@ export type DominoMatchLevelEvent =
   | { type: 'round-started'; roundNo: number; starterId: string; turnSeq: number }
   | { type: 'player-left'; playerId: string; status: 'leaving' | 'eliminated'; nextStarterId: string | null }
   | { type: 'player-eliminated'; playerId: string }
+  | { type: 'deal-ended'; roundNo: number; turnSeq: number; playerId: string; deadlineAt: number }
+  | { type: 'turn-expired'; roundNo: number; turnSeq: number; playerId: string }
 
 /**
  * Подредените събития на прехода. Събитията на рунда са СЪРВЪРНИ (теглещият вижда плочката) и носят неизброим `toJSON`, който хвърля:
@@ -128,24 +175,40 @@ export type DominoMatchEvent = DominoRoundEvent | DominoMatchLevelEvent
 
 /** Среда на СИСТЕМНИЯ вход (сървърна настройка, никога от клиент). */
 export type DominoMatchEnv = {
+  /** Довереното текущо време (цели милисекунди) — задължително. */
+  now: number
   /** Източникът на случайност за новото разбъркване; по подразбиране криптографски (единственият производствен източник). */
   random?: DominoRandomSource
 }
+
+/**
+ * Следващото необходимо системно действие и неговият абсолютен срок (без реални таймери). Обвързано с мача, рунда, вида и — за хода — turnSeq
+ * (не със стъпката: тегленето не обезсилва срока). `command` е системната команда за подаване при `now >= dueAt`.
+ */
+export type DominoDueAction =
+  | { kind: 'deal-end'; matchId: string; roundNo: number; turnSeq: null; playerId: null; dueAt: number; command: DominoDealEndCommand }
+  | { kind: 'turn-timeout'; matchId: string; roundNo: number; turnSeq: number; playerId: string; dueAt: number; command: DominoTurnTimeoutCommand }
+  | { kind: 'start-next-round'; matchId: string; roundNo: number; turnSeq: number; playerId: null; dueAt: number; command: DominoStartNextRoundCommand }
 
 export type DominoMatchCommandResult =
   | { status: 'accepted'; state: DominoMatchState; events: DominoMatchEvent[] }
   | { status: 'rejected'; reason: DominoMatchRejectionReason; message: string }
 
 type Snapshot = Record<string, unknown>
-type ParsedSystemCommand = { ok: true; command: DominoStartNextRoundCommand } | { ok: false; message: string }
+type ParsedSystemCommand = { ok: true; command: { type: string; matchId: string; roundNo: number; turnSeq: number | null } } | { ok: false; message: string }
 type ParsedLeaveCommand = { ok: true; matchId: string; playerId: string } | { ok: false; message: string }
 /** Кой подава командата: клиент от името на автентикирания `actorId` или доверен бот. */
 type Authority = { channel: 'client'; actorId: string } | { channel: 'bot' }
 
-const SYSTEM_KEYS = ['type', 'matchId', 'roundNo', 'turnSeq']
+const SYSTEM_KEYS: Record<string, readonly string[]> = {
+  'start-next-round': ['type', 'matchId', 'roundNo', 'turnSeq'],
+  'deal-end': ['type', 'matchId', 'roundNo'],
+  'turn-timeout': ['type', 'matchId', 'roundNo', 'turnSeq'],
+}
 const LEAVE_KEYS = ['type', 'matchId', 'playerId']
-const CONTEXT_KEYS = ['actorId']
-const SYSTEM_COMMAND_TYPES: readonly unknown[] = ['start-next-round']
+const CONTEXT_KEYS = ['actorId', 'now']
+const BOT_CONTEXT_KEYS = ['now']
+const SYSTEM_COMMAND_TYPES: readonly unknown[] = ['start-next-round', 'deal-end', 'turn-timeout']
 
 /**
  * Системната команда за следващ рунд за състояние във фаза 'round-pause'; иначе null. Определя се само от записаните данни
@@ -164,28 +227,37 @@ export function createDominoStartNextRoundCommand(state: DominoMatchState): Domi
  * Състоянието се проверява преди и след прехода (повредено → 'invariant-violation'). Отказът не променя нищо и няма събития.
  */
 export function applyDominoClientCommand(state: DominoMatchState, command: unknown, context: DominoClientContext): DominoMatchCommandResult {
-  const actorId = readActorId(context)
+  const { actorId, now } = readClientContext(context)
   assertDominoMatchState(state)
+  assertDominoClockNotBackwards(state.updatedAt, now)
   const snapshot = readDominoCommandSnapshot(command)
   if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
   const type = snapshot.type
-  if (type === 'leave') return applyLeave(state, snapshot, actorId)
-  if (type === 'place' || type === 'draw') return applyRoundCommand(state, snapshot, { channel: 'client', actorId })
+  if (type === 'leave') return applyLeave(state, snapshot, actorId, now)
+  if (type === 'place' || type === 'draw') return applyRoundCommand(state, snapshot, { channel: 'client', actorId }, now)
   if (SYSTEM_COMMAND_TYPES.includes(type)) return reject('malformed-command', 'command: system commands are not accepted from clients')
   return reject('malformed-command', 'command.type: expected "place", "draw" or "leave"')
 }
 
 /**
- * СИСТЕМЕН вход: само `start-next-round` (сървърът я създава с `createDominoStartNextRoundCommand`; в Етап 3Б я пуска таймерът на паузата).
- * Никога не се вика с клиентски данни. Игрови команди и напускане тук са 'malformed-command'. Единственият вход, който ползва `env.random`.
+ * СИСТЕМЕН вход: `deal-end`, `turn-timeout` и `start-next-round` — сървърът ги подава по сроковете от `getDominoNextDueAction` (реалните
+ * таймери са на runtime). Никога не се вика с клиентски данни. Игрови команди и напускане тук са 'malformed-command'. `env.now` е задължително;
+ * единственият вход, който ползва `env.random` (само `start-next-round`).
  */
-export function applyDominoSystemCommand(state: DominoMatchState, command: unknown, env: DominoMatchEnv = {}): DominoMatchCommandResult {
+export function applyDominoSystemCommand(state: DominoMatchState, command: unknown, env: DominoMatchEnv): DominoMatchCommandResult {
   if (typeof env !== 'object' || env === null) throw new DominoEngineError('invalid-input', 'env: expected an object')
+  const now = readDominoNow(env.now, 'env.now')
   assertDominoMatchState(state)
+  assertDominoClockNotBackwards(state.updatedAt, now)
   const snapshot = readDominoCommandSnapshot(command)
   if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
   if (!SYSTEM_COMMAND_TYPES.includes(snapshot.type)) return reject('malformed-command', 'command.type: expected a system command')
-  return applyStartNextRound(state, snapshot, env)
+  const parsed = parseSystemCommand(snapshot)
+  if (!parsed.ok) return reject('malformed-command', parsed.message)
+  if (parsed.command.matchId !== state.matchId) return reject('wrong-match', 'the command belongs to another match')
+  if (parsed.command.type === 'deal-end') return applyDealEnd(state, parsed.command.roundNo, now)
+  if (parsed.command.type === 'turn-timeout') return applyTurnTimeout(state, parsed.command.roundNo, parsed.command.turnSeq!, now)
+  return applyStartNextRound(state, parsed.command.roundNo, parsed.command.turnSeq!, env, now)
 }
 
 /**
@@ -193,15 +265,41 @@ export function applyDominoSystemCommand(state: DominoMatchState, command: unkno
  * Всяка друга стойност (обикновен обект, копие, JSON, наследник, прокси) е 'untrusted-command'. Командата минава през същите правила на играта като
  * човешката (мач, идентичност на хода, право на ход, легалност). Не разбърква: не ползва случайния източник.
  */
-export function applyDominoTrustedBotCommand(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
+export function applyDominoTrustedBotCommand(state: DominoMatchState, command: unknown, context: DominoBotContext): DominoMatchCommandResult {
+  const now = readBotContext(context)
   assertDominoMatchState(state)
+  assertDominoClockNotBackwards(state.updatedAt, now)
   if (!isDominoTrustedBotCommand(command)) return reject('untrusted-command', 'the command was not created for the trusted bot channel')
   const snapshot = readDominoCommandSnapshot(command)
   if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
-  return applyRoundCommand(state, snapshot, { channel: 'bot' })
+  return applyRoundCommand(state, snapshot, { channel: 'bot' }, now)
 }
 
-function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authority: Authority): DominoMatchCommandResult {
+/**
+ * Най-ранното необходимо системно действие и неговият абсолютен срок; null — няма (приключил мач; изтекъл ход, който чака поемане от бот
+ * в Етап 3В; ход на място, което се довършва от бот — действието на бота е Етап 3Г). Не създава таймери. Състоянието се проверява.
+ */
+export function getDominoNextDueAction(state: DominoMatchState): DominoDueAction | null {
+  assertDominoMatchState(state)
+  const timing = state.timing
+  if (state.phase === 'finished' || timing === null) return null
+  const matchId = state.matchId
+  if (timing.kind === 'deal') {
+    return { kind: 'deal-end', matchId, roundNo: timing.roundNo, turnSeq: null, playerId: null, dueAt: timing.endsAt, command: { type: 'deal-end', matchId, roundNo: timing.roundNo } }
+  }
+  if (timing.kind === 'pause') {
+    const command = createDominoStartNextRoundCommand(state)!
+    return { kind: 'start-next-round', matchId, roundNo: timing.roundNo, turnSeq: command.turnSeq, playerId: null, dueAt: timing.endsAt, command }
+  }
+  const playerId = state.round.currentPlayerId!
+  if (timing.expiredAt !== null || state.statuses[playerId] !== 'active') return null
+  return {
+    kind: 'turn-timeout', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId, dueAt: timing.deadlineAt,
+    command: { type: 'turn-timeout', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq },
+  }
+}
+
+function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authority: Authority, now: number): DominoMatchCommandResult {
   // Двигателят на рунда не знае за мачове: получава командата без `matchId`. Първо той проверява формата (неправилно оформената остава
   // такава във всяка фаза); приетият резултат може да се изхвърли — проверките на мача решават дали да се ползва.
   const attempt = applyDominoRoundCommand(state.round, withoutField(snapshot, 'matchId'))
@@ -222,14 +320,20 @@ function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authorit
   } else if (actorStatus !== null && actorStatus !== 'leaving') {
     return reject('not-bot-seat', 'the seat is not played by the bot')
   }
+  // Време: по време на раздаването никой не играе; човешкият ход е навреме само при now < deadlineAt и незаписано изтичане.
+  if (state.timing !== null && state.timing.kind === 'deal') return reject('deal-in-progress', 'the tiles are being dealt')
+  if (authority.channel === 'client' && isDominoTurnExpired(state.timing, now)) return reject('turn-expired', 'the time for this turn is over')
   if (attempt.status === 'rejected') {
     if (attempt.reason === 'round-finished') throw new DominoEngineError('invariant-violation', 'a playing round reported itself as finished')
     return reject(attempt.reason, attempt.message)
   }
   const next = cloneDominoMatchStateWithRound(state, attempt.state)
   next.turnSeq = attempt.state.turnSeq
+  next.updatedAt = now
   const events: DominoMatchEvent[] = [...attempt.events]
-  if (attempt.state.status === 'finished') concludeRound(next, events)
+  if (attempt.state.status === 'finished') concludeRound(next, events, now)
+  // Нов ход (нов turnSeq, вкл. след автоматични пасове и при връщане към същия играч) — нов срок; стъпка в същия ход — същият срок.
+  else if (attempt.state.turnSeq !== state.round.turnSeq) next.timing = createDominoTurnTiming(next.roundNo, attempt.state.turnSeq, now, next.config.turnSeconds)
   assertDominoMatchState(next)
   return { status: 'accepted', state: next, events }
 }
@@ -238,7 +342,7 @@ function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authorit
  * Точкува приключилия рунд (единственото място, където се променят точките), елиминира напусналите и избира следващата фаза. Променя само `next`.
  * Математическото обобщение е непроменено; реално начисленото е в `lastRoundAward`.
  */
-function concludeRound(next: DominoMatchState, events: DominoMatchEvent[]): void {
+function concludeRound(next: DominoMatchState, events: DominoMatchEvent[], now: number): void {
   const summary = scoreDominoRound(next.round)
   let award: DominoRoundAward
   if (summary.result.kind === 'tie') award = { playerId: null, points: 0, reason: 'tie' }
@@ -260,14 +364,16 @@ function concludeRound(next: DominoMatchState, events: DominoMatchEvent[]): void
   if (award.playerId !== null && scores[award.playerId]! >= next.config.targetScore) {
     next.phase = 'finished'
     next.result = { winnerId: award.playerId, reason: 'target' }
+    next.timing = null
     events.push({ type: 'match-finished', winnerId: award.playerId, reason: 'target', scores: listDominoMatchScores(next) })
   } else {
     next.phase = 'round-pause'
+    next.timing = createDominoPauseTiming(next.roundNo, now, next.config.roundPauseMs)
     events.push({ type: 'round-pause-started', roundNo: next.roundNo, durationMs: next.config.roundPauseMs, nextStarterId: resolveDominoNextStarterOfMatch(next)! })
   }
 }
 
-function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string): DominoMatchCommandResult {
+function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string, now: number): DominoMatchCommandResult {
   const parsed = parseLeaveCommand(snapshot)
   if (!parsed.ok) return reject('malformed-command', parsed.message)
   if (parsed.matchId !== state.matchId) return reject('wrong-match', 'the command belongs to another match')
@@ -279,7 +385,9 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
   if (current === null) return reject('unknown-player', 'the player does not take part in this match')
   if (current !== 'active') return reject('already-left', 'the player has already left the match')
 
+  // Напускането не зависи от срока на хода и от раздаването; не рестартира никой срок (освен края на мача: тогава няма активен срок).
   const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
+  next.updatedAt = now
   const events: DominoMatchEvent[] = []
   const remaining = countDominoStatuses(next.playerOrder, next.statuses).active - 1
   if (remaining < 1) throw new DominoEngineError('invariant-violation', 'an unfinished match has at least two players with the right to win')
@@ -295,6 +403,7 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
     }
     next.phase = 'finished'
     next.result = { winnerId, reason: 'last-remaining' }
+    next.timing = null
     events.push({ type: 'match-finished', winnerId, reason: 'last-remaining', scores: listDominoMatchScores(next) })
   } else if (state.phase === 'round-active') {
     next.statuses[playerId] = 'leaving'
@@ -308,11 +417,8 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
   return { status: 'accepted', state: next, events }
 }
 
-function applyStartNextRound(state: DominoMatchState, snapshot: Snapshot, env: DominoMatchEnv): DominoMatchCommandResult {
-  const parsed = parseSystemCommand(snapshot)
-  if (!parsed.ok) return reject('malformed-command', parsed.message)
-  const cmd = parsed.command
-  if (cmd.matchId !== state.matchId) return reject('wrong-match', 'the command belongs to another match')
+function applyStartNextRound(state: DominoMatchState, roundNoOfCommand: number, turnSeqOfCommand: number, env: DominoMatchEnv, now: number): DominoMatchCommandResult {
+  const cmd = { roundNo: roundNoOfCommand, turnSeq: turnSeqOfCommand }
   if (state.phase === 'finished') return reject('match-finished', 'the match is over')
   if (state.phase === 'round-active') {
     // Пауза за този рунд е минала (старата или повторена команда) или рундът още тече.
@@ -325,6 +431,8 @@ function applyStartNextRound(state: DominoMatchState, snapshot: Snapshot, env: D
   if (cmd.roundNo > finished.roundNo) return reject('future-command', 'the command refers to a round that has not finished')
   if (cmd.turnSeq < finished.turnSeq) return reject('stale-command', 'the command is older than the end of the round')
   if (cmd.turnSeq > finished.turnSeq) return reject('future-command', 'the command is ahead of the end of the round')
+  // Паузата трае до своя край; преди него — отказ без разбъркване и без ново раздаване.
+  if (state.timing === null || state.timing.kind !== 'pause' || now < state.timing.endsAt) return reject('too-early', 'the pause between the rounds is not over')
 
   // Всичко е проверено; едва сега се разбърква. Източникът на случайност е сървърна настройка, не команда: невалиден → 'invalid-input'.
   if (env.random !== undefined && (typeof env.random !== 'object' || env.random === null || typeof env.random.nextInt !== 'function')) {
@@ -352,21 +460,65 @@ function applyStartNextRound(state: DominoMatchState, snapshot: Snapshot, env: D
   next.phase = 'round-active'
   next.roundNo = roundNo
   next.turnSeq = round.turnSeq
+  // Новият рунд започва със сървърния интервал за раздаване; първият ход — с deal-end.
+  next.timing = createDominoDealTiming(roundNo, now, next.config.dealMs)
+  next.updatedAt = now
   assertDominoMatchState(next)
   return { status: 'accepted', state: next, events: [{ type: 'round-started', roundNo, starterId: round.starterId, turnSeq: round.turnSeq }] }
 }
 
-/** Недоверен вход вече е моментна снимка (обикновени данни): тук се проверява само формата. */
+/** Край на раздаването: започва първия ход на рунда със срок от `now`. */
+function applyDealEnd(state: DominoMatchState, roundNo: number, now: number): DominoMatchCommandResult {
+  if (state.phase === 'finished') return reject('match-finished', 'the match is over')
+  const current = state.round.roundNo
+  if (roundNo < current || (roundNo === current && state.phase !== 'round-active')) return reject('stale-command', 'the deal of this round is over')
+  if (roundNo > current) return reject('future-command', 'the command refers to a round that has not started')
+  if (state.timing === null || state.timing.kind !== 'deal') return reject('stale-command', 'the deal of this round is over')
+  if (now < state.timing.endsAt) return reject('too-early', 'the tiles are still being dealt')
+  const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
+  next.timing = createDominoTurnTiming(current, state.round.turnSeq, now, state.config.turnSeconds)
+  next.updatedAt = now
+  assertDominoMatchState(next)
+  return { status: 'accepted', state: next, events: [{ type: 'deal-ended', roundNo: current, turnSeq: state.round.turnSeq, playerId: state.round.currentPlayerId!, deadlineAt: next.timing.deadlineAt }] }
+}
+
+/** Изтичане на човешкия срок: записва го (Етап 3Б). Поемането на хода от бот е Етап 3В. */
+function applyTurnTimeout(state: DominoMatchState, roundNo: number, turnSeq: number, now: number): DominoMatchCommandResult {
+  if (state.phase === 'finished') return reject('match-finished', 'the match is over')
+  if (state.phase === 'round-pause') return reject('round-pause', 'no turn runs between rounds')
+  const round = state.round
+  if (roundNo < round.roundNo) return reject('stale-command', 'the command refers to an older round')
+  if (roundNo > round.roundNo) return reject('future-command', 'the command refers to a round that has not started')
+  const timing = state.timing
+  if (timing === null || timing.kind === 'deal') return reject('deal-in-progress', 'the tiles are being dealt')
+  if (timing.kind !== 'turn') throw new DominoEngineError('invariant-violation', 'an active round has no turn timing')
+  if (turnSeq < timing.turnSeq) return reject('stale-command', 'the command refers to an older turn')
+  if (turnSeq > timing.turnSeq) return reject('future-command', 'the command refers to a turn that has not started')
+  if (timing.expiredAt !== null) return reject('duplicate-command', 'the expiry of this turn is already recorded')
+  const playerId = round.currentPlayerId!
+  if (state.statuses[playerId] !== 'active') return reject('not-human-turn', 'the seat on turn is played by the bot')
+  if (now < timing.deadlineAt) return reject('too-early', 'the time for this turn is not over')
+  const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(round))
+  next.timing = { ...timing, expiredAt: now }
+  next.updatedAt = now
+  assertDominoMatchState(next)
+  return { status: 'accepted', state: next, events: [{ type: 'turn-expired', roundNo: round.roundNo, turnSeq: timing.turnSeq, playerId }] }
+}
+
+/** Недоверен вход вече е моментна снимка (обикновени данни): тук се проверява само формата на системната команда. */
 function parseSystemCommand(record: Snapshot): ParsedSystemCommand {
+  const type = record.type as string
+  const expected = SYSTEM_KEYS[type]!
   const keys = Object.keys(record)
-  if (keys.length !== SYSTEM_KEYS.length || keys.some((key) => !SYSTEM_KEYS.includes(key))) return { ok: false, message: 'command: unexpected or missing field' }
+  if (keys.length !== expected.length || keys.some((key) => !expected.includes(key))) return { ok: false, message: 'command: unexpected or missing field' }
   const matchId = record.matchId
   const roundNo = record.roundNo
-  const turnSeq = record.turnSeq
-  if (record.type !== 'start-next-round') return { ok: false, message: 'command.type: expected "start-next-round"' }
   if (!isValidId(matchId)) return { ok: false, message: 'command.matchId: expected the id of the match' }
-  if (!isPositiveSafeInt(roundNo) || !isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command: roundNo and turnSeq must be positive integers' }
-  return { ok: true, command: { type: 'start-next-round', matchId, roundNo, turnSeq } }
+  if (!isPositiveSafeInt(roundNo)) return { ok: false, message: 'command.roundNo: expected a positive integer' }
+  if (type === 'deal-end') return { ok: true, command: { type, matchId, roundNo, turnSeq: null } }
+  const turnSeq = record.turnSeq
+  if (!isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command.turnSeq: expected a positive integer' }
+  return { ok: true, command: { type, matchId, roundNo, turnSeq } }
 }
 
 function parseLeaveCommand(record: Snapshot): ParsedLeaveCommand {
@@ -379,14 +531,23 @@ function parseLeaveCommand(record: Snapshot): ParsedLeaveCommand {
   return { ok: true, matchId, playerId }
 }
 
-/** Довереният контекст на клиентския вход идва от runtime: точно `{ actorId }` с валиден идентификатор, иначе грешка на сървъра. */
-function readActorId(context: unknown): string {
-  if (typeof context !== 'object' || context === null || Array.isArray(context)) throw new DominoEngineError('invalid-input', 'context: expected { actorId } from the authenticated session')
+/** Довереният контекст на клиентския вход идва от runtime: точно `{ actorId, now }` с валидни стойности, иначе грешка на сървъра. */
+function readClientContext(context: unknown): { actorId: string; now: number } {
+  if (typeof context !== 'object' || context === null || Array.isArray(context)) throw new DominoEngineError('invalid-input', 'context: expected { actorId, now } from the authenticated session and the server clock')
   const keys = Object.keys(context)
-  if (keys.length !== CONTEXT_KEYS.length || keys.some((key) => !CONTEXT_KEYS.includes(key))) throw new DominoEngineError('invalid-input', 'context: expected exactly { actorId }')
-  const actorId: unknown = (context as Record<string, unknown>).actorId
+  if (keys.length !== CONTEXT_KEYS.length || keys.some((key) => !CONTEXT_KEYS.includes(key))) throw new DominoEngineError('invalid-input', 'context: expected exactly { actorId, now }')
+  const record = context as Record<string, unknown>
+  const actorId: unknown = record.actorId
   if (!isValidId(actorId)) throw new DominoEngineError('invalid-input', 'context.actorId: expected the id of the authenticated player')
-  return actorId
+  return { actorId, now: readDominoNow(record.now, 'context.now') }
+}
+
+/** Довереният контекст на канала на бота: точно `{ now }`. */
+function readBotContext(context: unknown): number {
+  if (typeof context !== 'object' || context === null || Array.isArray(context)) throw new DominoEngineError('invalid-input', 'context: expected { now } from the server clock')
+  const keys = Object.keys(context)
+  if (keys.length !== BOT_CONTEXT_KEYS.length || keys[0] !== 'now') throw new DominoEngineError('invalid-input', 'context: expected exactly { now }')
+  return readDominoNow((context as Record<string, unknown>).now, 'context.now')
 }
 
 /** Копие на моментната снимка без едно поле (обект без прототип). */

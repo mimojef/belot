@@ -46,6 +46,7 @@ import {
   type DominoBotDecision,
   type DominoMatchCommandResult,
   type DominoMatchEvent,
+  type DominoMatchStartInput,
   type DominoMatchState,
   type DominoRandomSource,
   type DominoTrustedBotCommand,
@@ -206,7 +207,49 @@ function decisionOf(command: Obj): DominoBotDecision {
 }
 
 const leaveOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'leave', matchId: state.matchId, playerId })
-const asClient = (state: DominoMatchState, command: unknown, actorId: string): DominoMatchCommandResult => applyDominoClientCommand(state, command, { actorId })
+const asClient = (state: DominoMatchState, command: unknown, actorId: string): DominoMatchCommandResult => applyDominoClientCommand(state, command, { actorId, now: nextNow(state) })
+
+// ── Изкуствен часовник и runtime на времето (Етап 3Б) ───────────────────────
+
+/** Началото на изкуствения часовник в тестовете (без реално изчакване). */
+const TEST_T0 = 1_000_000
+
+/** Следващият момент след последния приет преход: никога назад и далеч преди срока на хода (Етап 3Б: всеки вход иска доверено `now`). */
+function nextNow(state: unknown): number {
+  const updatedAt = typeof state === 'object' && state !== null ? (state as { updatedAt?: unknown }).updatedAt : undefined
+  return typeof updatedAt === 'number' && Number.isSafeInteger(updatedAt) ? updatedAt + 1 : TEST_T0
+}
+
+/** Момент за системна команда: не по-рано от края на паузата или на раздаването (runtime я подава по срока). */
+function systemNow(state: unknown): number {
+  const timing = typeof state === 'object' && state !== null ? (state as { timing?: { kind?: string; endsAt?: number } | null }).timing : null
+  const due = timing !== null && timing !== undefined && (timing.kind === 'pause' || timing.kind === 'deal') && typeof timing.endsAt === 'number' ? timing.endsAt : 0
+  return Math.max(nextNow(state), due)
+}
+
+/** Runtime на времето: завършва сървърния интервал за раздаване точно в края му (deal-end). */
+function finishDeal(state: DominoMatchState): DominoMatchState {
+  if (state.timing === null || state.timing.kind !== 'deal') return state
+  const result = applyDominoSystemCommand(state, { type: 'deal-end', matchId: state.matchId, roundNo: state.round.roundNo }, { now: state.timing.endsAt })
+  if (result.status !== 'accepted') throw new Error(`deal-end: ${result.reason}`)
+  return result.state
+}
+
+/** Старт на мач с изкуствено време; раздаването е завършено (първият ход е започнал). Невалидният вход се отказва както преди. */
+function startReadyMatch(input: Omit<DominoMatchStartInput, 'now'> & { now?: number }): DominoMatchState {
+  const base = typeof input === 'object' && input !== null ? input : {}
+  return finishDeal(startDominoMatch({ ...base, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
+}
+
+/** Системният вход с изкуствено време: не по-рано от срока на паузата или раздаването (Етап 3Б). */
+function sysApply(state: DominoMatchState, command: unknown, env: { random?: DominoRandomSource } = {}): DominoMatchCommandResult {
+  return applyDominoSystemCommand(state, command, { ...env, now: systemNow(state) })
+}
+
+/** Доверен канал на бота с изкуствено време (Етап 3Б: контекстът е { now }). */
+function botApply(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
+  return applyDominoTrustedBotCommand(state, command, { now: nextNow(state) })
+}
 
 /** Мач, движен само през трите канала (както ще го движи runtime). */
 class Match {
@@ -217,7 +260,7 @@ class Match {
   constructor(readonly n: 2 | 4, readonly seed: number, options: { matchId?: string; target?: number } = {}) {
     this.random = seeded(seed)
     this.rng = makeRng(seed * 7919 + 17)
-    this.state = startDominoMatch({ matchId: options.matchId ?? `m-${n}-${seed}`, playerIds: idsFor(n), targetScore: options.target, random: this.random })
+    this.state = startReadyMatch({ matchId: options.matchId ?? `m-${n}-${seed}`, playerIds: idsFor(n), targetScore: options.target, random: this.random })
   }
   private take(result: DominoMatchCommandResult, label: string): DominoMatchEvent[] {
     const outcome = accepted(result, label)
@@ -227,14 +270,18 @@ class Match {
   }
   step(): DominoMatchEvent[] {
     const command = nextGameCommand(this.state, this.rng)
-    if (getDominoBotTurn(this.state) !== null) return this.take(applyDominoTrustedBotCommand(this.state, createDominoTrustedBotCommand(this.state, decisionOf(command))), 'bot step')
+    if (getDominoBotTurn(this.state) !== null) return this.take(botApply(this.state, createDominoTrustedBotCommand(this.state, decisionOf(command))), 'bot step')
     return this.take(asClient(this.state, command, command.playerId as string), 'client step')
   }
   stepUntil(predicate: (state: DominoMatchState) => boolean, limit = 400): void {
     for (let guard = 0; guard < limit && this.state.phase === 'round-active' && !predicate(this.state); guard += 1) this.step()
   }
   playRound(): void { while (this.state.phase === 'round-active') this.step() }
-  startNext(): DominoMatchEvent[] { return this.take(applyDominoSystemCommand(this.state, createDominoStartNextRoundCommand(this.state), { random: this.random }), 'start next round') }
+  startNext(): DominoMatchEvent[] {
+    const events = this.take(sysApply(this.state, createDominoStartNextRoundCommand(this.state), { random: this.random }), 'start next round')
+    this.state = finishDeal(this.state)
+    return events
+  }
   leave(playerId: string): DominoMatchEvent[] { return this.take(asClient(this.state, leaveOf(this.state, playerId), playerId), `leave ${playerId}`) }
 }
 
@@ -269,7 +316,7 @@ check('[1] D1: системната команда, изведена от кли
     eq(canon(pause), before, 'nothing changed')
     // Системният вход я приема (и само той разбърква).
     const counter = countingRandom(seed)
-    const started = accepted(applyDominoSystemCommand(pause, server, { random: counter.source }))
+    const started = accepted(sysApply(pause, server, { random: counter.source }))
     ok(counter.calls() > 0 && started.state.phase === 'round-active' && started.state.roundNo === 2, 'the system entry starts the next round')
     // Във всяка друга фаза клиентският вход също отказва системната команда.
     eq(rejected(asClient(started.state, { ...server, roundNo: 2 }, 'ann')).reason, 'malformed-command', 'during a round')
@@ -343,8 +390,8 @@ check('[2] канали: независима таблица „канал × к
           const before = canon(state)
           const actor = kind === 'leave' ? leaver : (move.playerId as string)
           const result = channel === 'client' ? asClient(state, commands[kind], actor)
-            : channel === 'system' ? applyDominoSystemCommand(state, commands[kind], { random: counter.source })
-              : applyDominoTrustedBotCommand(state, commands[kind])
+            : channel === 'system' ? sysApply(state, commands[kind], { random: counter.source })
+              : botApply(state, commands[kind])
           const expected = expectedOutcome(channel, kind, scene)
           const label = `${scene}: ${kind} via ${channel}`
           if (expected === 'accepted') eq(accepted(result, label).status, 'accepted')
@@ -369,7 +416,7 @@ check('[2] канали: независима таблица „канал × к
   eq(rejected(asClient(m.state, trusted, seat)).reason, 'player-left')
   eq(rejected(asClient(m.state, trusted, 'ann' === seat ? 'bob' : 'ann')).reason, 'actor-mismatch')
   // Системният вход не приема клиентски команди дори когато са валидни.
-  eq(rejected(applyDominoSystemCommand(m.state, leaveOf(m.state, 'dan' === seat ? 'cid' : 'dan'))).reason, 'malformed-command')
+  eq(rejected(sysApply(m.state, leaveOf(m.state, 'dan' === seat ? 'cid' : 'dan'))).reason, 'malformed-command')
 })
 
 // ── [3] R1 — обвързване с мача ──────────────────────────────────────────────
@@ -415,10 +462,10 @@ check('[3] R1: команда за мач А не действа върху ма
     eq(command.matchId, 'match-A')
     const counter = countingRandom(1)
     const before = canon(b.state)
-    refusedOnB(a, b, applyDominoSystemCommand(b.state, command, { random: counter.source }), 'next round of A on B', counter)
+    refusedOnB(a, b, sysApply(b.state, command, { random: counter.source }), 'next round of A on B', counter)
     eq(canon(b.state), before, 'no new deal on B')
     eq(b.state.phase, 'round-pause')
-    accepted(applyDominoSystemCommand(b.state, createDominoStartNextRoundCommand(b.state)!, { random: seeded(1) }), 'B starts with its own command')
+    accepted(sysApply(b.state, createDominoStartNextRoundCommand(b.state)!, { random: seeded(1) }), 'B starts with its own command')
   }
   // доверена команда на бот
   {
@@ -430,8 +477,8 @@ check('[3] R1: команда за мач А не действа върху ма
     const decision = decisionOf(nextGameCommand(a.state, makeRng(3)))
     const trustedA = createDominoTrustedBotCommand(a.state, decision)
     eq(trustedA.matchId, 'match-A')
-    refusedOnB(a, b, applyDominoTrustedBotCommand(b.state, trustedA), 'trusted command of A on B')
-    accepted(applyDominoTrustedBotCommand(b.state, createDominoTrustedBotCommand(b.state, decision)), 'B accepts its own trusted command')
+    refusedOnB(a, b, botApply(b.state, trustedA), 'trusted command of A on B')
+    accepted(botApply(b.state, createDominoTrustedBotCommand(b.state, decision)), 'B accepts its own trusted command')
   }
   // Липсващ или невалиден matchId → неправилна форма (за всеки вид команда).
   const m = new Match(4, 13, { target: UNLIMITED })
@@ -535,9 +582,9 @@ check('[5] R3: createDominoTrustedBotCommand(state, decision) — мачът, м
       throwsEngine(() => createDominoTrustedBotCommand(state, { ...decisionOf(command), ...extra } as never), 'invalid-input', `a decision with ${Object.keys(extra)[0]!}`)
     }
     // Копия не са доверени; изпълнената команда не важи повторно; след хода на бота тя е остаряла.
-    for (const copy of [{ ...trusted }, json(trusted), structuredClone(trusted), Object.create(trusted), new Proxy(trusted, {})]) eq(rejected(applyDominoTrustedBotCommand(state, copy)).reason, 'untrusted-command')
-    const after = accepted(applyDominoTrustedBotCommand(state, trusted)).state
-    eq(rejected(applyDominoTrustedBotCommand(after, trusted)).reason, 'duplicate-command')
+    for (const copy of [{ ...trusted }, json(trusted), structuredClone(trusted), Object.create(trusted), new Proxy(trusted, {})]) eq(rejected(botApply(state, copy)).reason, 'untrusted-command')
+    const after = accepted(botApply(state, trusted)).state
+    eq(rejected(botApply(after, trusted)).reason, 'duplicate-command')
     // Когато на ход е човек — няма доверена команда.
     if (after.phase === 'round-active' && getDominoBotTurn(after) === null) throwsEngine(() => createDominoTrustedBotCommand(after, decisionOf(nextGameCommand(after, makeRng(2)))), 'invalid-input', 'a human seat')
   }
@@ -599,7 +646,7 @@ check('[6] R4: детерминираният източник е структу
   try {
     throwsEngine(() => createSeededDominoRandomSourceForTests(1), 'invalid-input', 'the test source refuses production')
     // Двигателят работи в production само с криптографския източник по подразбиране.
-    const live = startDominoMatch({ matchId: 'prod', playerIds: idsFor(4) })
+    const live = startReadyMatch({ matchId: 'prod', playerIds: idsFor(4) })
     eq(findDominoMatchViolations(live), [])
   } finally {
     if (previous === undefined) delete process.env.NODE_ENV
@@ -607,14 +654,14 @@ check('[6] R4: детерминираният източник е структу
   }
   // По подразбиране — криптографски: раздаванията без подаден източник не се повтарят.
   const deals = new Set<string>()
-  for (let i = 0; i < 60; i += 1) deals.add(canon(startDominoMatch({ matchId: `d${i}`, playerIds: idsFor(2) }).round.hands))
+  for (let i = 0; i < 60; i += 1) deals.add(canon(startReadyMatch({ matchId: `d${i}`, playerIds: idsFor(2) }).round.hands))
   ok(deals.size >= 59, `${deals.size}/60 default deals are different`)
   // Системният вход без източник също разбърква криптографски (две еднакви паузи → различни раздавания).
   const p1 = new Match(4, 150, { target: UNLIMITED })
   p1.playRound()
   const command = createDominoStartNextRoundCommand(p1.state)!
-  const r1 = accepted(applyDominoSystemCommand(p1.state, command)).state.round.hands
-  const r2 = accepted(applyDominoSystemCommand(p1.state, command)).state.round.hands
+  const r1 = accepted(sysApply(p1.state, command)).state.round.hands
+  const r2 = accepted(sysApply(p1.state, command)).state.round.hands
   ok(canon(r1) !== canon(r2), 'the default source of the system entry is not deterministic')
   // Клиентът не може да подаде източник: контекстът е само { actorId }.
   throwsEngine(() => applyDominoClientCommand(p1.state, leaveOf(p1.state, 'ann'), { actorId: 'ann', random: seeded(1) } as never), 'invalid-input', 'no random source through the client context')
@@ -718,7 +765,7 @@ check('[8] враждебни бот решения, бот команди и с
       const trusted = createDominoTrustedBotCommand(botState, decision as never)
       created += 1
       ok(isDominoTrustedBotCommand(trusted) && trusted.playerId === 'dan' && trusted.matchId === botState.matchId, 'a created command is bound to the seat and the match')
-      const result = applyDominoTrustedBotCommand(botState, trusted)
+      const result = botApply(botState, trusted)
       noteRejection(result)
       const isLegal = trusted.type === 'place' ? legal.moves.some((move) => move.tile === trusted.tile && (move.end === trusted.end || (trusted.end === undefined && legal.moves.filter((other) => other.tile === trusted.tile).length === 1))) : legal.draw !== null && legal.draw.slotIds.includes(trusted.slotId)
       if (result.status === 'accepted') ok(isLegal, 'only a legal action is accepted')
@@ -731,7 +778,7 @@ check('[8] враждебни бот решения, бот команди и с
   // б) Всичко, което не е от фабриката, е 'untrusted-command' на доверения вход.
   for (let i = 0; i < 3000; i += 1) {
     const value = rng() < 0.5 ? { ...nextGameCommand(botState, rng), [pick(['bot', 'trusted', 'source', MARK], rng)]: hostileValue(rng, botState) } : hostileValue(rng, botState)
-    eq(rejected(applyDominoTrustedBotCommand(botState, value)).reason, 'untrusted-command')
+    eq(rejected(botApply(botState, value)).reason, 'untrusted-command')
   }
   // в) Системни команди: никога изключение; разбъркване само при приета.
   const p = new Match(4, 301, { target: UNLIMITED })
@@ -748,7 +795,7 @@ check('[8] враждебни бот решения, бот команди и с
     }
     for (const key of Object.keys(command)) if (command[key] === undefined) delete command[key]
     const counter = countingRandom(i)
-    const result = applyDominoSystemCommand(pause, command, { random: counter.source })
+    const result = sysApply(pause, command, { random: counter.source })
     noteRejection(result)
     if (result.status === 'accepted') {
       started += 1
@@ -816,6 +863,8 @@ function* mutations(state: Obj): Generator<{ path: string; mutated: Obj }> {
 const UNAVOIDABLE: RegExp[] = [
   /^matchId -> "/, /^config\.(roundPauseMs|targetScore) -> /, /^scores\.[^.]+ -> /, /^statuses\.[^.]+ -> "(active|leaving|eliminated)"$/,
   /^round\.boneyard\.\d+\.slotId -> /, /^round\.lastAccepted\.step -> /,
+  // Етап 3Б: продължителността на раздаването след края му и времето на последния преход (само долна граница) не се извеждат.
+  /^config\.dealMs -> /, /^updatedAt -> /,
 ]
 
 check('[10] повредени snapshots при равенство и пауза: целеви повреди с точния код; матрица от единични промени', () => {
@@ -900,7 +949,7 @@ function stepBoth(a: DominoMatchState, b: DominoMatchState, rng: () => number): 
   const command = nextGameCommand(a, rng)
   if (getDominoBotTurn(a) !== null) {
     const decision = decisionOf(command)
-    return [applyDominoTrustedBotCommand(a, createDominoTrustedBotCommand(a, decision)), applyDominoTrustedBotCommand(b, createDominoTrustedBotCommand(b, decision))]
+    return [botApply(a, createDominoTrustedBotCommand(a, decision)), botApply(b, createDominoTrustedBotCommand(b, decision))]
   }
   return [asClient(a, command, command.playerId as string), asClient(b, command, command.playerId as string)]
 }
@@ -1031,9 +1080,9 @@ check('[15] изолация (същите файлове на двигател�
   const expected = [
     'dominoChain.ts', 'dominoDeal.ts', 'dominoInvariants.ts', 'dominoLegalMoves.ts', 'dominoOpening.ts', 'dominoRandom.ts', 'dominoTiles.ts', 'index.ts',
     'dominoRound.ts', 'dominoRoundCommands.ts', 'dominoRoundView.ts', 'dominoScoring.ts', 'dominoMatch.ts', 'dominoMatchCommands.ts', 'dominoMatchView.ts',
-    'dominoMatchPlayers.ts', 'dominoMatchBot.ts',
+    'dominoMatchPlayers.ts', 'dominoMatchBot.ts', 'dominoMatchTiming.ts', // Етап 3Б добави само модула за времето
   ]
-  eq(readdirSync(engineDir).sort(), [...expected].sort(), 'Stage 3A adds no engine file')
+  eq(readdirSync(engineDir).sort(), [...expected].sort(), 'exactly the approved engine files')
   for (const file of ['dominoMatchCommands.ts', 'dominoMatchBot.ts', 'dominoRandom.ts']) {
     const source = readFileSync(join(engineDir, file), 'utf8')
     const code = source.replace(/\/\/.*$/gm, '')

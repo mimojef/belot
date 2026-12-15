@@ -58,6 +58,7 @@ import {
   startDominoRound,
   type DominoMatchCommandResult,
   type DominoMatchEnv,
+  type DominoMatchStartInput,
   type DominoMatchEvent,
   type DominoMatchState,
   type DominoRandomSource,
@@ -224,6 +225,38 @@ function rejected(result: DominoMatchCommandResult, message = 'command'): Extrac
   return result
 }
 
+// ── Изкуствен часовник и runtime на времето (Етап 3Б) ───────────────────────
+
+/** Началото на изкуствения часовник в тестовете (без реално изчакване). */
+const TEST_T0 = 1_000_000
+
+/** Следващият момент след последния приет преход: никога назад и далеч преди срока на хода (Етап 3Б: всеки вход иска доверено `now`). */
+function nextNow(state: unknown): number {
+  const updatedAt = typeof state === 'object' && state !== null ? (state as { updatedAt?: unknown }).updatedAt : undefined
+  return typeof updatedAt === 'number' && Number.isSafeInteger(updatedAt) ? updatedAt + 1 : TEST_T0
+}
+
+/** Момент за системна команда: не по-рано от края на паузата или на раздаването (runtime я подава по срока). */
+function systemNow(state: unknown): number {
+  const timing = typeof state === 'object' && state !== null ? (state as { timing?: { kind?: string; endsAt?: number } | null }).timing : null
+  const due = timing !== null && timing !== undefined && (timing.kind === 'pause' || timing.kind === 'deal') && typeof timing.endsAt === 'number' ? timing.endsAt : 0
+  return Math.max(nextNow(state), due)
+}
+
+/** Runtime на времето: завършва сървърния интервал за раздаване точно в края му (deal-end). */
+function finishDeal(state: DominoMatchState): DominoMatchState {
+  if (state.timing === null || state.timing.kind !== 'deal') return state
+  const result = applyDominoSystemCommand(state, { type: 'deal-end', matchId: state.matchId, roundNo: state.round.roundNo }, { now: state.timing.endsAt })
+  if (result.status !== 'accepted') throw new Error(`deal-end: ${result.reason}`)
+  return result.state
+}
+
+/** Старт на мач с изкуствено време; раздаването е завършено (първият ход е започнал). Невалидният вход се отказва както преди. */
+function startReadyMatch(input: Omit<DominoMatchStartInput, 'now'> & { now?: number }): DominoMatchState {
+  const base = typeof input === 'object' && input !== null ? input : {}
+  return finishDeal(startDominoMatch({ ...base, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
+}
+
 // ── Обвивка на runtime (Етап 3А) ────────────────────────────────────────────
 
 /**
@@ -236,10 +269,16 @@ function rejected(result: DominoMatchCommandResult, message = 'command'): Extrac
  */
 function applyAsRuntime(state: DominoMatchState, command: unknown, env: unknown = {}): DominoMatchCommandResult {
   const plain = plainDataObject(command)
-  if (plain !== null && plain.type === 'start-next-round') return applyDominoSystemCommand(state, withMatchId(command, plain, state), env as DominoMatchEnv)
+  if (plain !== null && plain.type === 'start-next-round') {
+    // Runtime подава системната команда по срока на паузата и после завършва раздаването в края му (Етап 3Б); тук се връщат само
+    // събитията на началото на рунда, а състоянието е след раздаването (първият ход е започнал).
+    const systemEnv = typeof env === 'object' && env !== null ? { ...(env as object), now: systemNow(state) } : env
+    const result = applyDominoSystemCommand(state, withMatchId(command, plain, state), systemEnv as DominoMatchEnv)
+    return result.status === 'accepted' ? { status: 'accepted', state: finishDeal(result.state), events: result.events } : result
+  }
   const playerId = plain === null ? undefined : plain.playerId
   const actorId = typeof playerId === 'string' && playerId.trim() !== '' && playerId.length <= 128 ? playerId : 'runtime-actor'
-  return applyDominoClientCommand(state, plain === null ? command : withMatchId(command, plain, state), { actorId })
+  return applyDominoClientCommand(state, plain === null ? command : withMatchId(command, plain, state), { actorId, now: nextNow(state) })
 }
 
 /** Собствените полета на обикновен обект само с данни (без прокси и акцесори); иначе null. */
@@ -283,7 +322,7 @@ class Session {
   constructor(readonly n: 2 | 4, readonly seed: number, options: { target?: number; scores?: Record<string, number>; keepStates?: boolean } = {}) {
     this.random = seeded(seed)
     this.rng = makeRng(seed * 7919 + 17)
-    const started = startDominoMatch({ matchId: `t-${n}-${seed}`, playerIds: idsFor(n), targetScore: options.target, random: this.random })
+    const started = startReadyMatch({ matchId: `t-${n}-${seed}`, playerIds: idsFor(n), targetScore: options.target, random: this.random })
     this.state = options.scores === undefined ? started : withScores(started, options.scores)
     this.keepStates = options.keepStates === true
     if (this.keepStates) this.states.push(this.state)
@@ -358,18 +397,18 @@ const FULL_SET: readonly number[] = Array.from({ length: 28 }, (_unused, index) 
 
 // ── [1] Старт ───────────────────────────────────────────────────────────────
 
-const MATCH_KEYS = ['config', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'turnSeq']
+const MATCH_KEYS = ['config', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'timing', 'turnSeq', 'updatedAt']
 
 check('[1] старт с 2 и 4 участници: структура, нулеви точки, цел 50/100, фиксиран ред, пауза 5 s, първият рунд е раздаден по правилата', () => {
   for (const n of [2, 4] as const) {
     const ids = idsFor(n)
-    const state = startDominoMatch({ matchId: `m-${n}`, playerIds: ids, random: seeded(11 + n) })
+    const state = startReadyMatch({ matchId: `m-${n}`, playerIds: ids, random: seeded(11 + n) })
     eq(Object.keys(state).sort(), MATCH_KEYS, 'the exact set of state fields')
     eq(state.formatVersion, 1)
     eq(state.matchId, `m-${n}`)
     eq(state.playerOrder, ids, 'the order of participants is the given one')
     eq(state.initialPlayerCount, n)
-    eq(state.config, { targetScore: n === 2 ? 50 : 100, roundPauseMs: 5000 }, 'default target 50 / 100, pause 5000 ms')
+    eq(state.config, { targetScore: n === 2 ? 50 : 100, roundPauseMs: 5000, turnSeconds: 15, dealMs: 1000 }, 'default target 50 / 100, pause 5000 ms, 15 s per turn, 1000 ms deal (Етап 3Б)')
     eq(defaultDominoTargetScore(n), n === 2 ? 50 : 100)
     eq(DOMINO_DEFAULT_ROUND_PAUSE_MS, 5000)
     eq(state.scores, Object.fromEntries(ids.map((id) => [id, 0])), 'every score starts at 0')
@@ -395,7 +434,7 @@ check('[1] старт с 2 и 4 участници: структура, нуле
 // ── [2] Невалиден старт, конфигурация ───────────────────────────────────────
 
 check('[2] отказ за старт с 0, 1, 3, 5 участници, невалидни идентификатори, цел и пауза; конфигурируема цел', () => {
-  const start = (input: unknown): unknown => startDominoMatch(input as Parameters<typeof startDominoMatch>[0])
+  const start = (input: unknown): unknown => startReadyMatch(input as Parameters<typeof startDominoMatch>[0])
   const base = { matchId: 'm', playerIds: ['a', 'b'], random: seeded(1) }
   for (const playerIds of [[], ['a'], ['a', 'b', 'c'], ['a', 'b', 'c', 'd', 'e']]) {
     throwsEngine(() => start({ ...base, playerIds }), 'invalid-input', `${playerIds.length} players`)
@@ -407,16 +446,16 @@ check('[2] отказ за старт с 0, 1, 3, 5 участници, нева
   for (const bad of [null, undefined, 1, 'x', [], true]) throwsEngine(() => start(bad), 'invalid-input', 'input')
   // Конфигурируема цел: само положително цяло число.
   for (const targetScore of [1, 2, 7, 50, 51, 99, 100, 250, 12345, DOMINO_MAX_TARGET_SCORE]) {
-    eq(startDominoMatch({ ...base, random: seeded(2), targetScore }).config.targetScore, targetScore, `target ${targetScore}`)
+    eq(startReadyMatch({ ...base, random: seeded(2), targetScore }).config.targetScore, targetScore, `target ${targetScore}`)
   }
   const badTargets: unknown[] = [0, -0, -1, -50, 0.5, 1.5, 49.999, NaN, Infinity, -Infinity, '50', '', null, true, false, [], {}, [50], 2 ** 53, Number.MAX_SAFE_INTEGER, DOMINO_MAX_TARGET_SCORE + 1, 10n]
   for (const targetScore of badTargets) {
     throwsEngine(() => start({ ...base, targetScore }), 'invalid-input', `target ${String(typeof targetScore === 'bigint' ? 'bigint' : JSON.stringify(targetScore))}`)
   }
-  eq(startDominoMatch({ ...base, random: seeded(3), targetScore: undefined }).config.targetScore, 50, 'an undefined target means the default')
-  eq(startDominoMatch({ matchId: 'm', playerIds: ['a', 'b', 'c', 'd'], random: seeded(3), targetScore: undefined }).config.targetScore, 100)
+  eq(startReadyMatch({ ...base, random: seeded(3), targetScore: undefined }).config.targetScore, 50, 'an undefined target means the default')
+  eq(startReadyMatch({ matchId: 'm', playerIds: ['a', 'b', 'c', 'd'], random: seeded(3), targetScore: undefined }).config.targetScore, 100)
   // Пауза.
-  for (const roundPauseMs of [1, 5000, 12345, DOMINO_MAX_ROUND_PAUSE_MS]) eq(startDominoMatch({ ...base, random: seeded(4), roundPauseMs }).config.roundPauseMs, roundPauseMs)
+  for (const roundPauseMs of [1, 5000, 12345, DOMINO_MAX_ROUND_PAUSE_MS]) eq(startReadyMatch({ ...base, random: seeded(4), roundPauseMs }).config.roundPauseMs, roundPauseMs)
   for (const roundPauseMs of [0, -1, 1.5, NaN, Infinity, '5000', null, DOMINO_MAX_ROUND_PAUSE_MS + 1]) throwsEngine(() => start({ ...base, roundPauseMs }), 'invalid-input', `pause ${String(roundPauseMs)}`)
   // Невалидният старт не ползва случайност.
   const counter = countingRandom(5)
@@ -431,7 +470,7 @@ check('[2] отказ за старт с 0, 1, 3, 5 участници, нева
   eq(session.state.config.targetScore, 37)
   // Имена като „__proto__“ са обикновени имена.
   const odd = new Session(2, 9)
-  odd.state = startDominoMatch({ matchId: 'odd', playerIds: ['__proto__', 'constructor'], random: odd.random })
+  odd.state = startReadyMatch({ matchId: 'odd', playerIds: ['__proto__', 'constructor'], random: odd.random })
   odd.playMatch()
   eq(Object.keys(odd.state.scores).sort(), ['__proto__', 'constructor'])
   ok(Object.prototype.hasOwnProperty.call(odd.state.scores, '__proto__'), 'an own score named __proto__')
@@ -444,7 +483,7 @@ check('[3] първи рунд: най-голяма двойна, иначе н�
   const seen = { doubleInBoneyardHigher: 0, noDoubleInHands: 0, sumTieBrokenByHigh: 0, doubleStarts: 0, sumStarts: 0 }
   for (const n of [2, 4] as const) {
     for (let seed = 1; seed <= (n === 2 ? 6000 : 1500); seed += 1) {
-      const state = startDominoMatch({ matchId: 'o', playerIds: idsFor(n), random: seeded(seed * 3 + n) })
+      const state = startReadyMatch({ matchId: 'o', playerIds: idsFor(n), random: seeded(seed * 3 + n) })
       const opening = oracleOpening(state.round.hands)
       eq(state.round.starterId, opening.playerId, `n=${n} seed=${seed}: starter`)
       eq(state.round.mandatoryTile, opening.tile, `n=${n} seed=${seed}: mandatory tile`)
@@ -512,7 +551,7 @@ check('[4] фази и преходи: round-active → round-pause → round-ac
     }
     ok(pauses >= 1, `n=${n}: at least one pause was exercised`)
     ok(session.state.result !== null && session.state.result.reason === 'target', 'the match has a result')
-    eq(createDominoStartNextRoundCommand(startDominoMatch({ matchId: 'x', playerIds: idsFor(n), random: seeded(1) })), null, 'an active round has no next-round command')
+    eq(createDominoStartNextRoundCommand(startReadyMatch({ matchId: 'x', playerIds: idsFor(n), random: seeded(1) })), null, 'an active round has no next-round command')
   }
 })
 
@@ -675,7 +714,7 @@ check('[7] следващ рунд: ново раздаване на пълни�
         free += 1
       }
       // Само първият рунд на мача има задължителна плочка.
-      const first = startDominoMatch({ matchId: 'x', playerIds: idsFor(n), random: seeded(seed) })
+      const first = startReadyMatch({ matchId: 'x', playerIds: idsFor(n), random: seeded(seed) })
       eq(createDominoMatchView(first, first.round.starterId).round.own!.actions.moves.length, 1, 'round 1: a single mandatory tile is offered')
     }
     ok(free === 60 * 7, `${free} free first tiles were accepted`)
@@ -899,12 +938,14 @@ function craftPause(n: 2 | 4, seed: number, finalTurnSeq: number): DominoMatchSt
   const finished = play(finalTurnSeq - (measured.turnSeq - 1))
   eq(finished.turnSeq, finalTurnSeq, 'the crafted round ends on the requested turnSeq')
   const summary = scoreDominoRound(finished)
-  const base = startDominoMatch({ matchId: 'craft', playerIds: ids, targetScore: UNLIMITED, random: seeded(seed) })
+  const base = startReadyMatch({ matchId: 'craft', playerIds: ids, targetScore: UNLIMITED, random: seeded(seed) })
   const scores = Object.fromEntries(ids.map((id) => [id, summary.result.kind === 'winner' && summary.result.winnerId === id ? summary.result.awardedPoints : 0]))
   const lastRoundAward = summary.result.kind === 'winner'
     ? { playerId: summary.result.winnerId, points: summary.result.awardedPoints, reason: 'winner' }
     : { playerId: null, points: 0, reason: 'tie' }
-  return { ...json(base), scores, phase: 'round-pause', turnSeq: finished.turnSeq, round: json(finished), lastRound: json(summary), lastRoundAward } as DominoMatchState
+  // Етап 3Б: паузата започва в момента на последния приет преход и трае roundPauseMs.
+  const timing = { kind: 'pause', roundNo: 1, startedAt: base.updatedAt, endsAt: base.updatedAt + base.config.roundPauseMs }
+  return { ...json(base), scores, phase: 'round-pause', turnSeq: finished.turnSeq, round: json(finished), lastRound: json(summary), lastRoundAward, timing } as DominoMatchState
 }
 
 // ── [11] Команди от предходни рундове ───────────────────────────────────────
@@ -1057,7 +1098,7 @@ check('[13] след приключил мач никоя команда ням�
 // ── [14] Защитени изгледи и проекция на събитията ───────────────────────────
 
 const ROUND_VIEW_KEYS = ['boneyardCount', 'chain', 'consecutivePasses', 'currentPlayerId', 'end', 'own', 'players', 'roundNo', 'status', 'turn', 'viewer']
-const MATCH_VIEW_KEYS = ['initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'pause', 'phase', 'players', 'result', 'round', 'roundNo', 'scores', 'targetScore']
+const MATCH_VIEW_KEYS = ['initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'pause', 'phase', 'players', 'result', 'round', 'roundNo', 'scores', 'targetScore', 'timing', 'turnSeconds']
 const viewersOf = (state: DominoMatchState): Array<string | null> => [...state.playerOrder, null, 'stranger']
 
 /**
@@ -1198,7 +1239,7 @@ check('[14б] проекция на събитията: сървърните с�
     }
   }
   ok(drawn > 100 && scored > 40, `${drawn} draws and ${scored} scored rounds were projected`)
-  throwsEngine(() => projectDominoMatchEvents([{ type: 'nope' } as unknown as DominoMatchEvent], null, startDominoMatch({ matchId: 'x', playerIds: ['ann', 'bob'], random: seeded(1) })), 'invalid-input', 'unknown event type')
+  throwsEngine(() => projectDominoMatchEvents([{ type: 'nope' } as unknown as DominoMatchEvent], null, startReadyMatch({ matchId: 'x', playerIds: ['ann', 'bob'], random: seeded(1) })), 'invalid-input', 'unknown event type')
 })
 
 // ── [15] Повредени състояния ────────────────────────────────────────────────
@@ -1271,6 +1312,8 @@ function* mutations(state: Obj): Generator<{ path: string; mutated: Obj }> {
 const UNAVOIDABLE: Array<{ name: string; pattern: RegExp }> = [
   { name: 'matchId (всеки валиден идентификатор)', pattern: /^matchId -> "/ },
   { name: 'config.roundPauseMs (всяка валидна пауза)', pattern: /^config\.roundPauseMs -> / },
+  { name: 'config.dealMs (всяко валидно раздаване, когато раздаването е минало)', pattern: /^config\.dealMs -> / },
+  { name: 'updatedAt (само долна граница: не по-рано от началото на срока)', pattern: /^updatedAt -> / },
   { name: 'config.targetScore (всяка цел, която е съгласувана с точките)', pattern: /^config\.targetScore -> / },
   { name: 'scores.* (точките на играч, чиито точки не са определени от последния рунд)', pattern: /^scores\.[^.]+ -> / },
   { name: 'round.boneyard.*.slotId (непрозрачен идентификатор)', pattern: /^round\.boneyard\.\d+\.slotId -> / },
@@ -1448,7 +1491,7 @@ function simulateMatch(n: 2 | 4, seed: number): SimResult {
   const ids = idsFor(n)
   const random = seeded(seed)
   const rng = makeRng(seed * 104729 + n)
-  let state = startDominoMatch({ matchId: `sim-${n}-${seed}`, playerIds: ids, random })
+  let state = startReadyMatch({ matchId: `sim-${n}-${seed}`, playerIds: ids, random })
   const target = n === 2 ? 50 : 100
   eq(state.config.targetScore, target)
   const oracle: Record<string, number> = Object.fromEntries(ids.map((id) => [id, 0]))

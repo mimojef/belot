@@ -1,0 +1,140 @@
+// Домино — ИГРОВО ВРЕМЕ И СРОКОВЕ на мача (чиста логика; Етап 3Б).
+//
+// Двигателят НЯМА часовник и таймери: текущото време `now` се подава от сървърния слой като доверен аргумент (цяло число милисекунди,
+// безопасна стойност). Клиентът никога не определя времето. Двигателят е детерминиран спрямо състоянието, командата и подаденото време.
+//
+// Времевото състояние е ЕДИН запис (`timing`) — без история на сроковете:
+//   • 'deal'  — сървърният интервал за раздаване след началото на рунда: игрови действия не се приемат, не тече срок за ход;
+//               край — `endsAt`, след който системната команда `deal-end` започва първия ход;
+//   • 'turn'  — текущият ход: `startedAt` (довереното време на началото) и `deadlineAt` = `startedAt` + `turnSeconds` × 1000, определени
+//               ЕДНОКРАТНО за хода (тегленето, смяната на стъпката, изборът на край и отказаните команди не го рестартират; нов ход —
+//               нов `turnSeq` — нов срок). `expiredAt` е записът на изтичането (системната команда `turn-timeout`) — след него срокът остава
+//               изтекъл независимо от по-късни стойности на часовника;
+//   • 'pause' — паузата между рундовете: `endsAt` = `startedAt` + `roundPauseMs`;
+//   • null    — приключил мач: няма активен срок.
+// `updatedAt` е довереното време на последния приет преход. Часовникът не може да върви назад спрямо него: по-ранно `now` е грешка на
+// сървъра ('invalid-input') и нищо не се променя — изтекъл срок никога не става отново валиден поради некоректно време.
+//
+// Този модул съдържа само константи, типове и чисти помощни функции; преходите са в dominoMatchCommands.ts, а проверката на
+// съгласуваността — в dominoMatch.ts.
+
+import type { DominoRoundState } from './dominoRound.js'
+import { DominoEngineError } from './dominoTiles.js'
+
+/** Допустимите времена за ход (секунди); избират се при създаване на масата и се фиксират при старта на мача. */
+export const DOMINO_TURN_SECONDS_OPTIONS: readonly DominoTurnSeconds[] = [5, 10, 15, 20, 30]
+export type DominoTurnSeconds = 5 | 10 | 15 | 20 | 30
+export const DOMINO_DEFAULT_TURN_SECONDS: DominoTurnSeconds = 15
+/** Сървърният интервал за раздаване (начална техническа стойност). */
+export const DOMINO_DEFAULT_DEAL_MS = 1000
+export const DOMINO_MAX_DEAL_MS = 30_000
+/** Най-голямото допустимо `now` (≈ 35 000 години от епохата). Сроковете (`now` + до 60 000 ms) остават далеч под Number.MAX_SAFE_INTEGER. */
+export const DOMINO_MAX_TIME_MS = 2 ** 50
+
+export type DominoDealTiming = { kind: 'deal'; roundNo: number; startedAt: number; endsAt: number }
+export type DominoTurnTiming = { kind: 'turn'; roundNo: number; turnSeq: number; startedAt: number; deadlineAt: number; expiredAt: number | null }
+export type DominoPauseTiming = { kind: 'pause'; roundNo: number; startedAt: number; endsAt: number }
+export type DominoMatchTiming = DominoDealTiming | DominoTurnTiming | DominoPauseTiming
+
+const DEAL_KEYS = ['kind', 'roundNo', 'startedAt', 'endsAt']
+const TURN_KEYS = ['kind', 'roundNo', 'turnSeq', 'startedAt', 'deadlineAt', 'expiredAt']
+const PAUSE_KEYS = ['kind', 'roundNo', 'startedAt', 'endsAt']
+
+export function isDominoTurnSeconds(value: unknown): value is DominoTurnSeconds {
+  return value === 5 || value === 10 || value === 15 || value === 20 || value === 30
+}
+
+/** Валидно доверено време: цяло число милисекунди в [0, DOMINO_MAX_TIME_MS] (без -0, дроби, NaN). */
+export function isDominoTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= DOMINO_MAX_TIME_MS && !Object.is(value, -0)
+}
+
+/** Чете доверено `now` от сървърния слой; невалидно → 'invalid-input' (грешка на сървъра, не отказ на команда). */
+export function readDominoNow(value: unknown, label: string): number {
+  if (!isDominoTime(value)) throw new DominoEngineError('invalid-input', `${label}: expected the trusted server time as an integer number of milliseconds in [0, ${DOMINO_MAX_TIME_MS}]`)
+  return value
+}
+
+/** Часовникът не върви назад спрямо последния приет преход: иначе 'invalid-input' и нищо не се променя. */
+export function assertDominoClockNotBackwards(updatedAt: number, now: number): void {
+  if (now < updatedAt) throw new DominoEngineError('invalid-input', 'now: the clock went backwards before the last accepted transition')
+}
+
+export function createDominoDealTiming(roundNo: number, now: number, dealMs: number): DominoDealTiming {
+  return { kind: 'deal', roundNo, startedAt: now, endsAt: now + dealMs }
+}
+
+export function createDominoTurnTiming(roundNo: number, turnSeq: number, now: number, turnSeconds: number): DominoTurnTiming {
+  return { kind: 'turn', roundNo, turnSeq, startedAt: now, deadlineAt: now + turnSeconds * 1000, expiredAt: null }
+}
+
+export function createDominoPauseTiming(roundNo: number, now: number, roundPauseMs: number): DominoPauseTiming {
+  return { kind: 'pause', roundNo, startedAt: now, endsAt: now + roundPauseMs }
+}
+
+export function cloneDominoMatchTiming(timing: DominoMatchTiming | null): DominoMatchTiming | null {
+  if (timing === null) return null
+  if (timing.kind === 'turn') return { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expiredAt: timing.expiredAt }
+  return { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt } as DominoMatchTiming
+}
+
+/** Изтекъл ли е човешкият срок на текущия ход при `now`: записан изтичане или `now >= deadlineAt` (границата е строга: `now < deadlineAt` е навреме). */
+export function isDominoTurnExpired(timing: DominoMatchTiming | null, now: number): boolean {
+  return timing !== null && timing.kind === 'turn' && (timing.expiredAt !== null || now >= timing.deadlineAt)
+}
+
+/** Контекстът, спрямо който се проверява времевото състояние (стойностите са вече проверени или null, ако са невалидни). */
+export type DominoTimingContext = {
+  phase: 'round-active' | 'round-pause' | 'finished' | null
+  round: DominoRoundState | null
+  turnSeconds: number | null
+  dealMs: number | null
+  roundPauseMs: number | null
+}
+
+/**
+ * Нарушенията на времевото състояние спрямо фазата, рунда и конфигурацията. Приема всякакъв вход; не хвърля.
+ * Сроковете са точно производни от началото и конфигурацията; началото и записаното изтичане не са след последния приет преход.
+ */
+export function inspectDominoMatchTiming(timing: unknown, updatedAt: unknown, context: DominoTimingContext, add: (message: string) => void): void {
+  const validUpdatedAt = isDominoTime(updatedAt)
+  if (!validUpdatedAt) add(`updatedAt: expected a time in [0, ${DOMINO_MAX_TIME_MS}]`)
+  const { phase, round } = context
+  if (phase === null) return
+  if (phase === 'finished') {
+    if (timing !== null) add('timing: a finished match has no active deadline')
+    return
+  }
+  if (!isRecord(timing)) return add('timing: expected the timing of the round or the pause')
+  const expectedKinds = phase === 'round-pause' ? ['pause'] : ['deal', 'turn']
+  if (!expectedKinds.includes(timing.kind as string)) return add(`timing: phase ${phase} expects ${expectedKinds.join(' or ')}`)
+  const keys = timing.kind === 'turn' ? TURN_KEYS : timing.kind === 'deal' ? DEAL_KEYS : PAUSE_KEYS
+  if (!hasExactKeys(timing, keys)) return add('timing: unexpected or missing fields')
+  const startedAt = timing.startedAt
+  if (!isDominoTime(startedAt)) return add('timing.startedAt: expected a time')
+  if (validUpdatedAt && startedAt > updatedAt) add('timing.startedAt: after the last accepted transition')
+  if (round !== null && timing.roundNo !== round.roundNo) add('timing.roundNo: must be the number of the current round')
+  if (timing.kind === 'deal') {
+    if (context.dealMs !== null && timing.endsAt !== startedAt + context.dealMs) add('timing.endsAt: must be startedAt + dealMs')
+    if (round !== null && (round.chain.ends !== null || round.lastAccepted !== null || round.step !== 0)) add('timing: the deal interval is over once the first turn has acted')
+  } else if (timing.kind === 'pause') {
+    if (context.roundPauseMs !== null && timing.endsAt !== startedAt + context.roundPauseMs) add('timing.endsAt: must be startedAt + roundPauseMs')
+  } else {
+    if (round !== null && timing.turnSeq !== round.turnSeq) add('timing.turnSeq: must be the turn of the round')
+    if (context.turnSeconds !== null && timing.deadlineAt !== startedAt + context.turnSeconds * 1000) add('timing.deadlineAt: must be startedAt + turnSeconds × 1000')
+    const expiredAt = timing.expiredAt
+    if (expiredAt !== null) {
+      if (!isDominoTime(expiredAt) || typeof timing.deadlineAt !== 'number' || expiredAt < timing.deadlineAt) add('timing.expiredAt: a turn expires at or after its deadline')
+      else if (validUpdatedAt && expiredAt > updatedAt) add('timing.expiredAt: after the last accepted transition')
+    }
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(value)
+  return own.length === keys.length && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+}

@@ -19,6 +19,9 @@
 // какво реално е начислено за него (при бот на напуснал победител и при равенство — нищо). Историята на рундовете и командите НЕ се пази (Етап 4).
 // При победа на последния останал по време на рунд, който тече, този рунд остава в `round` НЕДОВЪРШЕН (без точкуване и без обобщение за него).
 //
+// Време (Етап 3Б): `timing` е единственият активен срок (раздаване, ход или пауза; null при край), а `updatedAt` — довереното време на последния
+// приет преход (виж dominoMatchTiming.ts). Конфигурацията включва `turnSeconds` и `dealMs`.
+//
 // Формат: `formatVersion` е 1 и в Етап 2В. Състоянието на мача не е записвано никъде преди Етап 4 (няма persistence), затова полетата `statuses` и
 // `lastRoundAward` са част от формат 1; състояние от Етап 2Б без тях се отказва като повредено.
 //
@@ -38,6 +41,18 @@ import type { DominoRandomSource } from './dominoRandom.js'
 import { DOMINO_MAX_TURN_SEQ, cloneDominoRoundState, findDominoRoundViolations, startDominoRound, type DominoRoundState } from './dominoRound.js'
 import { findDominoRoundSummaryViolations, scoreDominoRound, type DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
+import {
+  DOMINO_DEFAULT_DEAL_MS,
+  DOMINO_DEFAULT_TURN_SECONDS,
+  DOMINO_MAX_DEAL_MS,
+  cloneDominoMatchTiming,
+  createDominoDealTiming,
+  inspectDominoMatchTiming,
+  isDominoTurnSeconds,
+  readDominoNow,
+  type DominoMatchTiming,
+  type DominoTurnSeconds,
+} from './dominoMatchTiming.js'
 import {
   countDominoStatuses,
   getDominoPlayerStatus,
@@ -60,8 +75,11 @@ export const DOMINO_MAX_ROUND_PAUSE_MS = 60_000
 
 export type DominoMatchPhase = 'round-active' | 'round-pause' | 'finished'
 
-/** Конфигурацията се фиксира при старта на мача и никога не се променя (дори когато останат по-малко участници). */
-export type DominoMatchConfig = { targetScore: number; roundPauseMs: number }
+/**
+ * Конфигурацията се фиксира при старта на мача и никога не се променя (дори когато останат по-малко участници); игрова команда не може да я
+ * промени. `turnSeconds` — времето за ход (5/10/15/20/30); `dealMs` — сървърният интервал за раздаване; `roundPauseMs` — паузата между рундовете.
+ */
+export type DominoMatchConfig = { targetScore: number; roundPauseMs: number; turnSeconds: DominoTurnSeconds; dealMs: number }
 
 /**
  * Резултат на приключил мач: точно един победител с право да печели. 'target' — достигнал или надхвърлил целта; 'last-remaining' — единственият
@@ -95,6 +113,10 @@ export type DominoMatchState = {
   /** Какво реално е начислено за последния приключил рунд (null точно когато `lastRound` е null). */
   lastRoundAward: DominoRoundAward | null
   result: DominoMatchResult | null
+  /** Активният срок (раздаване, ход или пауза); null при приключил мач. Само един запис — без история (Етап 3Б). */
+  timing: DominoMatchTiming | null
+  /** Довереното време на последния приет преход; часовникът не може да върви назад спрямо него. */
+  updatedAt: number
 }
 
 export type DominoMatchStartInput = {
@@ -104,17 +126,23 @@ export type DominoMatchStartInput = {
   targetScore?: number
   /** По подразбиране 5000. */
   roundPauseMs?: number
+  /** Време за ход в секунди: 5, 10, 15, 20 или 30; по подразбиране 15. */
+  turnSeconds?: number
+  /** Сървърният интервал за раздаване в ms (1..30 000); по подразбиране 1000. */
+  dealMs?: number
+  /** Довереното текущо време от сървърния слой (цели милисекунди). Задължително: двигателят няма собствен часовник. */
+  now: number
   /** По подразбиране — криптографски източник. */
   random?: DominoRandomSource
 }
 
-export type DominoMatchViolationCode = 'match-structure' | 'match-players' | 'match-config' | 'match-scores' | 'match-phase' | 'match-round' | 'match-summary' | 'match-result'
+export type DominoMatchViolationCode = 'match-structure' | 'match-players' | 'match-config' | 'match-scores' | 'match-phase' | 'match-round' | 'match-summary' | 'match-result' | 'match-timing'
 export type DominoMatchViolation = { code: DominoMatchViolationCode; message: string }
 export type DominoMatchScoreEntry = { playerId: string; score: number }
 export type DominoMatchPlayerEntry = { playerId: string; status: DominoPlayerStatus; score: number }
 
-const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result'] as const
-const CONFIG_KEYS = ['targetScore', 'roundPauseMs'] as const
+const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
+const CONFIG_KEYS = ['targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs'] as const
 const RESULT_KEYS = ['winnerId', 'reason'] as const
 const AWARD_KEYS = ['playerId', 'points', 'reason'] as const
 const CHAIN_KEYS = ['tiles', 'ends'] as const
@@ -140,6 +168,9 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
   const playerIds: unknown = input.playerIds
   const targetScore: unknown = input.targetScore
   const roundPauseMs: unknown = input.roundPauseMs
+  const turnSeconds: unknown = input.turnSeconds
+  const dealMs: unknown = input.dealMs
+  const now = readDominoNow(input.now, 'now')
   if (!isValidMatchId(matchId)) throw new DominoEngineError('invalid-input', `matchId: expected a non-empty string of at most ${DOMINO_MAX_PLAYER_ID_LENGTH} characters`)
   assertValidDominoPlayerIds(playerIds)
   if (playerIds.length !== 2 && playerIds.length !== 4) {
@@ -149,6 +180,8 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
   const config: DominoMatchConfig = {
     targetScore: targetScore === undefined ? defaultDominoTargetScore(playerCount) : validTargetScore(targetScore),
     roundPauseMs: roundPauseMs === undefined ? DOMINO_DEFAULT_ROUND_PAUSE_MS : validRoundPauseMs(roundPauseMs),
+    turnSeconds: turnSeconds === undefined ? DOMINO_DEFAULT_TURN_SECONDS : validTurnSeconds(turnSeconds),
+    dealMs: dealMs === undefined ? DOMINO_DEFAULT_DEAL_MS : validDealMs(dealMs),
   }
   const round = startDominoRound({ roundNo: 1, playerIds, starter: { kind: 'opening' }, random: input.random, firstTurnSeq: 1 })
   const state: DominoMatchState = {
@@ -166,6 +199,9 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
     lastRound: null,
     lastRoundAward: null,
     result: null,
+    // Рундът започва със сървърния интервал за раздаване; първият ход започва с системната команда deal-end.
+    timing: createDominoDealTiming(1, now, config.dealMs),
+    updatedAt: now,
   }
   assertDominoMatchState(state)
   return state
@@ -197,7 +233,7 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     matchId: state.matchId,
     playerOrder: [...state.playerOrder],
     initialPlayerCount: state.initialPlayerCount,
-    config: { targetScore: state.config.targetScore, roundPauseMs: state.config.roundPauseMs },
+    config: { targetScore: state.config.targetScore, roundPauseMs: state.config.roundPauseMs, turnSeconds: state.config.turnSeconds, dealMs: state.config.dealMs },
     // fromEntries: безопасно и за име на участник като „__proto__“.
     scores: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.scores[playerId]!])),
     statuses: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.statuses[playerId]!])),
@@ -208,6 +244,8 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     lastRound: state.lastRound === null ? null : cloneDominoRoundSummary(state.lastRound),
     lastRoundAward: state.lastRoundAward === null ? null : cloneDominoRoundAward(state.lastRoundAward),
     result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason },
+    timing: cloneDominoMatchTiming(state.timing),
+    updatedAt: state.updatedAt,
   }
 }
 
@@ -261,7 +299,7 @@ type AddViolation = (code: DominoMatchViolationCode, message: string) => void
 function inspectMatch(input: unknown, add: AddViolation): void {
   if (!isRecord(input)) return add('match-structure', 'match: expected an object')
   if (!hasExactKeys(input, MATCH_KEYS)) return add('match-structure', 'match: unexpected or missing fields')
-  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result } = input
+  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result, timing, updatedAt } = input
 
   if (formatVersion !== DOMINO_MATCH_FORMAT_VERSION) add('match-structure', `formatVersion: expected ${DOMINO_MATCH_FORMAT_VERSION}`)
   if (!isValidMatchId(matchId)) add('match-structure', 'matchId: expected a non-empty string of limited length')
@@ -281,11 +319,13 @@ function inspectMatch(input: unknown, add: AddViolation): void {
 
   // Конфигурация.
   let target: number | null = null
-  if (!isRecord(config) || !hasExactKeys(config, CONFIG_KEYS)) add('match-config', 'config: expected exactly { targetScore, roundPauseMs }')
+  if (!isRecord(config) || !hasExactKeys(config, CONFIG_KEYS)) add('match-config', 'config: expected exactly { targetScore, roundPauseMs, turnSeconds, dealMs }')
   else {
     if (isIntBetween(config.targetScore, 1, DOMINO_MAX_TARGET_SCORE)) target = config.targetScore
     else add('match-config', `config.targetScore: expected an integer in [1, ${DOMINO_MAX_TARGET_SCORE}]`)
     if (!isIntBetween(config.roundPauseMs, 1, DOMINO_MAX_ROUND_PAUSE_MS)) add('match-config', `config.roundPauseMs: expected an integer in [1, ${DOMINO_MAX_ROUND_PAUSE_MS}]`)
+    if (!isDominoTurnSeconds(config.turnSeconds)) add('match-config', 'config.turnSeconds: expected 5, 10, 15, 20 or 30')
+    if (!isIntBetween(config.dealMs, 1, DOMINO_MAX_DEAL_MS)) add('match-config', `config.dealMs: expected an integer in [1, ${DOMINO_MAX_DEAL_MS}]`)
   }
 
   // Точки.
@@ -408,6 +448,16 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     } else add('match-summary', 'lastRoundAward: unknown reason')
   }
 
+  // Игровото време (Етап 3Б): точно един активен срок, съгласуван с фазата, рунда и конфигурацията.
+  const configRecord = isRecord(config) ? config : null
+  inspectDominoMatchTiming(timing, updatedAt, {
+    phase: validPhase ? phase : null,
+    round: currentRound,
+    turnSeconds: configRecord !== null && isDominoTurnSeconds(configRecord.turnSeconds) ? configRecord.turnSeconds : null,
+    dealMs: configRecord !== null && isIntBetween(configRecord.dealMs, 1, DOMINO_MAX_DEAL_MS) ? configRecord.dealMs : null,
+    roundPauseMs: configRecord !== null && isIntBetween(configRecord.roundPauseMs, 1, DOMINO_MAX_ROUND_PAUSE_MS) ? configRecord.roundPauseMs : null,
+  }, (message) => add('match-timing', message))
+
   // Резултат на мача и точките спрямо целта.
   let outcome: DominoMatchResult | null = null
   if (phase === 'finished') {
@@ -463,6 +513,16 @@ function isValidMatchId(value: unknown): value is string {
 
 function validTargetScore(value: unknown): number {
   if (!isIntBetween(value, 1, DOMINO_MAX_TARGET_SCORE)) throw new DominoEngineError('invalid-input', `targetScore: expected a positive integer of at most ${DOMINO_MAX_TARGET_SCORE}`)
+  return value
+}
+
+function validTurnSeconds(value: unknown): DominoTurnSeconds {
+  if (!isDominoTurnSeconds(value)) throw new DominoEngineError('invalid-input', 'turnSeconds: expected 5, 10, 15, 20 or 30')
+  return value
+}
+
+function validDealMs(value: unknown): number {
+  if (!isIntBetween(value, 1, DOMINO_MAX_DEAL_MS)) throw new DominoEngineError('invalid-input', `dealMs: expected an integer in [1, ${DOMINO_MAX_DEAL_MS}]`)
   return value
 }
 
