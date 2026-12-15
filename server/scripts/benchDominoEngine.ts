@@ -17,7 +17,6 @@ import {
   applyDominoRoundCommand,
   createDominoRound,
   createDominoRoundView,
-  createSeededDominoRandomSourceForTests,
   dealDominoFromDeck,
   dominoTileIdFromValues,
   findDominoRoundViolations,
@@ -27,6 +26,7 @@ import {
   type DominoRoundEvent,
   type DominoRoundState,
 } from '../src/games/domino/engine/index.js'
+import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js' // Етап 3А: тестовият източник е извън двигателя
 
 type Obj = Record<string, unknown>
 type Prepared = { state: DominoRoundState; command: Obj }

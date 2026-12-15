@@ -39,7 +39,6 @@ import {
   assertValidDominoPlayerIds,
   createCryptoDominoRandomSource,
   createEmptyDominoChain,
-  createSeededDominoRandomSourceForTests,
   createShuffledDominoDeck,
   dealDomino,
   dealDominoFromDeck,
@@ -71,6 +70,7 @@ import {
   type DominoRandomSource,
   type DominoViolationCode,
 } from '../src/games/domino/engine/index.js'
+import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js' // Етап 3А: тестовият източник е извън двигателя
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()

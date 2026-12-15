@@ -32,6 +32,7 @@ import { strict as assert } from 'node:assert'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { types as utilTypes } from 'node:util'
 import {
   DOMINO_DEFAULT_ROUND_PAUSE_MS,
   DOMINO_MAX_ROUND_PAUSE_MS,
@@ -39,14 +40,14 @@ import {
   DOMINO_MAX_TURN_SEQ,
   DOMINO_ROUND_TURN_HEADROOM,
   DominoEngineError,
-  applyDominoMatchCommand,
+  applyDominoClientCommand,
+  applyDominoSystemCommand,
   applyDominoRoundCommand,
   assertDominoMatchState,
   cloneDominoMatchState,
   computeDominoTurnOptions,
   createDominoMatchView,
   createDominoStartNextRoundCommand,
-  createSeededDominoRandomSourceForTests,
   dealDomino,
   defaultDominoTargetScore,
   findDominoMatchViolations,
@@ -56,11 +57,13 @@ import {
   startDominoMatch,
   startDominoRound,
   type DominoMatchCommandResult,
+  type DominoMatchEnv,
   type DominoMatchEvent,
   type DominoMatchState,
   type DominoRandomSource,
   type DominoRoundState,
 } from '../src/games/domino/engine/index.js'
+import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js' // Етап 3А: тестовият източник е извън двигателя
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
@@ -221,6 +224,44 @@ function rejected(result: DominoMatchCommandResult, message = 'command'): Extrac
   return result
 }
 
+// ── Обвивка на runtime (Етап 3А) ────────────────────────────────────────────
+
+/**
+ * Етап 3А раздели общия вход на клиентски, системен и доверен бот. Тази ТЕСТОВА обвивка играе ролята на runtime, за да запази покритието:
+ *   • системната команда (start-next-round) runtime я подава САМ — през applyDominoSystemCommand (с източника на случайност);
+ *   • всичко останало е клиентска команда — през applyDominoClientCommand от името на автентикирания подател (actorId = playerId на командата,
+ *     т.е. честен клиент; подправеният подател се проверява в check:domino-engine-stage3a) и с matchId на мача, ако командата го няма;
+ *   • враждебни обекти (прокси, акцесори, наследници, класове, масиви) се подават НЕПРОМЕНЕНИ.
+ * Изборът на канал по `type` е само в теста (сървърът знае кои команди създава сам); двигателят никога не избира канала по данните.
+ */
+function applyAsRuntime(state: DominoMatchState, command: unknown, env: unknown = {}): DominoMatchCommandResult {
+  const plain = plainDataObject(command)
+  if (plain !== null && plain.type === 'start-next-round') return applyDominoSystemCommand(state, withMatchId(command, plain, state), env as DominoMatchEnv)
+  const playerId = plain === null ? undefined : plain.playerId
+  const actorId = typeof playerId === 'string' && playerId.trim() !== '' && playerId.length <= 128 ? playerId : 'runtime-actor'
+  return applyDominoClientCommand(state, plain === null ? command : withMatchId(command, plain, state), { actorId })
+}
+
+/** Собствените полета на обикновен обект само с данни (без прокси и акцесори); иначе null. */
+function plainDataObject(command: unknown): Record<string, unknown> | null {
+  try {
+    if (typeof command !== 'object' || command === null || utilTypes.isProxy(command) || Array.isArray(command)) return null
+    const prototype: unknown = Object.getPrototypeOf(command)
+    if (prototype !== Object.prototype && prototype !== null) return null
+    if (Object.values(Object.getOwnPropertyDescriptors(command)).some((descriptor) => !('value' in descriptor))) return null
+    return command as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+/** Добавя matchId на мача, ако командата го няма (замразената остава замразена); иначе я връща непроменена. */
+function withMatchId(command: unknown, plain: Record<string, unknown>, state: DominoMatchState): unknown {
+  if (Object.prototype.hasOwnProperty.call(plain, 'matchId')) return command
+  const copy = Object.assign(Object.create(Object.getPrototypeOf(plain) as object | null) as object, plain, { matchId: state.matchId })
+  return Object.isFrozen(command) ? Object.freeze(copy) : copy
+}
+
 function withScores(state: DominoMatchState, scores: Record<string, number>): DominoMatchState {
   return { ...json(state), scores: { ...scores } }
 }
@@ -255,7 +296,7 @@ class Session {
   }
   step(): DominoMatchEvent[] {
     const command = nextGameCommand(this.state, this.rng)
-    const result = accepted(applyDominoMatchCommand(this.state, command, { random: this.random }), 'step')
+    const result = accepted(applyAsRuntime(this.state, command, { random: this.random }), 'step')
     this.state = result.state
     this.record(result.events, command)
     return result.events
@@ -268,7 +309,7 @@ class Session {
   startNext(): DominoMatchEvent[] {
     const command = createDominoStartNextRoundCommand(this.state)
     if (command === null) throw new Error('startNext: the match is not in a pause')
-    const result = accepted(applyDominoMatchCommand(this.state, command, { random: this.random }), 'start-next-round')
+    const result = accepted(applyAsRuntime(this.state, command, { random: this.random }), 'start-next-round')
     this.state = result.state
     this.record(result.events, command as unknown as Obj)
     return result.events
@@ -288,12 +329,12 @@ class Session {
 
 /** Започва следващия рунд от паузата с нов източник и го играе до края — без да променя нищо извън резултата. */
 function startNextAndPlay(pause: DominoMatchState, random: DominoRandomSource, rng: () => number): { ended: DominoMatchState; started: DominoMatchState; commands: Obj[] } {
-  const startedResult = accepted(applyDominoMatchCommand(pause, createDominoStartNextRoundCommand(pause), { random }))
+  const startedResult = accepted(applyAsRuntime(pause, createDominoStartNextRoundCommand(pause), { random }))
   let state = startedResult.state
   const commands: Obj[] = []
   while (state.phase === 'round-active') {
     const command = nextGameCommand(state, rng)
-    state = accepted(applyDominoMatchCommand(state, command, { random })).state
+    state = accepted(applyAsRuntime(state, command, { random })).state
     commands.push(command)
   }
   return { ended: state, started: startedResult.state, commands }
@@ -422,8 +463,8 @@ check('[3] първи рунд: най-голяма двойна, иначе н�
       const starter = state.round.starterId
       const other = state.round.hands[starter]!.find((tile) => tile !== opening.tile)!
       const identity = { playerId: starter, roundNo: 1, turnSeq: 1, step: 0 }
-      eq(rejected(applyDominoMatchCommand(state, { type: 'place', ...identity, tile: other })).reason, 'mandatory-tile-required')
-      if (seed % 50 === 0) accepted(applyDominoMatchCommand(state, { type: 'place', ...identity, tile: opening.tile }))
+      eq(rejected(applyAsRuntime(state, { type: 'place', ...identity, tile: other })).reason, 'mandatory-tile-required')
+      if (seed % 50 === 0) accepted(applyAsRuntime(state, { type: 'place', ...identity, tile: opening.tile }))
     }
   }
   ok(seen.doubleInBoneyardHigher > 500, `a higher double in the boneyard was exercised (${seen.doubleInBoneyardHigher})`)
@@ -458,7 +499,7 @@ check('[4] фази и преходи: round-active → round-pause → round-ac
         eq(events[lastEnd], { type: 'round-pause-started', roundNo: before.roundNo, durationMs: 5000, nextStarterId: session.state.lastRound!.nextStarter.playerId })
         ok(!types.includes('match-finished'), 'no match end while the target is not reached')
         eq(session.state.result, null)
-        eq(createDominoStartNextRoundCommand(session.state), { type: 'start-next-round', roundNo: before.roundNo, turnSeq: session.state.round.turnSeq })
+        eq(createDominoStartNextRoundCommand(session.state), { type: 'start-next-round', matchId: session.state.matchId, roundNo: before.roundNo, turnSeq: session.state.round.turnSeq })
         const startEvents = session.startNext()
         eq(session.state.phase, 'round-active')
         eq(session.state.roundNo, before.roundNo + 1)
@@ -603,7 +644,7 @@ check('[7] следващ рунд: ново раздаване на пълни�
       const pause = session.state
       const summary = pause.lastRound!
       const probe = 70000 + seed
-      const result = accepted(applyDominoMatchCommand(pause, createDominoStartNextRoundCommand(pause), { random: seeded(probe) }))
+      const result = accepted(applyAsRuntime(pause, createDominoStartNextRoundCommand(pause), { random: seeded(probe) }))
       const state = result.state
       // Ново разбъркване на пълния комплект: същото като раздаването със същия източник (нищо друго не е използвало източника).
       const expected = dealDomino(pause.playerOrder, seeded(probe))
@@ -629,7 +670,7 @@ check('[7] следващ рунд: ново раздаване на пълни�
       eq(view.round.own!.actions.moves.every((move) => move.end === 'root'), true)
       const identity = { playerId: state.round.starterId, roundNo: 2, turnSeq: state.round.turnSeq, step: 0 }
       for (const tile of starterHand) {
-        const placed = accepted(applyDominoMatchCommand(state, { type: 'place', ...identity, tile }), `free opening ${tile}`)
+        const placed = accepted(applyAsRuntime(state, { type: 'place', ...identity, tile }), `free opening ${tile}`)
         eq(placed.state.round.chain.tiles[0]!.tile, tile)
         free += 1
       }
@@ -664,23 +705,23 @@ check('[8] пауза: игровите действия са забранени
     for (const playerId of pause.playerOrder) {
       const tile = round.hands[playerId]![0] ?? 0
       const identity = { playerId, roundNo: round.roundNo, turnSeq: round.turnSeq, step: round.step }
-      eq(rejected(applyDominoMatchCommand(pause, { type: 'place', ...identity, tile }, env)).reason, 'round-pause', 'place during the pause')
-      eq(rejected(applyDominoMatchCommand(pause, { type: 'place', ...identity, tile, end: 'left' }, env)).reason, 'round-pause')
-      eq(rejected(applyDominoMatchCommand(pause, { type: 'draw', ...identity, slotId: round.boneyard[0]?.slotId ?? '0123456789abcdef' }, env)).reason, 'round-pause', 'draw during the pause')
-      eq(rejected(applyDominoMatchCommand(pause, { type: 'place', playerId, roundNo: round.roundNo + 1, turnSeq: round.turnSeq + 1, step: 0, tile }, env)).reason, 'round-pause', 'even a command for the next round')
+      eq(rejected(applyAsRuntime(pause, { type: 'place', ...identity, tile }, env)).reason, 'round-pause', 'place during the pause')
+      eq(rejected(applyAsRuntime(pause, { type: 'place', ...identity, tile, end: 'left' }, env)).reason, 'round-pause')
+      eq(rejected(applyAsRuntime(pause, { type: 'draw', ...identity, slotId: round.boneyard[0]?.slotId ?? '0123456789abcdef' }, env)).reason, 'round-pause', 'draw during the pause')
+      eq(rejected(applyAsRuntime(pause, { type: 'place', playerId, roundNo: round.roundNo + 1, turnSeq: round.turnSeq + 1, step: 0, tile }, env)).reason, 'round-pause', 'even a command for the next round')
     }
-    eq(rejected(applyDominoMatchCommand(pause, lastCommand, env)).reason, 'round-pause', 'a repeat of the last accepted command')
-    eq(rejected(applyDominoMatchCommand(pause, { type: 'place', playerId: 'ghost', roundNo: round.roundNo, turnSeq: round.turnSeq, step: 0, tile: 0 }, env)).reason, 'round-pause', 'an unknown player is still just refused')
+    eq(rejected(applyAsRuntime(pause, lastCommand, env)).reason, 'round-pause', 'a repeat of the last accepted command')
+    eq(rejected(applyAsRuntime(pause, { type: 'place', playerId: 'ghost', roundNo: round.roundNo, turnSeq: round.turnSeq, step: 0, tile: 0 }, env)).reason, 'round-pause', 'an unknown player is still just refused')
     // Неправилно оформените остават неправилно оформени.
     for (const bad of [null, undefined, 5, 'x', [], {}, { type: 'dance' }, { type: 'place' }, { type: 'draw', playerId: 'ann' }, { type: 'start-next-round', extra: 1 }]) {
-      eq(rejected(applyDominoMatchCommand(pause, bad, env)).reason, 'malformed-command', `malformed ${JSON.stringify(bad)}`)
+      eq(rejected(applyAsRuntime(pause, bad, env)).reason, 'malformed-command', `malformed ${JSON.stringify(bad)}`)
     }
     // Системна команда: закъсняла, бъдеща, неправилна.
     const good = createDominoStartNextRoundCommand(pause)!
-    eq(rejected(applyDominoMatchCommand(pause, { ...good, roundNo: good.roundNo - 1 || 1, turnSeq: good.turnSeq - 1 }, env)).reason, 'stale-command', 'an older round / turn')
-    eq(rejected(applyDominoMatchCommand(pause, { ...good, turnSeq: good.turnSeq - 1 }, env)).reason, 'stale-command')
-    eq(rejected(applyDominoMatchCommand(pause, { ...good, turnSeq: good.turnSeq + 1 }, env)).reason, 'future-command')
-    eq(rejected(applyDominoMatchCommand(pause, { ...good, roundNo: good.roundNo + 1 }, env)).reason, 'future-command')
+    eq(rejected(applyAsRuntime(pause, { ...good, roundNo: good.roundNo - 1 || 1, turnSeq: good.turnSeq - 1 }, env)).reason, 'stale-command', 'an older round / turn')
+    eq(rejected(applyAsRuntime(pause, { ...good, turnSeq: good.turnSeq - 1 }, env)).reason, 'stale-command')
+    eq(rejected(applyAsRuntime(pause, { ...good, turnSeq: good.turnSeq + 1 }, env)).reason, 'future-command')
+    eq(rejected(applyAsRuntime(pause, { ...good, roundNo: good.roundNo + 1 }, env)).reason, 'future-command')
     const hostileSystem: unknown[] = [
       { type: 'start-next-round' }, { ...good, roundNo: 0 }, { ...good, roundNo: -1 }, { ...good, roundNo: 1.5 }, { ...good, roundNo: '1' }, { ...good, roundNo: NaN },
       { ...good, turnSeq: Infinity }, { ...good, turnSeq: 2 ** 60 }, { ...good, turnSeq: null }, { ...good, extra: true }, { type: 'start-next-round', roundNo: good.roundNo },
@@ -689,24 +730,24 @@ check('[8] пауза: игровите действия са забранени
       (() => { const revocable = Proxy.revocable({}, {}); revocable.revoke(); return revocable.proxy })(),
       Object.defineProperty({ type: 'start-next-round', roundNo: good.roundNo }, 'turnSeq', { enumerable: true, get() { throw new Error('boom') } }),
     ]
-    for (const bad of hostileSystem) eq(rejected(applyDominoMatchCommand(pause, bad, env)).reason, 'malformed-command', 'hostile system command')
+    for (const bad of hostileSystem) eq(rejected(applyAsRuntime(pause, bad, env)).reason, 'malformed-command', 'hostile system command')
     eq(canon(pause), before, 'nothing changed')
     eq(counter.calls(), 0, 'no refused command consumed randomness: every check runs before the shuffle')
     // Приета веднъж; повторената и закъснялата не стартират втори рунд.
-    const start = accepted(applyDominoMatchCommand(pause, good, { random: seeded(7) }))
+    const start = accepted(applyAsRuntime(pause, good, { random: seeded(7) }))
     const afterStart = start.state
     const againCounter = countingRandom(9)
-    eq(rejected(applyDominoMatchCommand(afterStart, good, { random: againCounter.source })).reason, 'stale-command', 'the repeated command after the round started')
-    eq(rejected(applyDominoMatchCommand(afterStart, { ...good, roundNo: afterStart.roundNo }, { random: againCounter.source })).reason, 'round-in-progress', 'a command for the running round')
-    eq(rejected(applyDominoMatchCommand(afterStart, { ...good, roundNo: afterStart.roundNo + 3, turnSeq: 9999 }, { random: againCounter.source })).reason, 'round-in-progress')
+    eq(rejected(applyAsRuntime(afterStart, good, { random: againCounter.source })).reason, 'stale-command', 'the repeated command after the round started')
+    eq(rejected(applyAsRuntime(afterStart, { ...good, roundNo: afterStart.roundNo }, { random: againCounter.source })).reason, 'round-in-progress', 'a command for the running round')
+    eq(rejected(applyAsRuntime(afterStart, { ...good, roundNo: afterStart.roundNo + 3, turnSeq: 9999 }, { random: againCounter.source })).reason, 'round-in-progress')
     eq(againCounter.calls(), 0, 'a refused repeat never shuffles')
     // Играта в новия рунд продължава с неговата идентичност, а не със старата.
     const nextCommand = nextGameCommand(afterStart, makeRng(1))
-    accepted(applyDominoMatchCommand(afterStart, nextCommand, env))
+    accepted(applyAsRuntime(afterStart, nextCommand, env))
     // Втори рунд, приключен, и системна команда от първата пауза: закъсняла.
     const second = new Session(n, 21 + n, { target: UNLIMITED })
     second.playRound(); second.startNext(); second.playRound()
-    eq(rejected(applyDominoMatchCommand(second.state, good, { random: againCounter.source })).reason, 'stale-command', 'a command of the first pause during the second pause')
+    eq(rejected(applyAsRuntime(second.state, good, { random: againCounter.source })).reason, 'stale-command', 'a command of the first pause during the second pause')
     eq(againCounter.calls(), 0)
   }
 })
@@ -735,7 +776,7 @@ check('[9] точкуване точно веднъж: повторена ком
         const afterCanon = canon(after)
         // Повторената последна команда не променя нищо — нито резултата, нито фазата.
         for (let again = 0; again < 3; again += 1) {
-          const repeat = rejected(applyDominoMatchCommand(after, last, { random: seeded(again + 1) }))
+          const repeat = rejected(applyAsRuntime(after, last, { random: seeded(again + 1) }))
           eq(repeat.reason, after.phase === 'finished' ? 'match-finished' : 'round-pause')
         }
         eq(canon(after), afterCanon)
@@ -747,8 +788,8 @@ check('[9] точкуване точно веднъж: повторена ком
         createDominoStartNextRoundCommand(restored)
         eq(restored.scores, oracle, 'restoring and viewing never score again')
         // Същата команда върху същото състояние преди края е чист преход: повторното прилагане дава едно и също (не удвоява).
-        const twiceA = accepted(applyDominoMatchCommand(before, last, { random: seeded(1) }))
-        const twiceB = accepted(applyDominoMatchCommand(before, last, { random: seeded(1) }))
+        const twiceA = accepted(applyAsRuntime(before, last, { random: seeded(1) }))
+        const twiceB = accepted(applyAsRuntime(before, last, { random: seeded(1) }))
         eq(canon(twiceA.state), canon(twiceB.state), 'a pure transition: the same input gives the same result')
         eq(twiceA.state.scores, oracle, 'applying the transition again from the same input never adds twice')
         eq(canon(twiceA.state), afterCanon)
@@ -805,22 +846,22 @@ check('[10] глобален turnSeq: строго расте през мача,
     deepFreeze(crafted)
     const command = createDominoStartNextRoundCommand(crafted)!
     if (fits) {
-      const next = accepted(applyDominoMatchCommand(crafted, command, { random: seeded(5) }))
+      const next = accepted(applyAsRuntime(crafted, command, { random: seeded(5) }))
       eq(next.state.round.turnSeq, limit, 'the next round starts exactly at the last allowed value')
       // Рундът на самата граница се играе докрай без изключение.
       let state = next.state
       const rng = makeRng(2)
-      while (state.phase === 'round-active') state = accepted(applyDominoMatchCommand(state, nextGameCommand(state, rng), { random: seeded(6) })).state
+      while (state.phase === 'round-active') state = accepted(applyAsRuntime(state, nextGameCommand(state, rng), { random: seeded(6) })).state
       ok(state.turnSeq <= DOMINO_MAX_TURN_SEQ, 'the counter stays inside the safe range')
       eq(findDominoMatchViolations(state), [])
     } else {
-      throwsEngine(() => applyDominoMatchCommand(crafted, command, { random: seeded(5) }), 'invariant-violation', 'no room for another round')
+      throwsEngine(() => applyAsRuntime(crafted, command, { random: seeded(5) }), 'invariant-violation', 'no room for another round')
     }
   }
   // Най-горната допустима стойност на брояча е валидно състояние, но след нея няма място за нов рунд; над нея състоянието е повредено.
   const atMax = shiftTurnSeq(craftPause(2, 3, 500), DOMINO_MAX_TURN_SEQ)
   eq(findDominoMatchViolations(atMax), [], 'the largest allowed counter is a valid state')
-  throwsEngine(() => applyDominoMatchCommand(atMax, createDominoStartNextRoundCommand(atMax), { random: seeded(1) }), 'invariant-violation', 'no room left at the maximum')
+  throwsEngine(() => applyAsRuntime(atMax, createDominoStartNextRoundCommand(atMax), { random: seeded(1) }), 'invariant-violation', 'no room left at the maximum')
   ok(findDominoMatchViolations(shiftTurnSeq(craftPause(2, 3, 500), DOMINO_MAX_TURN_SEQ + 1)).length > 0, 'a counter beyond the safe range is invalid')
   ok(findDominoMatchViolations(shiftTurnSeq(craftPause(2, 3, 500), 2 ** 60)).length > 0, 'an unsafe counter is invalid')
   throwsEngine(() => createDominoStartNextRoundCommand(shiftTurnSeq(craftPause(2, 3, 500), DOMINO_MAX_TURN_SEQ + 1)), 'invariant-violation', 'a corrupt counter is refused by every function')
@@ -889,11 +930,11 @@ check('[11] команди от предходни рундове никога �
         const before = canon(state)
         for (const { command, roundNo } of history) {
           if (roundNo >= state.roundNo) continue
-          const original = rejected(applyDominoMatchCommand(state, command, env), 'old command')
+          const original = rejected(applyAsRuntime(state, command, env), 'old command')
           const expectedReason = state.phase === 'round-active' ? 'wrong-round' : state.phase === 'round-pause' ? 'round-pause' : 'match-finished'
           eq(original.reason, expectedReason, `an old command (${String(command.type)} of round ${roundNo}) on round ${state.roundNo} (${state.phase})`)
           // Подправена: роден номер на рунда с остаряла идентичност на хода.
-          const forged = rejected(applyDominoMatchCommand(state, { ...command, roundNo: state.roundNo }, env), 'forged old command')
+          const forged = rejected(applyAsRuntime(state, { ...command, roundNo: state.roundNo }, env), 'forged old command')
           eq(forged.reason, state.phase === 'round-active' ? 'stale-command' : state.phase === 'round-pause' ? 'round-pause' : 'match-finished', 'a forged round number with an old turn identity')
         }
         eq(canon(state), before)
@@ -919,16 +960,16 @@ check('[12] JSON без загуба, непроменени (замразени
         // Замразени вход (състояние и команда) — приема се без грешка и без промяна.
         deepFreeze(frozen.state)
         deepFreeze(command)
-        const frozenResult = accepted(applyDominoMatchCommand(frozen.state, command, { random: frozen.random }), 'frozen')
+        const frozenResult = accepted(applyAsRuntime(frozen.state, command, { random: frozen.random }), 'frozen')
         // Същото върху обикновено копие със същия източник — същият резултат (детерминираност).
         const plainCommand = isPause ? createDominoStartNextRoundCommand(plain.state)! : nextGameCommandFixed(plain.state, command)
-        const plainResult = accepted(applyDominoMatchCommand(plain.state, plainCommand, { random: plain.random }), 'plain')
+        const plainResult = accepted(applyAsRuntime(plain.state, plainCommand, { random: plain.random }), 'plain')
         eq(canon(frozenResult.state), canon(plainResult.state), 'frozen and plain inputs give the same state')
         eq(frozenResult.events, plainResult.events, 'and the same events')
         // Възстановяване от JSON преди прехода — същият резултат.
         const restored = json(restoredFlow.state)
         eq(canon(restored), canon(restoredFlow.state))
-        const restoredResult = accepted(applyDominoMatchCommand(restored, plainCommand, { random: restoredFlow.random }), 'restored')
+        const restoredResult = accepted(applyAsRuntime(restored, plainCommand, { random: restoredFlow.random }), 'restored')
         eq(canon(restoredResult.state), canon(plainResult.state), 'a restored state behaves the same')
         eq(json(frozenResult.state), JSON.parse(JSON.stringify(frozenResult.state)), 'the state survives JSON without loss')
         eq(findDominoMatchViolations(json(frozenResult.state)), [])
@@ -955,9 +996,9 @@ check('[12] JSON без загуба, непроменени (замразени
   // Среда: невалидна среда или източник на случайност е грешка на сървъра, не отказ на команда.
   const pausedForEnv = original.state
   const envCommand = createDominoStartNextRoundCommand(pausedForEnv)
-  for (const env of [null, 5, 'x'] as unknown[]) throwsEngine(() => applyDominoMatchCommand(pausedForEnv, envCommand, env as never), 'invalid-input', 'env')
-  for (const random of [null, 5, {}, { nextInt: 1 }] as unknown[]) throwsEngine(() => applyDominoMatchCommand(pausedForEnv, envCommand, { random } as never), 'invalid-input', 'random source')
-  eq(rejected(applyDominoMatchCommand(pausedForEnv, { type: 'dance' }, {})).reason, 'malformed-command', 'a refused command needs no random source')
+  for (const env of [null, 5, 'x'] as unknown[]) throwsEngine(() => applyAsRuntime(pausedForEnv, envCommand, env as never), 'invalid-input', 'env')
+  for (const random of [null, 5, {}, { nextInt: 1 }] as unknown[]) throwsEngine(() => applyAsRuntime(pausedForEnv, envCommand, { random } as never), 'invalid-input', 'random source')
+  eq(rejected(applyAsRuntime(pausedForEnv, { type: 'dance' }, {})).reason, 'malformed-command', 'a refused command needs no random source')
   // Събитията на рунда остават сървърни след преминаването през мача: суровата им сериализация се проваля шумно.
   const session = new Session(2, 4, { target: UNLIMITED })
   const events = session.step()
@@ -989,20 +1030,20 @@ check('[13] след приключил мач никоя команда ням�
       const counter = countingRandom(1)
       const env = { random: counter.source }
       const lastGame = session.commands.filter((command) => command.type !== 'start-next-round').pop()!
-      eq(rejected(applyDominoMatchCommand(finalState, lastGame, env)).reason, 'match-finished', 'the last move again')
+      eq(rejected(applyAsRuntime(finalState, lastGame, env)).reason, 'match-finished', 'the last move again')
       for (const playerId of finalState.playerOrder) {
         const identity = { playerId, roundNo: finalState.roundNo, turnSeq: finalState.turnSeq, step: 0 }
-        eq(rejected(applyDominoMatchCommand(finalState, { type: 'place', ...identity, tile: 0 }, env)).reason, 'match-finished')
-        eq(rejected(applyDominoMatchCommand(finalState, { type: 'draw', ...identity, slotId: '0123456789abcdef' }, env)).reason, 'match-finished')
-        eq(rejected(applyDominoMatchCommand(finalState, { type: 'place', ...identity, roundNo: finalState.roundNo + 1, tile: 0 }, env)).reason, 'match-finished')
+        eq(rejected(applyAsRuntime(finalState, { type: 'place', ...identity, tile: 0 }, env)).reason, 'match-finished')
+        eq(rejected(applyAsRuntime(finalState, { type: 'draw', ...identity, slotId: '0123456789abcdef' }, env)).reason, 'match-finished')
+        eq(rejected(applyAsRuntime(finalState, { type: 'place', ...identity, roundNo: finalState.roundNo + 1, tile: 0 }, env)).reason, 'match-finished')
       }
       const start = { type: 'start-next-round', roundNo: finalState.roundNo, turnSeq: finalState.turnSeq }
-      eq(rejected(applyDominoMatchCommand(finalState, start, env)).reason, 'match-finished', 'the next round is never started')
-      eq(rejected(applyDominoMatchCommand(finalState, { ...start, roundNo: finalState.roundNo + 1 }, env)).reason, 'match-finished')
-      eq(rejected(applyDominoMatchCommand(finalState, { ...start, roundNo: finalState.roundNo - 1 || 1 }, env)).reason, 'match-finished')
-      eq(rejected(applyDominoMatchCommand(finalState, { type: 'dance' }, env)).reason, 'malformed-command', 'malformed stays malformed')
-      eq(rejected(applyDominoMatchCommand(finalState, null, env)).reason, 'malformed-command')
-      eq(rejected(applyDominoMatchCommand(finalState, { type: 'start-next-round' }, env)).reason, 'malformed-command')
+      eq(rejected(applyAsRuntime(finalState, start, env)).reason, 'match-finished', 'the next round is never started')
+      eq(rejected(applyAsRuntime(finalState, { ...start, roundNo: finalState.roundNo + 1 }, env)).reason, 'match-finished')
+      eq(rejected(applyAsRuntime(finalState, { ...start, roundNo: finalState.roundNo - 1 || 1 }, env)).reason, 'match-finished')
+      eq(rejected(applyAsRuntime(finalState, { type: 'dance' }, env)).reason, 'malformed-command', 'malformed stays malformed')
+      eq(rejected(applyAsRuntime(finalState, null, env)).reason, 'malformed-command')
+      eq(rejected(applyAsRuntime(finalState, { type: 'start-next-round' }, env)).reason, 'malformed-command')
       eq(counter.calls(), 0)
       eq(canon(finalState), before, 'the final result is unchanged')
       eq(finalState.phase, 'finished')
@@ -1319,8 +1360,8 @@ check('[15] повредени състояния: целеви повреди �
   // Всички функции отказват повредено състояние (не го „поправят“ тихо).
   const corrupt = mutate(pause, (s) => { s.phase = 'round-active' }) as DominoMatchState
   const goodCommand = { type: 'start-next-round', roundNo: pause.round.roundNo, turnSeq: pause.round.turnSeq }
-  throwsEngine(() => applyDominoMatchCommand(corrupt, goodCommand, { random: seeded(1) }), 'invariant-violation', 'apply on a corrupt state')
-  throwsEngine(() => applyDominoMatchCommand(corrupt, null), 'invariant-violation', 'even a malformed command on a corrupt state')
+  throwsEngine(() => applyAsRuntime(corrupt, goodCommand, { random: seeded(1) }), 'invariant-violation', 'apply on a corrupt state')
+  throwsEngine(() => applyAsRuntime(corrupt, null), 'invariant-violation', 'even a malformed command on a corrupt state')
   throwsEngine(() => createDominoMatchView(corrupt, 'ann'), 'invariant-violation', 'view of a corrupt state')
   throwsEngine(() => createDominoStartNextRoundCommand(corrupt), 'invariant-violation', 'next-round command of a corrupt state')
   throwsEngine(() => assertDominoMatchState(corrupt), 'invariant-violation', 'assert')
@@ -1421,7 +1462,7 @@ function simulateMatch(n: 2 | 4, seed: number): SimResult {
   for (let guard = 0; guard < 200000 && !finished; guard += 1) {
     if (state.phase === 'round-active') {
       const command = nextGameCommand(state, rng)
-      const outcome = applyDominoMatchCommand(state, command, { random })
+      const outcome = applyAsRuntime(state, command, { random })
       if (outcome.status !== 'accepted') throw new Error(`n=${n} seed=${seed}: rejected ${outcome.reason}`)
       result.commands += 1
       if (outcome.state.turnSeq < state.turnSeq) throw new Error('turnSeq went back')
@@ -1462,7 +1503,7 @@ function simulateMatch(n: 2 | 4, seed: number): SimResult {
     }
     if (state.phase === 'round-pause') {
       const command = createDominoStartNextRoundCommand(state)!
-      const outcome = accepted(applyDominoMatchCommand(state, command, { random }))
+      const outcome = accepted(applyAsRuntime(state, command, { random }))
       const next = outcome.state
       roundNo += 1
       if (next.roundNo !== roundNo || next.round.roundNo !== roundNo) throw new Error('round number')
@@ -1482,8 +1523,8 @@ function simulateMatch(n: 2 | 4, seed: number): SimResult {
   // След края нищо няма ефект.
   const finalCanon = canon(state)
   const any = state.playerOrder[0]!
-  if (applyDominoMatchCommand(state, { type: 'place', playerId: any, roundNo: state.roundNo, turnSeq: state.turnSeq, step: 0, tile: 0 }).status !== 'rejected') throw new Error('a command was accepted after the end')
-  if (applyDominoMatchCommand(state, { type: 'start-next-round', roundNo: state.roundNo, turnSeq: state.turnSeq }).status !== 'rejected') throw new Error('a round started after the end')
+  if (applyAsRuntime(state, { type: 'place', playerId: any, roundNo: state.roundNo, turnSeq: state.turnSeq, step: 0, tile: 0 }).status !== 'rejected') throw new Error('a command was accepted after the end')
+  if (applyAsRuntime(state, { type: 'start-next-round', roundNo: state.roundNo, turnSeq: state.turnSeq }).status !== 'rejected') throw new Error('a round started after the end')
   if (canon(state) !== finalCanon) throw new Error('the final state changed')
   if (findDominoMatchViolations(json(state)).length > 0) throw new Error('the final state is invalid')
   return result

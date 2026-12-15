@@ -2,9 +2,12 @@
 //
 // Продукция: node:crypto randomInt — криптографски сигурен генератор с равномерно разпределение
 // без modulo bias. Всички функции, които разбъркват или теглят случайност, приемат източника като
-// параметър с ПО ПОДРАЗБИРАНЕ криптографския. Детерминистичният източник е само за тестове:
-// има изрично име, отказва се при NODE_ENV=production и никъде не е подразбиращ се.
-// Клиентът никога не участва в разбъркването.
+// параметър с ПО ПОДРАЗБИРАНЕ криптографския. Това е ЕДИНСТВЕНИЯТ източник в двигателя.
+//
+// Детерминистичният източник за тестове НЕ е тук (Етап 3А): той е в server/scripts/dominoTestRandom.ts —
+// извън server/src, затова не влиза в production компилацията и двигателят не може да го импортира
+// (проверките за изолация допускат само ./*.js и node:crypto). Източникът се подава само от сървърен код
+// (startDominoMatch и системния вход) — никога от клиентска команда. Клиентът никога не участва в разбъркването.
 
 import { randomInt } from 'node:crypto'
 import { DominoEngineError } from './dominoTiles.js'
@@ -28,27 +31,6 @@ export function createCryptoDominoRandomSource(): DominoRandomSource {
     nextInt(maxExclusive: number): number {
       assertMaxExclusive(maxExclusive)
       return randomInt(maxExclusive)
-    },
-  }
-}
-
-/**
- * Детерминистичен източник (mulberry32) САМО за автоматизирани тестове. Не е криптографски сигурен —
- * не се ползва за реални игри. Отказва се в production среда.
- */
-export function createSeededDominoRandomSourceForTests(seed: number): DominoRandomSource {
-  if (process.env.NODE_ENV === 'production') throw new DominoEngineError('invalid-input', 'seeded random source is for tests only')
-  if (typeof seed !== 'number' || !Number.isSafeInteger(seed)) throw new DominoEngineError('invalid-input', 'seed must be a safe integer')
-  let state = seed >>> 0
-  return {
-    nextInt(maxExclusive: number): number {
-      assertMaxExclusive(maxExclusive)
-      state = (state + 0x6d2b79f5) >>> 0
-      let t = state
-      t = Math.imul(t ^ (t >>> 15), t | 1)
-      t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-      const unit = ((t ^ (t >>> 14)) >>> 0) / 4294967296
-      return Math.floor(unit * maxExclusive)
     },
   }
 }

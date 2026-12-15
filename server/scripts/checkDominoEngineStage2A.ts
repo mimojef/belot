@@ -31,7 +31,6 @@ import {
   assertDominoRoundSummary,
   createDominoRoundView,
   createEmptyDominoChain,
-  createSeededDominoRandomSourceForTests,
   dominoBoneyardSizeFor,
   dominoTileIdFromValues,
   findDominoRoundSummaryViolations,
@@ -45,6 +44,7 @@ import {
   type DominoRoundState,
   type DominoRoundSummary,
 } from '../src/games/domino/engine/index.js'
+import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js' // Етап 3А: тестовият източник е извън двигателя
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
