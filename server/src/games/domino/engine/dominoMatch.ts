@@ -1,24 +1,36 @@
-// Домино — СЪСТОЯНИЕ НА МАЧА: старт, фази, натрупани точки и проверка на съгласуваността (чиста логика; Етап 2Б).
+// Домино — СЪСТОЯНИЕ НА МАЧА: старт, фази, статуси на участниците, натрупани точки и проверка на съгласуваността (чиста логика; Етапи 2Б и 2В).
 //
-// Мачът е поредица от рундове (един `DominoRoundState` от Етап 1Б) с натрупване на точки (обобщение от Етап 2А) до достигане на целта.
-// Този модул описва САМО състоянието и неговите инварианти; преходите са в dominoMatchCommands.ts, а защитеният изглед — в dominoMatchView.ts.
+// Мачът е поредица от рундове (един `DominoRoundState` от Етап 1Б) с натрупване на точки (обобщение от Етап 2А) до достигане на целта или до
+// победа на последния останал участник (Етап 2В). Този модул описва САМО състоянието и неговите инварианти; преходите са в dominoMatchCommands.ts,
+// а защитеният изглед — в dominoMatchView.ts.
 //
 // Фази (`phase`):
 //   • 'round-active' — рундът тече (`round.status === 'playing'`);
-//   • 'round-pause'  — рундът е приключил, точките са начислени, целта НЕ е достигната; следва системната команда за следващ рунд;
-//   • 'finished'     — победителят е достигнал или надхвърлил целта; мачът е приключил завинаги.
+//   • 'round-pause'  — рундът е приключил, точките са начислени (или няма начисляване), мачът продължава; следва системната команда за следващ рунд;
+//   • 'finished'     — мачът е приключил завинаги: победител с достигната цел ('target') или единственият останал участник ('last-remaining').
+//
+// Участници (Етап 2В). `playerOrder` е ПЪРВОНАЧАЛНИЯТ списък и ред — фиксиран за целия мач; `statuses` казва кой още има право да печели:
+// 'active' (има право), 'leaving' (доброволно напуснал в текущия рунд — рундът му се довършва от доверен бот) и 'eliminated' (окончателно извън мача).
+// Участниците в ТЕКУЩИЯ рунд (`round.playerOrder`) са подредица на `playerOrder`: рунд 1 е с всички; следващите — само с 'active'.
+// `initialPlayerCount`, целта и паузата никога не се променят. Точките на напусналите остават като история и не се прехвърлят.
 //
 // Компактно състояние (само обикновени данни, без история): в `round` стои ТЕКУЩИЯТ рунд, а след приключването му — последният
-// приключил рунд (докато не започне следващият); в `lastRound` — обобщението само на последния приключил рунд. Историята на рундовете
-// и командите НЕ се пази (Етап 4) — активното състояние не расте с броя изиграни рундове.
+// приключил рунд (докато не започне следващият); в `lastRound` — математическото обобщение само на последния приключил рунд, а в `lastRoundAward` —
+// какво реално е начислено за него (при бот на напуснал победител и при равенство — нищо). Историята на рундовете и командите НЕ се пази (Етап 4).
+// При победа на последния останал по време на рунд, който тече, този рунд остава в `round` НЕДОВЪРШЕН (без точкуване и без обобщение за него).
+//
+// Формат: `formatVersion` е 1 и в Етап 2В. Състоянието на мача не е записвано никъде преди Етап 4 (няма persistence), затова полетата `statuses` и
+// `lastRoundAward` са част от формат 1; състояние от Етап 2Б без тях се отказва като повредено.
 //
 // Какво проверява `findDominoMatchViolations` (проверимо от самия snapshot): структурата, 2 или 4 различни участници, фиксираната
-// конфигурация, ключовете и стойностите на точките, съответствието фаза ↔ рунд ↔ обобщение ↔ крайен резултат, номерата на рунда и
-// turnSeq, започващия играч (по правилото за първия рунд; по обобщението за следващите), победителя и точките спрямо целта.
+// конфигурация, ключовете и стойностите на точките и статусите, съответствието фаза ↔ рунд ↔ обобщение ↔ начисляване ↔ крайен резултат, номерата на
+// рунда и turnSeq, участниците на рунда спрямо статусите, започващия играч (по правилото за първия рунд; по обобщението и елиминирането за следващите),
+// победителя и точките спрямо целта.
 // Какво НЕ може да се възстанови от компактния snapshot (документирано; пази се надеждно от прехода, не от валидатора): идентификаторът
 // на мача и конфигурацията (всяка валидна стойност е допустима), точките преди последния рунд и дали точките на последния рунд са
 // включени точно веднъж (проверява се само долната граница `точки ≥ начислените`), точките на играчите без победа, кои плочки са били
-// раздадени в миналите рундове, и опаковането на скритите плочки между скритите места на текущия рунд (като в 1В).
+// раздадени в миналите рундове, опаковането на скритите плочки между скритите места на текущия рунд (като в 1В), започващият на рунд,
+// който е прекъснат от победа на последния останал, и кои точно участници са напуснали в кой момент.
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH, assertValidDominoPlayerIds } from './dominoDeal.js'
 import { determineDominoOpening } from './dominoOpening.js'
@@ -26,6 +38,16 @@ import type { DominoRandomSource } from './dominoRandom.js'
 import { DOMINO_MAX_TURN_SEQ, cloneDominoRoundState, findDominoRoundViolations, startDominoRound, type DominoRoundState } from './dominoRound.js'
 import { findDominoRoundSummaryViolations, scoreDominoRound, type DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
+import {
+  countDominoStatuses,
+  getDominoPlayerStatus,
+  isDominoPlayerStatus,
+  isDominoSubsequence,
+  resolveDominoNextStarter,
+  type DominoPlayerStatus,
+  type DominoPlayerStatuses,
+  type DominoRoundAward,
+} from './dominoMatchPlayers.js'
 
 export const DOMINO_MATCH_FORMAT_VERSION = 1
 export const DOMINO_DEFAULT_TARGET_SCORE_2_PLAYERS = 50
@@ -38,30 +60,40 @@ export const DOMINO_MAX_ROUND_PAUSE_MS = 60_000
 
 export type DominoMatchPhase = 'round-active' | 'round-pause' | 'finished'
 
-/** Конфигурацията се фиксира при старта на мача и никога не се променя. */
+/** Конфигурацията се фиксира при старта на мача и никога не се променя (дори когато останат по-малко участници). */
 export type DominoMatchConfig = { targetScore: number; roundPauseMs: number }
 
-/** Резултат на приключил мач: точно един победител. (Причината е само 'target' в Етап 2Б; 'last-remaining' идва с Етап 2В.) */
-export type DominoMatchResult = { winnerId: string; reason: 'target' }
+/**
+ * Резултат на приключил мач: точно един победител с право да печели. 'target' — достигнал или надхвърлил целта; 'last-remaining' — единственият
+ * ненапуснал участник (целта не е условие; текущият рунд не се довършва и не се точкува).
+ */
+export type DominoMatchResult = { winnerId: string; reason: 'target' | 'last-remaining' }
 
 export type DominoMatchState = {
   formatVersion: 1
   matchId: string
-  /** Участниците по часовниковата стрелка; фиксирани за целия мач. */
+  /** Участниците по часовниковата стрелка; първоначалният списък, фиксиран за целия мач (и за напусналите). */
   playerOrder: string[]
   initialPlayerCount: 2 | 4
   config: DominoMatchConfig
-  /** Натрупаните точки по участник. Не се ограничават до целта (62 при цел 50 е допустимо). */
+  /** Натрупаните точки по участник (и на напусналите — като история). Не се ограничават до целта (62 при цел 50 е допустимо). */
   scores: Record<string, number>
+  /** Кой още има право да печели мача ('active'), кой довършва рунда чрез бот ('leaving') и кой е извън мача ('eliminated'). */
+  statuses: DominoPlayerStatuses
   phase: DominoMatchPhase
   /** Номерът на текущия (или последния приключил) рунд; расте монотонно с 1. */
   roundNo: number
   /** Глобалният turnSeq на мача: последният използван (= този на `round`); следващият рунд започва от него + 1. */
   turnSeq: number
-  /** Текущият рунд; при 'round-pause' и 'finished' — последният приключил рунд. */
+  /**
+   * Текущият рунд; при 'round-pause' и при приключване с цел — последният приключил рунд; при победа на последния останал по време на рунд —
+   * прекъснатият (недовършен) рунд.
+   */
   round: DominoRoundState
-  /** Обобщението на последния приключил рунд (null само докато първият рунд тече). */
+  /** Математическото обобщение на последния ПРИКЛЮЧИЛ рунд (null само докато първият рунд тече или е прекъснат). */
   lastRound: DominoRoundSummary | null
+  /** Какво реално е начислено за последния приключил рунд (null точно когато `lastRound` е null). */
+  lastRoundAward: DominoRoundAward | null
   result: DominoMatchResult | null
 }
 
@@ -79,10 +111,12 @@ export type DominoMatchStartInput = {
 export type DominoMatchViolationCode = 'match-structure' | 'match-players' | 'match-config' | 'match-scores' | 'match-phase' | 'match-round' | 'match-summary' | 'match-result'
 export type DominoMatchViolation = { code: DominoMatchViolationCode; message: string }
 export type DominoMatchScoreEntry = { playerId: string; score: number }
+export type DominoMatchPlayerEntry = { playerId: string; status: DominoPlayerStatus; score: number }
 
-const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'result'] as const
+const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result'] as const
 const CONFIG_KEYS = ['targetScore', 'roundPauseMs'] as const
 const RESULT_KEYS = ['winnerId', 'reason'] as const
+const AWARD_KEYS = ['playerId', 'points', 'reason'] as const
 const CHAIN_KEYS = ['tiles', 'ends'] as const
 const CHAIN_ENTRY_KEYS = ['tile', 'side', 'flipped'] as const
 const CHAIN_ENDS_KEYS = ['left', 'right'] as const
@@ -98,7 +132,7 @@ export function defaultDominoTargetScore(playerCount: number): number {
 /**
  * Започва мач: фиксира участниците, конфигурацията и началните точки (0) и раздава първия рунд — по правилото за първия рунд
  * (най-голяма двойна, иначе най-голям сбор, иначе по-голяма единична стойност; купчината не участва; началната плочка е задължителна).
- * Невалиден вход (1 или 3 участници, повтарящи се или невалидни идентификатори, невалидна цел) → 'invalid-input'.
+ * Всички участници са 'active'. Невалиден вход (1 или 3 участници, повтарящи се или невалидни идентификатори, невалидна цел) → 'invalid-input'.
  */
 export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState {
   if (!isRecord(input)) throw new DominoEngineError('invalid-input', 'input: expected an object')
@@ -124,11 +158,13 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
     initialPlayerCount: playerCount,
     config,
     scores: Object.fromEntries(playerIds.map((playerId) => [playerId, 0])),
+    statuses: Object.fromEntries(playerIds.map((playerId) => [playerId, 'active' as DominoPlayerStatus])),
     phase: 'round-active',
     roundNo: 1,
     turnSeq: round.turnSeq,
     round,
     lastRound: null,
+    lastRoundAward: null,
     result: null,
   }
   assertDominoMatchState(state)
@@ -149,6 +185,11 @@ export function cloneDominoRoundSummary(summary: DominoRoundSummary): DominoRoun
   }
 }
 
+/** Копие на начисляването за рунд. */
+export function cloneDominoRoundAward(award: DominoRoundAward): DominoRoundAward {
+  return { playerId: award.playerId, points: award.points, reason: award.reason }
+}
+
 /** Дълбоко копие на състоянието на мача с НОВ текущ рунд (`round` се взема от аргумента, не се копира от `state`). Предполага валидно състояние. */
 export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: DominoRoundState): DominoMatchState {
   return {
@@ -159,11 +200,13 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     config: { targetScore: state.config.targetScore, roundPauseMs: state.config.roundPauseMs },
     // fromEntries: безопасно и за име на участник като „__proto__“.
     scores: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.scores[playerId]!])),
+    statuses: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.statuses[playerId]!])),
     phase: state.phase,
     roundNo: state.roundNo,
     turnSeq: state.turnSeq,
     round,
     lastRound: state.lastRound === null ? null : cloneDominoRoundSummary(state.lastRound),
+    lastRoundAward: state.lastRoundAward === null ? null : cloneDominoRoundAward(state.lastRoundAward),
     result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason },
   }
 }
@@ -176,6 +219,20 @@ export function cloneDominoMatchState(state: DominoMatchState): DominoMatchState
 /** Точките на участниците по реда на масата (за събития и изглед). Предполага валидно състояние. */
 export function listDominoMatchScores(state: DominoMatchState): DominoMatchScoreEntry[] {
   return state.playerOrder.map((playerId) => ({ playerId, score: state.scores[playerId]! }))
+}
+
+/** Участниците по реда на масата със статус и точки (за изглед). Предполага валидно състояние. */
+export function listDominoMatchPlayers(state: DominoMatchState): DominoMatchPlayerEntry[] {
+  return state.playerOrder.map((playerId) => ({ playerId, status: state.statuses[playerId]!, score: state.scores[playerId]! }))
+}
+
+/**
+ * Кой започва следващия рунд при ТЕКУЩИТЕ статуси: предвиденият от обобщението (победител или предишен започващ), а ако той е извън мача —
+ * следващият с право по часовниковата стрелка от първоначалното му място. Само за приключил рунд (иначе null). Предполага валидно състояние.
+ */
+export function resolveDominoNextStarterOfMatch(state: DominoMatchState): string | null {
+  if (state.round.status !== 'finished' || state.lastRound === null) return null
+  return resolveDominoNextStarter(state.playerOrder, state.lastRound.nextStarter.playerId, (playerId) => state.statuses[playerId] === 'active')
 }
 
 /**
@@ -204,7 +261,7 @@ type AddViolation = (code: DominoMatchViolationCode, message: string) => void
 function inspectMatch(input: unknown, add: AddViolation): void {
   if (!isRecord(input)) return add('match-structure', 'match: expected an object')
   if (!hasExactKeys(input, MATCH_KEYS)) return add('match-structure', 'match: unexpected or missing fields')
-  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, phase, roundNo, turnSeq, round, lastRound, result } = input
+  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result } = input
 
   if (formatVersion !== DOMINO_MATCH_FORMAT_VERSION) add('match-structure', `formatVersion: expected ${DOMINO_MATCH_FORMAT_VERSION}`)
   if (!isValidMatchId(matchId)) add('match-structure', 'matchId: expected a non-empty string of limited length')
@@ -241,16 +298,29 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     else points = scores as Record<string, number>
   }
 
+  // Статуси на участниците.
+  let status: DominoPlayerStatuses | null = null
+  if (!isRecord(statuses)) add('match-players', 'statuses: expected an object')
+  else if (order !== null) {
+    const keys = Object.keys(statuses)
+    if (keys.length !== order.length || keys.some((key) => !order.includes(key))) add('match-players', 'statuses: the players must match playerOrder exactly')
+    else if (order.some((id) => !isDominoPlayerStatus(statuses[id]))) add('match-players', 'statuses: expected "active", "leaving" or "eliminated"')
+    else status = statuses as DominoPlayerStatuses
+  }
+  const counts = order !== null && status !== null ? countDominoStatuses(order, status) : null
+
   // Рунд.
   let currentRound: DominoRoundState | null = null
   const roundViolations = findDominoRoundViolations(round)
   if (roundViolations.length > 0) for (const violation of roundViolations) add('match-round', `round: ${violation.code}: ${violation.message}`)
   else currentRound = round as DominoRoundState
   if (currentRound !== null) {
-    if (order !== null && !sameList(currentRound.playerOrder, order)) add('match-round', 'round: the players must be the match players in the same order')
+    if (order !== null && !isDominoSubsequence(currentRound.playerOrder, order)) add('match-round', 'round: the players must be players of the match in the same relative order')
+    if (order !== null && currentRound.roundNo === 1 && currentRound.playerOrder.length !== order.length) add('match-round', 'the first round is played by all the players')
     if (isPositiveSafeInt(roundNo) && currentRound.roundNo !== roundNo) add('match-round', 'roundNo: must equal the number of the current round')
     if (isPositiveSafeInt(turnSeq) && currentRound.turnSeq !== turnSeq) add('match-round', 'turnSeq: must equal the global turn counter of the current round')
-    if (validPhase && (currentRound.status === 'playing') !== (phase === 'round-active')) add('match-phase', 'phase: must agree with the status of the round')
+    if (phase === 'round-active' && currentRound.status !== 'playing') add('match-phase', 'phase: "round-active" needs a round that is playing')
+    if (phase === 'round-pause' && currentRound.status !== 'finished') add('match-phase', 'phase: "round-pause" needs a finished round')
     if (currentRound.roundNo >= 2 && currentRound.mandatoryTile !== null) add('match-round', 'only the first round of the match has a mandatory opening tile')
     // Рундът на мача се променя само чрез команди: след първата плочка паметта за последната приета команда винаги я има.
     if (currentRound.chain.ends !== null && currentRound.lastAccepted === null) add('match-round', 'a round with a placed tile must remember its last accepted command')
@@ -266,23 +336,49 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     }
   }
 
+  // Участниците с право да печелят спрямо рунда.
+  if (order !== null && status !== null && counts !== null && validPhase) {
+    if (counts.active < 1 || (phase !== 'finished' && counts.active < 2)) add('match-players', 'statuses: an unfinished match has at least two players with the right to win, a finished one at least one')
+    if (phase !== 'round-active' && counts.leaving > 0) add('match-players', 'statuses: nobody is leaving outside an active round')
+    if (currentRound !== null) {
+      const inRound = currentRound.playerOrder
+      if (phase === 'round-active') {
+        if (!sameList(inRound, order.filter((id) => status[id] !== 'eliminated'))) add('match-players', 'statuses: an active round is played by exactly the players who are not eliminated')
+      } else if (order.some((id) => status[id] === 'active' && !inRound.includes(id))) {
+        add('match-players', 'statuses: a player with the right to win took no part in the round')
+      }
+    }
+  }
+
   // Обобщение на последния приключил рунд.
   let summary: DominoRoundSummary | null = null
   if (lastRound === null) {
-    if (validPhase && (phase !== 'round-active' || (isPositiveSafeInt(roundNo) && roundNo !== 1))) add('match-summary', 'lastRound: only the first round, while it is playing, has no previous summary')
+    const allowed = currentRound !== null
+      ? currentRound.status === 'playing' && currentRound.roundNo === 1
+      : !validPhase || (phase === 'round-active' && (!isPositiveSafeInt(roundNo) || roundNo === 1))
+    if (!allowed) add('match-summary', 'lastRound: only the first round, while it is playing, has no previous summary')
   } else {
     const summaryViolations = findDominoRoundSummaryViolations(lastRound)
     if (summaryViolations.length > 0) for (const violation of summaryViolations) add('match-summary', `lastRound: ${violation.code}: ${violation.message}`)
     else summary = lastRound as DominoRoundSummary
   }
   if (summary !== null) {
-    if (order !== null && !sameList(summary.players.map((player) => player.playerId), order)) add('match-summary', 'lastRound: the players must be the match players in the same order')
-    if (validPhase && isPositiveSafeInt(roundNo)) {
-      if (phase === 'round-active') {
-        if (roundNo === 1) add('match-summary', 'lastRound: the first round has no previous summary')
-        else if (summary.roundNo !== roundNo - 1) add('match-summary', 'lastRound: must describe the previous round')
-        if (currentRound !== null && roundNo >= 2 && currentRound.starterId !== summary.nextStarter.playerId) add('match-round', 'the round must be started by the player the previous summary names')
-      } else if (currentRound !== null) {
+    const summaryPlayers = summary.players.map((player) => player.playerId)
+    const summaryInOrder = order !== null && isDominoSubsequence(summaryPlayers, order)
+    if (order !== null && !summaryInOrder) add('match-summary', 'lastRound: the players must be players of the match in the same relative order')
+    if (currentRound !== null) {
+      if (currentRound.status === 'playing') {
+        if (currentRound.roundNo === 1) add('match-summary', 'lastRound: the first round has no previous summary')
+        else {
+          if (summary.roundNo !== currentRound.roundNo - 1) add('match-summary', 'lastRound: must describe the previous round')
+          if (!isDominoSubsequence(currentRound.playerOrder, summaryPlayers)) add('match-summary', 'lastRound: the round is played only by players of the previous round')
+          if (phase === 'round-active' && order !== null && status !== null && summaryInOrder) {
+            // Докато рундът тече, 'eliminated' са точно тези, които са били елиминирани още преди началото му ('leaving' е бил 'active').
+            const expectedStarter = resolveDominoNextStarter(order, summary.nextStarter.playerId, (playerId) => status[playerId] !== 'eliminated')
+            if (currentRound.starterId !== expectedStarter) add('match-round', 'the round must be started by the player the previous summary names, or by the next player with the right to play clockwise')
+          }
+        }
+      } else {
         // Приключил рунд: обобщението е напълно определено от самия рунд.
         let derived: DominoRoundSummary | null = null
         try { derived = scoreDominoRound(currentRound) } catch { derived = null }
@@ -291,24 +387,57 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     }
   }
 
+  // Какво реално е начислено за последния приключил рунд.
+  let award: DominoRoundAward | null = null
+  if (lastRoundAward === null) {
+    if (lastRound !== null) add('match-summary', 'lastRoundAward: a summary needs the award that was applied')
+  } else if (!isRecord(lastRoundAward) || !hasExactKeys(lastRoundAward, AWARD_KEYS)) {
+    add('match-summary', 'lastRoundAward: expected exactly { playerId, points, reason }')
+  } else if (lastRound === null) {
+    add('match-summary', 'lastRoundAward: there is no finished round to award')
+  } else if (summary !== null) {
+    const { playerId: awardedTo, points: awardedPoints, reason } = lastRoundAward
+    if (reason === 'tie') {
+      if (summary.result.kind !== 'tie' || awardedTo !== null || awardedPoints !== 0) add('match-summary', 'lastRoundAward: a tie awards nothing')
+    } else if (reason === 'winner') {
+      if (summary.result.kind !== 'winner' || awardedTo !== summary.result.winnerId || awardedPoints !== summary.result.awardedPoints) add('match-summary', 'lastRoundAward: the winner gets exactly the points of the round')
+      else award = { playerId: awardedTo, points: summary.result.awardedPoints, reason: 'winner' }
+    } else if (reason === 'departed-winner') {
+      if (summary.result.kind !== 'winner' || awardedTo !== null || awardedPoints !== 0) add('match-summary', 'lastRoundAward: the bot of a departed player awards nothing')
+      else if (status !== null && getDominoPlayerStatus(status, summary.result.winnerId) !== 'eliminated') add('match-summary', 'lastRoundAward: only a player who has left can be a departed winner')
+    } else add('match-summary', 'lastRoundAward: unknown reason')
+  }
+
   // Резултат на мача и точките спрямо целта.
   let outcome: DominoMatchResult | null = null
   if (phase === 'finished') {
-    if (!isRecord(result) || !hasExactKeys(result, RESULT_KEYS) || result.reason !== 'target' || typeof result.winnerId !== 'string' || (order !== null && !order.includes(result.winnerId))) {
+    if (!isRecord(result) || !hasExactKeys(result, RESULT_KEYS) || (result.reason !== 'target' && result.reason !== 'last-remaining') || typeof result.winnerId !== 'string' || (order !== null && !order.includes(result.winnerId))) {
       add('match-result', 'result: a finished match has exactly one winner among the players')
     } else outcome = result as DominoMatchResult
   } else if (result !== null) add('match-result', 'result: must be null until the match is finished')
 
+  if (outcome !== null && status !== null && counts !== null) {
+    if (getDominoPlayerStatus(status, outcome.winnerId) !== 'active') add('match-result', 'result: the winner must be a player with the right to win')
+    if (outcome.reason === 'last-remaining') {
+      if (counts.active !== 1) add('match-result', 'result: the last remaining player is the only one with the right to win')
+    } else {
+      if (counts.active < 2) add('match-result', 'result: a match won by the target ends with at least two players with the right to win')
+      if (currentRound !== null && currentRound.status !== 'finished') add('match-result', 'result: a match won by the target ends with a finished round')
+    }
+  }
+
   if (target !== null && points !== null && order !== null) {
-    if (outcome !== null) {
+    if (outcome !== null && outcome.reason === 'target') {
       if (points[outcome.winnerId]! < target) add('match-result', 'result: the winner must have reached the target')
       if (order.some((id) => id !== outcome.winnerId && points[id]! >= target)) add('match-result', 'result: only the winner may have reached the target')
       if (summary !== null) {
         if (summary.result.kind !== 'winner' || summary.result.winnerId !== outcome.winnerId) add('match-result', 'result: the match ends with the round won by the winner')
-        else if (points[outcome.winnerId]! - summary.result.awardedPoints >= target) add('match-result', 'result: the target was already reached before the last round')
+        else if (award !== null && points[outcome.winnerId]! - award.points >= target) add('match-result', 'result: the target was already reached before the last round')
       }
-    } else if (phase !== 'finished' && order.some((id) => points[id]! >= target)) add('match-scores', 'scores: nobody can have reached the target before the match is finished')
-    if (summary !== null && summary.result.kind === 'winner' && points[summary.result.winnerId]! < summary.result.awardedPoints) add('match-scores', 'scores: the points of the last round are not included')
+    } else if (order.some((id) => points[id]! >= target)) {
+      add(phase === 'finished' ? 'match-result' : 'match-scores', 'scores: nobody can have reached the target unless the match was won by it')
+    }
+    if (award !== null && award.playerId !== null && points[award.playerId]! < award.points) add('match-scores', 'scores: the points of the last round are not included')
   }
 }
 

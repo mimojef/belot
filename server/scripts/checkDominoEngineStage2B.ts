@@ -317,7 +317,7 @@ const FULL_SET: readonly number[] = Array.from({ length: 28 }, (_unused, index) 
 
 // ── [1] Старт ───────────────────────────────────────────────────────────────
 
-const MATCH_KEYS = ['config', 'formatVersion', 'initialPlayerCount', 'lastRound', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'turnSeq']
+const MATCH_KEYS = ['config', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'turnSeq']
 
 check('[1] старт с 2 и 4 участници: структура, нулеви точки, цел 50/100, фиксиран ред, пауза 5 s, първият рунд е раздаден по правилата', () => {
   for (const n of [2, 4] as const) {
@@ -860,7 +860,10 @@ function craftPause(n: 2 | 4, seed: number, finalTurnSeq: number): DominoMatchSt
   const summary = scoreDominoRound(finished)
   const base = startDominoMatch({ matchId: 'craft', playerIds: ids, targetScore: UNLIMITED, random: seeded(seed) })
   const scores = Object.fromEntries(ids.map((id) => [id, summary.result.kind === 'winner' && summary.result.winnerId === id ? summary.result.awardedPoints : 0]))
-  return { ...json(base), scores, phase: 'round-pause', turnSeq: finished.turnSeq, round: json(finished), lastRound: json(summary) } as DominoMatchState
+  const lastRoundAward = summary.result.kind === 'winner'
+    ? { playerId: summary.result.winnerId, points: summary.result.awardedPoints, reason: 'winner' }
+    : { playerId: null, points: 0, reason: 'tie' }
+  return { ...json(base), scores, phase: 'round-pause', turnSeq: finished.turnSeq, round: json(finished), lastRound: json(summary), lastRoundAward } as DominoMatchState
 }
 
 // ── [11] Команди от предходни рундове ───────────────────────────────────────
@@ -1013,7 +1016,7 @@ check('[13] след приключил мач никоя команда ням�
 // ── [14] Защитени изгледи и проекция на събитията ───────────────────────────
 
 const ROUND_VIEW_KEYS = ['boneyardCount', 'chain', 'consecutivePasses', 'currentPlayerId', 'end', 'own', 'players', 'roundNo', 'status', 'turn', 'viewer']
-const MATCH_VIEW_KEYS = ['initialPlayerCount', 'lastRound', 'matchId', 'pause', 'phase', 'result', 'round', 'roundNo', 'scores', 'targetScore']
+const MATCH_VIEW_KEYS = ['initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'pause', 'phase', 'players', 'result', 'round', 'roundNo', 'scores', 'targetScore']
 const viewersOf = (state: DominoMatchState): Array<string | null> => [...state.playerOrder, null, 'stranger']
 
 /**
@@ -1123,7 +1126,7 @@ check('[14б] проекция на събитията: сървърните с�
       session.playMatch()
       for (const events of session.eventLog) {
         for (const viewer of [...idsFor(n), null, 'stranger']) {
-          const projected = projectDominoMatchEvents(events, viewer)
+          const projected = projectDominoMatchEvents(events, viewer, session.state)
           eq(projected.length, events.length)
           eq(json(projected), projected, 'projected events are plain JSON')
           for (const [index, view] of projected.entries()) {
@@ -1140,7 +1143,7 @@ check('[14б] проекция на събитията: сървърните с�
               scored += 1
               eq(view.summary, raw.summary)
               ok(view.summary !== raw.summary && view.scores !== raw.scores, 'no shared objects with the raw event')
-              eq(Object.keys(view).sort(), ['scores', 'summary', 'type'])
+              eq(Object.keys(view).sort(), ['award', 'scores', 'summary', 'type'])
             }
             if (raw.type === 'match-finished') eq(Object.keys(view).sort(), ['reason', 'scores', 'type', 'winnerId'])
           }
@@ -1154,7 +1157,7 @@ check('[14б] проекция на събитията: сървърните с�
     }
   }
   ok(drawn > 100 && scored > 40, `${drawn} draws and ${scored} scored rounds were projected`)
-  throwsEngine(() => projectDominoMatchEvents([{ type: 'nope' } as unknown as DominoMatchEvent], null), 'invalid-input', 'unknown event type')
+  throwsEngine(() => projectDominoMatchEvents([{ type: 'nope' } as unknown as DominoMatchEvent], null, startDominoMatch({ matchId: 'x', playerIds: ['ann', 'bob'], random: seeded(1) })), 'invalid-input', 'unknown event type')
 })
 
 // ── [15] Повредени състояния ────────────────────────────────────────────────

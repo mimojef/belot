@@ -1,38 +1,53 @@
-// Домино — КОМАНДИ И ПРЕХОДИ НА МАЧА (чиста логика; Етап 2Б).
+// Домино — КОМАНДИ И ПРЕХОДИ НА МАЧА (чиста логика; Етапи 2Б и 2В).
 //
-// Командите на мача са две групи:
-//   • игрови — `place` / `draw` на играч (точно същите като в Етап 1Б; прилагат се върху текущия рунд);
+// Командите на мача са три групи (клиентски вход през `applyDominoMatchCommand`):
+//   • игрови — `place` / `draw` на играч (същите като в Етап 1Б; прилагат се върху текущия рунд само за участник с право да играе);
+//   • `leave` — доброволно напускане на участник (по всяко време на активен мач, независимо чий е редът);
 //   • системна — `start-next-round`, обвързана с КОНКРЕТНИЯ приключил рунд: носи `roundNo` и `turnSeq` на този рунд.
+// Доверен вход на бот за напусналото място — отделната функция `applyDominoTrustedBotCommand` (виж dominoMatchBot.ts).
 //
 // Преходи на фазите:
-//   round-active ──(приета команда приключва рунда)──► точкуване ──► round-pause   (целта не е достигната)
-//                                                               └──► finished      (победителят достигна или надхвърли целта)
-//   round-pause  ──(start-next-round за този рунд)──► round-active  (ново разбъркване на пълния комплект; следващият рунд)
+//   round-active ──(приета команда приключва рунда)──► точкуване ──► round-pause   (мачът продължава)
+//                                                               └──► finished      (победителят с право достигна или надхвърли целта)
+//   round-active ──(leave: остават поне двама с право)──► round-active, участникът е 'leaving' (ботът довършва рунда му)
+//   round-pause  ──(leave: остават поне двама с право)──► round-pause, участникът е 'eliminated' веднага
+//   round-active / round-pause ──(leave: остава един с право)──► finished (причина 'last-remaining'; без точкуване на недовършен рунд)
+//   round-pause  ──(start-next-round за този рунд)──► round-active  (ново разбъркване на пълния комплект само за участниците с право)
 //   finished     — краен; нито една команда няма ефект.
+//
+// Напускане: 'active' → 'leaving' (в рунд) или 'eliminated' (в пауза). Ръката му остава в рунда, веригата и купчината не се пипат, рундът не се
+// прекъсва и не се раздава повторно — рундът се довършва от доверен бот. След края на рунда всички 'leaving' стават 'eliminated'. Остане ли един
+// с право ('active') — мачът приключва веднага с победител него; текущият рунд не се довършва и не се точкува.
 //
 // Точкуването е част от прехода, който приключва рунда, и се прилага ТОЧНО ВЕДНЪЖ: след него фазата вече не е 'round-active' и
 // никоя игрова команда не може да приключи същия рунд повторно; повторената команда, възстановяването от JSON и повторното
-// обработване на обобщението не променят точките (точките се променят единствено в този преход).
+// обработване на обобщението не променят точките (точките се променят единствено в този преход). Математическото обобщение на рунда не се
+// променя; реално начисленото е отделно (`lastRoundAward`): при математически победител — бот на напуснал участник, никой не получава точки.
 //
 // Чистота: състоянието и командата не се променят; няма часовник, таймери и скрито състояние. Единственият източник на
 // недетерминираност е разбъркването при `start-next-round` — подава се като `env.random` (по подразбиране криптографски).
-// Реалното изчакване на паузата и автоматичното пускане на системната команда са Етап 3.
+// Реалното изчакване на паузата, решението на бота и автоматичното пускане на системните команди са Етап 3.
 //
 // Всеки отказ е без ефект: нищо не се променя и случайният източник НЕ се ползва — всички проверки са преди новото разбъркване.
 
+import { DOMINO_MAX_PLAYER_ID_LENGTH } from './dominoDeal.js'
 import { applyDominoRoundCommand, type DominoRoundCommand, type DominoRoundEvent, type DominoRoundRejectionReason } from './dominoRoundCommands.js'
 import type { DominoRandomSource } from './dominoRandom.js'
-import { DOMINO_MAX_TURN_SEQ, DOMINO_ROUND_TURN_HEADROOM, startDominoRound } from './dominoRound.js'
+import { DOMINO_MAX_TURN_SEQ, DOMINO_ROUND_TURN_HEADROOM, cloneDominoRoundState, startDominoRound } from './dominoRound.js'
 import { scoreDominoRound, type DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
 import {
   assertDominoMatchState,
   cloneDominoMatchStateWithRound,
+  cloneDominoRoundAward,
   cloneDominoRoundSummary,
   listDominoMatchScores,
+  resolveDominoNextStarterOfMatch,
   type DominoMatchScoreEntry,
   type DominoMatchState,
 } from './dominoMatch.js'
+import { isDominoTrustedBotCommand, readDominoCommandSnapshot } from './dominoMatchBot.js'
+import { countDominoStatuses, getDominoPlayerStatus, listDominoActivePlayerIds, resolveDominoNextStarter, type DominoRoundAward } from './dominoMatchPlayers.js'
 
 /** Системната команда за следващ рунд: само за приключил рунд `roundNo`, чийто последен turnSeq е `turnSeq`. */
 export type DominoStartNextRoundCommand = {
@@ -41,20 +56,41 @@ export type DominoStartNextRoundCommand = {
   turnSeq: number
 }
 
-export type DominoMatchCommand = DominoRoundCommand | DominoStartNextRoundCommand
+/** Доброволно напускане на мача. Не носи идентичност на хода: важи по всяко време, а повторената команда е отказана по състоянието. */
+export type DominoLeaveCommand = {
+  type: 'leave'
+  playerId: string
+}
+
+export type DominoMatchCommand = DominoRoundCommand | DominoStartNextRoundCommand | DominoLeaveCommand
 
 /**
  * Причини за отказ. Игровите команди са отказани с причините на рунда, освен че всяка добре оформена команда по време на
- * паузата е 'round-pause', а след края на мача — 'match-finished' ('round-finished' на рунда не се показва).
+ * паузата е 'round-pause', а след края на мача — 'match-finished' ('round-finished' на рунда не се показва). Нови в Етап 2В:
+ *   • 'player-left'       — игрова команда от клиент на участник, който е напуснал ('leaving' или 'eliminated');
+ *   • 'already-left'      — повторено напускане;
+ *   • 'untrusted-command' — вход на доверения канал на бот, който не е направен от `createDominoTrustedBotCommand`;
+ *   • 'not-bot-seat'      — доверена команда на бот за място, което не се довършва от бот.
+ * (Непознат участник в `leave` е 'unknown-player'.)
  */
-export type DominoMatchRejectionReason = Exclude<DominoRoundRejectionReason, 'round-finished'> | 'round-pause' | 'round-in-progress' | 'match-finished'
+export type DominoMatchRejectionReason =
+  | Exclude<DominoRoundRejectionReason, 'round-finished'>
+  | 'round-pause'
+  | 'round-in-progress'
+  | 'match-finished'
+  | 'player-left'
+  | 'already-left'
+  | 'untrusted-command'
+  | 'not-bot-seat'
 
 /** Събития на мача (публични данни; не съдържат скрити плочки). Обобщението на рунда разкрива оставащите ръце — рундът е приключил. */
 export type DominoMatchLevelEvent =
-  | { type: 'round-scored'; summary: DominoRoundSummary; scores: DominoMatchScoreEntry[] }
+  | { type: 'round-scored'; summary: DominoRoundSummary; scores: DominoMatchScoreEntry[]; award: DominoRoundAward }
   | { type: 'round-pause-started'; roundNo: number; durationMs: number; nextStarterId: string }
-  | { type: 'match-finished'; winnerId: string; reason: 'target'; scores: DominoMatchScoreEntry[] }
+  | { type: 'match-finished'; winnerId: string; reason: 'target' | 'last-remaining'; scores: DominoMatchScoreEntry[] }
   | { type: 'round-started'; roundNo: number; starterId: string; turnSeq: number }
+  | { type: 'player-left'; playerId: string; status: 'leaving' | 'eliminated'; nextStarterId: string | null }
+  | { type: 'player-eliminated'; playerId: string }
 
 /**
  * Подредените събития на прехода. Събитията на рунда са СЪРВЪРНИ (теглещият вижда плочката) и носят неизброим `toJSON`, който хвърля:
@@ -71,9 +107,13 @@ export type DominoMatchCommandResult =
   | { status: 'accepted'; state: DominoMatchState; events: DominoMatchEvent[] }
   | { status: 'rejected'; reason: DominoMatchRejectionReason; message: string }
 
+type Snapshot = Record<string, unknown>
 type ParsedSystemCommand = { ok: true; command: DominoStartNextRoundCommand } | { ok: false; message: string }
+type ParsedLeaveCommand = { ok: true; playerId: string } | { ok: false; message: string }
+type Channel = 'client' | 'bot'
 
 const SYSTEM_KEYS = ['type', 'roundNo', 'turnSeq']
+const LEAVE_KEYS = ['type', 'playerId']
 
 /**
  * Системната команда за следващ рунд за състояние във фаза 'round-pause'; иначе null. Определя се само от записаните данни
@@ -86,24 +126,50 @@ export function createDominoStartNextRoundCommand(state: DominoMatchState): Domi
 }
 
 /**
- * Прилага команда върху състояние на мач. Състоянието се проверява преди и след прехода (повредено → 'invariant-violation').
- * Командата е недоверен вход: всичко нередно е отказ, не изключение. Отказът не променя нищо и не ползва случайния източник.
+ * Прилага КЛИЕНТСКА команда върху състояние на мач. Състоянието се проверява преди и след прехода (повредено → 'invariant-violation').
+ * Командата е недоверен вход: всичко нередно е отказ, не изключение; никое поле в нея не я прави доверена (за бот — `applyDominoTrustedBotCommand`).
+ * Отказът не променя нищо и не ползва случайния източник.
  */
 export function applyDominoMatchCommand(state: DominoMatchState, command: unknown, env: DominoMatchEnv = {}): DominoMatchCommandResult {
   if (typeof env !== 'object' || env === null) throw new DominoEngineError('invalid-input', 'env: expected an object')
   assertDominoMatchState(state)
-  return readCommandType(command) === 'start-next-round' ? applyStartNextRound(state, command, env) : applyGameCommand(state, command)
+  const snapshot = readDominoCommandSnapshot(command)
+  if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
+  const type = snapshot.type
+  if (type === 'start-next-round') return applyStartNextRound(state, snapshot, env)
+  if (type === 'leave') return applyLeave(state, snapshot)
+  return applyRoundCommand(state, snapshot, 'client')
 }
 
-function applyGameCommand(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
-  const attempt = applyDominoRoundCommand(state.round, command)
-  if (state.phase !== 'round-active') {
-    // Рундът е приключил: той никога не приема команда. Неправилно оформената остава такава; всяка друга е спряна от фазата.
+/**
+ * Прилага ДОВЕРЕНА команда на бот за участник, който е напуснал доброволно ('leaving') — само когато е направена от `createDominoTrustedBotCommand`.
+ * Всяка друга стойност (обикновен обект, копие, JSON, наследник, прокси) е 'untrusted-command'. Командата минава през същите правила на играта като
+ * човешката (идентичност на хода, право на ход, легалност). Не разбърква: не ползва случайния източник.
+ */
+export function applyDominoTrustedBotCommand(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
+  assertDominoMatchState(state)
+  if (!isDominoTrustedBotCommand(command)) return reject('untrusted-command', 'the command was not created for the trusted bot channel')
+  const snapshot = readDominoCommandSnapshot(command)
+  if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
+  return applyRoundCommand(state, snapshot, 'bot')
+}
+
+function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, channel: Channel): DominoMatchCommandResult {
+  // Първо рундът проверява формата на командата (неправилно оформената остава такава във всяка фаза); приетият резултат може да се изхвърли.
+  const attempt = applyDominoRoundCommand(state.round, snapshot)
+  if (attempt.status === 'rejected' && attempt.reason === 'malformed-command') return reject('malformed-command', attempt.message)
+  if (state.phase === 'finished') return reject('match-finished', 'the match is over')
+  if (state.phase === 'round-pause') {
+    // Рундът е приключил: той никога не приема команда.
     if (attempt.status === 'accepted') throw new DominoEngineError('invariant-violation', 'a finished round accepted a command')
-    if (attempt.reason === 'malformed-command') return reject('malformed-command', attempt.message)
-    return state.phase === 'round-pause'
-      ? reject('round-pause', 'game actions are not allowed between rounds')
-      : reject('match-finished', 'the match is over')
+    return reject('round-pause', 'game actions are not allowed between rounds')
+  }
+  // Рундът тече: право на действие има само човекът с право (клиент) или ботът на напусналото място (доверен канал).
+  const actorStatus = getDominoPlayerStatus(state.statuses, snapshot.playerId)
+  if (channel === 'client') {
+    if (actorStatus !== null && actorStatus !== 'active') return reject('player-left', 'the player has left the match and cannot act')
+  } else if (actorStatus !== null && actorStatus !== 'leaving') {
+    return reject('not-bot-seat', 'the seat is not played by the bot')
   }
   if (attempt.status === 'rejected') {
     if (attempt.reason === 'round-finished') throw new DominoEngineError('invariant-violation', 'a playing round reported itself as finished')
@@ -117,28 +183,79 @@ function applyGameCommand(state: DominoMatchState, command: unknown): DominoMatc
   return { status: 'accepted', state: next, events }
 }
 
-/** Точкува приключилия рунд (единственото място, където се променят точките) и избира следващата фаза. Променя само `next`. */
+/**
+ * Точкува приключилия рунд (единственото място, където се променят точките), елиминира напусналите и избира следващата фаза. Променя само `next`.
+ * Математическото обобщение е непроменено; реално начисленото е в `lastRoundAward`.
+ */
 function concludeRound(next: DominoMatchState, events: DominoMatchEvent[]): void {
   const summary = scoreDominoRound(next.round)
-  const winnerId = summary.result.kind === 'winner' ? summary.result.winnerId : null
-  const awarded = summary.result.awardedPoints
-  const scores = Object.fromEntries(next.playerOrder.map((playerId) => [playerId, next.scores[playerId]! + (playerId === winnerId ? awarded : 0)]))
-  if (winnerId !== null && !Number.isSafeInteger(scores[winnerId])) throw new DominoEngineError('invariant-violation', 'the score left the safe integer range')
+  let award: DominoRoundAward
+  if (summary.result.kind === 'tie') award = { playerId: null, points: 0, reason: 'tie' }
+  else if (next.statuses[summary.result.winnerId] === 'active') award = { playerId: summary.result.winnerId, points: summary.result.awardedPoints, reason: 'winner' }
+  else award = { playerId: null, points: 0, reason: 'departed-winner' }
+  const scores = Object.fromEntries(next.playerOrder.map((playerId) => [playerId, next.scores[playerId]! + (playerId === award.playerId ? award.points : 0)]))
+  if (award.playerId !== null && !Number.isSafeInteger(scores[award.playerId])) throw new DominoEngineError('invariant-violation', 'the score left the safe integer range')
   next.scores = scores
   next.lastRound = summary
-  events.push({ type: 'round-scored', summary: cloneDominoRoundSummary(summary), scores: listDominoMatchScores(next) })
-  if (winnerId !== null && scores[winnerId]! >= next.config.targetScore) {
+  next.lastRoundAward = award
+  events.push({ type: 'round-scored', summary: cloneDominoRoundSummary(summary), scores: listDominoMatchScores(next), award: cloneDominoRoundAward(award) })
+  // Рундът на напусналите е довършен: те окончателно напускат мача.
+  for (const playerId of next.playerOrder) {
+    if (next.statuses[playerId] === 'leaving') {
+      next.statuses[playerId] = 'eliminated'
+      events.push({ type: 'player-eliminated', playerId })
+    }
+  }
+  if (award.playerId !== null && scores[award.playerId]! >= next.config.targetScore) {
     next.phase = 'finished'
-    next.result = { winnerId, reason: 'target' }
-    events.push({ type: 'match-finished', winnerId, reason: 'target', scores: listDominoMatchScores(next) })
+    next.result = { winnerId: award.playerId, reason: 'target' }
+    events.push({ type: 'match-finished', winnerId: award.playerId, reason: 'target', scores: listDominoMatchScores(next) })
   } else {
     next.phase = 'round-pause'
-    events.push({ type: 'round-pause-started', roundNo: next.roundNo, durationMs: next.config.roundPauseMs, nextStarterId: summary.nextStarter.playerId })
+    events.push({ type: 'round-pause-started', roundNo: next.roundNo, durationMs: next.config.roundPauseMs, nextStarterId: resolveDominoNextStarterOfMatch(next)! })
   }
 }
 
-function applyStartNextRound(state: DominoMatchState, command: unknown, env: DominoMatchEnv): DominoMatchCommandResult {
-  const parsed = parseSystemCommand(command)
+function applyLeave(state: DominoMatchState, snapshot: Snapshot): DominoMatchCommandResult {
+  const parsed = parseLeaveCommand(snapshot)
+  if (!parsed.ok) return reject('malformed-command', parsed.message)
+  if (state.phase === 'finished') return reject('match-finished', 'the match is over')
+  const playerId = parsed.playerId
+  const current = getDominoPlayerStatus(state.statuses, playerId)
+  if (current === null) return reject('unknown-player', 'the player does not take part in this match')
+  if (current !== 'active') return reject('already-left', 'the player has already left the match')
+
+  const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
+  const events: DominoMatchEvent[] = []
+  const remaining = countDominoStatuses(next.playerOrder, next.statuses).active - 1
+  if (remaining < 1) throw new DominoEngineError('invariant-violation', 'an unfinished match has at least two players with the right to win')
+  if (remaining === 1) {
+    // Остава един с право: мачът приключва веднага. Текущият рунд се оставя недовършен: без точкуване и без обобщение за него.
+    const winnerId = next.playerOrder.find((id) => id !== playerId && next.statuses[id] === 'active')!
+    const stillLeaving = next.playerOrder.filter((id) => next.statuses[id] === 'leaving')
+    next.statuses[playerId] = 'eliminated'
+    events.push({ type: 'player-left', playerId, status: 'eliminated', nextStarterId: null })
+    for (const id of stillLeaving) {
+      next.statuses[id] = 'eliminated'
+      events.push({ type: 'player-eliminated', playerId: id })
+    }
+    next.phase = 'finished'
+    next.result = { winnerId, reason: 'last-remaining' }
+    events.push({ type: 'match-finished', winnerId, reason: 'last-remaining', scores: listDominoMatchScores(next) })
+  } else if (state.phase === 'round-active') {
+    next.statuses[playerId] = 'leaving'
+    events.push({ type: 'player-left', playerId, status: 'leaving', nextStarterId: null })
+  } else {
+    // Пауза между рундовете: окончателно извън мача още сега; ботът не играе следващия рунд. Вече начислените точки не се променят.
+    next.statuses[playerId] = 'eliminated'
+    events.push({ type: 'player-left', playerId, status: 'eliminated', nextStarterId: resolveDominoNextStarterOfMatch(next) })
+  }
+  assertDominoMatchState(next)
+  return { status: 'accepted', state: next, events }
+}
+
+function applyStartNextRound(state: DominoMatchState, snapshot: Snapshot, env: DominoMatchEnv): DominoMatchCommandResult {
+  const parsed = parseSystemCommand(snapshot)
   if (!parsed.ok) return reject('malformed-command', parsed.message)
   const cmd = parsed.command
   if (state.phase === 'finished') return reject('match-finished', 'the match is over')
@@ -165,10 +282,14 @@ function applyStartNextRound(state: DominoMatchState, command: unknown, env: Dom
   if (!Number.isSafeInteger(roundNo) || firstTurnSeq > DOMINO_MAX_TURN_SEQ - DOMINO_ROUND_TURN_HEADROOM) {
     throw new DominoEngineError('invariant-violation', 'the match has used up its safe round or turn counter')
   }
+  // Играят само участниците с право, в първоначалния им относителен ред. Започва предвиденият; ако е извън мача — следващият с право по часовниковата
+  // стрелка от първоначалното му място (победа на бот на напуснал, напуснал победител или започващ, няколко съседни елиминирани места).
+  const playerIds = listDominoActivePlayerIds(state.playerOrder, state.statuses)
+  const starterId = resolveDominoNextStarter(state.playerOrder, summary.nextStarter.playerId, (playerId) => state.statuses[playerId] === 'active')
   const round = startDominoRound({
     roundNo,
-    playerIds: state.playerOrder,
-    starter: { kind: 'player', playerId: summary.nextStarter.playerId },
+    playerIds,
+    starter: { kind: 'player', playerId: starterId },
     random: env.random,
     firstTurnSeq,
   })
@@ -180,34 +301,23 @@ function applyStartNextRound(state: DominoMatchState, command: unknown, env: Dom
   return { status: 'accepted', state: next, events: [{ type: 'round-started', roundNo, starterId: round.starterId, turnSeq: round.turnSeq }] }
 }
 
-/** Видът на командата, без да хвърля (прокси, акцесор, не-обект → null; тогава командата е оформена неправилно за рунда). */
-function readCommandType(command: unknown): string | null {
-  try {
-    if (typeof command !== 'object' || command === null || Array.isArray(command)) return null
-    const type = (command as Record<string, unknown>).type
-    return typeof type === 'string' ? type : null
-  } catch {
-    return null
-  }
+/** Недоверен вход вече е моментна снимка (обикновени данни): тук се проверява само формата. */
+function parseSystemCommand(record: Snapshot): ParsedSystemCommand {
+  const keys = Object.keys(record)
+  if (keys.length !== SYSTEM_KEYS.length || keys.some((key) => !SYSTEM_KEYS.includes(key))) return { ok: false, message: 'command: unexpected or missing field' }
+  const roundNo = record.roundNo
+  const turnSeq = record.turnSeq
+  if (record.type !== 'start-next-round') return { ok: false, message: 'command.type: expected "start-next-round"' }
+  if (!isPositiveSafeInt(roundNo) || !isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command: roundNo and turnSeq must be positive integers' }
+  return { ok: true, command: { type: 'start-next-round', roundNo, turnSeq } }
 }
 
-/** Недоверен вход: никога не хвърля; всяко поле се чете по веднъж; съобщенията са постоянни. */
-function parseSystemCommand(command: unknown): ParsedSystemCommand {
-  try {
-    if (typeof command !== 'object' || command === null || Array.isArray(command)) return { ok: false, message: 'command: expected an object' }
-    const prototype: unknown = Object.getPrototypeOf(command)
-    if (prototype !== Object.prototype && prototype !== null) return { ok: false, message: 'command: expected a plain object' }
-    const record = command as Record<string, unknown>
-    const keys = Object.keys(record)
-    if (keys.length !== SYSTEM_KEYS.length || keys.some((key) => !SYSTEM_KEYS.includes(key))) return { ok: false, message: 'command: unexpected or missing field' }
-    const roundNo = record.roundNo
-    const turnSeq = record.turnSeq
-    if (record.type !== 'start-next-round') return { ok: false, message: 'command.type: expected "start-next-round"' }
-    if (!isPositiveSafeInt(roundNo) || !isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command: roundNo and turnSeq must be positive integers' }
-    return { ok: true, command: { type: 'start-next-round', roundNo, turnSeq } }
-  } catch {
-    return { ok: false, message: 'command: unreadable' }
-  }
+function parseLeaveCommand(record: Snapshot): ParsedLeaveCommand {
+  const keys = Object.keys(record)
+  if (keys.length !== LEAVE_KEYS.length || keys.some((key) => !LEAVE_KEYS.includes(key))) return { ok: false, message: 'command: unexpected or missing field' }
+  const playerId = record.playerId
+  if (typeof playerId !== 'string' || playerId.length > DOMINO_MAX_PLAYER_ID_LENGTH || playerId.trim() === '') return { ok: false, message: 'command.playerId: expected a non-empty string' }
+  return { ok: true, playerId }
 }
 
 function reject(reason: DominoMatchRejectionReason, message: string): DominoMatchCommandResult {

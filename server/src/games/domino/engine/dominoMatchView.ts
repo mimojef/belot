@@ -1,9 +1,13 @@
-// Домино — ЗАЩИТЕН ИЗГЛЕД НА МАЧА за участник или наблюдател и проекция на събитията му (чиста логика; Етап 2Б).
+// Домино — ЗАЩИТЕН ИЗГЛЕД НА МАЧА за участник или наблюдател и проекция на събитията му (чиста логика; Етапи 2Б и 2В).
 //
 // Изгледът е защитеният изглед на текущия рунд (Етап 1Б — собствена ръка, брой плочки на другите, публична верига) плюс
-// публичните данни на мача: фаза, номер на рунда, целта, натрупаните точки, паузата, победителя и — САМО за приключил рунд —
-// обобщението му с оставащите ръце. Докато тече нов рунд, обобщението на предишния НЕ е в изгледа: новите ръце са скрити и нищо
-// старо не носи информация за тях.
+// публичните данни на мача: фаза, номер на рунда, целта, натрупаните точки и статусите на участниците, паузата, победителя и — САМО за
+// приключил рунд — обобщението му с оставащите ръце и реално начисленото. Докато тече нов рунд, обобщението на предишния НЕ е в изгледа:
+// новите ръце са скрити и нищо старо не носи информация за тях. Рунд, прекъснат от победа на последния останал, няма обобщение и не разкрива
+// ръце: състоянието му е 'abandoned', без ход и без действия.
+//
+// Участник, който е напуснал ('leaving' или 'eliminated'), вижда мача САМО като наблюдател: напускането не дава собствена ръка, позиции за теглене
+// или действия (мястото му се играе от бота), а още по-малко чужди ръце или купчината.
 //
 // Никога: ръце на другите докато рундът тече, стойности в купчината, идентификатори на скритите позиции на другите, вътрешното
 // състояние на рунда (започващ, задължителна плочка, памет за последната команда), конфигурацията извън целта и паузата.
@@ -12,11 +16,27 @@
 // Всички резултати са обикновени данни без общи обекти със състоянието (JSON без загуба).
 
 import { createDominoRoundView, projectDominoRoundEvents, type DominoRoundEventView, type DominoRoundView } from './dominoRoundView.js'
+import type { DominoRoundStatus } from './dominoRound.js'
 import type { DominoRoundEvent } from './dominoRoundCommands.js'
-import { cloneDominoRoundSummary, listDominoMatchScores, assertDominoMatchState, type DominoMatchPhase, type DominoMatchScoreEntry, type DominoMatchState } from './dominoMatch.js'
+import {
+  assertDominoMatchState,
+  cloneDominoRoundAward,
+  cloneDominoRoundSummary,
+  listDominoMatchPlayers,
+  listDominoMatchScores,
+  resolveDominoNextStarterOfMatch,
+  type DominoMatchPhase,
+  type DominoMatchPlayerEntry,
+  type DominoMatchScoreEntry,
+  type DominoMatchState,
+} from './dominoMatch.js'
 import type { DominoMatchEvent, DominoMatchLevelEvent } from './dominoMatchCommands.js'
+import { getDominoPlayerStatus, type DominoRoundAward } from './dominoMatchPlayers.js'
 import type { DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
+
+/** Изгледът на рунда в мача: като `DominoRoundView`, но прекъснатият от победа на последния останал рунд е 'abandoned'. */
+export type DominoMatchRoundView = Omit<DominoRoundView, 'status'> & { status: DominoRoundStatus | 'abandoned' }
 
 export type DominoMatchView = {
   matchId: string
@@ -24,16 +44,20 @@ export type DominoMatchView = {
   roundNo: number
   targetScore: number
   initialPlayerCount: 2 | 4
-  /** Натрупаните точки по реда на масата. */
+  /** Натрупаните точки по реда на масата (и на напусналите — като история). */
   scores: DominoMatchScoreEntry[]
-  /** Защитеният изглед на текущия рунд (при пауза и край — на приключилия). */
-  round: DominoRoundView
-  /** Обобщението на приключилия рунд — само при 'round-pause' и 'finished'; иначе null. */
+  /** Всички първоначални участници по реда на масата със статус ('active' | 'leaving' | 'eliminated') и точки. */
+  players: DominoMatchPlayerEntry[]
+  /** Защитеният изглед на текущия рунд (при пауза и край с цел — на приключилия; при победа на последния останал по време на рунд — 'abandoned'). */
+  round: DominoMatchRoundView
+  /** Математическото обобщение на приключилия рунд — само когато рундът в `round` е приключил; иначе null. */
   lastRound: DominoRoundSummary | null
-  /** Само при 'round-pause': колко трае паузата и кой започва следващия рунд. */
+  /** Какво реално е начислено за приключилия рунд (при бот на напуснал победител и при равенство — нищо); null точно когато `lastRound` е null. */
+  lastRoundAward: DominoRoundAward | null
+  /** Само при 'round-pause': колко трае паузата и кой започва следващия рунд (с отчитане на елиминираните). */
   pause: { roundNo: number; durationMs: number; nextStarterId: string } | null
   /** Само при 'finished'. */
-  result: { winnerId: string; reason: 'target' } | null
+  result: { winnerId: string; reason: 'target' | 'last-remaining' } | null
 }
 
 /** Събитие така, както го вижда конкретен получател. */
@@ -41,10 +65,24 @@ export type DominoMatchEventView = DominoRoundEventView | DominoMatchLevelEvent
 
 const ROUND_EVENT_TYPES: readonly string[] = ['tile-placed', 'tile-drawn', 'turn-passed', 'turn-started', 'round-ended']
 
-/** Изгледът на `viewerId`; участник → собствена ръка и действия, иначе (или `null`) → само публичното. */
+/**
+ * Изгледът на `viewerId`; участник с право да играе → собствена ръка и действия, иначе (или `null`, или напуснал) → само публичното.
+ */
 export function createDominoMatchView(state: DominoMatchState, viewerId: string | null): DominoMatchView {
   assertDominoMatchState(state)
-  const finishedRound = state.phase !== 'round-active'
+  const departed = viewerId !== null && getDominoPlayerStatus(state.statuses, viewerId) !== null && getDominoPlayerStatus(state.statuses, viewerId) !== 'active'
+  const roundView = createDominoRoundView(state.round, departed ? null : viewerId)
+  const abandoned = state.phase === 'finished' && state.round.status === 'playing'
+  const round: DominoMatchRoundView = abandoned
+    ? {
+        ...roundView,
+        status: 'abandoned',
+        currentPlayerId: null,
+        turn: null,
+        own: roundView.own === null ? null : { hand: roundView.own.hand, actions: { moves: [], draw: null } },
+      }
+    : roundView
+  const roundFinished = state.round.status === 'finished'
   return {
     matchId: state.matchId,
     phase: state.phase,
@@ -52,10 +90,12 @@ export function createDominoMatchView(state: DominoMatchState, viewerId: string 
     targetScore: state.config.targetScore,
     initialPlayerCount: state.initialPlayerCount,
     scores: listDominoMatchScores(state),
-    round: createDominoRoundView(state.round, viewerId),
-    lastRound: finishedRound ? cloneDominoRoundSummary(state.lastRound!) : null,
+    players: listDominoMatchPlayers(state),
+    round,
+    lastRound: roundFinished ? cloneDominoRoundSummary(state.lastRound!) : null,
+    lastRoundAward: roundFinished ? cloneDominoRoundAward(state.lastRoundAward!) : null,
     pause: state.phase === 'round-pause'
-      ? { roundNo: state.round.roundNo, durationMs: state.config.roundPauseMs, nextStarterId: state.lastRound!.nextStarter.playerId }
+      ? { roundNo: state.round.roundNo, durationMs: state.config.roundPauseMs, nextStarterId: resolveDominoNextStarterOfMatch(state)! }
       : null,
     result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason },
   }
@@ -64,19 +104,34 @@ export function createDominoMatchView(state: DominoMatchState, viewerId: string 
 /**
  * Събитията за конкретен получател. Събитията на рунда минават през проекцията на рунда (теглещият получава плочката, останалите —
  * само позицията и броячите); събитията на мача са публични и се копират. Суровите събития не са публичен протокол.
+ * `state` е състоянието СЛЕД прехода: напусналият участник е наблюдател и не получава плочки (дори ботът на мястото му да тегли).
  */
-export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], viewerId: string | null): DominoMatchEventView[] {
+export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], viewerId: string | null, state: DominoMatchState): DominoMatchEventView[] {
+  if (typeof state !== 'object' || state === null || typeof state.statuses !== 'object' || state.statuses === null) {
+    throw new DominoEngineError('invalid-input', 'state: expected the match state after the transition')
+  }
+  const status = viewerId === null ? null : getDominoPlayerStatus(state.statuses, viewerId)
+  const effectiveViewer = status !== null && status !== 'active' ? null : viewerId
   return events.map((event): DominoMatchEventView => {
-    if (ROUND_EVENT_TYPES.includes(event.type)) return projectDominoRoundEvents([event as DominoRoundEvent], viewerId)[0]!
+    if (ROUND_EVENT_TYPES.includes(event.type)) return projectDominoRoundEvents([event as DominoRoundEvent], effectiveViewer)[0]!
     switch (event.type) {
       case 'round-scored':
-        return { type: 'round-scored', summary: cloneDominoRoundSummary(event.summary), scores: event.scores.map((entry) => ({ playerId: entry.playerId, score: entry.score })) }
+        return {
+          type: 'round-scored',
+          summary: cloneDominoRoundSummary(event.summary),
+          scores: event.scores.map((entry) => ({ playerId: entry.playerId, score: entry.score })),
+          award: cloneDominoRoundAward(event.award),
+        }
       case 'round-pause-started':
         return { type: 'round-pause-started', roundNo: event.roundNo, durationMs: event.durationMs, nextStarterId: event.nextStarterId }
       case 'match-finished':
         return { type: 'match-finished', winnerId: event.winnerId, reason: event.reason, scores: event.scores.map((entry) => ({ playerId: entry.playerId, score: entry.score })) }
       case 'round-started':
         return { type: 'round-started', roundNo: event.roundNo, starterId: event.starterId, turnSeq: event.turnSeq }
+      case 'player-left':
+        return { type: 'player-left', playerId: event.playerId, status: event.status, nextStarterId: event.nextStarterId }
+      case 'player-eliminated':
+        return { type: 'player-eliminated', playerId: event.playerId }
       default:
         throw new DominoEngineError('invalid-input', 'event: unknown event type')
     }
