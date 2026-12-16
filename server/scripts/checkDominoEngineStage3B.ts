@@ -21,6 +21,7 @@
  * Пускане: npm run check:domino-engine-stage3b (от папка server)
  */
 import { strict as assert } from 'node:assert'
+import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -171,7 +172,7 @@ const leaveOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'le
 const resumeOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'resume', matchId: state.matchId, playerId, controlEpoch: state.controlEpoch[playerId]! })
 
 function start(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> & { matchId?: string } = {}): DominoMatchState {
-  return startDominoMatch({ matchId: options.matchId ?? `t-${n}-${seed}`, playerIds: idsFor(n), random: seeded(seed), now: T0, targetScore: UNLIMITED, ...options })
+  return startDominoMatch({ matchId: options.matchId ?? `t-${n}-${seed}`, playerIds: idsFor(n), random: seeded(seed), seedSource: seeded(seed + 7777), now: T0, targetScore: UNLIMITED, ...options })
 }
 
 /** Завършва раздаването точно в края му. */
@@ -189,13 +190,15 @@ class Clocked {
   constructor(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> & { matchId?: string } = {}) {
     this.random = seeded(seed)
     this.rng = makeRng(seed * 31 + n)
-    this.state = startDominoMatch({ matchId: options.matchId ?? `c-${n}-${seed}`, playerIds: idsFor(n), random: this.random, now: T0, targetScore: UNLIMITED, ...options })
+    this.state = startDominoMatch({ matchId: options.matchId ?? `c-${n}-${seed}`, playerIds: idsFor(n), random: this.random, seedSource: seeded(seed + 7777), now: T0, targetScore: UNLIMITED, ...options })
   }
   get now(): number { return this.state.updatedAt }
   dealDone(): void { this.state = afterDeal(this.state) }
   /** Ход на играча на ход след `delay` ms (човек — клиентски вход, напуснал — бот). */
   play(delay = 1): DominoMatchEvent[] {
-    const at = this.now + delay
+    const timing = this.state.timing
+    // Етап 3Г: ботът действа не по-рано от срока си за хода.
+    const at = Math.max(this.now + delay, timing !== null && timing.kind === 'turn' && timing.botActionAt !== null ? timing.botActionAt : 0)
     const result = getDominoBotTurn(this.state) !== null ? bot(this.state, at, this.rng) : client(this.state, gameCommand(this.state, this.rng), at)
     const outcome = accepted(result, 'play')
     this.state = outcome.state
@@ -215,10 +218,10 @@ class Clocked {
 }
 
 /**
- * Етап 3В: записано изтичане без поемане от бот има само след ЗАКЪСНЯЛО връщане — временно заместеният си връща управлението в собствения ход
- * след срока (закъснял runtime, ботът не е действал). Ходът остава изтекъл и се довършва от дължимия веднага turn-timeout. Връща това състояние.
+ * Етап 3Г: ОТЛОЖЕНО връщане — временно заместеният иска управлението в собствения ход след човешкия срок (закъснял runtime, ботът не е действал).
+ * Управлението остава у бота, заявката е записана (`resumeRequestedAt`), а дължимото действие на бота довършва хода. Връща това състояние.
  */
-function recordedExpiry(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> = {}, lateBy = 9): { state: DominoMatchState; mover: string; deadline: number } {
+function deferredResume(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> = {}, lateBy = 9): { state: DominoMatchState; mover: string; deadline: number } {
   const replaced = replacedOnTurn(n, seed, options)
   const state = accepted(client(replaced.state, resumeOf(replaced.state, replaced.mover), replaced.deadline + lateBy, replaced.mover), 'late resume').state
   return { state, mover: replaced.mover, deadline: replaced.deadline }
@@ -255,7 +258,7 @@ check('[1] конфигурация: петте времена за ход, ст
   for (const turnSeconds of [5, 10, 15, 20, 30]) {
     const state = afterDeal(start(4, turnSeconds, { turnSeconds }))
     eq(state.config.turnSeconds, turnSeconds)
-    eq(state.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: T0 + 1000, deadlineAt: T0 + 1000 + turnSeconds * 1000, expiredAt: null }, `${turnSeconds} s: deadline = start + ${turnSeconds} × 1000`)
+    eq(state.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: T0 + 1000, deadlineAt: T0 + 1000 + turnSeconds * 1000, botActionAt: null, resumeRequestedAt: null }, `${turnSeconds} s: deadline = start + ${turnSeconds} × 1000`)
     eq(createDominoMatchView(state, null).turnSeconds, turnSeconds)
   }
   for (const bad of [0, 1, 3, 4, 6, 7, 14, 16, 25, 31, 60, -5, 15.5, '15', null, Number.NaN, Infinity, true, [15], {}]) {
@@ -314,13 +317,17 @@ check('[2] довереното now: невалидни стойности на 
   for (const context of [undefined, null, {}, { now: -1 }, { now: 1.5 }, { now: botGame.state.updatedAt - 1 }, { now: T0, random: seeded(1) }]) {
     throwsEngine(() => applyDominoTrustedBotCommand(botGame.state, trusted, context as never), 'invalid-input', `bot context ${JSON.stringify(context) ?? String(context)}`)
   }
-  eq(accepted(applyDominoTrustedBotCommand(botGame.state, trusted, { now: botGame.state.updatedAt + 5 })).state.updatedAt, botGame.state.updatedAt + 5)
+  // Етап 3Г: ботът на напусналия действа от срока си (1000–2000 ms след напускането).
+  const botTiming = botGame.state.timing!
+  if (botTiming.kind !== 'turn' || botTiming.botActionAt === null) throw new Error('a bot turn')
+  eq(rejected(applyDominoTrustedBotCommand(botGame.state, trusted, { now: botTiming.botActionAt - 1 })).reason, 'too-early')
+  eq(accepted(applyDominoTrustedBotCommand(botGame.state, trusted, { now: botTiming.botActionAt + 5 })).state.updatedAt, botTiming.botActionAt + 5)
   // Числови граници: до самата граница сроковете са точни безопасни цели числа; време след границата не се приема.
   const edgeStart = DOMINO_MAX_TIME_MS - 60_000
   const edge = startDominoMatch({ matchId: 'edge', playerIds: idsFor(2), now: edgeStart, random: seeded(4), dealMs: 30_000, turnSeconds: 30 })
   eq(edge.timing, { kind: 'deal', roundNo: 1, startedAt: edgeStart, endsAt: edgeStart + 30_000 })
   const edgeReady = afterDeal(edge)
-  eq(edgeReady.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: edgeStart + 30_000, deadlineAt: DOMINO_MAX_TIME_MS, expiredAt: null }, 'the deadline at the bound is exact')
+  eq(edgeReady.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: edgeStart + 30_000, deadlineAt: DOMINO_MAX_TIME_MS, botActionAt: null, resumeRequestedAt: null }, 'the deadline at the bound is exact')
   ok(Number.isSafeInteger(DOMINO_MAX_TIME_MS + 60_000) && DOMINO_MAX_TIME_MS + 60_000 < Number.MAX_SAFE_INTEGER, 'every derived deadline stays a safe integer')
   eq(findDominoMatchViolations(edgeReady), [])
   eq(rejected(client(edgeReady, gameCommand(edgeReady, makeRng(1)), DOMINO_MAX_TIME_MS)).reason, 'turn-expired', 'the deadline at the bound is reachable')
@@ -351,7 +358,7 @@ check('[3] интервал за раздаване: без игра, срок �
     eq(rejected(client(state, dealEnd(state), T0 + 1200, 'ann')).reason, 'malformed-command')
     // Точно в края.
     const ended = accepted(system(state, dealEnd(state), T0 + 1200))
-    eq(ended.state.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: T0 + 1200, deadlineAt: T0 + 1200 + 15_000, expiredAt: null })
+    eq(ended.state.timing, { kind: 'turn', roundNo: 1, turnSeq: 1, startedAt: T0 + 1200, deadlineAt: T0 + 1200 + 15_000, botActionAt: null, resumeRequestedAt: null })
     eq(ended.events, [{ type: 'deal-ended', roundNo: 1, turnSeq: 1, playerId: state.round.currentPlayerId!, deadlineAt: T0 + 16_200 }])
     eq(canon(ended.state.round), canon(state.round), 'the round itself is unchanged')
     // Закъснял (runtime е обработил таймера по-късно): срокът на хода тече от действителното начало.
@@ -396,7 +403,7 @@ check('[4] срок на човешкия ход за всяко от петте
       const next = inTime.state.timing!
       if (inTime.state.phase === 'round-active') {
         ok(next.kind === 'turn' && next.turnSeq === inTime.state.round.turnSeq && next.turnSeq > timing.turnSeq, 'a new turn')
-        eq(next.kind === 'turn' ? [next.startedAt, next.deadlineAt, next.expiredAt] : null, [timing.deadlineAt - 1, timing.deadlineAt - 1 + turnSeconds * 1000, null])
+        eq(next.kind === 'turn' ? [next.startedAt, next.deadlineAt, next.botActionAt] : null, [timing.deadlineAt - 1, timing.deadlineAt - 1 + turnSeconds * 1000, null])
       }
       // Напускането не е ограничено от срока.
       eq(accepted(client(state, leaveOf(state, state.round.currentPlayerId!), timing.deadlineAt + 50_000)).status, 'accepted')
@@ -521,41 +528,44 @@ check('[7] turn-timeout: преждевременен, точен, повтор�
   eq([expired.state.statuses[mover], expired.state.control[mover], expired.state.controlEpoch[mover]], ['active', 'bot', 1], 'the bot takes over; the player keeps the right to win')
   ok(expired.state.phase !== 'round-active' || expired.state.round.turnSeq > timing.turnSeq, 'the expired turn is finished in the same transition')
   if (expired.state.phase === 'round-active') {
-    eq(expired.state.timing, { kind: 'turn', roundNo: 1, turnSeq: expired.state.round.turnSeq, startedAt: timing.deadlineAt, deadlineAt: timing.deadlineAt + 5000, expiredAt: null }, 'the next turn starts at the takeover')
+    eq(expired.state.timing, { kind: 'turn', roundNo: 1, turnSeq: expired.state.round.turnSeq, startedAt: timing.deadlineAt, deadlineAt: timing.deadlineAt + 5000, botActionAt: null, resumeRequestedAt: null }, 'the next turn starts at the takeover')
   }
   const repeated = rejected(system(expired.state, timeout(state), timing.deadlineAt + 10)).reason
   eq(repeated, expired.state.phase === 'round-active' ? 'stale-command' : expired.state.phase === 'round-pause' ? 'round-pause' : 'match-finished', 'a repeated timeout has no effect')
-  // Записаното изтичане (след закъсняло връщане, Етап 3В) е окончателно: човешкото действие е отказано при всяко по-късно време;
-  // по-ранно време е невъзможно (часовникът не върви назад); дължимият timeout довършва хода веднага.
-  const late = recordedExpiry(4, 31, { turnSeconds: 5 })
+  // Етап 3Г: закъсняло връщане (след човешкия срок на собствения ход, ботът още не е действал) е ОТЛОЖЕНО — управлението остава у бота,
+  // човешки ход за този ход няма при никое по-късно време (по-ранно е невъзможно), дължимото действие на бота довършва хода веднага
+  // (подробно — check:domino-engine-stage3d).
+  const late = deferredResume(4, 31, { turnSeconds: 5 })
   const lateTiming = late.state.timing!
   if (lateTiming.kind !== 'turn') throw new Error('turn')
-  eq([lateTiming.expiredAt, late.state.updatedAt, late.state.control[late.mover]], [late.deadline + 9, late.deadline + 9, 'human'])
+  eq([lateTiming.resumeRequestedAt, late.state.updatedAt, late.state.control[late.mover]], [late.deadline + 9, late.deadline + 9, 'bot'])
   const lateDue = getDominoNextDueAction(late.state)!
-  eq([lateDue.kind, lateDue.dueAt, lateDue.playerId], ['turn-timeout', late.deadline, late.mover], 'the completion of the expired turn is due at once')
-  eq(createDominoMatchView(late.state, null).timing, { kind: 'turn', roundNo: lateTiming.roundNo, turnSeq: lateTiming.turnSeq, playerId: late.mover, startedAt: lateTiming.startedAt, deadlineAt: lateTiming.deadlineAt, expired: true })
+  eq([lateDue.kind, lateDue.dueAt, lateDue.playerId], ['bot-act', lateTiming.botActionAt, late.mover], 'the completion by the bot is due')
+  ok(lateDue.dueAt < late.state.updatedAt, 'and already overdue: no new deadline')
+  eq(createDominoMatchView(late.state, null).timing, { kind: 'bot-turn', roundNo: lateTiming.roundNo, turnSeq: lateTiming.turnSeq, playerId: late.mover, startedAt: lateTiming.startedAt, resumeBefore: lateTiming.deadlineAt, resumePending: true })
   const move = gameCommand(late.state, makeRng(1))
-  for (const at of [late.deadline + 9, late.deadline + 10, late.deadline + 999_999]) eq(rejected(client(late.state, move, at)).reason, 'turn-expired')
-  throwsEngine(() => client(late.state, move, late.deadline - 1), 'invalid-input', 'the clock cannot go back to before the recorded expiry')
+  for (const at of [late.deadline + 9, late.deadline + 10, late.deadline + 999_999]) eq(rejected(client(late.state, move, at)).reason, 'bot-controlled')
+  throwsEngine(() => client(late.state, move, late.deadline - 1), 'invalid-input', 'the clock cannot go back to before the request')
   const finished = accepted(system(late.state, lateDue.command, late.deadline + 9))
-  eq(finished.state.control[late.mover], 'human', 'the bot finishes the expired turn without a new takeover')
+  eq(finished.state.control[late.mover], finished.state.phase === 'finished' ? 'bot' : 'human', 'after the turn of the bot the player controls the seat')
   eq(rejected(system(finished.state, lateDue.command, late.deadline + 20)).reason, finished.state.phase === 'round-active' ? 'stale-command' : finished.state.phase === 'round-pause' ? 'round-pause' : 'match-finished', 'a repeated completion')
-  // Напускането след изтичане е позволено; мястото се довършва от бот.
+  // Напускането след срока е позволено: заявката за връщане се отменя, мястото се довършва от бота по същия срок.
   const left = accepted(client(late.state, leaveOf(late.state, late.mover), late.deadline + 20)).state
   eq(left.statuses[late.mover], 'leaving')
+  eq(left.timing!.kind === 'turn' ? [left.timing!.resumeRequestedAt, left.timing!.botActionAt] : null, [null, lateTiming.botActionAt], 'the departure cancels the deferred resume and keeps the bot deadline')
   ok(getDominoBotTurn(left) !== null, 'the bot can play the expired turn of a leaver')
-  eq(getDominoNextDueAction(left), null, 'no human deadline for the seat of a leaver')
+  eq(getDominoNextDueAction(left)!.kind, 'bot-act', 'no human deadline for the seat of a leaver: only the bot action')
   const played = accepted(bot(left, late.deadline + 1500, makeRng(2))).state
   ok(played.timing === null || played.timing.kind !== 'turn' || played.round.turnSeq === left.round.turnSeq || played.timing.startedAt === late.deadline + 1500, 'the next turn starts when the bot acted')
-  // За място на бот няма timeout: доброволно напуснал и временно заместен.
+  // За място на бот няма човешки timeout: доброволно напуснал и временно заместен — само действие на бота.
   const botSeat = afterDeal(start(4, 32))
   const seat = botSeat.round.currentPlayerId!
   const leaving = accepted(client(botSeat, leaveOf(botSeat, seat), botSeat.updatedAt + 1)).state
-  eq(getDominoNextDueAction(leaving), null, 'no human deadline for a seat played by the bot (bot timing is Stage 3G)')
+  eq(getDominoNextDueAction(leaving)!.kind, 'bot-act', 'a seat played by the bot has a bot deadline, not a human one (Stage 3G)')
   eq(rejected(system(leaving, timeout(leaving), leaving.timing!.kind === 'turn' ? leaving.timing!.deadlineAt : 0)).reason, 'not-human-turn')
   eq(rejected(system(leaving, timeout(botSeat), leaving.timing!.kind === 'turn' ? leaving.timing!.deadlineAt : 0)).reason, 'stale-command', 'a timeout scheduled before the departure')
   const replaced = replacedOnTurn(4, 37)
-  eq(getDominoNextDueAction(replaced.state), null, 'no human deadline for a temporarily replaced seat')
+  eq(getDominoNextDueAction(replaced.state)!.kind, 'bot-act', 'a temporarily replaced seat has a bot deadline')
   eq(rejected(system(replaced.state, timeout(replaced.state), replaced.deadline + 60_000)).reason, 'not-human-turn', 'a temporarily replaced seat has no timeout')
   // По време на раздаване, в пауза и след края.
   const dealing = start(2, 33)
@@ -620,14 +630,14 @@ check('[9] напускане по време на раздаване, при и
     eq(rejected(system(left, dealEnd(left), T0 + 999)).reason, 'too-early')
     const ready = accepted(system(left, dealEnd(left), T0 + 1000)).state
     eq(getDominoBotTurn(ready)!.playerId, starter, 'after the deal the bot plays the first turn of the leaver')
-    eq(getDominoNextDueAction(ready), null, 'no human timeout for the bot seat')
+    eq(getDominoNextDueAction(ready)!.kind, 'bot-act', 'no human timeout for the bot seat: only the bot action')
   }
   // Двама: напускане по време на раздаването → незабавна победа, без активен срок.
   const two = start(2, 60)
   const won = accepted(client(two, leaveOf(two, 'bob'), T0 + 10, 'bob')).state
   eq([won.phase, won.result, won.timing], ['finished', { winnerId: 'ann', reason: 'last-remaining' }, null])
   eq(getDominoNextDueAction(won), null)
-  // При изтекъл срок: преди timeout и след него (Етап 3В — мястото е поето от бота, а след закъсняло връщане — със записано изтичане).
+  // При изтекъл срок: преди timeout и след него (Етап 3В — мястото е поето от бота; Етап 3Г — и при отложено връщане).
   const late = afterDeal(start(2, 61))
   const deadline = late.timing!.kind === 'turn' ? late.timing!.deadlineAt : 0
   const mover = late.round.currentPlayerId!
@@ -637,9 +647,11 @@ check('[9] напускане по време на раздаване, при и
   if (recorded.phase !== 'finished') {
     eq(accepted(client(recorded, leaveOf(recorded, other), deadline + 1)).state.result, { winnerId: mover, reason: 'last-remaining' }, 'the player who timed out (now played by the bot) still wins when the other one leaves')
   }
-  const lateResumed = recordedExpiry(2, 63)
+  const lateResumed = deferredResume(2, 63)
   const opponent = idsFor(2).find((id) => id !== lateResumed.mover)!
-  eq(accepted(client(lateResumed.state, leaveOf(lateResumed.state, opponent), lateResumed.state.updatedAt + 1)).state.result, { winnerId: lateResumed.mover, reason: 'last-remaining' }, 'with a recorded expiry too')
+  const lastOne = accepted(client(lateResumed.state, leaveOf(lateResumed.state, opponent), lateResumed.state.updatedAt + 1)).state
+  eq(lastOne.result, { winnerId: lateResumed.mover, reason: 'last-remaining' }, 'with a deferred resume too')
+  eq([lastOne.control[lateResumed.mover], lastOne.timing], ['bot', null], 'the control at the end stays the one at finalization')
   // В паузата: последният останал.
   const pauseGame = new Clocked(2, 62)
   pauseGame.playRound()
@@ -681,12 +693,12 @@ check('[10] остарели системни команди и команди �
 /** Независим оракул за следващото системно действие (собствени формули за сроковете). */
 function oracleDue(state: DominoMatchState): { kind: string; dueAt: number; roundNo: number; turnSeq: number | null; playerId: string | null } | null {
   if (state.phase === 'finished') return null
-  const timing = state.timing as { kind: string; startedAt: number; expiredAt?: number | null }
+  const timing = state.timing as { kind: string; startedAt: number; botActionAt?: number | null }
   if (state.phase === 'round-pause') return { kind: 'start-next-round', dueAt: timing.startedAt + state.config.roundPauseMs, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: null }
   if (timing.kind === 'deal') return { kind: 'deal-end', dueAt: timing.startedAt + state.config.dealMs, roundNo: state.round.roundNo, turnSeq: null, playerId: null }
   const player = state.round.currentPlayerId!
-  // Етап 3В: timeout има само място под човек (и при записано изтичане след закъсняло връщане — веднага дължим); място под бот — няма.
-  if (state.statuses[player] !== 'active' || state.control[player] !== 'human') return null
+  // Етап 3Г: място под бот (заместен или напуснал) — действие на бота по записания му срок; под човек — човешкият timeout.
+  if (state.statuses[player] !== 'active' || state.control[player] !== 'human') return { kind: 'bot-act', dueAt: timing.botActionAt!, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
   return { kind: 'turn-timeout', dueAt: timing.startedAt + state.config.turnSeconds * 1000, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
 }
 
@@ -706,8 +718,10 @@ check('[11] следващото системно действие: иденти
         // Командата е отказана преди срока и (без промяна на времето в данните) е валидна от срока.
         eq(rejected(system(state, due.command, Math.max(state.updatedAt, due.dueAt - 1))).reason, due.dueAt - 1 >= state.updatedAt ? 'too-early' : rejected(system(state, due.command, state.updatedAt)).reason)
         if (due.kind !== 'turn-timeout') {
-          const done = accepted(system(state, due.command, due.dueAt, seeded(seed)))
-          ok(done.state.updatedAt === due.dueAt, 'the transition happens at the due time')
+          // Срокът на бота на напуснал може да е преди последния преход (напускане в собствения ход) — тогава дължимото е веднага.
+          const at = Math.max(due.dueAt, state.updatedAt)
+          const done = accepted(system(state, due.command, at, seeded(seed)))
+          ok(done.state.updatedAt === at, 'the transition happens at the due time')
         } else {
           // Етап 3В: ботът поема и довършва хода в същия преход — следва нов ход, пауза или край.
           const taken = accepted(system(state, due.command, due.dueAt)).state
@@ -737,7 +751,7 @@ check('[12] JSON: сроковете запазват точните си сто
   g.play(123); g.play(456); samples.push(g.state)
   const expiredState = accepted(system(g.state, timeout(g.state), g.state.timing!.kind === 'turn' ? g.state.timing!.deadlineAt + 9 : 0)).state
   samples.push(expiredState) // Етап 3В: след поемане от бота
-  samples.push(recordedExpiry(4, 301, { turnSeconds: 20, dealMs: 777, roundPauseMs: 4321 }).state) // записано изтичане (закъсняло връщане)
+  samples.push(deferredResume(4, 301, { turnSeconds: 20, dealMs: 777, roundPauseMs: 4321 }).state) // Етап 3Г: отложено връщане
   g.playRound(); samples.push(g.state)
   g.leave('dan', 17); samples.push(g.state)
   g.nextRound(); samples.push(g.state)
@@ -750,7 +764,7 @@ check('[12] JSON: сроковете запазват точните си сто
     eq(canon(getDominoNextDueAction(restored)), canon(getDominoNextDueAction(state)))
     // Продължаване: същото действие в същия момент дава същия резултат.
     const due = getDominoNextDueAction(state)
-    const at = due === null ? state.updatedAt + 1 : Math.max(due.dueAt, state.updatedAt) // при записано изтичане срокът вече е минал
+    const at = due === null ? state.updatedAt + 1 : Math.max(due.dueAt, state.updatedAt) // при отложено връщане срокът на бота вече е минал
     const command = due !== null ? due.command : state.phase === 'round-active' && state.timing!.kind === 'turn' && getDominoBotTurn(state) === null ? gameCommand(state, makeRng(1)) : null
     if (command === null) continue
     const run = (s: DominoMatchState): string => canon(due !== null ? system(s, command, at, seeded(5)) : client(s, command, at))
@@ -801,8 +815,8 @@ check('[13] повредени времеви състояния: целеви �
   const turn = g.state
   g.play(50)
   const turn2 = g.state
-  // Етап 3В: записано изтичане има само след закъсняло връщане на собствения ход.
-  const expired = recordedExpiry(4, 400, { turnSeconds: 10 }, 3).state
+  // Етап 3Г: отложено връщане на собствения ход (място под бот със записана заявка).
+  const expired = deferredResume(4, 400, { turnSeconds: 10 }, 3).state
   g.playRound()
   const pause = g.state
   const done = new Clocked(2, 401)
@@ -821,8 +835,12 @@ check('[13] повредени времеви състояния: целеви �
   expectCode(mutate(turn, (s) => { s.timing = null }), 'match-timing', 'an active round without a deadline')
   expectCode(mutate(turn, (s) => { s.timing.kind = 'pause' }), 'match-timing', 'a pause timing in an active round')
   expectCode(mutate(turn, (s) => { s.timing.extra = 1 }), 'match-timing', 'an extra timing field')
-  expectCode(mutate(expired, (s) => { s.timing.expiredAt = s.timing!.deadlineAt - 1 }), 'match-timing', 'an expiry before the deadline')
-  expectCode(mutate(expired, (s) => { s.timing.expiredAt = s.updatedAt + 1 }), 'match-timing', 'an expiry after the last transition')
+  expectCode(mutate(expired, (s) => { s.timing.resumeRequestedAt = s.timing!.deadlineAt - 1 }), 'match-timing', 'a deferred resume before the deadline')
+  expectCode(mutate(expired, (s) => { s.timing.resumeRequestedAt = s.updatedAt + 1 }), 'match-timing', 'a deferred resume after the last transition')
+  expectCode(mutate(expired, (s) => { s.timing.botActionAt = null }), 'match-timing', 'a bot seat without a bot deadline')
+  expectCode(mutate(expired, (s) => { s.timing.botActionAt += 1 }), 'match-timing', 'a bot deadline that is not start + the derived delay')
+  expectCode(mutate(turn, (s) => { s.timing.botActionAt = s.timing.startedAt + 1500 }), 'match-timing', 'a bot deadline for a human seat')
+  expectCode(mutate(turn, (s) => { s.timing.resumeRequestedAt = s.timing.deadlineAt }), 'match-timing', 'a deferred resume for a human seat')
   expectCode(mutate(deal, (s) => { s.timing.endsAt += 1 }), 'match-timing', 'a deal end that is not start + dealMs')
   expectCode(mutate(deal, (s) => { s.timing.kind = 'turn' }), 'match-timing', 'a deal turned into a turn without its fields')
   expectCode(mutate(pause, (s) => { s.timing.endsAt -= 1 }), 'match-timing', 'a pause end that is not start + roundPauseMs')
@@ -850,12 +868,13 @@ check('[13] повредени времеви състояния: целеви �
       if (findDominoMatchViolations(mutated).length > 0) { caught += 1; continue }
       // Продължителност, която не участва в активния срок, и времето на последния преход (само долна граница) не се извеждат.
       const binding = (name === 'deal' && path.startsWith('config.dealMs')) || (name === 'pause' && path.startsWith('config.roundPauseMs'))
-      // Записът на изтичането: точният момент се знае само в границите [deadlineAt, updatedAt], а без записа състоянието пак е валидно
-      // (напр. напускане след срока, преди timeout). Без последствия: при updatedAt ≥ deadlineAt всяко допустимо now е след срока.
-      const expiryRecord = name === 'expired' && /^timing\.expiredAt -> /.test(path)
-      if (expiryRecord) {
-        const mutatedTiming = (mutated as { timing: { deadlineAt: number } }).timing
-        ok((mutated as { updatedAt: number }).updatedAt >= mutatedTiming.deadlineAt, 'an erased or moved expiry still leaves every valid time after the deadline')
+      // Заявката за отложено връщане (Етап 3Г): точният момент се знае само в границите [deadlineAt, updatedAt], а самата заявка не се извежда
+      // от останалото състояние (както и управлението) — без нея състоянието е валидно място под бот. Сроковете не зависят от нея.
+      const resumeRecord = name === 'expired' && /^timing\.resumeRequestedAt -> /.test(path)
+      if (resumeRecord) {
+        const mutatedTiming = (mutated as { timing: { deadlineAt: number; botActionAt: number } }).timing
+        const originalTiming = (state as { timing: { botActionAt: number } }).timing
+        ok((mutated as { updatedAt: number }).updatedAt >= mutatedTiming.deadlineAt && mutatedTiming.botActionAt === originalTiming.botActionAt, 'an erased or moved request keeps the same bot deadline')
         continue
       }
       if (binding || !allowed.some((pattern) => pattern.test(path))) unknown.push(`${name}: ${path}`)
@@ -872,7 +891,7 @@ check('[14] защитени изгледи: публичните срокове
   const g = new Clocked(4, 500, { turnSeconds: 5, dealMs: 1500 })
   const views: Array<[string, DominoMatchState]> = [['deal', g.state]]
   g.dealDone(); views.push(['turn', g.state])
-  views.push(['expired', recordedExpiry(4, 500, { turnSeconds: 5, dealMs: 1500 }).state]) // Етап 3В: записано изтичане след закъсняло връщане
+  views.push(['expired', deferredResume(4, 500, { turnSeconds: 5, dealMs: 1500 }).state]) // Етап 3Г: отложено връщане (ход на бота)
   views.push(['takeover', accepted(system(g.state, timeout(g.state), g.state.timing!.kind === 'turn' ? g.state.timing!.deadlineAt : 0)).state])
   g.playRound(); views.push(['pause', g.state])
   g.leave('ann'); g.leave('bob'); g.leave('cid'); views.push(['finished', g.state])
@@ -880,11 +899,16 @@ check('[14] защитени изгледи: публичните срокове
     const reference = createDominoMatchView(state, null)
     const timing = state.timing
     if (timing === null) eq(reference.timing, null, `${name}: no deadline after the end`)
-    else if (timing.kind === 'turn') eq(reference.timing, { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId: state.round.currentPlayerId!, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expired: timing.expiredAt !== null })
-    else eq(reference.timing, { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt })
+    else if (timing.kind === 'turn' && timing.botActionAt === null) eq(reference.timing, { kind: 'human-turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId: state.round.currentPlayerId!, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt })
+    else if (timing.kind === 'turn') {
+      // Етап 3Г: ход на бота — без човешкия срок като срок на бота; само до кога заместеният може да се върне веднага.
+      const player = state.round.currentPlayerId!
+      eq(reference.timing, { kind: 'bot-turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId: player, startedAt: timing.startedAt, resumeBefore: state.statuses[player] === 'active' ? timing.deadlineAt : null, resumePending: timing.resumeRequestedAt !== null })
+    } else eq(reference.timing, { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt })
     eq(reference.turnSeconds, 5)
     for (const viewer of [...state.playerOrder, 'stranger']) eq(canon(createDominoMatchView(state, viewer).timing), canon(reference.timing), `${name}: the same deadlines for ${viewer}`)
-    ok(!JSON.stringify(reference).includes('updatedAt') && !JSON.stringify(reference).includes('expiredAt'), `${name}: no internal time fields`)
+    const text = JSON.stringify(reference)
+    ok(!['updatedAt', 'expiredAt', 'botActionAt', 'resumeRequestedAt', 'botSeed', state.botSeed].some((field) => text.includes(field)), `${name}: no internal time fields and no seed`)
   }
   // Клиентски времена не се приемат и не влияят: командата с време е неправилна форма; решението е по довереното now.
   const s = views[1]![1]
@@ -905,7 +929,13 @@ check('[14] защитени изгледи: публичните срокове
 
 // ── [15] Симулации ──────────────────────────────────────────────────────────
 
-type SimStats = { transitions: number; timeouts: number; lateRejected: number; tooEarly: number; deals: number; pauses: number; lastMillisecond: number; resumes: number; lateResumes: number; maxBytes: number; endedBy: string }
+type SimStats = { transitions: number; timeouts: number; lateRejected: number; tooEarly: number; deals: number; pauses: number; lastMillisecond: number; resumes: number; lateResumes: number; botActs: number; maxBytes: number; endedBy: string }
+
+/** Независим оракул за закъснението на бота (Етап 3Г): собствено SHA-256 по документираната формула. */
+function oracleBotDelay(seed: string, roundNo: number, turnSeq: number, playerId: string): number {
+  const digest = createHash('sha256').update(JSON.stringify(['domino-bot-delay', seed, roundNo, turnSeq, playerId])).digest()
+  return 1000 + (digest.readUIntBE(0, 6) % 1001)
+}
 
 function simulate(n: 2 | 4, seed: number): SimStats {
   const rng = makeRng(seed * 7 + n)
@@ -915,9 +945,11 @@ function simulate(n: 2 | 4, seed: number): SimStats {
   const roundPauseMs = 1000 + Math.floor(rng() * 6000)
   let state = startDominoMatch({ matchId: `sim-${n}-${seed}`, playerIds: idsFor(n), random, now: T0 + seed, turnSeconds, dealMs, roundPauseMs, targetScore: n === 2 ? 50 : 100 })
   let now = state.updatedAt
-  const stat: SimStats = { transitions: 0, timeouts: 0, lateRejected: 0, tooEarly: 0, deals: 0, pauses: 0, lastMillisecond: 0, resumes: 0, lateResumes: 0, maxBytes: bytesOf(state), endedBy: '' }
-  // Независим модел на сроковете.
-  let model: { kind: string; startedAt: number; turnSeq?: number; expiredAt?: number | null } = { kind: 'deal', startedAt: now }
+  const stat: SimStats = { transitions: 0, timeouts: 0, lateRejected: 0, tooEarly: 0, deals: 0, pauses: 0, lastMillisecond: 0, resumes: 0, lateResumes: 0, botActs: 0, maxBytes: bytesOf(state), endedBy: '' }
+  // Независим модел на сроковете (Етап 3Г: и срокът на бота — от собствен оракул за закъснението).
+  let model: { kind: string; startedAt: number; turnSeq?: number; botActionAt?: number | null; resumeRequestedAt?: number | null } = { kind: 'deal', startedAt: now }
+  const botAt = (base: number): number => base + oracleBotDelay(state.botSeed, state.round.roundNo, state.round.turnSeq, state.round.currentPlayerId!)
+  const newTurn = (at: number): typeof model => ({ kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, botActionAt: state.control[state.round.currentPlayerId!] === 'bot' ? botAt(at) : null, resumeRequestedAt: null })
   const fail = (message: string): never => { throw new Error(`n=${n} seed=${seed}: ${message}`) }
   const take = (result: DominoMatchCommandResult, at: number, label: string): void => {
     if (result.status !== 'accepted') fail(`${label} rejected: ${result.reason}`)
@@ -932,15 +964,18 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     if (state.phase === 'finished') model = { kind: 'none', startedAt: at }
     else if (state.phase === 'round-pause') { if (previous.phase !== 'round-pause') model = { kind: 'pause', startedAt: at } }
     else if (previous.phase === 'round-pause') model = { kind: 'deal', startedAt: at }
-    else if (label === 'deal-end') model = { kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, expiredAt: null }
-    // Етап 3В: timeout-ът довършва хода (нов ход — по общото правило); записано изтичане дава само закъсняло връщане; връщане навреме не пипа срока.
-    else if (label === 'late-resume') model = { ...model, expiredAt: at }
-    else if (model.kind === 'turn' && state.round.turnSeq !== model.turnSeq) model = { kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, expiredAt: null }
+    else if (label === 'deal-end') model = newTurn(at)
+    // Етап 3Г: timeout и действие на бота довършват хода (нов ход — по общото правило); връщане навреме в собствения ход отменя срока на бота;
+    // закъсняло връщане записва заявката; напускане на човек в собствения ход насрочва бота от момента; напускане на заместен отменя заявката.
+    else if (model.kind === 'turn' && state.round.turnSeq !== model.turnSeq) model = newTurn(at)
+    else if (label === 'resume') model = { ...model, botActionAt: null }
+    else if (label === 'late-resume') model = { ...model, resumeRequestedAt: at }
+    else if (label === 'leave') model = previous.control[previous.round.currentPlayerId!] === 'human' ? { ...model, botActionAt: botAt(at) } : { ...model, resumeRequestedAt: null }
     const timing = state.timing
     const expected = model.kind === 'none' ? null
       : model.kind === 'deal' ? { kind: 'deal', roundNo: state.round.roundNo, startedAt: model.startedAt, endsAt: model.startedAt + dealMs }
         : model.kind === 'pause' ? { kind: 'pause', roundNo: state.round.roundNo, startedAt: model.startedAt, endsAt: model.startedAt + roundPauseMs }
-          : { kind: 'turn', roundNo: state.round.roundNo, turnSeq: model.turnSeq, startedAt: model.startedAt, deadlineAt: model.startedAt + turnSeconds * 1000, expiredAt: model.expiredAt ?? null }
+          : { kind: 'turn', roundNo: state.round.roundNo, turnSeq: model.turnSeq, startedAt: model.startedAt, deadlineAt: model.startedAt + turnSeconds * 1000, botActionAt: model.botActionAt ?? null, resumeRequestedAt: model.resumeRequestedAt ?? null }
     if (canon(timing) !== canon(expected)) fail(`timing ${canon(timing)} differs from the model ${canon(expected)} after ${label}`)
     if (canon(getDominoNextDueAction(state) && { kind: getDominoNextDueAction(state)!.kind, dueAt: getDominoNextDueAction(state)!.dueAt }) !== canon(oracleDue(state) && { kind: oracleDue(state)!.kind, dueAt: oracleDue(state)!.dueAt })) fail('due action differs from the oracle')
     stat.maxBytes = Math.max(stat.maxBytes, bytesOf(state))
@@ -972,16 +1007,18 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     // Закъснели ходове само в половината мачове — другата половина стига до целта.
     const lateAllowed = seed % 2 === 1
     if (getDominoBotTurn(state) !== null) {
-      // Място под бот (Етап 3В): временно заместеният понякога се връща (навреме — без нов срок; закъснял — изтичането се записва) или напуска;
-      // иначе — доверен симулатор на бот (стратегията и закъснението са 3Г/3Д). Напусналият — винаги ботът.
+      // Място под бот (Етап 3Г): временно заместеният понякога се връща (навреме — срокът на бота се отменя; закъснял — заявката се записва)
+      // или напуска; иначе — дължимото действие на бота (понякога и преждевременен опит). Напусналият — винаги ботът.
       const roll = rng()
-      if (state.statuses[mover] === 'active' && roll < 0.5 && timing.deadlineAt > now + 1) {
-        const at = now + 1 + Math.floor(rng() * (timing.deadlineAt - now - 1))
+      const pending = timing.resumeRequestedAt !== null
+      const botActionAt = timing.botActionAt!
+      if (state.statuses[mover] === 'active' && !pending && roll < 0.5 && Math.min(timing.deadlineAt, botActionAt) > now + 1) {
+        const at = now + 1 + Math.floor(rng() * (Math.min(timing.deadlineAt, botActionAt) - now - 1))
         take(client(state, resumeOf(state, mover), at, mover), at, 'resume')
         stat.resumes += 1
         continue
       }
-      if (state.statuses[mover] === 'active' && roll < 0.6 && lateAllowed) {
+      if (state.statuses[mover] === 'active' && !pending && roll < 0.6 && lateAllowed) {
         const at = Math.max(now, timing.deadlineAt) + Math.floor(rng() * 3000)
         take(client(state, resumeOf(state, mover), at, mover), at, 'late-resume')
         stat.lateResumes += 1
@@ -992,16 +1029,18 @@ function simulate(n: 2 | 4, seed: number): SimStats {
         take(client(state, leaveOf(state, mover), at, mover), at, 'leave')
         continue
       }
-      const at = now + 1000 + Math.floor(rng() * 1000)
-      take(bot(state, at, rng), at, 'bot')
-      continue
-    }
-    if (timing.expiredAt !== null) {
-      // Записано изтичане след закъсняло връщане: дължимият веднага timeout довършва хода с бота (без ново поемане).
-      const late = client(state, gameCommand(state, rng), now)
-      if (late.status !== 'rejected' || late.reason !== 'turn-expired') fail('a human move after a recorded expiry must be refused')
-      take(system(state, timeout(state), now), now, 'timeout')
-      if (state.control[mover] !== 'human') fail('the completion after a late resume keeps the human control')
+      if (due!.kind !== 'bot-act' || due!.dueAt !== botActionAt) fail('the due action of a bot seat is its bot action')
+      if (botActionAt - 1 >= now && rng() < 0.2) {
+        const early = system(state, due!.command, botActionAt - 1)
+        if (early.status !== 'rejected' || early.reason !== 'too-early') fail('a premature bot action must be refused')
+        stat.tooEarly += 1
+      }
+      const at = Math.max(now, botActionAt) + (rng() < 0.5 ? 0 : Math.floor(rng() * 300))
+      take(system(state, due!.command, at), at, 'bot-act')
+      stat.botActs += 1
+      const after = state as DominoMatchState
+      if (pending && after.phase !== 'finished' && after.control[mover] !== 'human') fail('after the turn of the bot the deferred resume gives the control back')
+      if (pending && after.phase === 'finished' && after.control[mover] !== 'bot') fail('at the end the control stays the one at finalization')
       continue
     }
     const roll = rng()
@@ -1031,8 +1070,8 @@ check('[15] симулации: 600 пълни мача с изкуствено 
     for (let seed = 1; seed <= 300; seed += 1) results.push(simulate(n, seed))
     const sum = (key: keyof SimStats): number => results.reduce((total, r) => total + (r[key] as number), 0)
     ok(sum('timeouts') > 50 && sum('lastMillisecond') > 50 && sum('tooEarly') > 50, `n=${n}: timeouts ${sum('timeouts')}, last-millisecond moves ${sum('lastMillisecond')}, premature system commands ${sum('tooEarly')}`)
-    ok(sum('resumes') > 50 && sum('lateResumes') > 10, `n=${n}: resumes ${sum('resumes')}, late resumes ${sum('lateResumes')}`)
-    console.log(`        ${n} играчи: мачове ${results.length}, преходи ${sum('transitions')}, раздавания ${sum('deals')}, паузи ${sum('pauses')}, изтекли ходове (поемане / довършване) ${sum('timeouts')}, отказани закъснели ходове ${sum('lateRejected')}, ходове в последната милисекунда ${sum('lastMillisecond')}, преждевременни системни команди ${sum('tooEarly')}, връщания ${sum('resumes')}, закъснели връщания ${sum('lateResumes')}; край по цел ${results.filter((r) => r.endedBy === 'target').length}, последен останал ${results.filter((r) => r.endedBy === 'last-remaining').length}; най-голямо състояние ${Math.max(...results.map((r) => r.maxBytes))} байта`)
+    ok(sum('resumes') > 50 && sum('lateResumes') > 10 && sum('botActs') > 50, `n=${n}: resumes ${sum('resumes')}, late resumes ${sum('lateResumes')}, bot actions ${sum('botActs')}`)
+    console.log(`        ${n} играчи: мачове ${results.length}, преходи ${sum('transitions')}, раздавания ${sum('deals')}, паузи ${sum('pauses')}, изтекли ходове (поемане / довършване) ${sum('timeouts')}, отказани закъснели ходове ${sum('lateRejected')}, ходове в последната милисекунда ${sum('lastMillisecond')}, преждевременни системни команди ${sum('tooEarly')}, връщания ${sum('resumes')}, отложени връщания ${sum('lateResumes')}, действия на бота ${sum('botActs')}; край по цел ${results.filter((r) => r.endedBy === 'target').length}, последен останал ${results.filter((r) => r.endedBy === 'last-remaining').length}; най-голямо състояние ${Math.max(...results.map((r) => r.maxBytes))} байта`)
     all.push(...results)
   }
   eq(all.length, 600)

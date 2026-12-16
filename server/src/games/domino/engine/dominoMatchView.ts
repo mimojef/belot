@@ -18,8 +18,13 @@
 //
 // Управление (Етап 3В): `players[]` носи за всеки участник статуса, управлението ('human' | 'bot'), поколението на управлението (нужно за командата
 // `resume`) и `canResume`. Временно заместеният ('active' + 'bot') ЗАПАЗВА собствената си ръка, но няма действия (докато ботът управлява, човешки
-// игрови команди не се приемат); същото важи за собствен ход със записано изтичане. Доброволно напусналият остава с изгледа на наблюдател.
+// игрови команди не се приемат). Доброволно напусналият остава с изгледа на наблюдател.
 // Публичното събитие `control-changed` (поемане или връщане) се изпраща еднакво на всички.
+//
+// Планиране на бота (Етап 3Г): публичният `timing` различава вида на дължимото действие — 'deal' (раздаване), 'human-turn' (ход на човек с неговия
+// срок), 'bot-turn' (ход на място под бот — БЕЗ човешки таймер като активен срок), 'pause' и null (приключил мач). При ход на временно заместен
+// 'bot-turn' носи `resumeBefore` — до кога `resume` връща управлението веднага (след това е отложено) — и `resumePending`. Срокът на бота
+// (`botActionAt`) и семето на мача НЕ са в изгледа. `players[]` носи и `resumePending`; публичното събитие `resume-deferred` — заявката.
 //
 // Всички резултати са обикновени данни без общи обекти със състоянието (JSON без загуба).
 
@@ -46,10 +51,15 @@ import { DominoEngineError } from './dominoTiles.js'
 /** Изгледът на рунда в мача: като `DominoRoundView`, но прекъснатият от победа на последния останал рунд е 'abandoned'. */
 export type DominoMatchRoundView = Omit<DominoRoundView, 'status'> & { status: DominoRoundStatus | 'abandoned' }
 
-/** Публичните срокове (абсолютни времена на сървъра в ms); null при приключил мач. */
+/**
+ * Публичните срокове (абсолютни времена на сървъра в ms) по вида на дължимото действие; null при приключил мач (Етап 3Г).
+ * 'bot-turn' няма активен човешки таймер: `resumeBefore` е човешкият срок само за временно заместен на ход (до кога `resume` е незабавно; null за
+ * напуснал), `resumePending` — чака ли отложено връщане. Срокът на бота не се показва.
+ */
 export type DominoMatchTimingView =
   | { kind: 'deal'; roundNo: number; startedAt: number; endsAt: number }
-  | { kind: 'turn'; roundNo: number; turnSeq: number; playerId: string; startedAt: number; deadlineAt: number; expired: boolean }
+  | { kind: 'human-turn'; roundNo: number; turnSeq: number; playerId: string; startedAt: number; deadlineAt: number }
+  | { kind: 'bot-turn'; roundNo: number; turnSeq: number; playerId: string; startedAt: number; resumeBefore: number | null; resumePending: boolean }
   | { kind: 'pause'; roundNo: number; startedAt: number; endsAt: number }
 
 export type DominoMatchView = {
@@ -87,18 +97,16 @@ export type DominoMatchEventView = DominoRoundEventView | DominoMatchLevelEvent
 const ROUND_EVENT_TYPES: readonly string[] = ['tile-placed', 'tile-drawn', 'turn-passed', 'turn-started', 'round-ended']
 
 /**
- * Изгледът на `viewerId`; участник с право да играе → собствена ръка и действия (без действия, докато мястото е под бот или собственият ход е
- * записан като изтекъл), иначе (или `null`, или напуснал) → само публичното.
+ * Изгледът на `viewerId`; участник с право да играе → собствена ръка и действия (без действия, докато мястото е под бот),
+ * иначе (или `null`, или напуснал) → само публичното.
  */
 export function createDominoMatchView(state: DominoMatchState, viewerId: string | null): DominoMatchView {
   assertDominoMatchState(state)
   const departed = viewerId !== null && getDominoPlayerStatus(state.statuses, viewerId) !== null && getDominoPlayerStatus(state.statuses, viewerId) !== 'active'
   const baseView = createDominoRoundView(state.round, departed ? null : viewerId)
-  const timing = state.timing
-  const expiredOwnTurn = timing !== null && timing.kind === 'turn' && timing.expiredAt !== null && state.round.currentPlayerId === viewerId
   const botControlled = viewerId !== null && !departed && getDominoPlayerControl(state.control, viewerId) === 'bot'
-  // Временно заместеният вижда ръката си, но не може да действа (първо `resume`); записано изтичане на собствения ход — също без действия.
-  const roundView: DominoRoundView = baseView.own !== null && (botControlled || expiredOwnTurn)
+  // Временно заместеният вижда ръката си, но не може да действа (първо `resume`).
+  const roundView: DominoRoundView = baseView.own !== null && botControlled
     ? { ...baseView, own: { hand: baseView.own.hand, actions: { moves: [], draw: null } } }
     : baseView
   const abandoned = state.phase === 'finished' && state.round.status === 'playing'
@@ -169,18 +177,24 @@ export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], vi
         return { type: 'turn-expired', roundNo: event.roundNo, turnSeq: event.turnSeq, playerId: event.playerId }
       case 'control-changed':
         return { type: 'control-changed', playerId: event.playerId, control: event.control, reason: event.reason }
+      case 'resume-deferred':
+        return { type: 'resume-deferred', playerId: event.playerId, roundNo: event.roundNo, turnSeq: event.turnSeq }
       default:
         throw new DominoEngineError('invalid-input', 'event: unknown event type')
     }
   })
 }
 
-/** Публичните срокове: копие на записа на сървъра (без вътрешни полета) с играча на ход и дали срокът е записан като изтекъл. */
+/** Публичните срокове по вида на дължимото действие (без срока на бота и вътрешни полета). */
 function timingView(state: DominoMatchState): DominoMatchTimingView | null {
   const timing = state.timing
   if (timing === null) return null
   if (timing.kind === 'turn') {
-    return { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId: state.round.currentPlayerId!, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expired: timing.expiredAt !== null }
+    const playerId = state.round.currentPlayerId!
+    const base = { roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId, startedAt: timing.startedAt }
+    if (timing.botActionAt === null) return { kind: 'human-turn', ...base, deadlineAt: timing.deadlineAt }
+    const replaced = state.statuses[playerId] === 'active'
+    return { kind: 'bot-turn', ...base, resumeBefore: replaced ? timing.deadlineAt : null, resumePending: timing.resumeRequestedAt !== null }
   }
   return { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt }
 }

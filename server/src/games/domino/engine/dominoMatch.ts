@@ -27,8 +27,14 @@
 // 'bot'. Временно заместеният ('active' + 'bot') запазва правото на връщане, победа и награда. Управлението се запазва между рундовете и
 // замръзва при края на мача (запазва се такова, каквото е било в момента на приключването).
 //
+// Планиране на бота (Етап 3Г): `botSeed` — скритото фиксирано семе на мача (128 бита; от източника на случайност при старта — в продукция
+// криптографския). Никога не се показва в изглед или събитие. От него, рунда, хода и участника се извежда реакцията на бота (1–2 s); абсолютният
+// срок (`timing.botActionAt`) се записва при планирането. Проверява се: ход на място под бот ⇔ има срок на бота; срокът минус реакцията е
+// между началото на хода и последния приет преход (за временно заместен — точно началото на хода); отложено връщане има само временно заместен.
+//
 // Формат: `formatVersion` е 1 и в Етап 2В. Състоянието на мача не е записвано никъде преди Етап 4 (няма persistence), затова полетата `statuses` и
-// `lastRoundAward` (2В), `timing` и `updatedAt` (3Б), `control` и `controlEpoch` (3В) са част от формат 1; състояние без тях се отказва като повредено.
+// `lastRoundAward` (2В), `timing` и `updatedAt` (3Б), `control` и `controlEpoch` (3В), `botSeed` и новият запис на хода (3Г) са част от формат 1;
+// състояние без тях се отказва като повредено.
 //
 // Какво проверява `findDominoMatchViolations` (проверимо от самия snapshot): структурата, 2 или 4 различни участници, фиксираната
 // конфигурация, ключовете и стойностите на точките и статусите, съответствието фаза ↔ рунд ↔ обобщение ↔ начисляване ↔ крайен резултат, номерата на
@@ -44,7 +50,7 @@
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH, assertValidDominoPlayerIds } from './dominoDeal.js'
 import { determineDominoOpening } from './dominoOpening.js'
-import type { DominoRandomSource } from './dominoRandom.js'
+import { createCryptoDominoRandomSource, createDominoMatchSeed, deriveDominoBotDelayMs, isDominoMatchSeed, type DominoRandomSource } from './dominoRandom.js'
 import { DOMINO_MAX_TURN_SEQ, cloneDominoRoundState, findDominoRoundViolations, startDominoRound, type DominoRoundState } from './dominoRound.js'
 import { findDominoRoundSummaryViolations, scoreDominoRound, type DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
@@ -55,6 +61,7 @@ import {
   cloneDominoMatchTiming,
   createDominoDealTiming,
   inspectDominoMatchTiming,
+  isDominoTime,
   isDominoTurnSeconds,
   readDominoNow,
   type DominoMatchTiming,
@@ -114,6 +121,8 @@ export type DominoMatchState = {
   control: DominoPlayerControls
   /** Поколението на управлението по място: расте с 1 при всяка смяна (нечетно ⇔ 'bot'); обвързва timeout, бот командите и връщането (Етап 3В). */
   controlEpoch: DominoControlEpochs
+  /** Скритото фиксирано семе на мача за реакцията на бота (Етап 3Г): 32 шестнайсетични знака. НИКОГА към клиент. */
+  botSeed: string
   phase: DominoMatchPhase
   /** Номерът на текущия (или последния приключил) рунд; расте монотонно с 1. */
   roundNo: number
@@ -150,6 +159,11 @@ export type DominoMatchStartInput = {
   now: number
   /** По подразбиране — криптографски източник. */
   random?: DominoRandomSource
+  /**
+   * Източникът на скритото семе на мача за реакцията на бота (Етап 3Г); по подразбиране — криптографски. Отделен от `random`, за да не измества
+   * разбъркването. Само сървърен код (тестове подават детерминиран източник); никога от клиент.
+   */
+  seedSource?: DominoRandomSource
 }
 
 export type DominoMatchViolationCode = 'match-structure' | 'match-players' | 'match-config' | 'match-scores' | 'match-phase' | 'match-round' | 'match-summary' | 'match-result' | 'match-timing'
@@ -159,10 +173,20 @@ export type DominoMatchScoreEntry = { playerId: string; score: number }
  * Публичните данни на участник (за изгледа): статус, управление, поколение на управлението (нужно за командата за връщане), дали може да
  * се върне (временно заместен в незавършен мач) и точки.
  */
-export type DominoMatchPlayerEntry = { playerId: string; status: DominoPlayerStatus; control: DominoPlayerControl; controlEpoch: number; canResume: boolean; score: number }
+export type DominoMatchPlayerEntry = {
+  playerId: string
+  status: DominoPlayerStatus
+  control: DominoPlayerControl
+  controlEpoch: number
+  /** Може ли да изпрати `resume` сега (временно заместен, мачът не е приключил и няма чакащо отложено връщане). */
+  canResume: boolean
+  /** Отложено връщане (Етап 3Г): поискано след срока на собствения ход; ботът довършва хода, после управлението става човешко. */
+  resumePending: boolean
+  score: number
+}
 
-const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'control', 'controlEpoch', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
-const START_INPUT_KEYS: readonly string[] = ['matchId', 'playerIds', 'targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs', 'now', 'random']
+const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'control', 'controlEpoch', 'botSeed', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
+const START_INPUT_KEYS: readonly string[] = ['matchId', 'playerIds', 'targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs', 'now', 'random', 'seedSource']
 const CONFIG_KEYS = ['targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs'] as const
 const RESULT_KEYS = ['winnerId', 'reason'] as const
 const AWARD_KEYS = ['playerId', 'points', 'reason'] as const
@@ -207,6 +231,12 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
     dealMs: dealMs === undefined ? DOMINO_DEFAULT_DEAL_MS : validDealMs(dealMs),
   }
   const round = startDominoRound({ roundNo: 1, playerIds, starter: { kind: 'opening' }, random: input.random, firstTurnSeq: 1 })
+  // Семето се тегли от ОТДЕЛЕН източник (по подразбиране криптографския): потокът на разбъркването не се измества и раздаванията не зависят от него.
+  const seedSource: unknown = input.seedSource
+  if (seedSource !== undefined && (typeof seedSource !== 'object' || seedSource === null || typeof (seedSource as DominoRandomSource).nextInt !== 'function')) {
+    throw new DominoEngineError('invalid-input', 'seedSource: expected a random source')
+  }
+  const botSeed = createDominoMatchSeed((seedSource as DominoRandomSource | undefined) ?? createCryptoDominoRandomSource())
   const state: DominoMatchState = {
     formatVersion: DOMINO_MATCH_FORMAT_VERSION,
     matchId,
@@ -217,6 +247,7 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
     statuses: Object.fromEntries(playerIds.map((playerId) => [playerId, 'active' as DominoPlayerStatus])),
     control: Object.fromEntries(playerIds.map((playerId) => [playerId, 'human' as DominoPlayerControl])),
     controlEpoch: Object.fromEntries(playerIds.map((playerId) => [playerId, 0])),
+    botSeed,
     phase: 'round-active',
     roundNo: 1,
     turnSeq: round.turnSeq,
@@ -264,6 +295,7 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     statuses: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.statuses[playerId]!])),
     control: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.control[playerId]!])),
     controlEpoch: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.controlEpoch[playerId]!])),
+    botSeed: state.botSeed,
     phase: state.phase,
     roundNo: state.roundNo,
     turnSeq: state.turnSeq,
@@ -294,16 +326,23 @@ export function listDominoMatchPlayers(state: DominoMatchState): DominoMatchPlay
     control: state.control[playerId]!,
     controlEpoch: state.controlEpoch[playerId]!,
     canResume: canDominoPlayerResume(state, playerId),
+    resumePending: isDominoResumePending(state, playerId),
     score: state.scores[playerId]!,
   }))
 }
 
 /**
- * Дали участникът може да си върне управлението (Етап 3В): временно заместен ('active' + 'bot') в незавършен мач. Доброволно напусналите и
- * елиминираните нямат право на връщане; след края на мача управлението е замразено. Предполага валидно състояние.
+ * Дали участникът може да си върне управлението (Етап 3В): временно заместен ('active' + 'bot') в незавършен мач, без вече чакащо отложено
+ * връщане (Етап 3Г). Доброволно напусналите и елиминираните нямат право на връщане; след края на мача управлението е замразено. Предполага валидно състояние.
  */
 export function canDominoPlayerResume(state: DominoMatchState, playerId: string): boolean {
-  return state.phase !== 'finished' && getDominoPlayerStatus(state.statuses, playerId) === 'active' && state.control[playerId] === 'bot'
+  return state.phase !== 'finished' && getDominoPlayerStatus(state.statuses, playerId) === 'active' && state.control[playerId] === 'bot' && !isDominoResumePending(state, playerId)
+}
+
+/** Чака ли участникът отложено връщане (Етап 3Г): поискано след срока на собствения му ход, докато ботът го довърши. Предполага валидно състояние. */
+export function isDominoResumePending(state: DominoMatchState, playerId: string): boolean {
+  const timing = state.timing
+  return timing !== null && timing.kind === 'turn' && timing.resumeRequestedAt !== null && state.round.currentPlayerId === playerId
 }
 
 /**
@@ -341,9 +380,11 @@ type AddViolation = (code: DominoMatchViolationCode, message: string) => void
 function inspectMatch(input: unknown, add: AddViolation): void {
   if (!isRecord(input)) return add('match-structure', 'match: expected an object')
   if (!hasExactKeys(input, MATCH_KEYS)) return add('match-structure', 'match: unexpected or missing fields')
-  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, control, controlEpoch, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result, timing, updatedAt } = input
+  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, control, controlEpoch, botSeed, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result, timing, updatedAt } = input
 
   if (formatVersion !== DOMINO_MATCH_FORMAT_VERSION) add('match-structure', `formatVersion: expected ${DOMINO_MATCH_FORMAT_VERSION}`)
+  const seed = isDominoMatchSeed(botSeed) ? botSeed : null
+  if (seed === null) add('match-structure', 'botSeed: expected 32 lowercase hexadecimal characters')
   if (!isValidMatchId(matchId)) add('match-structure', 'matchId: expected a non-empty string of limited length')
   if (!isPositiveSafeInt(roundNo)) add('match-structure', 'roundNo: expected a positive integer')
   if (!isIntBetween(turnSeq, 1, DOMINO_MAX_TURN_SEQ)) add('match-structure', `turnSeq: expected an integer in [1, ${DOMINO_MAX_TURN_SEQ}]`)
@@ -521,10 +562,22 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     dealMs: configRecord !== null && isIntBetween(configRecord.dealMs, 1, DOMINO_MAX_DEAL_MS) ? configRecord.dealMs : null,
     roundPauseMs: configRecord !== null && isIntBetween(configRecord.roundPauseMs, 1, DOMINO_MAX_ROUND_PAUSE_MS) ? configRecord.roundPauseMs : null,
   }, (message) => add('match-timing', message))
-  // Записано изтичане без поемане (Етап 3В) има само след закъсняло връщане на собствения ход: мястото е под човек (или напуснал след това).
-  if (isRecord(timing) && timing.kind === 'turn' && timing.expiredAt !== null && currentRound !== null && status !== null && controls !== null) {
+  // Планиране на бота (Етап 3Г): ход на място под бот ⇔ срок на бота; срокът е реакцията (от семето) след началото на хода (временно заместен)
+  // или след напускане в собствения ход (между началото на хода и последния приет преход); отложено връщане — само временно заместен на ход.
+  if (phase === 'round-active' && isRecord(timing) && timing.kind === 'turn' && currentRound !== null && status !== null && controls !== null) {
     const onTurn = currentRound.currentPlayerId
-    if (onTurn !== null && status[onTurn] === 'active' && controls[onTurn] !== 'human') add('match-timing', 'timing.expiredAt: a recorded expiry belongs to a seat under human control (a timeout of a human seat is taken over at once)')
+    if (onTurn !== null && Object.prototype.hasOwnProperty.call(controls, onTurn)) {
+      const underBot = controls[onTurn] === 'bot'
+      const botActionAt = timing.botActionAt
+      if (underBot !== (botActionAt !== null)) add('match-timing', 'timing.botActionAt: a turn of a seat under the bot has exactly one bot deadline, a human turn has none')
+      else if (underBot && seed !== null && isDominoTime(botActionAt) && isDominoTime(timing.startedAt) && isDominoTime(updatedAt) && isPositiveSafeInt(timing.turnSeq)) {
+        const base = botActionAt - deriveDominoBotDelayMs(seed, currentRound.roundNo, timing.turnSeq, onTurn)
+        if (status[onTurn] === 'active' ? base !== timing.startedAt : base < timing.startedAt || base > updatedAt) {
+          add('match-timing', 'timing.botActionAt: the bot acts one reaction (from the match seed) after the turn starts or after its player leaves during the turn')
+        }
+      }
+      if (timing.resumeRequestedAt !== null && !(status[onTurn] === 'active' && underBot)) add('match-timing', 'timing.resumeRequestedAt: only a temporarily replaced player on turn waits for a deferred resume')
+    }
   }
 
   // Резултат на мача и точките спрямо целта.

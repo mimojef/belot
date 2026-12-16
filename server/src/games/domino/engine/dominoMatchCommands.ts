@@ -38,10 +38,9 @@
 // ВРЕМЕ (Етап 3Б). Всеки вход получава доверено `now` от сървърния слой (клиентски — в контекста, системен — в средата, бот — в контекста) и
 // го проверява: цяло число милисекунди, не по-рано от `updatedAt` (последния приет преход) — иначе 'invalid-input'. Нови системни команди:
 //   • `deal-end` (мач, рунд) — след сървърния интервал за раздаване започва първия ход; преди `endsAt` → 'too-early';
-//   • `turn-timeout` (мач, рунд, turnSeq) — записва изтичането на човешкия срок (`expiredAt`); преди `deadlineAt` → 'too-early'. Поемането
-//     от бот е Етап 3В: дотогава изтеклият ход чака (напускането остава позволено);
+//   • `turn-timeout` (мач, рунд, turnSeq) — изтичането на човешкия срок; преди `deadlineAt` → 'too-early' (от Етап 3В ботът поема и довършва хода);
 //   • `start-next-round` — само при `now >= pause.endsAt`, иначе 'too-early' без разбъркване.
-// Човешка игрова команда се приема само при `now < deadlineAt` и незаписано изтичане ('turn-expired'); по време на раздаването игрови
+// Човешка игрова команда се приема само при `now < deadlineAt` ('turn-expired'); по време на раздаването игрови
 // действия няма ('deal-in-progress'). Нов ход (нов turnSeq) получава нов срок; тегленето и всяка друга стъпка в същия ход — не.
 // `getDominoNextDueAction(state)` дава най-ранното необходимо системно действие (без реални таймери).
 //
@@ -52,11 +51,25 @@
 //     Не се прилага преди срока, по време на раздаване, в пауза, за място под бот или на напуснал, след края и при остаряла идентичност.
 //   • `resume` (клиентски вход; мач, участник, поколение на мястото) — временно заместеният си връща управлението без нов срок. Извън своя ход —
 //     следващият му ход получава нормалното време. В своя ход преди срока — продължава със същите `startedAt` / `deadlineAt`. В своя ход СЛЕД срока
-//     (закъснял runtime) — управлението се връща, изтичането се записва (`expiredAt`), закъснял човешки ход е отказан, а системният `turn-timeout`
-//     за същия ход (вече дължим) довършва хода с бота БЕЗ ново поемане: следващият ход е на човека. Нов срок не се дава никога.
+//     (закъснял runtime) — от Етап 3Г връщането е ОТЛОЖЕНО (виж по-долу; записът `expiredAt` на 3В е премахнат). Нов срок не се дава никога.
 //   • Човешка игрова команда на място под бот е 'bot-controlled'; доверена бот команда на място под човек е 'not-bot-seat'; доверена команда от
 //     друго поколение на управлението е остаряла. Управлението не може да се смени с поле в клиентска команда.
 //   • Напускане: мястото става 'bot' (от човек — поколението +1; от временно заместен — без промяна и без повторно действие на бота).
+//
+// ПЛАНИРАНЕ НА БОТА (Етап 3Г). Всеки нов ход на място под бот (временно заместен или напуснал) получава ВЕДНЪЖ абсолютен срок
+// `timing.botActionAt` = началото на хода + реакция 1–2 s (детерминирана от скритото семе на мача, рунда, хода и участника — dominoRandom.ts).
+//   • Системната команда `bot-act` (мач, рунд, ход, участник, поколение, срок) при `now >= botActionAt` довършва ЦЕЛИЯ ход на бота в един преход
+//     (тегления, поставяне или автоматичен пас) с `env.botStrategy` или резервния ход; следващ ход на бот получава свой срок — не се играе тук.
+//   • Първото поемане при `turn-timeout` остава незабавно (довършва изтеклия човешки ход без закъснение); следващите ходове на бота — с реакция.
+//   • Човек, който напусне в своя ход (мачът продължава) → срок на бота от момента на напускането. Временно заместен, който напусне → срокът не се пипа.
+//   • `getDominoNextDueAction` дава ТОЧНО ЕДНО действие за всяка активна фаза: deal-end, turn-timeout (ход на човек), bot-act (ход на бот) или
+//     start-next-round; null при край. Човешкият `deadlineAt` се пази и при ход на бот, но не е дължимо действие (само за връщане без нов срок).
+//   • `resume` в своя ход преди човешкия срок — управлението е човешко веднага, срокът на бота се отменя (остарелият `bot-act` е отказан по
+//     поколението), `deadlineAt` е същият. СЛЕД човешкия срок (ботът още не е действал) — ОТЛОЖЕНО връщане: управлението остава 'bot', заявката се
+//     записва (`timing.resumeRequestedAt`, събитие `resume-deferred`), `bot-act` е вече дължим (срокът на бота е преди човешкия) и довършва хода; след
+//     това, ако мачът продължава, управлението става 'human' (`control-changed`, 'resume'); ако мачът приключи — остава такова, каквото е при края.
+//     Напускане на чакащия отменя заявката; край на мача (вкл. последен останал) я премахва; тя не преминава в следващ ход или рунд.
+//   • Доверената бот команда (от 2В) също спазва срока на бота: преди `botActionAt` — 'too-early'.
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH } from './dominoDeal.js'
 import {
@@ -66,7 +79,7 @@ import {
   type DominoRoundEvent,
   type DominoRoundRejectionReason,
 } from './dominoRoundCommands.js'
-import type { DominoRandomSource } from './dominoRandom.js'
+import { deriveDominoBotDelayMs, type DominoRandomSource } from './dominoRandom.js'
 import { DOMINO_MAX_TURN_SEQ, DOMINO_ROUND_TURN_HEADROOM, cloneDominoRoundState, startDominoRound } from './dominoRound.js'
 import { scoreDominoRound, type DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
@@ -95,8 +108,10 @@ import {
   createDominoDealTiming,
   createDominoPauseTiming,
   createDominoTurnTiming,
+  isDominoTime,
   isDominoTurnExpired,
   readDominoNow,
+  type DominoTurnTiming,
 } from './dominoMatchTiming.js'
 
 /** Системната команда за следващ рунд: само за мача `matchId` и приключилия му рунд `roundNo`, чийто последен turnSeq е `turnSeq`. */
@@ -126,8 +141,22 @@ export type DominoTurnTimeoutCommand = {
   controlEpoch: number
 }
 
+/**
+ * Действие на бота по срок (Етап 3Г): довършва целия ход `turnSeq` от рунд `roundNo` на мястото `playerId` под бот с поколение `controlEpoch`.
+ * Обвързана и с планирания срок `botActionAt` (идентичността на срока). Приема се само при `now >= botActionAt`.
+ */
+export type DominoBotActCommand = {
+  type: 'bot-act'
+  matchId: string
+  roundNo: number
+  turnSeq: number
+  playerId: string
+  controlEpoch: number
+  botActionAt: number
+}
+
 /** Системните команди (само през `applyDominoSystemCommand`). */
-export type DominoSystemCommand = DominoStartNextRoundCommand | DominoDealEndCommand | DominoTurnTimeoutCommand
+export type DominoSystemCommand = DominoStartNextRoundCommand | DominoDealEndCommand | DominoTurnTimeoutCommand | DominoBotActCommand
 
 /** Доброволно напускане на мача. Не носи идентичност на хода: важи по всяко време, а повторената команда е отказана по състоянието. */
 export type DominoLeaveCommand = {
@@ -171,12 +200,16 @@ export type DominoBotContext = { now: number }
  *   • 'actor-mismatch'    — клиентската команда е от името на друг участник (`playerId` ≠ `actorId` на сесията).
  * Нови в Етап 3Б:
  *   • 'deal-in-progress'  — игрово действие по време на сървърния интервал за раздаване;
- *   • 'turn-expired'      — човешко игрово действие при `now >= deadlineAt` или след записано изтичане;
+ *   • 'turn-expired'      — човешко игрово действие при `now >= deadlineAt`;
  *   • 'too-early'         — системна команда преди своя срок (deal-end, turn-timeout, start-next-round);
  *   • 'not-human-turn'    — turn-timeout за ход, който не е на място под човек (временно заместен или напуснал — мястото се играе от бот).
  * Нови в Етап 3В:
  *   • 'bot-controlled'    — човешка игрова команда на място, което в момента се управлява от бота (временно заместен; първо `resume`);
  *   • 'human-controlled'  — `resume` на място, което вече се управлява от човека (повторено връщане — без ефект).
+ * Нови в Етап 3Г:
+ *   • 'not-bot-turn'      — `bot-act` за ход на място под човек (напр. след връщане);
+ *   • 'resume-pending'    — повторено `resume`, докато чака отложеното връщане (без допълнителен ефект).
+ * `bot-act` преди срока на бота (и доверена бот команда преди него) е 'too-early'; за друго място — 'not-your-turn'.
  * Остаряло или бъдещо поколение на управлението (timeout, доверена бот команда, `resume`) е 'stale-command' / 'future-command'; `resume` от
  * напуснал или елиминиран е 'player-left'.
  * (Непознат участник в `leave` / `resume` е 'unknown-player'; системна команда през клиентския вход — 'malformed-command'.)
@@ -198,6 +231,8 @@ export type DominoMatchRejectionReason =
   | 'not-human-turn'
   | 'bot-controlled'
   | 'human-controlled'
+  | 'not-bot-turn'
+  | 'resume-pending'
 
 /** Събития на мача (публични данни; не съдържат скрити плочки). Обобщението на рунда разкрива оставащите ръце — рундът е приключил. */
 export type DominoMatchLevelEvent =
@@ -207,10 +242,13 @@ export type DominoMatchLevelEvent =
   | { type: 'round-started'; roundNo: number; starterId: string; turnSeq: number }
   | { type: 'player-left'; playerId: string; status: 'leaving' | 'eliminated'; nextStarterId: string | null }
   | { type: 'player-eliminated'; playerId: string }
-  | { type: 'deal-ended'; roundNo: number; turnSeq: number; playerId: string; deadlineAt: number }
+  /** `deadlineAt` — човешкият срок, когато първият ход е на човек; null при ход на бот (Етап 3Г). */
+  | { type: 'deal-ended'; roundNo: number; turnSeq: number; playerId: string; deadlineAt: number | null }
   | { type: 'turn-expired'; roundNo: number; turnSeq: number; playerId: string }
   /** Смяна на управлението на място (Етап 3В): поемане от бота при изтекло време или връщане на човека. Публично; без скрити данни. */
   | { type: 'control-changed'; playerId: string; control: DominoPlayerControl; reason: 'turn-timeout' | 'resume' }
+  /** Отложено връщане (Етап 3Г): поискано след човешкия срок на собствения ход; ботът довършва хода, после управлението става човешко. Публично. */
+  | { type: 'resume-deferred'; playerId: string; roundNo: number; turnSeq: number }
 
 /**
  * Подредените събития на прехода. Събитията на рунда са СЪРВЪРНИ (теглещият вижда плочката) и носят неизброим `toJSON`, който хвърля:
@@ -238,6 +276,7 @@ export type DominoMatchEnv = {
 export type DominoDueAction =
   | { kind: 'deal-end'; matchId: string; roundNo: number; turnSeq: null; playerId: null; dueAt: number; command: DominoDealEndCommand }
   | { kind: 'turn-timeout'; matchId: string; roundNo: number; turnSeq: number; playerId: string; dueAt: number; command: DominoTurnTimeoutCommand }
+  | { kind: 'bot-act'; matchId: string; roundNo: number; turnSeq: number; playerId: string; dueAt: number; command: DominoBotActCommand }
   | { kind: 'start-next-round'; matchId: string; roundNo: number; turnSeq: number; playerId: null; dueAt: number; command: DominoStartNextRoundCommand }
 
 export type DominoMatchCommandResult =
@@ -245,7 +284,8 @@ export type DominoMatchCommandResult =
   | { status: 'rejected'; reason: DominoMatchRejectionReason; message: string }
 
 type Snapshot = Record<string, unknown>
-type ParsedSystemCommand = { ok: true; command: { type: string; matchId: string; roundNo: number; turnSeq: number | null; controlEpoch: number | null } } | { ok: false; message: string }
+type ParsedSystemFields = { type: string; matchId: string; roundNo: number; turnSeq: number | null; controlEpoch: number | null; playerId: string | null; botActionAt: number | null }
+type ParsedSystemCommand = { ok: true; command: ParsedSystemFields } | { ok: false; message: string }
 type ParsedLeaveCommand = { ok: true; matchId: string; playerId: string } | { ok: false; message: string }
 type ParsedResumeCommand = { ok: true; matchId: string; playerId: string; controlEpoch: number } | { ok: false; message: string }
 /** Кой подава командата: клиент от името на автентикирания `actorId` или доверен бот (с поколението на управлението, към което е вързан). */
@@ -255,12 +295,13 @@ const SYSTEM_KEYS: Record<string, readonly string[]> = {
   'start-next-round': ['type', 'matchId', 'roundNo', 'turnSeq'],
   'deal-end': ['type', 'matchId', 'roundNo'],
   'turn-timeout': ['type', 'matchId', 'roundNo', 'turnSeq', 'controlEpoch'],
+  'bot-act': ['type', 'matchId', 'roundNo', 'turnSeq', 'playerId', 'controlEpoch', 'botActionAt'],
 }
 const LEAVE_KEYS = ['type', 'matchId', 'playerId']
 const RESUME_KEYS = ['type', 'matchId', 'playerId', 'controlEpoch']
 const CONTEXT_KEYS = ['actorId', 'now']
 const BOT_CONTEXT_KEYS = ['now']
-const SYSTEM_COMMAND_TYPES: readonly unknown[] = ['start-next-round', 'deal-end', 'turn-timeout']
+const SYSTEM_COMMAND_TYPES: readonly unknown[] = ['start-next-round', 'deal-end', 'turn-timeout', 'bot-act']
 
 /**
  * Системната команда за следващ рунд за състояние във фаза 'round-pause'; иначе null. Определя се само от записаните данни
@@ -294,9 +335,10 @@ export function applyDominoClientCommand(state: DominoMatchState, command: unkno
 }
 
 /**
- * СИСТЕМЕН вход: `deal-end`, `turn-timeout` и `start-next-round` — сървърът ги подава по сроковете от `getDominoNextDueAction` (реалните
- * таймери са на runtime). Никога не се вика с клиентски данни. Игрови команди, напускане и връщане тук са 'malformed-command'. `env.now` е
- * задължително; `env.random` се ползва само от `start-next-round`, а `env.botStrategy` — само от `turn-timeout` (Етап 3В).
+ * СИСТЕМЕН вход: `deal-end`, `turn-timeout`, `bot-act` (Етап 3Г) и `start-next-round` — сървърът ги подава по сроковете от
+ * `getDominoNextDueAction` (реалните таймери са на runtime). Никога не се вика с клиентски данни. Игрови команди, напускане и връщане тук са
+ * 'malformed-command'. `env.now` е задължително; `env.random` се ползва само от `start-next-round`, а `env.botStrategy` — само от `turn-timeout`
+ * и `bot-act` (доверена сървърна настройка).
  */
 export function applyDominoSystemCommand(state: DominoMatchState, command: unknown, env: DominoMatchEnv): DominoMatchCommandResult {
   if (typeof env !== 'object' || env === null) throw new DominoEngineError('invalid-input', 'env: expected an object')
@@ -312,6 +354,7 @@ export function applyDominoSystemCommand(state: DominoMatchState, command: unkno
   if (parsed.command.matchId !== state.matchId) return reject('wrong-match', 'the command belongs to another match')
   if (parsed.command.type === 'deal-end') return applyDealEnd(state, parsed.command.roundNo, now)
   if (parsed.command.type === 'turn-timeout') return applyTurnTimeout(state, parsed.command.roundNo, parsed.command.turnSeq!, parsed.command.controlEpoch!, env, now)
+  if (parsed.command.type === 'bot-act') return applyBotAct(state, parsed.command, env, now)
   return applyStartNextRound(state, parsed.command.roundNo, parsed.command.turnSeq!, env, now)
 }
 
@@ -333,10 +376,10 @@ export function applyDominoTrustedBotCommand(state: DominoMatchState, command: u
 }
 
 /**
- * Най-ранното необходимо системно действие и неговият абсолютен срок; null — няма (приключил мач; ход на място под бот — временно заместен или
- * напуснал; действието на бота по време е Етап 3Г). За място под човек — `turn-timeout` за срока на хода, обвързан с поколението на управлението;
- * ако изтичането вече е записано от закъсняло връщане (Етап 3В), действието е дължимо веднага (срокът е минал) и довършва хода с бота.
- * Не създава таймери. Състоянието се проверява.
+ * ЕДИНСТВЕНОТО необходимо системно действие и неговият абсолютен срок (Етап 3Г): за всяка активна фаза точно едно — `deal-end`, `turn-timeout`
+ * (ход на място под човек; срокът е човешкият `deadlineAt`), `bot-act` (ход на място под бот — временно заместен или напуснал; срокът е записаният
+ * `botActionAt`, при отложено връщане — вече минал, т.е. дължим веднага) или `start-next-round`; null само при приключил мач. Срокът не се
+ * преизчислява — чете се от състоянието. Не създава таймери. Състоянието се проверява.
  */
 export function getDominoNextDueAction(state: DominoMatchState): DominoDueAction | null {
   assertDominoMatchState(state)
@@ -351,8 +394,11 @@ export function getDominoNextDueAction(state: DominoMatchState): DominoDueAction
     return { kind: 'start-next-round', matchId, roundNo: timing.roundNo, turnSeq: command.turnSeq, playerId: null, dueAt: timing.endsAt, command }
   }
   const playerId = state.round.currentPlayerId!
-  if (state.statuses[playerId] !== 'active' || state.control[playerId] !== 'human') return null
   const controlEpoch = state.controlEpoch[playerId]!
+  if (timing.botActionAt !== null) {
+    const command: DominoBotActCommand = { type: 'bot-act', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId, controlEpoch, botActionAt: timing.botActionAt }
+    return { kind: 'bot-act', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId, dueAt: timing.botActionAt, command }
+  }
   return {
     kind: 'turn-timeout', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq, playerId, dueAt: timing.deadlineAt,
     command: { type: 'turn-timeout', matchId, roundNo: timing.roundNo, turnSeq: timing.turnSeq, controlEpoch },
@@ -386,9 +432,14 @@ function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authorit
     if (authority.controlEpoch < epoch) return reject('stale-command', 'the command belongs to an earlier control of the seat')
     if (authority.controlEpoch > epoch) return reject('future-command', 'the command belongs to a later control of the seat')
   }
-  // Време: по време на раздаването никой не играе; човешкият ход е навреме само при now < deadlineAt и незаписано изтичане.
+  // Време: по време на раздаването никой не играе; човешкият ход е навреме само при now < deadlineAt.
   if (state.timing !== null && state.timing.kind === 'deal') return reject('deal-in-progress', 'the tiles are being dealt')
   if (authority.channel === 'client' && isDominoTurnExpired(state.timing, now)) return reject('turn-expired', 'the time for this turn is over')
+  // Етап 3Г: и доверената команда спазва срока на бота за хода (един срок; без действие преди реакцията).
+  const timing = state.timing
+  if (authority.channel === 'bot' && timing !== null && timing.kind === 'turn' && timing.botActionAt !== null && snapshot.playerId === state.round.currentPlayerId && now < timing.botActionAt) {
+    return reject('too-early', 'the bot acts at its scheduled time')
+  }
   if (attempt.status === 'rejected') {
     if (attempt.reason === 'round-finished') throw new DominoEngineError('invariant-violation', 'a playing round reported itself as finished')
     return reject(attempt.reason, attempt.message)
@@ -397,11 +448,40 @@ function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authorit
   next.turnSeq = attempt.state.turnSeq
   next.updatedAt = now
   const events: DominoMatchEvent[] = [...attempt.events]
-  if (attempt.state.status === 'finished') concludeRound(next, events, now)
-  // Нов ход (нов turnSeq, вкл. след автоматични пасове и при връщане към същия играч) — нов срок; стъпка в същия ход — същият срок.
-  else if (attempt.state.turnSeq !== state.round.turnSeq) next.timing = createDominoTurnTiming(next.roundNo, attempt.state.turnSeq, now, next.config.turnSeconds)
+  settleTurn(state, next, events, now)
   assertDominoMatchState(next)
   return { status: 'accepted', state: next, events }
+}
+
+/**
+ * След промяна на рунда (`next.round` вече е новият): стъпка в същия ход — срокът, срокът на бота и отложеното връщане остават; край на рунда —
+ * точкуване точно веднъж; нов ход (нов turnSeq, вкл. след автоматични пасове и при връщане към същото място) — нов срок, а за място под бот — и
+ * нов срок на бота. Отложено връщане (Етап 3Г) се изпълнява при края на хода, ако мачът продължава — преди планирането на следващия ход.
+ */
+function settleTurn(previous: DominoMatchState, next: DominoMatchState, events: DominoMatchEvent[], now: number): void {
+  const turnEnded = next.round.status === 'finished' || next.round.turnSeq !== previous.round.turnSeq
+  if (!turnEnded) return
+  const timing = previous.timing
+  const deferred = timing !== null && timing.kind === 'turn' && timing.resumeRequestedAt !== null ? previous.round.currentPlayerId : null
+  if (next.round.status === 'finished') concludeRound(next, events, now)
+  if (deferred !== null && next.phase !== 'finished') {
+    // Мачът продължава: управлението става човешко (поколението +1). При край на мача заявката отпада и управлението остава при финализирането.
+    next.control[deferred] = 'human'
+    next.controlEpoch[deferred] = nextControlEpoch(next.controlEpoch[deferred]!)
+    events.push({ type: 'control-changed', playerId: deferred, control: 'human', reason: 'resume' })
+  }
+  if (next.round.status !== 'finished') startTurnTiming(next, now)
+}
+
+/** Срокът на новия ход от `now`: човешкият срок винаги; за място под бот — и срокът на бота (началото + детерминирана реакция). */
+function startTurnTiming(next: DominoMatchState, now: number): void {
+  const playerId = next.round.currentPlayerId!
+  next.timing = createDominoTurnTiming(next.roundNo, next.round.turnSeq, now, next.config.turnSeconds, next.control[playerId] === 'bot' ? botActionAtFrom(next, playerId, now) : null)
+}
+
+/** Абсолютният срок на бота за текущия ход на `playerId`, отброен от `base`. */
+function botActionAtFrom(state: DominoMatchState, playerId: string, base: number): number {
+  return base + deriveDominoBotDelayMs(state.botSeed, state.round.roundNo, state.round.turnSeq, playerId)
 }
 
 /**
@@ -457,7 +537,8 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
   const events: DominoMatchEvent[] = []
   // Напусналият е винаги под бот (Етап 3В). Временно заместен — вече е под бот: поколението не се сменя, ходът не се рестартира и ботът не действа
   // повторно заради смяната на статуса. Човек — смяна на управлението (поколението +1): остарелите timeout-и за мястото стават невалидни.
-  if (next.control[playerId] === 'human') {
+  const wasHuman = next.control[playerId] === 'human'
+  if (wasHuman) {
     next.control[playerId] = 'bot'
     next.controlEpoch[playerId] = nextControlEpoch(next.controlEpoch[playerId]!)
   }
@@ -480,6 +561,13 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
   } else if (state.phase === 'round-active') {
     next.statuses[playerId] = 'leaving'
     events.push({ type: 'player-left', playerId, status: 'leaving', nextStarterId: null })
+    const timing = next.timing
+    if (timing !== null && timing.kind === 'turn' && state.round.currentPlayerId === playerId) {
+      // Етап 3Г. Човек, напуснал в своя ход → срок на бота от момента на напускането. Временно заместен → срокът на бота не се удължава заради
+      // смяната на статуса; само чакащото му отложено връщане се отменя (напусналият няма право на връщане).
+      if (wasHuman) next.timing = { ...timing, botActionAt: botActionAtFrom(next, playerId, now) }
+      else next.timing = { ...timing, resumeRequestedAt: null }
+    }
   } else {
     // Пауза между рундовете: окончателно извън мача още сега; ботът не играе следващия рунд. Вече начислените точки не се променят.
     next.statuses[playerId] = 'eliminated'
@@ -539,7 +627,7 @@ function applyStartNextRound(state: DominoMatchState, roundNoOfCommand: number, 
   return { status: 'accepted', state: next, events: [{ type: 'round-started', roundNo, starterId: round.starterId, turnSeq: round.turnSeq }] }
 }
 
-/** Край на раздаването: започва първия ход на рунда със срок от `now`. */
+/** Край на раздаването: започва първия ход на рунда със срок от `now` (за място под бот — и срок на бота от `now`, Етап 3Г). */
 function applyDealEnd(state: DominoMatchState, roundNo: number, now: number): DominoMatchCommandResult {
   if (state.phase === 'finished') return reject('match-finished', 'the match is over')
   const current = state.round.roundNo
@@ -548,17 +636,19 @@ function applyDealEnd(state: DominoMatchState, roundNo: number, now: number): Do
   if (state.timing === null || state.timing.kind !== 'deal') return reject('stale-command', 'the deal of this round is over')
   if (now < state.timing.endsAt) return reject('too-early', 'the tiles are still being dealt')
   const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
-  next.timing = createDominoTurnTiming(current, state.round.turnSeq, now, state.config.turnSeconds)
+  startTurnTiming(next, now)
   next.updatedAt = now
   assertDominoMatchState(next)
-  return { status: 'accepted', state: next, events: [{ type: 'deal-ended', roundNo: current, turnSeq: state.round.turnSeq, playerId: state.round.currentPlayerId!, deadlineAt: next.timing.deadlineAt }] }
+  const timing = next.timing as DominoTurnTiming
+  // Публично: човешкият срок само при ход на човек (неизползваният човешки срок не се показва като срок на бот).
+  return { status: 'accepted', state: next, events: [{ type: 'deal-ended', roundNo: current, turnSeq: state.round.turnSeq, playerId: state.round.currentPlayerId!, deadlineAt: timing.botActionAt === null ? timing.deadlineAt : null }] }
 }
 
 /**
  * Изтичане на човешкия срок (Етап 3В). При ПЪРВОТО изтичане ботът поема мястото (статусът остава 'active', управлението става 'bot', поколението +1,
- * събития `turn-expired` и `control-changed`) и в същия преход довършва изтеклия ход. Ако изтичането вече е записано от закъсняло връщане (човекът
- * си е върнал управлението след срока на собствения си ход), ботът само довършва хода — без ново поемане: управлението остава на човека.
- * Не се прилага преди срока, по време на раздаване, в пауза, за място под бот или на напуснал, след края на мача и при остаряла идентичност.
+ * събития `turn-expired` и `control-changed`) и в същия преход — НЕЗАБАВНО, без реакция — довършва изтеклия ход. Следващият ход на бот (вкл. на
+ * същото място след автоматични пасове) получава срок на бота с реакция (Етап 3Г). Ход на място под бот няма човешки timeout: не се прилага преди
+ * срока, по време на раздаване, в пауза, за място под бот или на напуснал, след края на мача и при остаряла идентичност.
  */
 function applyTurnTimeout(state: DominoMatchState, roundNo: number, turnSeq: number, controlEpoch: number, env: DominoMatchEnv, now: number): DominoMatchCommandResult {
   if (state.phase === 'finished') return reject('match-finished', 'the match is over')
@@ -580,30 +670,69 @@ function applyTurnTimeout(state: DominoMatchState, roundNo: number, turnSeq: num
 
   const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(round))
   next.updatedAt = now
-  const events: DominoMatchEvent[] = []
-  if (timing.expiredAt === null) {
-    // Първо изтичане: ботът поема незабавно (без 1–2 s закъснение — то е за следващите ходове на бота, Етап 3Г).
-    events.push({ type: 'turn-expired', roundNo: round.roundNo, turnSeq: timing.turnSeq, playerId })
-    next.control[playerId] = 'bot'
-    next.controlEpoch[playerId] = nextControlEpoch(epoch)
-    events.push({ type: 'control-changed', playerId, control: 'bot', reason: 'turn-timeout' })
-  }
-  // В същия преход ботът довършва изтеклия ход: тегли до ход или празна купчина, поставя или пасува автоматично. Само този ход.
-  const completion = completeDominoTurnByBot(next.round, playerId, env.botStrategy)
-  next.round = completion.round
-  next.turnSeq = completion.round.turnSeq
-  events.push(...completion.events)
-  if (completion.round.status === 'finished') concludeRound(next, events, now)
-  else next.timing = createDominoTurnTiming(next.roundNo, completion.round.turnSeq, now, next.config.turnSeconds)
+  // Първо изтичане: ботът поема незабавно (без реакция 1–2 s — тя е за следващите ходове на бота, Етап 3Г).
+  const events: DominoMatchEvent[] = [{ type: 'turn-expired', roundNo: round.roundNo, turnSeq: timing.turnSeq, playerId }]
+  next.control[playerId] = 'bot'
+  next.controlEpoch[playerId] = nextControlEpoch(epoch)
+  events.push({ type: 'control-changed', playerId, control: 'bot', reason: 'turn-timeout' })
+  completeBotTurn(state, next, playerId, env, events, now)
   assertDominoMatchState(next)
   return { status: 'accepted', state: next, events }
 }
 
 /**
- * Връщане на временно заместения участник (клиентски вход, Етап 3В). Само от самия участник (`actorId`), за мача и за ТЕКУЩОТО поколение на
- * управлението на мястото. Без нов срок: срокът на текущия ход (`startedAt`, `deadlineAt`) не се пипа. В своя ход след срока (закъснял runtime) —
- * управлението се връща, а изтичането се записва: закъснял човешки ход е отказан ('turn-expired'), системният `turn-timeout` за същия ход е дължим
- * веднага и довършва хода с бота, без ново поемане. Повторено връщане при управление от човека няма ефект; напусналите нямат право на връщане.
+ * Действие на бота по срок (Етап 3Г, системен вход). Ред на проверките: край на мача → пауза → рунд → раздаване → ход (`turnSeq`) → мястото на ход
+ * (`not-your-turn`) → поколение на управлението → място под човек (`not-bot-turn`) → идентичност на срока (`botActionAt`) → преди срока (`too-early`).
+ * Приетото действие довършва ЦЕЛИЯ ход на бота в един преход (тегления, поставяне или автоматичен пас; `env.botStrategy` или резервният ход);
+ * следващ ход на бот получава нов срок и не се играе в същия преход. Чакащо отложено връщане се изпълнява след хода (ако мачът продължава).
+ */
+function applyBotAct(state: DominoMatchState, cmd: ParsedSystemFields, env: DominoMatchEnv, now: number): DominoMatchCommandResult {
+  if (state.phase === 'finished') return reject('match-finished', 'the match is over')
+  if (state.phase === 'round-pause') return reject('round-pause', 'no turn runs between rounds')
+  const round = state.round
+  if (cmd.roundNo < round.roundNo) return reject('stale-command', 'the command refers to an older round')
+  if (cmd.roundNo > round.roundNo) return reject('future-command', 'the command refers to a round that has not started')
+  const timing = state.timing
+  if (timing === null || timing.kind === 'deal') return reject('deal-in-progress', 'the tiles are being dealt')
+  if (timing.kind !== 'turn') throw new DominoEngineError('invariant-violation', 'an active round has no turn timing')
+  if (cmd.turnSeq! < timing.turnSeq) return reject('stale-command', 'the command refers to an older turn')
+  if (cmd.turnSeq! > timing.turnSeq) return reject('future-command', 'the command refers to a turn that has not started')
+  const playerId = round.currentPlayerId!
+  if (cmd.playerId !== playerId) return reject('not-your-turn', 'the command is for a seat that is not on turn')
+  const epoch = state.controlEpoch[playerId]!
+  if (cmd.controlEpoch! < epoch) return reject('stale-command', 'the control of the seat changed after this bot action was scheduled')
+  if (cmd.controlEpoch! > epoch) return reject('future-command', 'the command refers to a later control of the seat')
+  if (state.control[playerId] !== 'bot' || timing.botActionAt === null) return reject('not-bot-turn', 'the seat on turn is played by its player')
+  if (cmd.botActionAt! < timing.botActionAt) return reject('stale-command', 'the command refers to an earlier bot deadline')
+  if (cmd.botActionAt! > timing.botActionAt) return reject('future-command', 'the command refers to a later bot deadline')
+  if (now < timing.botActionAt) return reject('too-early', 'the bot acts at its scheduled time')
+
+  const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(round))
+  next.updatedAt = now
+  const events: DominoMatchEvent[] = []
+  completeBotTurn(state, next, playerId, env, events, now)
+  assertDominoMatchState(next)
+  return { status: 'accepted', state: next, events }
+}
+
+/** Ботът довършва текущия ход на `playerId` в `next` (тегли до ход или празна купчина, поставя или пасува автоматично) — само този ход. */
+function completeBotTurn(previous: DominoMatchState, next: DominoMatchState, playerId: string, env: DominoMatchEnv, events: DominoMatchEvent[], now: number): void {
+  const completion = completeDominoTurnByBot(next.round, playerId, env.botStrategy)
+  next.round = completion.round
+  next.turnSeq = completion.round.turnSeq
+  events.push(...completion.events)
+  settleTurn(previous, next, events, now)
+}
+
+/**
+ * Връщане на временно заместения участник (клиентски вход, Етапи 3В–3Г). Само от самия участник (`actorId`), за мача и за ТЕКУЩОТО поколение на
+ * управлението на мястото. Без нов срок: срокът на текущия ход (`startedAt`, `deadlineAt`) не се пипа.
+ *   • Извън собствения ход, в раздаване или пауза — управлението е човешко веднага; следващият му ход получава нормално време.
+ *   • В собствения ход ПРЕДИ човешкия срок (ботът още не е действал) — управлението е човешко веднага, срокът на бота се отменя (`bot-act` със
+ *     старото поколение е отказан), `deadlineAt` остава.
+ *   • В собствения ход СЛЕД човешкия срок — ОТЛОЖЕНО връщане (Етап 3Г): управлението остава 'bot', заявката се записва (`resumeRequestedAt`,
+ *     събитие `resume-deferred`); `bot-act` е вече дължим и довършва хода; после, ако мачът продължава, управлението става човешко.
+ * Повторено връщане: под човек — 'human-controlled'; при чакаща заявка — 'resume-pending' (без ефект). Напусналите нямат право на връщане.
  */
 function applyResume(state: DominoMatchState, snapshot: Snapshot, actorId: string, now: number): DominoMatchCommandResult {
   const parsed = parseResumeCommand(snapshot)
@@ -619,18 +748,24 @@ function applyResume(state: DominoMatchState, snapshot: Snapshot, actorId: strin
   if (parsed.controlEpoch < epoch) return reject('stale-command', 'the command refers to an earlier control of the seat')
   if (parsed.controlEpoch > epoch) return reject('future-command', 'the command refers to a later control of the seat')
   if (state.control[playerId] !== 'bot') return reject('human-controlled', 'the player already controls the seat')
+  const timing = state.timing
+  const ownTurn = state.phase === 'round-active' && timing !== null && timing.kind === 'turn' && state.round.currentPlayerId === playerId
+  if (ownTurn && timing.resumeRequestedAt !== null) return reject('resume-pending', 'the resume is already requested: the bot finishes this turn first')
 
   const next = cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
   next.updatedAt = now
-  next.control[playerId] = 'human'
-  next.controlEpoch[playerId] = nextControlEpoch(epoch)
-  const events: DominoMatchEvent[] = [{ type: 'control-changed', playerId, control: 'human', reason: 'resume' }]
-  const timing = next.timing
-  if (state.phase === 'round-active' && timing !== null && timing.kind === 'turn' && state.round.currentPlayerId === playerId && now >= timing.deadlineAt) {
-    // Собственият ход е изтекъл, а ботът още не е действал (закъснял runtime): нов срок няма. Изтичането се записва; ходът се довършва от бота
-    // с дължимия веднага `turn-timeout`, а управлението остава на човека за следващия ход.
-    next.timing = { ...timing, expiredAt: now }
-    events.push({ type: 'turn-expired', roundNo: state.round.roundNo, turnSeq: timing.turnSeq, playerId })
+  const events: DominoMatchEvent[] = []
+  if (ownTurn && now >= timing.deadlineAt) {
+    // Човешкият срок на хода е минал, а ботът още не е действал (закъснял runtime): нов срок няма и човешки ход за този ход няма. Управлението
+    // остава у бота, който довършва хода (`bot-act` е вече дължим: срокът на бота е преди човешкия); управлението става човешко след хода.
+    next.timing = { ...timing, resumeRequestedAt: now }
+    events.push({ type: 'resume-deferred', playerId, roundNo: state.round.roundNo, turnSeq: timing.turnSeq })
+  } else {
+    next.control[playerId] = 'human'
+    next.controlEpoch[playerId] = nextControlEpoch(epoch)
+    events.push({ type: 'control-changed', playerId, control: 'human', reason: 'resume' })
+    // В собствения ход преди срока: срокът на бота се отменя, човешкият срок е същият.
+    if (ownTurn) next.timing = { ...timing, botActionAt: null }
   }
   assertDominoMatchState(next)
   return { status: 'accepted', state: next, events }
@@ -652,13 +787,19 @@ function parseSystemCommand(record: Snapshot): ParsedSystemCommand {
   const roundNo = record.roundNo
   if (!isValidId(matchId)) return { ok: false, message: 'command.matchId: expected the id of the match' }
   if (!isPositiveSafeInt(roundNo)) return { ok: false, message: 'command.roundNo: expected a positive integer' }
-  if (type === 'deal-end') return { ok: true, command: { type, matchId, roundNo, turnSeq: null, controlEpoch: null } }
+  const none = { turnSeq: null, controlEpoch: null, playerId: null, botActionAt: null }
+  if (type === 'deal-end') return { ok: true, command: { ...none, type, matchId, roundNo } }
   const turnSeq = record.turnSeq
   if (!isPositiveSafeInt(turnSeq)) return { ok: false, message: 'command.turnSeq: expected a positive integer' }
-  if (type === 'start-next-round') return { ok: true, command: { type, matchId, roundNo, turnSeq, controlEpoch: null } }
+  if (type === 'start-next-round') return { ok: true, command: { ...none, type, matchId, roundNo, turnSeq } }
   const controlEpoch = record.controlEpoch
   if (!isNonNegativeSafeInt(controlEpoch)) return { ok: false, message: 'command.controlEpoch: expected a non-negative integer' }
-  return { ok: true, command: { type, matchId, roundNo, turnSeq, controlEpoch } }
+  if (type === 'turn-timeout') return { ok: true, command: { ...none, type, matchId, roundNo, turnSeq, controlEpoch } }
+  const playerId = record.playerId
+  const botActionAt = record.botActionAt
+  if (!isValidId(playerId)) return { ok: false, message: 'command.playerId: expected the id of the seat on turn' }
+  if (!isDominoTime(botActionAt)) return { ok: false, message: 'command.botActionAt: expected the scheduled time of the bot' }
+  return { ok: true, command: { type, matchId, roundNo, turnSeq, controlEpoch, playerId, botActionAt } }
 }
 
 function parseResumeCommand(record: Snapshot): ParsedResumeCommand {

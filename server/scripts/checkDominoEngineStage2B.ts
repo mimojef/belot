@@ -254,7 +254,9 @@ function finishDeal(state: DominoMatchState): DominoMatchState {
 /** Старт на мач с изкуствено време; раздаването е завършено (първият ход е започнал). Невалидният вход се отказва както преди. */
 function startReadyMatch(input: Omit<DominoMatchStartInput, 'now'> & { now?: number }): DominoMatchState {
   const base = typeof input === 'object' && input !== null ? input : {}
-  return finishDeal(startDominoMatch({ ...base, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
+  // Етап 3Г: детерминирано семе на мача (нов източник с фиксирано семе при всяко извикване) — еднакви входове дават еднакви мачове.
+  const seedSource = (base as { seedSource?: unknown }).seedSource ?? createSeededDominoRandomSourceForTests(0x5eed)
+  return finishDeal(startDominoMatch({ ...base, seedSource, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
 }
 
 // ── Обвивка на runtime (Етап 3А) ────────────────────────────────────────────
@@ -398,7 +400,7 @@ const FULL_SET: readonly number[] = Array.from({ length: 28 }, (_unused, index) 
 // ── [1] Старт ───────────────────────────────────────────────────────────────
 
 // Етап 3В добави `control` и `controlEpoch` (управлението на местата и поколението му).
-const MATCH_KEYS = ['config', 'control', 'controlEpoch', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'timing', 'turnSeq', 'updatedAt']
+const MATCH_KEYS = ['botSeed', 'config', 'control', 'controlEpoch', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'timing', 'turnSeq', 'updatedAt']
 
 check('[1] старт с 2 и 4 участници: структура, нулеви точки, цел 50/100, фиксиран ред, пауза 5 s, първият рунд е раздаден по правилата', () => {
   for (const n of [2, 4] as const) {

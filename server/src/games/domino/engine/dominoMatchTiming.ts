@@ -8,8 +8,13 @@
 //               край — `endsAt`, след който системната команда `deal-end` започва първия ход;
 //   • 'turn'  — текущият ход: `startedAt` (довереното време на началото) и `deadlineAt` = `startedAt` + `turnSeconds` × 1000, определени
 //               ЕДНОКРАТНО за хода (тегленето, смяната на стъпката, изборът на край и отказаните команди не го рестартират; нов ход —
-//               нов `turnSeq` — нов срок). `expiredAt` е записът на изтичането (системната команда `turn-timeout`) — след него срокът остава
-//               изтекъл независимо от по-късни стойности на часовника;
+//               нов `turnSeq` — нов срок). От Етап 3Г записът на хода носи и:
+//                 – `botActionAt` — абсолютният срок за действие на бота (системната команда `bot-act`), когато мястото на ход е под бот:
+//                   определя се ВЕДНЪЖ — при началото на хода (`startedAt` + реакция 1–2 s) или когато човек напусне в своя ход (`now` + реакция);
+//                   null, когато мястото е под човек. Човешкият `deadlineAt` се пази и при ход на бот (за връщане без нов срок);
+//                 – `resumeRequestedAt` — отложено връщане: временно заместеният е поискал управлението СЛЕД човешкия срок на своя ход, а ботът
+//                   още не е действал; ботът довършва хода (`bot-act` е вече дължимо), после управлението става човешко (ако мачът продължава).
+//               (`expiredAt` от Етапи 3Б–3В е премахнат: човешки ход с изтекъл срок вече не остава под човек — виж dominoMatchCommands.ts.)
 //   • 'pause' — паузата между рундовете: `endsAt` = `startedAt` + `roundPauseMs`;
 //   • null    — приключил мач: няма активен срок.
 // `updatedAt` е довереното време на последния приет преход. Часовникът не може да върви назад спрямо него: по-ранно `now` е грешка на
@@ -32,12 +37,23 @@ export const DOMINO_MAX_DEAL_MS = 30_000
 export const DOMINO_MAX_TIME_MS = 2 ** 50
 
 export type DominoDealTiming = { kind: 'deal'; roundNo: number; startedAt: number; endsAt: number }
-export type DominoTurnTiming = { kind: 'turn'; roundNo: number; turnSeq: number; startedAt: number; deadlineAt: number; expiredAt: number | null }
+export type DominoTurnTiming = {
+  kind: 'turn'
+  roundNo: number
+  turnSeq: number
+  startedAt: number
+  /** Човешкият срок на хода (startedAt + turnSeconds × 1000); пази се и при ход на бот. */
+  deadlineAt: number
+  /** Срокът за действие на бота (Етап 3Г); null ⇔ мястото на ход е под човек. */
+  botActionAt: number | null
+  /** Отложено връщане на временно заместения на ход (Етап 3Г); null — няма. */
+  resumeRequestedAt: number | null
+}
 export type DominoPauseTiming = { kind: 'pause'; roundNo: number; startedAt: number; endsAt: number }
 export type DominoMatchTiming = DominoDealTiming | DominoTurnTiming | DominoPauseTiming
 
 const DEAL_KEYS = ['kind', 'roundNo', 'startedAt', 'endsAt']
-const TURN_KEYS = ['kind', 'roundNo', 'turnSeq', 'startedAt', 'deadlineAt', 'expiredAt']
+const TURN_KEYS = ['kind', 'roundNo', 'turnSeq', 'startedAt', 'deadlineAt', 'botActionAt', 'resumeRequestedAt']
 const PAUSE_KEYS = ['kind', 'roundNo', 'startedAt', 'endsAt']
 
 export function isDominoTurnSeconds(value: unknown): value is DominoTurnSeconds {
@@ -64,8 +80,9 @@ export function createDominoDealTiming(roundNo: number, now: number, dealMs: num
   return { kind: 'deal', roundNo, startedAt: now, endsAt: now + dealMs }
 }
 
-export function createDominoTurnTiming(roundNo: number, turnSeq: number, now: number, turnSeconds: number): DominoTurnTiming {
-  return { kind: 'turn', roundNo, turnSeq, startedAt: now, deadlineAt: now + turnSeconds * 1000, expiredAt: null }
+/** Нов ход от `now`; `botActionAt` — срокът на бота, ако мястото на ход е под бот (иначе null). */
+export function createDominoTurnTiming(roundNo: number, turnSeq: number, now: number, turnSeconds: number, botActionAt: number | null): DominoTurnTiming {
+  return { kind: 'turn', roundNo, turnSeq, startedAt: now, deadlineAt: now + turnSeconds * 1000, botActionAt, resumeRequestedAt: null }
 }
 
 export function createDominoPauseTiming(roundNo: number, now: number, roundPauseMs: number): DominoPauseTiming {
@@ -74,13 +91,15 @@ export function createDominoPauseTiming(roundNo: number, now: number, roundPause
 
 export function cloneDominoMatchTiming(timing: DominoMatchTiming | null): DominoMatchTiming | null {
   if (timing === null) return null
-  if (timing.kind === 'turn') return { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expiredAt: timing.expiredAt }
+  if (timing.kind === 'turn') {
+    return { kind: 'turn', roundNo: timing.roundNo, turnSeq: timing.turnSeq, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, botActionAt: timing.botActionAt, resumeRequestedAt: timing.resumeRequestedAt }
+  }
   return { kind: timing.kind, roundNo: timing.roundNo, startedAt: timing.startedAt, endsAt: timing.endsAt } as DominoMatchTiming
 }
 
-/** Изтекъл ли е човешкият срок на текущия ход при `now`: записан изтичане или `now >= deadlineAt` (границата е строга: `now < deadlineAt` е навреме). */
+/** Изтекъл ли е човешкият срок на текущия ход при `now` (границата е строга: `now < deadlineAt` е навреме). */
 export function isDominoTurnExpired(timing: DominoMatchTiming | null, now: number): boolean {
-  return timing !== null && timing.kind === 'turn' && (timing.expiredAt !== null || now >= timing.deadlineAt)
+  return timing !== null && timing.kind === 'turn' && now >= timing.deadlineAt
 }
 
 /** Контекстът, спрямо който се проверява времевото състояние (стойностите са вече проверени или null, ако са невалидни). */
@@ -94,7 +113,7 @@ export type DominoTimingContext = {
 
 /**
  * Нарушенията на времевото състояние спрямо фазата, рунда и конфигурацията. Приема всякакъв вход; не хвърля.
- * Сроковете са точно производни от началото и конфигурацията; началото и записаното изтичане не са след последния приет преход.
+ * Сроковете са точно производни от началото и конфигурацията; началото и заявката за отложено връщане не са след последния приет преход.
  */
 export function inspectDominoMatchTiming(timing: unknown, updatedAt: unknown, context: DominoTimingContext, add: (message: string) => void): void {
   const validUpdatedAt = isDominoTime(updatedAt)
@@ -122,10 +141,14 @@ export function inspectDominoMatchTiming(timing: unknown, updatedAt: unknown, co
   } else {
     if (round !== null && timing.turnSeq !== round.turnSeq) add('timing.turnSeq: must be the turn of the round')
     if (context.turnSeconds !== null && timing.deadlineAt !== startedAt + context.turnSeconds * 1000) add('timing.deadlineAt: must be startedAt + turnSeconds × 1000')
-    const expiredAt = timing.expiredAt
-    if (expiredAt !== null) {
-      if (!isDominoTime(expiredAt) || typeof timing.deadlineAt !== 'number' || expiredAt < timing.deadlineAt) add('timing.expiredAt: a turn expires at or after its deadline')
-      else if (validUpdatedAt && expiredAt > updatedAt) add('timing.expiredAt: after the last accepted transition')
+    // Съгласуваността на `botActionAt` с управлението, семето и началото на хода се проверява в dominoMatch.ts (там са известни).
+    const botActionAt = timing.botActionAt
+    if (botActionAt !== null && !isDominoTime(botActionAt)) add('timing.botActionAt: expected a time or null')
+    const resumeRequestedAt = timing.resumeRequestedAt
+    if (resumeRequestedAt !== null) {
+      if (!isDominoTime(resumeRequestedAt) || typeof timing.deadlineAt !== 'number' || resumeRequestedAt < timing.deadlineAt) add('timing.resumeRequestedAt: a deferred resume is requested at or after the human deadline')
+      else if (validUpdatedAt && resumeRequestedAt > updatedAt) add('timing.resumeRequestedAt: after the last accepted transition')
+      if (botActionAt === null) add('timing.resumeRequestedAt: a deferred resume waits for the bot')
     }
   }
 }

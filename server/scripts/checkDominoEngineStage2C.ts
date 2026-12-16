@@ -272,7 +272,10 @@ function systemNow(state: unknown): number {
 
 /** Доверен канал на бота с изкуствено време (Етап 3Б: контекстът е { now }). */
 function botApply(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
-  return applyDominoTrustedBotCommand(state, command, { now: nextNow(state) })
+  // Етап 3Г: runtime подава действието на бота не по-рано от срока му за хода (`timing.botActionAt`).
+  const timing = typeof state === 'object' && state !== null ? (state as { timing?: { botActionAt?: unknown } | null }).timing : null
+  const due = timing !== null && timing !== undefined && typeof timing.botActionAt === 'number' ? timing.botActionAt : 0
+  return applyDominoTrustedBotCommand(state, command, { now: Math.max(nextNow(state), due) })
 }
 
 /** Runtime на времето: завършва сървърния интервал за раздаване точно в края му (deal-end). */
@@ -286,7 +289,9 @@ function finishDeal(state: DominoMatchState): DominoMatchState {
 /** Старт на мач с изкуствено време; раздаването е завършено (първият ход е започнал). Невалидният вход се отказва както преди. */
 function startReadyMatch(input: Omit<DominoMatchStartInput, 'now'> & { now?: number }): DominoMatchState {
   const base = typeof input === 'object' && input !== null ? input : {}
-  return finishDeal(startDominoMatch({ ...base, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
+  // Етап 3Г: детерминирано семе на мача (нов източник с фиксирано семе при всяко извикване) — еднакви входове дават еднакви мачове.
+  const seedSource = (base as { seedSource?: unknown }).seedSource ?? createSeededDominoRandomSourceForTests(0x5eed)
+  return finishDeal(startDominoMatch({ ...base, seedSource, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
 }
 
 // ── Обвивка на runtime (Етап 3А) ────────────────────────────────────────────
@@ -440,7 +445,7 @@ check('[1] начално състояние: всички участници с
     eq(getDominoBotTurn(state), null, 'nobody has left: no seat is played by the bot')
     eq(createDominoStartNextRoundCommand(state), null)
     const view = createDominoMatchView(state, idsFor(n)[0]!)
-    eq(view.players, idsFor(n).map((playerId) => ({ playerId, status: 'active', control: 'human', controlEpoch: 0, canResume: false, score: 0 }))) // control — Етап 3В
+    eq(view.players, idsFor(n).map((playerId) => ({ playerId, status: 'active', control: 'human', controlEpoch: 0, canResume: false, resumePending: false, score: 0 }))) // control — Етап 3В; resumePending — Етап 3Г
     eq([view.lastRoundAward, view.result, view.pause], [null, null, null])
     // Състояние от Етап 2Б (без статуси и начисляване) не се приема като валидно.
     const old = json(state) as Obj
@@ -973,7 +978,7 @@ check('[9] напускане между рундовете: веднага ел
     eq(result.events, [{ type: 'player-left', playerId: leaver, status: 'eliminated', nextStarterId: expectedStarter }])
     eq(createDominoMatchView(after, null).pause!.nextStarterId, expectedStarter)
     // Етап 3В: напусналият е винаги под бот (смяна от човек → поколение 1) и няма право на връщане.
-    eq(createDominoMatchView(after, null).players.find((player) => player.playerId === leaver), { playerId: leaver, status: 'eliminated', control: 'bot', controlEpoch: 1, canResume: false, score: before.scores[leaver]! })
+    eq(createDominoMatchView(after, null).players.find((player) => player.playerId === leaver), { playerId: leaver, status: 'eliminated', control: 'bot', controlEpoch: 1, canResume: false, resumePending: false, score: before.scores[leaver]! })
     if (winner !== null && (summary.result as { awardedPoints: number }).awardedPoints > 0) withPoints += 1
     eq(getDominoBotTurn(after), null, 'no bot in a pause')
     // Следващият рунд: без бот и без напусналия.
@@ -1496,7 +1501,7 @@ check('[16] защитени изгледи: напусналият вижда �
       eq(json(view), view, `${name}: plain JSON`)
       eq(view.players, state.playerOrder.map((playerId) => ({
         playerId, status: state.statuses[playerId], control: state.control[playerId], controlEpoch: state.controlEpoch[playerId], // Етап 3В
-        canResume: state.phase !== 'finished' && state.statuses[playerId] === 'active' && state.control[playerId] === 'bot', score: state.scores[playerId],
+        canResume: state.phase !== 'finished' && state.statuses[playerId] === 'active' && state.control[playerId] === 'bot', resumePending: false, score: state.scores[playerId], // в 2В няма отложено връщане (Етап 3Г)
       })))
       eq(view.scores, state.playerOrder.map((playerId) => ({ playerId, score: state.scores[playerId] })))
       eq(view.result, state.result)

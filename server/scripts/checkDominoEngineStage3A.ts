@@ -238,7 +238,9 @@ function finishDeal(state: DominoMatchState): DominoMatchState {
 /** Старт на мач с изкуствено време; раздаването е завършено (първият ход е започнал). Невалидният вход се отказва както преди. */
 function startReadyMatch(input: Omit<DominoMatchStartInput, 'now'> & { now?: number }): DominoMatchState {
   const base = typeof input === 'object' && input !== null ? input : {}
-  return finishDeal(startDominoMatch({ ...base, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
+  // Етап 3Г: детерминирано семе на мача (нов източник с фиксирано семе при всяко извикване) — еднакви входове дават еднакви мачове.
+  const seedSource = (base as { seedSource?: unknown }).seedSource ?? createSeededDominoRandomSourceForTests(0x5eed)
+  return finishDeal(startDominoMatch({ ...base, seedSource, now: (base as { now?: number }).now ?? TEST_T0 } as DominoMatchStartInput))
 }
 
 /** Системният вход с изкуствено време: не по-рано от срока на паузата или раздаването (Етап 3Б). */
@@ -248,7 +250,10 @@ function sysApply(state: DominoMatchState, command: unknown, env: { random?: Dom
 
 /** Доверен канал на бота с изкуствено време (Етап 3Б: контекстът е { now }). */
 function botApply(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
-  return applyDominoTrustedBotCommand(state, command, { now: nextNow(state) })
+  // Етап 3Г: runtime подава действието на бота не по-рано от срока му за хода (`timing.botActionAt`).
+  const timing = typeof state === 'object' && state !== null ? (state as { timing?: { botActionAt?: unknown } | null }).timing : null
+  const due = timing !== null && timing !== undefined && typeof timing.botActionAt === 'number' ? timing.botActionAt : 0
+  return applyDominoTrustedBotCommand(state, command, { now: Math.max(nextNow(state), due) })
 }
 
 /** Мач, движен само през трите канала (както ще го движи runtime). */
@@ -606,7 +611,12 @@ check('[5] R3: createDominoTrustedBotCommand(state, decision) — мачът, м
 // ── [6] R4 — тестовият източник на случайност ───────────────────────────────
 
 check('[6] R4: детерминираният източник е структурно извън двигателя и production компилацията; криптографският е единственият default; клиентът не подава източник', () => {
-  const exported = Object.keys(engine)
+  // Етап 3Г: семето на мача (за реакцията на бота) не е източник на случайност — създава се ОТ подаден източник (по подразбиране криптографския);
+  // затова тези три имена са изрично допуснати, а всяко друго име със „seed“ остава забранено.
+  const seedOfMatch = ['createDominoMatchSeed', 'isDominoMatchSeed', 'DOMINO_MATCH_SEED_PATTERN']
+  const exported = Object.keys(engine).filter((name) => !seedOfMatch.includes(name))
+  eq(seedOfMatch.filter((name) => name in engine).length, 3, 'the seed helpers of Stage 3G')
+  throwsEngine(() => (engine as unknown as { createDominoMatchSeed: (random?: unknown) => string }).createDominoMatchSeed(), 'invalid-input', 'the match seed needs a source: it is not a generator on its own')
   ok(!exported.some((name) => /seed|fortests|deterministic|mulberry/i.test(name)), `the engine exports no deterministic source (random-related exports: ${exported.filter((name) => /random/i.test(name)).join(', ')})`)
   const engineDir = resolve(__dirname, '../src/games/domino/engine')
   for (const file of readdirSync(engineDir)) {
@@ -646,7 +656,8 @@ check('[6] R4: детерминираният източник е структу
   try {
     throwsEngine(() => createSeededDominoRandomSourceForTests(1), 'invalid-input', 'the test source refuses production')
     // Двигателят работи в production само с криптографския източник по подразбиране.
-    const live = startReadyMatch({ matchId: 'prod', playerIds: idsFor(4) })
+    // Пряко, без тестовия помощник: и семето на мача (Етап 3Г) идва от криптографския източник по подразбиране.
+    const live = finishDeal(startDominoMatch({ matchId: 'prod', playerIds: idsFor(4), now: TEST_T0 }))
     eq(findDominoMatchViolations(live), [])
   } finally {
     if (previous === undefined) delete process.env.NODE_ENV
@@ -656,6 +667,10 @@ check('[6] R4: детерминираният източник е структу
   const deals = new Set<string>()
   for (let i = 0; i < 60; i += 1) deals.add(canon(startReadyMatch({ matchId: `d${i}`, playerIds: idsFor(2) }).round.hands))
   ok(deals.size >= 59, `${deals.size}/60 default deals are different`)
+  // Етап 3Г: семето на мача по подразбиране също е криптографско (без подаден seedSource семената не се повтарят).
+  const seeds = new Set<string>()
+  for (let i = 0; i < 60; i += 1) seeds.add(startDominoMatch({ matchId: `s${i}`, playerIds: idsFor(2), now: TEST_T0, random: seeded(1) }).botSeed)
+  eq(seeds.size, 60, 'default match seeds are different even with the same shuffle source')
   // Системният вход без източник също разбърква криптографски (две еднакви паузи → различни раздавания).
   const p1 = new Match(4, 150, { target: UNLIMITED })
   p1.playRound()
