@@ -1182,7 +1182,8 @@ check('[11] двигателят има само вътрешни зависим
   const stage2BFiles = ['dominoMatch.ts', 'dominoMatchCommands.ts', 'dominoMatchView.ts'] // Етап 2Б: мач (проверява се и от check:domino-engine-stage2b)
   const stage2CFiles = ['dominoMatchPlayers.ts', 'dominoMatchBot.ts'] // Етап 2В: статуси на участниците и доверен бот (проверява се и от check:domino-engine-stage2c)
   const stage3BFiles = ['dominoMatchTiming.ts'] // Етап 3Б: игрово време и срокове (проверява се и от check:domino-engine-stage3b)
-  const expectedFiles = [...stage1AFiles, ...stage1BFiles, ...stage2AFiles, ...stage2BFiles, ...stage2CFiles, ...stage3BFiles]
+  const stage3CFiles = ['dominoMatchControl.ts'] // Етап 3В: довършване на хода от бот при поемане (проверява се и от check:domino-engine-stage3c)
+  const expectedFiles = [...stage1AFiles, ...stage1BFiles, ...stage2AFiles, ...stage2BFiles, ...stage2CFiles, ...stage3BFiles, ...stage3CFiles]
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   eq(readdirSync(dominoRoot).sort(), ['engine'], 'src/games/domino contains only the engine folder')
   const engineDir = join(dominoRoot, 'engine')

@@ -164,8 +164,11 @@ const system = (state: DominoMatchState, command: unknown, now: number, random?:
 const bot = (state: DominoMatchState, now: number, rng: () => number): DominoMatchCommandResult =>
   applyDominoTrustedBotCommand(state, createDominoTrustedBotCommand(state, decisionOf(gameCommand(state, rng))), { now })
 const dealEnd = (state: DominoMatchState, roundNo = state.round.roundNo): Obj => ({ type: 'deal-end', matchId: state.matchId, roundNo })
-const timeout = (state: DominoMatchState, turnSeq = state.round.turnSeq, roundNo = state.round.roundNo): Obj => ({ type: 'turn-timeout', matchId: state.matchId, roundNo, turnSeq })
+// Етап 3В: timeout-ът носи и поколението на управлението на мястото на ход.
+const epochOnTurn = (state: DominoMatchState): number => (state.round.currentPlayerId === null ? 0 : state.controlEpoch[state.round.currentPlayerId]!)
+const timeout = (state: DominoMatchState, turnSeq = state.round.turnSeq, roundNo = state.round.roundNo): Obj => ({ type: 'turn-timeout', matchId: state.matchId, roundNo, turnSeq, controlEpoch: epochOnTurn(state) })
 const leaveOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'leave', matchId: state.matchId, playerId })
+const resumeOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'resume', matchId: state.matchId, playerId, controlEpoch: state.controlEpoch[playerId]! })
 
 function start(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> & { matchId?: string } = {}): DominoMatchState {
   return startDominoMatch({ matchId: options.matchId ?? `t-${n}-${seed}`, playerIds: idsFor(n), random: seeded(seed), now: T0, targetScore: UNLIMITED, ...options })
@@ -209,6 +212,38 @@ class Clocked {
     this.state = outcome.state
     return outcome.events
   }
+}
+
+/**
+ * Етап 3В: записано изтичане без поемане от бот има само след ЗАКЪСНЯЛО връщане — временно заместеният си връща управлението в собствения ход
+ * след срока (закъснял runtime, ботът не е действал). Ходът остава изтекъл и се довършва от дължимия веднага turn-timeout. Връща това състояние.
+ */
+function recordedExpiry(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> = {}, lateBy = 9): { state: DominoMatchState; mover: string; deadline: number } {
+  const replaced = replacedOnTurn(n, seed, options)
+  const state = accepted(client(replaced.state, resumeOf(replaced.state, replaced.mover), replaced.deadline + lateBy, replaced.mover), 'late resume').state
+  return { state, mover: replaced.mover, deadline: replaced.deadline }
+}
+
+/** Етап 3В: временно заместеният (поел го е ботът при изтекло време) отново е на ход, а ботът още не е действал. */
+function replacedOnTurn(n: 2 | 4, seed: number, options: Partial<Omit<DominoMatchStartInput, 'matchId' | 'playerIds'>> = {}): { state: DominoMatchState; mover: string; deadline: number } {
+  const game = new Clocked(n, seed, options)
+  game.dealDone()
+  const mover = game.state.round.currentPlayerId!
+  const first = game.state.timing!
+  if (first.kind !== 'turn') throw new Error('turn timing expected')
+  game.state = accepted(system(game.state, timeout(game.state), first.deadlineAt), 'takeover').state
+  // До следващия ход на заместения (управлението се запазва и между рундовете); ботът не действа — runtime „закъснява“.
+  for (let guard = 0; guard < 5000; guard += 1) {
+    const state = game.state
+    if (state.phase === 'finished') throw new Error('the match ended before the replaced player was on turn again')
+    if (state.phase === 'round-pause') { game.nextRound(); continue }
+    if (state.timing!.kind === 'deal') { game.dealDone(); continue }
+    if (state.round.currentPlayerId === mover) break
+    game.play(3)
+  }
+  const timing = game.state.timing!
+  if (timing.kind !== 'turn' || game.state.round.currentPlayerId !== mover || game.state.control[mover] !== 'bot') throw new Error('the replaced player is not on turn')
+  return { state: game.state, mover, deadline: timing.deadlineAt }
 }
 
 // ── [1] Конфигурация ────────────────────────────────────────────────────────
@@ -481,28 +516,47 @@ check('[7] turn-timeout: преждевременен, точен, повтор�
   eq(rejected(system(state, timeout(state, timing.turnSeq, 2), timing.deadlineAt)).reason, 'future-command')
   const expired = accepted(system(state, timeout(state), timing.deadlineAt, counter.source))
   eq(counter.calls(), 0, 'a timeout never shuffles')
-  eq(expired.state.timing, { ...timing, expiredAt: timing.deadlineAt })
-  eq(expired.events, [{ type: 'turn-expired', roundNo: 1, turnSeq: timing.turnSeq, playerId: mover }])
-  eq(canon(expired.state.round), canon(state.round), 'Stage 3B only records the expiry: the round is untouched (the takeover is Stage 3C)')
-  eq(getDominoNextDueAction(expired.state), null, 'no further due action until the takeover of Stage 3C')
-  eq(createDominoMatchView(expired.state, null).timing, { kind: 'turn', roundNo: 1, turnSeq: timing.turnSeq, playerId: mover, startedAt: timing.startedAt, deadlineAt: timing.deadlineAt, expired: true })
-  eq(rejected(system(expired.state, timeout(state), timing.deadlineAt + 10)).reason, 'duplicate-command', 'a repeated timeout')
-  // Окончателно: човешкото действие е отказано при всяко по-късно време; по-ранно време е невъзможно (часовникът не върви назад).
-  const move = gameCommand(state, makeRng(1))
-  for (const at of [timing.deadlineAt, timing.deadlineAt + 1, timing.deadlineAt + 999_999]) eq(rejected(client(expired.state, move, at)).reason, 'turn-expired')
-  throwsEngine(() => client(expired.state, move, timing.deadlineAt - 1), 'invalid-input', 'the clock cannot go back to before the recorded expiry')
+  // Етап 3В: при първото изтичане ботът поема мястото и довършва изтеклия ход в същия преход (подробно — check:domino-engine-stage3c).
+  eq(expired.events.slice(0, 2), [{ type: 'turn-expired', roundNo: 1, turnSeq: timing.turnSeq, playerId: mover }, { type: 'control-changed', playerId: mover, control: 'bot', reason: 'turn-timeout' }])
+  eq([expired.state.statuses[mover], expired.state.control[mover], expired.state.controlEpoch[mover]], ['active', 'bot', 1], 'the bot takes over; the player keeps the right to win')
+  ok(expired.state.phase !== 'round-active' || expired.state.round.turnSeq > timing.turnSeq, 'the expired turn is finished in the same transition')
+  if (expired.state.phase === 'round-active') {
+    eq(expired.state.timing, { kind: 'turn', roundNo: 1, turnSeq: expired.state.round.turnSeq, startedAt: timing.deadlineAt, deadlineAt: timing.deadlineAt + 5000, expiredAt: null }, 'the next turn starts at the takeover')
+  }
+  const repeated = rejected(system(expired.state, timeout(state), timing.deadlineAt + 10)).reason
+  eq(repeated, expired.state.phase === 'round-active' ? 'stale-command' : expired.state.phase === 'round-pause' ? 'round-pause' : 'match-finished', 'a repeated timeout has no effect')
+  // Записаното изтичане (след закъсняло връщане, Етап 3В) е окончателно: човешкото действие е отказано при всяко по-късно време;
+  // по-ранно време е невъзможно (часовникът не върви назад); дължимият timeout довършва хода веднага.
+  const late = recordedExpiry(4, 31, { turnSeconds: 5 })
+  const lateTiming = late.state.timing!
+  if (lateTiming.kind !== 'turn') throw new Error('turn')
+  eq([lateTiming.expiredAt, late.state.updatedAt, late.state.control[late.mover]], [late.deadline + 9, late.deadline + 9, 'human'])
+  const lateDue = getDominoNextDueAction(late.state)!
+  eq([lateDue.kind, lateDue.dueAt, lateDue.playerId], ['turn-timeout', late.deadline, late.mover], 'the completion of the expired turn is due at once')
+  eq(createDominoMatchView(late.state, null).timing, { kind: 'turn', roundNo: lateTiming.roundNo, turnSeq: lateTiming.turnSeq, playerId: late.mover, startedAt: lateTiming.startedAt, deadlineAt: lateTiming.deadlineAt, expired: true })
+  const move = gameCommand(late.state, makeRng(1))
+  for (const at of [late.deadline + 9, late.deadline + 10, late.deadline + 999_999]) eq(rejected(client(late.state, move, at)).reason, 'turn-expired')
+  throwsEngine(() => client(late.state, move, late.deadline - 1), 'invalid-input', 'the clock cannot go back to before the recorded expiry')
+  const finished = accepted(system(late.state, lateDue.command, late.deadline + 9))
+  eq(finished.state.control[late.mover], 'human', 'the bot finishes the expired turn without a new takeover')
+  eq(rejected(system(finished.state, lateDue.command, late.deadline + 20)).reason, finished.state.phase === 'round-active' ? 'stale-command' : finished.state.phase === 'round-pause' ? 'round-pause' : 'match-finished', 'a repeated completion')
   // Напускането след изтичане е позволено; мястото се довършва от бот.
-  const left = accepted(client(expired.state, leaveOf(expired.state, mover), timing.deadlineAt + 20)).state
-  eq(left.statuses[mover], 'leaving')
+  const left = accepted(client(late.state, leaveOf(late.state, late.mover), late.deadline + 20)).state
+  eq(left.statuses[late.mover], 'leaving')
   ok(getDominoBotTurn(left) !== null, 'the bot can play the expired turn of a leaver')
-  const played = accepted(bot(left, timing.deadlineAt + 1500, makeRng(2))).state
-  ok(played.timing === null || played.timing.kind !== 'turn' || played.timing.startedAt === timing.deadlineAt + 1500, 'the next turn starts when the bot acted')
-  // За място на бот няма timeout.
+  eq(getDominoNextDueAction(left), null, 'no human deadline for the seat of a leaver')
+  const played = accepted(bot(left, late.deadline + 1500, makeRng(2))).state
+  ok(played.timing === null || played.timing.kind !== 'turn' || played.round.turnSeq === left.round.turnSeq || played.timing.startedAt === late.deadline + 1500, 'the next turn starts when the bot acted')
+  // За място на бот няма timeout: доброволно напуснал и временно заместен.
   const botSeat = afterDeal(start(4, 32))
   const seat = botSeat.round.currentPlayerId!
   const leaving = accepted(client(botSeat, leaveOf(botSeat, seat), botSeat.updatedAt + 1)).state
-  eq(getDominoNextDueAction(leaving), null, 'no human deadline for a seat played by the bot (bot timing is Stage 3D)')
+  eq(getDominoNextDueAction(leaving), null, 'no human deadline for a seat played by the bot (bot timing is Stage 3G)')
   eq(rejected(system(leaving, timeout(leaving), leaving.timing!.kind === 'turn' ? leaving.timing!.deadlineAt : 0)).reason, 'not-human-turn')
+  eq(rejected(system(leaving, timeout(botSeat), leaving.timing!.kind === 'turn' ? leaving.timing!.deadlineAt : 0)).reason, 'stale-command', 'a timeout scheduled before the departure')
+  const replaced = replacedOnTurn(4, 37)
+  eq(getDominoNextDueAction(replaced.state), null, 'no human deadline for a temporarily replaced seat')
+  eq(rejected(system(replaced.state, timeout(replaced.state), replaced.deadline + 60_000)).reason, 'not-human-turn', 'a temporarily replaced seat has no timeout')
   // По време на раздаване, в пауза и след края.
   const dealing = start(2, 33)
   eq(rejected(system(dealing, timeout(dealing), T0 + 999_999)).reason, 'deal-in-progress')
@@ -514,7 +568,7 @@ check('[7] turn-timeout: преждевременен, точен, повтор�
   two.leave('ann')
   eq(rejected(system(two.state, timeout(two.state), two.state.updatedAt + 99_999)).reason, 'match-finished')
   // Остарял timeout от предишен ход.
-  const moved = accepted(client(state, move, timing.startedAt + 10)).state
+  const moved = accepted(client(state, gameCommand(state, makeRng(1)), timing.startedAt + 10)).state
   if (moved.phase === 'round-active') eq(rejected(system(moved, timeout(state), timing.deadlineAt + 100)).reason, 'stale-command', 'the timeout of an earlier turn')
 })
 
@@ -573,14 +627,19 @@ check('[9] напускане по време на раздаване, при и
   const won = accepted(client(two, leaveOf(two, 'bob'), T0 + 10, 'bob')).state
   eq([won.phase, won.result, won.timing], ['finished', { winnerId: 'ann', reason: 'last-remaining' }, null])
   eq(getDominoNextDueAction(won), null)
-  // При изтекъл (незаписан и записан) срок.
+  // При изтекъл срок: преди timeout и след него (Етап 3В — мястото е поето от бота, а след закъсняло връщане — със записано изтичане).
   const late = afterDeal(start(2, 61))
   const deadline = late.timing!.kind === 'turn' ? late.timing!.deadlineAt : 0
   const mover = late.round.currentPlayerId!
   const other = idsFor(2).find((id) => id !== mover)!
   eq(accepted(client(late, leaveOf(late, mover), deadline + 5)).state.result, { winnerId: other, reason: 'last-remaining' })
   const recorded = accepted(system(late, timeout(late), deadline)).state
-  eq(accepted(client(recorded, leaveOf(recorded, other), deadline + 1)).state.result, { winnerId: mover, reason: 'last-remaining' }, 'the player who timed out still wins when the other one leaves')
+  if (recorded.phase !== 'finished') {
+    eq(accepted(client(recorded, leaveOf(recorded, other), deadline + 1)).state.result, { winnerId: mover, reason: 'last-remaining' }, 'the player who timed out (now played by the bot) still wins when the other one leaves')
+  }
+  const lateResumed = recordedExpiry(2, 63)
+  const opponent = idsFor(2).find((id) => id !== lateResumed.mover)!
+  eq(accepted(client(lateResumed.state, leaveOf(lateResumed.state, opponent), lateResumed.state.updatedAt + 1)).state.result, { winnerId: lateResumed.mover, reason: 'last-remaining' }, 'with a recorded expiry too')
   // В паузата: последният останал.
   const pauseGame = new Clocked(2, 62)
   pauseGame.playRound()
@@ -626,7 +685,8 @@ function oracleDue(state: DominoMatchState): { kind: string; dueAt: number; roun
   if (state.phase === 'round-pause') return { kind: 'start-next-round', dueAt: timing.startedAt + state.config.roundPauseMs, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: null }
   if (timing.kind === 'deal') return { kind: 'deal-end', dueAt: timing.startedAt + state.config.dealMs, roundNo: state.round.roundNo, turnSeq: null, playerId: null }
   const player = state.round.currentPlayerId!
-  if (timing.expiredAt !== null || state.statuses[player] !== 'active') return null
+  // Етап 3В: timeout има само място под човек (и при записано изтичане след закъсняло връщане — веднага дължим); място под бот — няма.
+  if (state.statuses[player] !== 'active' || state.control[player] !== 'human') return null
   return { kind: 'turn-timeout', dueAt: timing.startedAt + state.config.turnSeconds * 1000, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
 }
 
@@ -648,7 +708,11 @@ check('[11] следващото системно действие: иденти
         if (due.kind !== 'turn-timeout') {
           const done = accepted(system(state, due.command, due.dueAt, seeded(seed)))
           ok(done.state.updatedAt === due.dueAt, 'the transition happens at the due time')
-        } else eq(accepted(system(state, due.command, due.dueAt)).state.timing!.kind, 'turn')
+        } else {
+          // Етап 3В: ботът поема и довършва хода в същия преход — следва нов ход, пауза или край.
+          const taken = accepted(system(state, due.command, due.dueAt)).state
+          ok(taken.updatedAt === due.dueAt && (taken.phase !== 'round-active' || (taken.timing!.kind === 'turn' && taken.round.turnSeq > state.round.turnSeq)), 'the timeout finishes the turn at the due time')
+        }
       }
       compared += 1
       // Ход: тегленето в същия ход не мени следващото действие.
@@ -672,7 +736,8 @@ check('[12] JSON: сроковете запазват точните си сто
   g.dealDone(); samples.push(g.state)
   g.play(123); g.play(456); samples.push(g.state)
   const expiredState = accepted(system(g.state, timeout(g.state), g.state.timing!.kind === 'turn' ? g.state.timing!.deadlineAt + 9 : 0)).state
-  samples.push(expiredState)
+  samples.push(expiredState) // Етап 3В: след поемане от бота
+  samples.push(recordedExpiry(4, 301, { turnSeconds: 20, dealMs: 777, roundPauseMs: 4321 }).state) // записано изтичане (закъсняло връщане)
   g.playRound(); samples.push(g.state)
   g.leave('dan', 17); samples.push(g.state)
   g.nextRound(); samples.push(g.state)
@@ -685,7 +750,7 @@ check('[12] JSON: сроковете запазват точните си сто
     eq(canon(getDominoNextDueAction(restored)), canon(getDominoNextDueAction(state)))
     // Продължаване: същото действие в същия момент дава същия резултат.
     const due = getDominoNextDueAction(state)
-    const at = due === null ? state.updatedAt + 1 : due.dueAt
+    const at = due === null ? state.updatedAt + 1 : Math.max(due.dueAt, state.updatedAt) // при записано изтичане срокът вече е минал
     const command = due !== null ? due.command : state.phase === 'round-active' && state.timing!.kind === 'turn' && getDominoBotTurn(state) === null ? gameCommand(state, makeRng(1)) : null
     if (command === null) continue
     const run = (s: DominoMatchState): string => canon(due !== null ? system(s, command, at, seeded(5)) : client(s, command, at))
@@ -736,7 +801,8 @@ check('[13] повредени времеви състояния: целеви �
   const turn = g.state
   g.play(50)
   const turn2 = g.state
-  const expired = accepted(system(turn2, timeout(turn2), turn2.timing!.kind === 'turn' ? turn2.timing!.deadlineAt + 3 : 0)).state
+  // Етап 3В: записано изтичане има само след закъсняло връщане на собствения ход.
+  const expired = recordedExpiry(4, 400, { turnSeconds: 10 }, 3).state
   g.playRound()
   const pause = g.state
   const done = new Clocked(2, 401)
@@ -806,7 +872,8 @@ check('[14] защитени изгледи: публичните срокове
   const g = new Clocked(4, 500, { turnSeconds: 5, dealMs: 1500 })
   const views: Array<[string, DominoMatchState]> = [['deal', g.state]]
   g.dealDone(); views.push(['turn', g.state])
-  views.push(['expired', accepted(system(g.state, timeout(g.state), g.state.timing!.kind === 'turn' ? g.state.timing!.deadlineAt : 0)).state])
+  views.push(['expired', recordedExpiry(4, 500, { turnSeconds: 5, dealMs: 1500 }).state]) // Етап 3В: записано изтичане след закъсняло връщане
+  views.push(['takeover', accepted(system(g.state, timeout(g.state), g.state.timing!.kind === 'turn' ? g.state.timing!.deadlineAt : 0)).state])
   g.playRound(); views.push(['pause', g.state])
   g.leave('ann'); g.leave('bob'); g.leave('cid'); views.push(['finished', g.state])
   for (const [name, state] of views) {
@@ -828,14 +895,17 @@ check('[14] защитени изгледи: публичните срокове
   // Събитията на времето са публични и се проектират еднакво за всички.
   const ended = accepted(system(views[0]![1], dealEnd(views[0]![1]), T0 + 1500))
   for (const viewer of [...idsFor(4), null]) eq(projectDominoMatchEvents(ended.events, viewer, ended.state), ended.events, 'deal-ended is public')
-  const expiredEvents = accepted(system(s, timeout(s), deadline)).events
-  for (const viewer of [...idsFor(4), null]) eq(projectDominoMatchEvents(expiredEvents, viewer, s), expiredEvents, 'turn-expired is public')
+  // Етап 3В: timeout-ът носи и действията на бота (събития на рунда с проекция по получател); тук — публичните събития на времето и управлението.
+  const takeover = accepted(system(s, timeout(s), deadline))
+  const expiredEvents = takeover.events.filter((event) => event.type === 'turn-expired' || event.type === 'control-changed')
+  eq(expiredEvents.map((event) => event.type), ['turn-expired', 'control-changed'])
+  for (const viewer of [...idsFor(4), null]) eq(projectDominoMatchEvents(expiredEvents, viewer, takeover.state), expiredEvents, 'turn-expired is public')
   ok(JSON.stringify(expiredEvents).length > 2, 'serialisable')
 })
 
 // ── [15] Симулации ──────────────────────────────────────────────────────────
 
-type SimStats = { transitions: number; timeouts: number; lateRejected: number; tooEarly: number; deals: number; pauses: number; lastMillisecond: number; maxBytes: number; endedBy: string }
+type SimStats = { transitions: number; timeouts: number; lateRejected: number; tooEarly: number; deals: number; pauses: number; lastMillisecond: number; resumes: number; lateResumes: number; maxBytes: number; endedBy: string }
 
 function simulate(n: 2 | 4, seed: number): SimStats {
   const rng = makeRng(seed * 7 + n)
@@ -845,7 +915,7 @@ function simulate(n: 2 | 4, seed: number): SimStats {
   const roundPauseMs = 1000 + Math.floor(rng() * 6000)
   let state = startDominoMatch({ matchId: `sim-${n}-${seed}`, playerIds: idsFor(n), random, now: T0 + seed, turnSeconds, dealMs, roundPauseMs, targetScore: n === 2 ? 50 : 100 })
   let now = state.updatedAt
-  const stat: SimStats = { transitions: 0, timeouts: 0, lateRejected: 0, tooEarly: 0, deals: 0, pauses: 0, lastMillisecond: 0, maxBytes: bytesOf(state), endedBy: '' }
+  const stat: SimStats = { transitions: 0, timeouts: 0, lateRejected: 0, tooEarly: 0, deals: 0, pauses: 0, lastMillisecond: 0, resumes: 0, lateResumes: 0, maxBytes: bytesOf(state), endedBy: '' }
   // Независим модел на сроковете.
   let model: { kind: string; startedAt: number; turnSeq?: number; expiredAt?: number | null } = { kind: 'deal', startedAt: now }
   const fail = (message: string): never => { throw new Error(`n=${n} seed=${seed}: ${message}`) }
@@ -863,7 +933,8 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     else if (state.phase === 'round-pause') { if (previous.phase !== 'round-pause') model = { kind: 'pause', startedAt: at } }
     else if (previous.phase === 'round-pause') model = { kind: 'deal', startedAt: at }
     else if (label === 'deal-end') model = { kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, expiredAt: null }
-    else if (label === 'timeout') model = { ...model, expiredAt: at }
+    // Етап 3В: timeout-ът довършва хода (нов ход — по общото правило); записано изтичане дава само закъсняло връщане; връщане навреме не пипа срока.
+    else if (label === 'late-resume') model = { ...model, expiredAt: at }
     else if (model.kind === 'turn' && state.round.turnSeq !== model.turnSeq) model = { kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, expiredAt: null }
     const timing = state.timing
     const expected = model.kind === 'none' ? null
@@ -888,7 +959,7 @@ function simulate(n: 2 | 4, seed: number): SimStats {
       // Играч се опитва да играе по време на раздаването.
       if (timing.kind === 'deal' && rng() < 0.2) {
         const attempt = client(state, gameCommand(state, rng), now, state.round.currentPlayerId!)
-        if (attempt.status !== 'rejected' || (attempt.reason !== 'deal-in-progress' && attempt.reason !== 'player-left')) fail('no play during the deal')
+        if (attempt.status !== 'rejected' || (attempt.reason !== 'deal-in-progress' && attempt.reason !== 'player-left' && attempt.reason !== 'bot-controlled')) fail('no play during the deal')
       }
       const at = due!.dueAt + Math.floor(rng() * 400) // таймерът може да закъснее
       if (timing.kind === 'deal') stat.deals += 1
@@ -898,20 +969,42 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     }
     // Ход.
     const mover = state.round.currentPlayerId!
-    if (state.statuses[mover] !== 'active') {
-      const at = now + 1000 + Math.floor(rng() * 1000) // доверен симулатор на бот (стратегията и закъснението са 3Г/3Д)
+    // Закъснели ходове само в половината мачове — другата половина стига до целта.
+    const lateAllowed = seed % 2 === 1
+    if (getDominoBotTurn(state) !== null) {
+      // Място под бот (Етап 3В): временно заместеният понякога се връща (навреме — без нов срок; закъснял — изтичането се записва) или напуска;
+      // иначе — доверен симулатор на бот (стратегията и закъснението са 3Г/3Д). Напусналият — винаги ботът.
+      const roll = rng()
+      if (state.statuses[mover] === 'active' && roll < 0.5 && timing.deadlineAt > now + 1) {
+        const at = now + 1 + Math.floor(rng() * (timing.deadlineAt - now - 1))
+        take(client(state, resumeOf(state, mover), at, mover), at, 'resume')
+        stat.resumes += 1
+        continue
+      }
+      if (state.statuses[mover] === 'active' && roll < 0.6 && lateAllowed) {
+        const at = Math.max(now, timing.deadlineAt) + Math.floor(rng() * 3000)
+        take(client(state, resumeOf(state, mover), at, mover), at, 'late-resume')
+        stat.lateResumes += 1
+        continue
+      }
+      if (state.statuses[mover] === 'active' && roll < 0.63) {
+        const at = now + 1 + Math.floor(rng() * 2000)
+        take(client(state, leaveOf(state, mover), at, mover), at, 'leave')
+        continue
+      }
+      const at = now + 1000 + Math.floor(rng() * 1000)
       take(bot(state, at, rng), at, 'bot')
       continue
     }
     if (timing.expiredAt !== null) {
-      // Изтекъл ход: в 3Б няма поемане от бот — тестовата политика: играчът напуска, мястото се довършва от доверения симулатор.
-      const at = now + 1 + Math.floor(rng() * 2000)
-      take(client(state, leaveOf(state, mover), at, mover), at, 'leave after timeout')
+      // Записано изтичане след закъсняло връщане: дължимият веднага timeout довършва хода с бота (без ново поемане).
+      const late = client(state, gameCommand(state, rng), now)
+      if (late.status !== 'rejected' || late.reason !== 'turn-expired') fail('a human move after a recorded expiry must be refused')
+      take(system(state, timeout(state), now), now, 'timeout')
+      if (state.control[mover] !== 'human') fail('the completion after a late resume keeps the human control')
       continue
     }
     const roll = rng()
-    // Закъснели ходове само в половината мачове — другата половина стига до целта.
-    const lateAllowed = seed % 2 === 1
     const think = roll < 0.85 || (!lateAllowed && roll >= 0.93) ? 1 + Math.floor(rng() * (turnSeconds * 1000 - 2)) : roll < 0.93 ? timing.deadlineAt - 1 - timing.startedAt : turnSeconds * 1000 + Math.floor(rng() * 5000)
     const at = Math.max(now, timing.startedAt + think)
     if (at >= timing.deadlineAt) {
@@ -938,7 +1031,8 @@ check('[15] симулации: 600 пълни мача с изкуствено 
     for (let seed = 1; seed <= 300; seed += 1) results.push(simulate(n, seed))
     const sum = (key: keyof SimStats): number => results.reduce((total, r) => total + (r[key] as number), 0)
     ok(sum('timeouts') > 50 && sum('lastMillisecond') > 50 && sum('tooEarly') > 50, `n=${n}: timeouts ${sum('timeouts')}, last-millisecond moves ${sum('lastMillisecond')}, premature system commands ${sum('tooEarly')}`)
-    console.log(`        ${n} играчи: мачове ${results.length}, преходи ${sum('transitions')}, раздавания ${sum('deals')}, паузи ${sum('pauses')}, записани изтичания ${sum('timeouts')}, отказани закъснели ходове ${sum('lateRejected')}, ходове в последната милисекунда ${sum('lastMillisecond')}, преждевременни системни команди ${sum('tooEarly')}; край по цел ${results.filter((r) => r.endedBy === 'target').length}, последен останал ${results.filter((r) => r.endedBy === 'last-remaining').length}; най-голямо състояние ${Math.max(...results.map((r) => r.maxBytes))} байта`)
+    ok(sum('resumes') > 50 && sum('lateResumes') > 10, `n=${n}: resumes ${sum('resumes')}, late resumes ${sum('lateResumes')}`)
+    console.log(`        ${n} играчи: мачове ${results.length}, преходи ${sum('transitions')}, раздавания ${sum('deals')}, паузи ${sum('pauses')}, изтекли ходове (поемане / довършване) ${sum('timeouts')}, отказани закъснели ходове ${sum('lateRejected')}, ходове в последната милисекунда ${sum('lastMillisecond')}, преждевременни системни команди ${sum('tooEarly')}, връщания ${sum('resumes')}, закъснели връщания ${sum('lateResumes')}; край по цел ${results.filter((r) => r.endedBy === 'target').length}, последен останал ${results.filter((r) => r.endedBy === 'last-remaining').length}; най-голямо състояние ${Math.max(...results.map((r) => r.maxBytes))} байта`)
     all.push(...results)
   }
   eq(all.length, 600)

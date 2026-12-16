@@ -16,6 +16,11 @@
 // Време (Етап 3Б): изгледът носи публичните срокове на сървъра — раздаване, ход (с играча на ход и дали срокът е записан като изтекъл) и
 // пауза — като абсолютни времена на сървъра (`timing`), плюс `turnSeconds`. Клиентът ги ползва само за показване; изгледът не участва в логиката.
 //
+// Управление (Етап 3В): `players[]` носи за всеки участник статуса, управлението ('human' | 'bot'), поколението на управлението (нужно за командата
+// `resume`) и `canResume`. Временно заместеният ('active' + 'bot') ЗАПАЗВА собствената си ръка, но няма действия (докато ботът управлява, човешки
+// игрови команди не се приемат); същото важи за собствен ход със записано изтичане. Доброволно напусналият остава с изгледа на наблюдател.
+// Публичното събитие `control-changed` (поемане или връщане) се изпраща еднакво на всички.
+//
 // Всички резултати са обикновени данни без общи обекти със състоянието (JSON без загуба).
 
 import { createDominoRoundView, projectDominoRoundEvents, type DominoRoundEventView, type DominoRoundView } from './dominoRoundView.js'
@@ -34,7 +39,7 @@ import {
   type DominoMatchState,
 } from './dominoMatch.js'
 import type { DominoMatchEvent, DominoMatchLevelEvent } from './dominoMatchCommands.js'
-import { getDominoPlayerStatus, type DominoRoundAward } from './dominoMatchPlayers.js'
+import { getDominoPlayerControl, getDominoPlayerStatus, type DominoRoundAward } from './dominoMatchPlayers.js'
 import type { DominoRoundSummary } from './dominoScoring.js'
 import { DominoEngineError } from './dominoTiles.js'
 
@@ -59,7 +64,10 @@ export type DominoMatchView = {
   initialPlayerCount: 2 | 4
   /** Натрупаните точки по реда на масата (и на напусналите — като история). */
   scores: DominoMatchScoreEntry[]
-  /** Всички първоначални участници по реда на масата със статус ('active' | 'leaving' | 'eliminated') и точки. */
+  /**
+   * Всички първоначални участници по реда на масата: статус ('active' | 'leaving' | 'eliminated'), управление ('human' | 'bot'), поколение на
+   * управлението, дали може да се върне (временно заместен в незавършен мач) и точки.
+   */
   players: DominoMatchPlayerEntry[]
   /** Защитеният изглед на текущия рунд (при пауза и край с цел — на приключилия; при победа на последния останал по време на рунд — 'abandoned'). */
   round: DominoMatchRoundView
@@ -79,12 +87,20 @@ export type DominoMatchEventView = DominoRoundEventView | DominoMatchLevelEvent
 const ROUND_EVENT_TYPES: readonly string[] = ['tile-placed', 'tile-drawn', 'turn-passed', 'turn-started', 'round-ended']
 
 /**
- * Изгледът на `viewerId`; участник с право да играе → собствена ръка и действия, иначе (или `null`, или напуснал) → само публичното.
+ * Изгледът на `viewerId`; участник с право да играе → собствена ръка и действия (без действия, докато мястото е под бот или собственият ход е
+ * записан като изтекъл), иначе (или `null`, или напуснал) → само публичното.
  */
 export function createDominoMatchView(state: DominoMatchState, viewerId: string | null): DominoMatchView {
   assertDominoMatchState(state)
   const departed = viewerId !== null && getDominoPlayerStatus(state.statuses, viewerId) !== null && getDominoPlayerStatus(state.statuses, viewerId) !== 'active'
-  const roundView = createDominoRoundView(state.round, departed ? null : viewerId)
+  const baseView = createDominoRoundView(state.round, departed ? null : viewerId)
+  const timing = state.timing
+  const expiredOwnTurn = timing !== null && timing.kind === 'turn' && timing.expiredAt !== null && state.round.currentPlayerId === viewerId
+  const botControlled = viewerId !== null && !departed && getDominoPlayerControl(state.control, viewerId) === 'bot'
+  // Временно заместеният вижда ръката си, но не може да действа (първо `resume`); записано изтичане на собствения ход — също без действия.
+  const roundView: DominoRoundView = baseView.own !== null && (botControlled || expiredOwnTurn)
+    ? { ...baseView, own: { hand: baseView.own.hand, actions: { moves: [], draw: null } } }
+    : baseView
   const abandoned = state.phase === 'finished' && state.round.status === 'playing'
   const round: DominoMatchRoundView = abandoned
     ? {
@@ -151,6 +167,8 @@ export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], vi
         return { type: 'deal-ended', roundNo: event.roundNo, turnSeq: event.turnSeq, playerId: event.playerId, deadlineAt: event.deadlineAt }
       case 'turn-expired':
         return { type: 'turn-expired', roundNo: event.roundNo, turnSeq: event.turnSeq, playerId: event.playerId }
+      case 'control-changed':
+        return { type: 'control-changed', playerId: event.playerId, control: event.control, reason: event.reason }
       default:
         throw new DominoEngineError('invalid-input', 'event: unknown event type')
     }

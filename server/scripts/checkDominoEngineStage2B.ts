@@ -397,7 +397,8 @@ const FULL_SET: readonly number[] = Array.from({ length: 28 }, (_unused, index) 
 
 // ── [1] Старт ───────────────────────────────────────────────────────────────
 
-const MATCH_KEYS = ['config', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'timing', 'turnSeq', 'updatedAt']
+// Етап 3В добави `control` и `controlEpoch` (управлението на местата и поколението му).
+const MATCH_KEYS = ['config', 'control', 'controlEpoch', 'formatVersion', 'initialPlayerCount', 'lastRound', 'lastRoundAward', 'matchId', 'phase', 'playerOrder', 'result', 'round', 'roundNo', 'scores', 'statuses', 'timing', 'turnSeq', 'updatedAt']
 
 check('[1] старт с 2 и 4 участници: структура, нулеви точки, цел 50/100, фиксиран ред, пауза 5 s, първият рунд е раздаден по правилата', () => {
   for (const n of [2, 4] as const) {

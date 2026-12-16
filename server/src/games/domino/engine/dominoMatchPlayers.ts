@@ -7,11 +7,38 @@
 //                    при напускане между рундовете, а при победа на последния останал — всички останали).
 // Първоначалният списък и редът на участниците се пазят за целия мач (`playerOrder`); точките на напусналите остават като история.
 //
+// УПРАВЛЕНИЕ (Етап 3В) — отделно от статуса: кой управлява мястото в момента.
+//   • 'human' — реалният играч;
+//   • 'bot'   — ботът: временно заместен участник ('active' + 'bot', запазва правото на връщане, победа и награда) или доброволно
+//               напуснал ('leaving' / 'eliminated' — винаги 'bot', без право на връщане).
+// Всички започват мача като 'active' + 'human'. `controlEpoch` е ПОКОЛЕНИЕТО на управлението на мястото: расте с 1 при всяка смяна
+// (поемане от бот при изтекло време, връщане на човека, напускане на човек). Затова нечетно поколение ⇔ 'bot', четно ⇔ 'human'.
+//
 // Този модул съдържа само данни и чисти помощни функции; преходите са в dominoMatchCommands.ts, а проверката на съгласуваността — в dominoMatch.ts.
 
 import { DominoEngineError } from './dominoTiles.js'
 
 export type DominoPlayerStatus = 'active' | 'leaving' | 'eliminated'
+
+/** Кой управлява мястото (Етап 3В): реалният играч или ботът. Отделно от статуса. */
+export type DominoPlayerControl = 'human' | 'bot'
+
+export const DOMINO_PLAYER_CONTROLS: readonly DominoPlayerControl[] = ['human', 'bot']
+
+/** Управлението по участник (всички първоначални участници). */
+export type DominoPlayerControls = Record<string, DominoPlayerControl>
+
+/** Поколението на управлението по участник: цяло число ≥ 0, расте с 1 при всяка смяна; нечетно ⇔ 'bot'. */
+export type DominoControlEpochs = Record<string, number>
+
+export function isDominoPlayerControl(value: unknown): value is DominoPlayerControl {
+  return value === 'human' || value === 'bot'
+}
+
+/** Управлението, което съответства на поколението: всеки започва като човек (0), всяка смяна обръща управлението. */
+export function dominoControlOfEpoch(epoch: number): DominoPlayerControl {
+  return epoch % 2 === 1 ? 'bot' : 'human'
+}
 
 export const DOMINO_PLAYER_STATUSES: readonly DominoPlayerStatus[] = ['active', 'leaving', 'eliminated']
 
@@ -28,6 +55,12 @@ export type DominoPlayerStatuses = Record<string, DominoPlayerStatus>
 export type DominoRoundAward = { playerId: string | null; points: number; reason: 'winner' | 'tie' | 'departed-winner' }
 
 export type DominoStatusCounts = { active: number; leaving: number; eliminated: number }
+
+/** Управлението на участник; `null`, ако идентификаторът не е участник (безопасно и за име като „__proto__“). */
+export function getDominoPlayerControl(controls: DominoPlayerControls, playerId: unknown): DominoPlayerControl | null {
+  if (typeof playerId !== 'string' || !Object.prototype.hasOwnProperty.call(controls, playerId)) return null
+  return controls[playerId]!
+}
 
 export function isDominoPlayerStatus(value: unknown): value is DominoPlayerStatus {
   return value === 'active' || value === 'leaving' || value === 'eliminated'

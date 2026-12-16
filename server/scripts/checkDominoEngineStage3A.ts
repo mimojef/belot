@@ -1081,6 +1081,7 @@ check('[15] изолация (същите файлове на двигател�
     'dominoChain.ts', 'dominoDeal.ts', 'dominoInvariants.ts', 'dominoLegalMoves.ts', 'dominoOpening.ts', 'dominoRandom.ts', 'dominoTiles.ts', 'index.ts',
     'dominoRound.ts', 'dominoRoundCommands.ts', 'dominoRoundView.ts', 'dominoScoring.ts', 'dominoMatch.ts', 'dominoMatchCommands.ts', 'dominoMatchView.ts',
     'dominoMatchPlayers.ts', 'dominoMatchBot.ts', 'dominoMatchTiming.ts', // Етап 3Б добави само модула за времето
+    'dominoMatchControl.ts', // Етап 3В добави само модула за довършване на хода от бот
   ]
   eq(readdirSync(engineDir).sort(), [...expected].sort(), 'exactly the approved engine files')
   for (const file of ['dominoMatchCommands.ts', 'dominoMatchBot.ts', 'dominoRandom.ts']) {

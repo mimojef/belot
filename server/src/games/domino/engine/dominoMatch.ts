@@ -22,8 +22,13 @@
 // Време (Етап 3Б): `timing` е единственият активен срок (раздаване, ход или пауза; null при край), а `updatedAt` — довереното време на последния
 // приет преход (виж dominoMatchTiming.ts). Конфигурацията включва `turnSeconds` и `dealMs`.
 //
+// Управление (Етап 3В): `control` — кой управлява мястото ('human' | 'bot'), отделно от статуса; `controlEpoch` — поколението на управлението на
+// мястото (расте с 1 при всяка смяна; нечетно ⇔ 'bot'). Всички започват като 'active' + 'human' (поколение 0); 'leaving' и 'eliminated' са винаги
+// 'bot'. Временно заместеният ('active' + 'bot') запазва правото на връщане, победа и награда. Управлението се запазва между рундовете и
+// замръзва при края на мача (запазва се такова, каквото е било в момента на приключването).
+//
 // Формат: `formatVersion` е 1 и в Етап 2В. Състоянието на мача не е записвано никъде преди Етап 4 (няма persistence), затова полетата `statuses` и
-// `lastRoundAward` са част от формат 1; състояние от Етап 2Б без тях се отказва като повредено.
+// `lastRoundAward` (2В), `timing` и `updatedAt` (3Б), `control` и `controlEpoch` (3В) са част от формат 1; състояние без тях се отказва като повредено.
 //
 // Какво проверява `findDominoMatchViolations` (проверимо от самия snapshot): структурата, 2 или 4 различни участници, фиксираната
 // конфигурация, ключовете и стойностите на точките и статусите, съответствието фаза ↔ рунд ↔ обобщение ↔ начисляване ↔ крайен резултат, номерата на
@@ -33,7 +38,9 @@
 // на мача и конфигурацията (всяка валидна стойност е допустима), точките преди последния рунд и дали точките на последния рунд са
 // включени точно веднъж (проверява се само долната граница `точки ≥ начислените`), точките на играчите без победа, кои плочки са били
 // раздадени в миналите рундове, опаковането на скритите плочки между скритите места на текущия рунд (като в 1В), започващият на рунд,
-// който е прекъснат от победа на последния останал, и кои точно участници са напуснали в кой момент.
+// който е прекъснат от победа на последния останал, и кои точно участници са напуснали в кой момент. Етап 3В: за управлението се проверяват
+// стойностите, съответствието с четността на поколението и „напуснал ⇒ бот“; не се извежда колко пъти точно е сменяно управлението (само
+// четността) и кога — поколението е брояч, който пази преходът.
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH, assertValidDominoPlayerIds } from './dominoDeal.js'
 import { determineDominoOpening } from './dominoOpening.js'
@@ -55,10 +62,15 @@ import {
 } from './dominoMatchTiming.js'
 import {
   countDominoStatuses,
+  dominoControlOfEpoch,
   getDominoPlayerStatus,
+  isDominoPlayerControl,
   isDominoPlayerStatus,
   isDominoSubsequence,
   resolveDominoNextStarter,
+  type DominoControlEpochs,
+  type DominoPlayerControl,
+  type DominoPlayerControls,
   type DominoPlayerStatus,
   type DominoPlayerStatuses,
   type DominoRoundAward,
@@ -98,6 +110,10 @@ export type DominoMatchState = {
   scores: Record<string, number>
   /** Кой още има право да печели мача ('active'), кой довършва рунда чрез бот ('leaving') и кой е извън мача ('eliminated'). */
   statuses: DominoPlayerStatuses
+  /** Кой управлява мястото в момента ('human' | 'bot'), отделно от статуса (Етап 3В). 'leaving' и 'eliminated' са винаги 'bot'. */
+  control: DominoPlayerControls
+  /** Поколението на управлението по място: расте с 1 при всяка смяна (нечетно ⇔ 'bot'); обвързва timeout, бот командите и връщането (Етап 3В). */
+  controlEpoch: DominoControlEpochs
   phase: DominoMatchPhase
   /** Номерът на текущия (или последния приключил) рунд; расте монотонно с 1. */
   roundNo: number
@@ -139,9 +155,14 @@ export type DominoMatchStartInput = {
 export type DominoMatchViolationCode = 'match-structure' | 'match-players' | 'match-config' | 'match-scores' | 'match-phase' | 'match-round' | 'match-summary' | 'match-result' | 'match-timing'
 export type DominoMatchViolation = { code: DominoMatchViolationCode; message: string }
 export type DominoMatchScoreEntry = { playerId: string; score: number }
-export type DominoMatchPlayerEntry = { playerId: string; status: DominoPlayerStatus; score: number }
+/**
+ * Публичните данни на участник (за изгледа): статус, управление, поколение на управлението (нужно за командата за връщане), дали може да
+ * се върне (временно заместен в незавършен мач) и точки.
+ */
+export type DominoMatchPlayerEntry = { playerId: string; status: DominoPlayerStatus; control: DominoPlayerControl; controlEpoch: number; canResume: boolean; score: number }
 
-const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
+const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'control', 'controlEpoch', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
+const START_INPUT_KEYS: readonly string[] = ['matchId', 'playerIds', 'targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs', 'now', 'random']
 const CONFIG_KEYS = ['targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs'] as const
 const RESULT_KEYS = ['winnerId', 'reason'] as const
 const AWARD_KEYS = ['playerId', 'points', 'reason'] as const
@@ -160,10 +181,12 @@ export function defaultDominoTargetScore(playerCount: number): number {
 /**
  * Започва мач: фиксира участниците, конфигурацията и началните точки (0) и раздава първия рунд — по правилото за първия рунд
  * (най-голяма двойна, иначе най-голям сбор, иначе по-голяма единична стойност; купчината не участва; началната плочка е задължителна).
- * Всички участници са 'active'. Невалиден вход (1 или 3 участници, повтарящи се или невалидни идентификатори, невалидна цел) → 'invalid-input'.
+ * Всички участници са 'active' + 'human' (поколение на управлението 0): мач не може да започне с ботове — входът няма такова поле, а всяко непознато
+ * поле (напр. `control`, `bots`) е 'invalid-input'. Невалиден вход (1 или 3 участници, повтарящи се или невалидни идентификатори, невалидна цел) → 'invalid-input'.
  */
 export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState {
   if (!isRecord(input)) throw new DominoEngineError('invalid-input', 'input: expected an object')
+  if (Object.keys(input).some((key) => !START_INPUT_KEYS.includes(key))) throw new DominoEngineError('invalid-input', 'input: unexpected field (a match starts with human players only)')
   const matchId: unknown = input.matchId
   const playerIds: unknown = input.playerIds
   const targetScore: unknown = input.targetScore
@@ -192,6 +215,8 @@ export function startDominoMatch(input: DominoMatchStartInput): DominoMatchState
     config,
     scores: Object.fromEntries(playerIds.map((playerId) => [playerId, 0])),
     statuses: Object.fromEntries(playerIds.map((playerId) => [playerId, 'active' as DominoPlayerStatus])),
+    control: Object.fromEntries(playerIds.map((playerId) => [playerId, 'human' as DominoPlayerControl])),
+    controlEpoch: Object.fromEntries(playerIds.map((playerId) => [playerId, 0])),
     phase: 'round-active',
     roundNo: 1,
     turnSeq: round.turnSeq,
@@ -237,6 +262,8 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     // fromEntries: безопасно и за име на участник като „__proto__“.
     scores: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.scores[playerId]!])),
     statuses: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.statuses[playerId]!])),
+    control: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.control[playerId]!])),
+    controlEpoch: Object.fromEntries(state.playerOrder.map((playerId) => [playerId, state.controlEpoch[playerId]!])),
     phase: state.phase,
     roundNo: state.roundNo,
     turnSeq: state.turnSeq,
@@ -259,9 +286,24 @@ export function listDominoMatchScores(state: DominoMatchState): DominoMatchScore
   return state.playerOrder.map((playerId) => ({ playerId, score: state.scores[playerId]! }))
 }
 
-/** Участниците по реда на масата със статус и точки (за изглед). Предполага валидно състояние. */
+/** Участниците по реда на масата със статус, управление и точки (за изглед). Предполага валидно състояние. */
 export function listDominoMatchPlayers(state: DominoMatchState): DominoMatchPlayerEntry[] {
-  return state.playerOrder.map((playerId) => ({ playerId, status: state.statuses[playerId]!, score: state.scores[playerId]! }))
+  return state.playerOrder.map((playerId) => ({
+    playerId,
+    status: state.statuses[playerId]!,
+    control: state.control[playerId]!,
+    controlEpoch: state.controlEpoch[playerId]!,
+    canResume: canDominoPlayerResume(state, playerId),
+    score: state.scores[playerId]!,
+  }))
+}
+
+/**
+ * Дали участникът може да си върне управлението (Етап 3В): временно заместен ('active' + 'bot') в незавършен мач. Доброволно напусналите и
+ * елиминираните нямат право на връщане; след края на мача управлението е замразено. Предполага валидно състояние.
+ */
+export function canDominoPlayerResume(state: DominoMatchState, playerId: string): boolean {
+  return state.phase !== 'finished' && getDominoPlayerStatus(state.statuses, playerId) === 'active' && state.control[playerId] === 'bot'
 }
 
 /**
@@ -299,7 +341,7 @@ type AddViolation = (code: DominoMatchViolationCode, message: string) => void
 function inspectMatch(input: unknown, add: AddViolation): void {
   if (!isRecord(input)) return add('match-structure', 'match: expected an object')
   if (!hasExactKeys(input, MATCH_KEYS)) return add('match-structure', 'match: unexpected or missing fields')
-  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result, timing, updatedAt } = input
+  const { formatVersion, matchId, playerOrder, initialPlayerCount, config, scores, statuses, control, controlEpoch, phase, roundNo, turnSeq, round, lastRound, lastRoundAward, result, timing, updatedAt } = input
 
   if (formatVersion !== DOMINO_MATCH_FORMAT_VERSION) add('match-structure', `formatVersion: expected ${DOMINO_MATCH_FORMAT_VERSION}`)
   if (!isValidMatchId(matchId)) add('match-structure', 'matchId: expected a non-empty string of limited length')
@@ -348,6 +390,28 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     else status = statuses as DominoPlayerStatuses
   }
   const counts = order !== null && status !== null ? countDominoStatuses(order, status) : null
+
+  // Управление (Етап 3В): отделно от статуса; поколението расте с 1 при всяка смяна, затова нечетно ⇔ 'bot'.
+  let controls: DominoPlayerControls | null = null
+  if (!isRecord(control)) add('match-players', 'control: expected an object')
+  else if (order !== null) {
+    const keys = Object.keys(control)
+    if (keys.length !== order.length || keys.some((key) => !order.includes(key))) add('match-players', 'control: the players must match playerOrder exactly')
+    else if (order.some((id) => !isDominoPlayerControl(control[id]))) add('match-players', 'control: expected "human" or "bot"')
+    else controls = control as DominoPlayerControls
+  }
+  if (!isRecord(controlEpoch)) add('match-players', 'controlEpoch: expected an object')
+  else if (order !== null) {
+    const keys = Object.keys(controlEpoch)
+    if (keys.length !== order.length || keys.some((key) => !order.includes(key))) add('match-players', 'controlEpoch: the players must match playerOrder exactly')
+    else if (order.some((id) => !isIntBetween(controlEpoch[id], 0, Number.MAX_SAFE_INTEGER))) add('match-players', 'controlEpoch: expected non-negative integers')
+    else if (controls !== null && order.some((id) => dominoControlOfEpoch(controlEpoch[id] as number) !== controls![id])) {
+      add('match-players', 'controlEpoch: every seat starts with a human and each change flips the control (odd generation ⇔ bot)')
+    }
+  }
+  if (controls !== null && status !== null && order !== null && order.some((id) => status[id] !== 'active' && controls![id] !== 'bot')) {
+    add('match-players', 'control: a player who has left is always played by the bot')
+  }
 
   // Рунд.
   let currentRound: DominoRoundState | null = null
@@ -457,6 +521,11 @@ function inspectMatch(input: unknown, add: AddViolation): void {
     dealMs: configRecord !== null && isIntBetween(configRecord.dealMs, 1, DOMINO_MAX_DEAL_MS) ? configRecord.dealMs : null,
     roundPauseMs: configRecord !== null && isIntBetween(configRecord.roundPauseMs, 1, DOMINO_MAX_ROUND_PAUSE_MS) ? configRecord.roundPauseMs : null,
   }, (message) => add('match-timing', message))
+  // Записано изтичане без поемане (Етап 3В) има само след закъсняло връщане на собствения ход: мястото е под човек (или напуснал след това).
+  if (isRecord(timing) && timing.kind === 'turn' && timing.expiredAt !== null && currentRound !== null && status !== null && controls !== null) {
+    const onTurn = currentRound.currentPlayerId
+    if (onTurn !== null && status[onTurn] === 'active' && controls[onTurn] !== 'human') add('match-timing', 'timing.expiredAt: a recorded expiry belongs to a seat under human control (a timeout of a human seat is taken over at once)')
+  }
 
   // Резултат на мача и точките спрямо целта.
   let outcome: DominoMatchResult | null = null

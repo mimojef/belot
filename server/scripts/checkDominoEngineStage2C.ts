@@ -440,7 +440,7 @@ check('[1] начално състояние: всички участници с
     eq(getDominoBotTurn(state), null, 'nobody has left: no seat is played by the bot')
     eq(createDominoStartNextRoundCommand(state), null)
     const view = createDominoMatchView(state, idsFor(n)[0]!)
-    eq(view.players, idsFor(n).map((playerId) => ({ playerId, status: 'active', score: 0 })))
+    eq(view.players, idsFor(n).map((playerId) => ({ playerId, status: 'active', control: 'human', controlEpoch: 0, canResume: false, score: 0 }))) // control — Етап 3В
     eq([view.lastRoundAward, view.result, view.pause], [null, null, null])
     // Състояние от Етап 2Б (без статуси и начисляване) не се приема като валидно.
     const old = json(state) as Obj
@@ -972,7 +972,8 @@ check('[9] напускане между рундовете: веднага ел
     const expectedStarter = oracleStarter(ids, summary.nextStarter.playerId, (id) => id !== leaver)
     eq(result.events, [{ type: 'player-left', playerId: leaver, status: 'eliminated', nextStarterId: expectedStarter }])
     eq(createDominoMatchView(after, null).pause!.nextStarterId, expectedStarter)
-    eq(createDominoMatchView(after, null).players.find((player) => player.playerId === leaver), { playerId: leaver, status: 'eliminated', score: before.scores[leaver]! })
+    // Етап 3В: напусналият е винаги под бот (смяна от човек → поколение 1) и няма право на връщане.
+    eq(createDominoMatchView(after, null).players.find((player) => player.playerId === leaver), { playerId: leaver, status: 'eliminated', control: 'bot', controlEpoch: 1, canResume: false, score: before.scores[leaver]! })
     if (winner !== null && (summary.result as { awardedPoints: number }).awardedPoints > 0) withPoints += 1
     eq(getDominoBotTurn(after), null, 'no bot in a pause')
     // Следващият рунд: без бот и без напусналия.
@@ -1493,7 +1494,10 @@ check('[16] защитени изгледи: напусналият вижда �
       eq(Object.keys(view).sort(), MATCH_VIEW_KEYS, `${name}: the match view has only the whitelisted fields`)
       eq(Object.keys(view.round).sort(), ROUND_VIEW_KEYS, `${name}: the round view has only the whitelisted fields`)
       eq(json(view), view, `${name}: plain JSON`)
-      eq(view.players, state.playerOrder.map((playerId) => ({ playerId, status: state.statuses[playerId], score: state.scores[playerId] })))
+      eq(view.players, state.playerOrder.map((playerId) => ({
+        playerId, status: state.statuses[playerId], control: state.control[playerId], controlEpoch: state.controlEpoch[playerId], // Етап 3В
+        canResume: state.phase !== 'finished' && state.statuses[playerId] === 'active' && state.control[playerId] === 'bot', score: state.scores[playerId],
+      })))
       eq(view.scores, state.playerOrder.map((playerId) => ({ playerId, score: state.scores[playerId] })))
       eq(view.result, state.result)
       const status = viewer === null ? null : state.statuses[viewer] ?? null
