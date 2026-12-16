@@ -1,5 +1,5 @@
 /**
- * checkDominoEngineStage2C — Етап 2В на Домино: доброволно напускане, довършване на рунда от доверен бот, елиминиране, продължаване с трима и
+ * checkDominoEngineStage2C — Етап 2В на Домино: доброволно напускане, довършване на рунда от бот, елиминиране, продължаване с трима и
  * двама участници, победа на последния останал, започващ след елиминиране, защитени изгледи и инварианти (чиста логика).
  *
  *   [1]  Начално състояние: всички 'active'; формат; състояние без статуси е повредено
@@ -14,7 +14,7 @@
  *   [10] Започващ след елиминиране: всички комбинации (предвиден × елиминирани), прескачане на няколко места
  *   [11] Цел и натрупани точки: целта и `initialPlayerCount` не се променят; точките на напусналите са история и не се прехвърлят
  *   [12] Отказани команди: повторено напускане, непознат профил, „връщане“, човешки ход след напускане, неправилни форми, подправени полета
- *   [13] Защита на доверените бот действия: само от `createDominoTrustedBotCommand`; нито поле, нито копие, JSON, наследник или прокси
+ *   [13] Няма канал за единично действие на бот (Етап 3Д): ботът играе само през turn-timeout / bot-act; нито поле, нито копие, JSON, наследник или прокси не дава привилегия
  *   [14] След края на мача нищо няма ефект (и ботът), победителят не се променя
  *   [15] JSON възстановяване, замразени входове и детерминираност във всички фази
  *   [16] Защитени изгледи и проекция на събитията: напусналият е наблюдател; близнаци; без разкриване на скритото
@@ -25,7 +25,7 @@
  *
  * Оракулът е НЕЗАВИСИМ: собствена таблица на двойките, собствена формула за точките на рунда (последна плочка: сборът на противниците; блокиране: общ
  * сбор − 2 × най-малкия; равенство за най-малкия → без победител), собствено правило за започващия (завъртане на списъка от предвидения) и собствен
- * модел на статусите и точките. Ботът в тестовете е ДОВЕРЕН СИМУЛАТОР (избира произволен позволен ход от изгледа на мястото си) — не е продуктова стратегия.
+ * модел на статусите и точките. Ботът в тестовете е ДОВЕРЕН СИМУЛАТОР (инжектиран през env.botStrategy: избира произволен позволен ход от изгледа на мястото си) — не е продуктова стратегия.
  * Всички случайни избори са с фиксирано семе.
  *
  * Пускане: npm run check:domino-engine-stage2c (от папка server)
@@ -40,29 +40,29 @@ import {
   DominoEngineError,
   applyDominoClientCommand,
   applyDominoSystemCommand,
-  applyDominoTrustedBotCommand,
   assertDominoMatchState,
+  chooseDominoFallbackBotDecision,
   computeDominoTurnOptions,
   createDominoMatchView,
+  createDominoRoundView,
   createDominoStartNextRoundCommand,
-  createDominoTrustedBotCommand,
   findDominoMatchViolations,
-  getDominoBotTurn,
-  isDominoTrustedBotCommand,
   projectDominoMatchEvents,
   resolveDominoNextStarterOfMatch,
   startDominoMatch,
   type DominoBotDecision,
+  type DominoBotStrategy,
   type DominoMatchCommandResult,
   type DominoMatchEnv,
   type DominoMatchStartInput,
-  type DominoTrustedBotCommand,
   type DominoMatchEvent,
   type DominoMatchState,
   type DominoRandomSource,
   type DominoRoundState,
 } from '../src/games/domino/engine/index.js'
+import * as engineApi from '../src/games/domino/engine/index.js'
 import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js' // Етап 3А: тестовият източник е извън двигателя
+import { FALLBACK_STRATEGY, commandOfDecision, dueBotAct, getTestBotTurn, randomViewStrategy, runBotAct } from './dominoTestBot.js' // Етап 3Д: ботът играе само през bot-act
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
@@ -233,14 +233,23 @@ function commandFromView(view: { turn: { roundNo: number; turnSeq: number; step:
   return { type: 'draw', ...base, slotId: pick(actions.draw!.slotIds, rng) }
 }
 
-/** Решението на доверения симулатор на бот: САМО действието от командата (без мач, участник и идентичност — тях фабриката взема от състоянието). */
-function decisionOf(command: Obj): DominoBotDecision {
-  if (command.type === 'draw') return { action: 'draw', slotId: command.slotId as string }
-  return command.end === undefined ? { action: 'place', tile: command.tile as number } : { action: 'place', tile: command.tile as number, end: command.end as 'left' | 'right' }
+/**
+ * Човешкият ход, изигран със СЪЩИТЕ решения като на бота (Етап 3Д): действията на стратегията, едно по едно, като клиентски команди до края
+ * на хода на мястото. Еквивалентността „ботът играе като човек“ е: цял ход на бота = същата последователност от човешки действия.
+ */
+function humanTurnWith(state: DominoMatchState, strategy: DominoBotStrategy): { state: DominoMatchState; events: DominoMatchEvent[] } {
+  const playerId = state.round.currentPlayerId!
+  const turnSeq = state.round.turnSeq
+  let current = state
+  const events: DominoMatchEvent[] = []
+  for (let guard = 0; guard < 20 && current.phase === 'round-active' && current.round.turnSeq === turnSeq; guard += 1) {
+    const view = createDominoRoundView(current.round, playerId)
+    const outcome = accepted(applyAsRuntime(current, commandOfDecision(view, strategy(view) as DominoBotDecision), { random: seeded(1) }), 'human turn with the bot decisions')
+    events.push(...outcome.events)
+    current = outcome.state
+  }
+  return { state: current, events }
 }
-
-/** Доверена команда на бот за мястото на ход в `state` (Етап 3А: фабриката приема само решението и взема останалото от състоянието). */
-const botCommand = (state: DominoMatchState, command: Obj) => createDominoTrustedBotCommand(state, decisionOf(command))
 
 function accepted(result: DominoMatchCommandResult, message = 'command'): Extract<DominoMatchCommandResult, { status: 'accepted' }> {
   if (result.status !== 'accepted') throw new Error(`${message}: rejected (${result.reason}: ${result.message})`)
@@ -270,12 +279,12 @@ function systemNow(state: unknown): number {
   return Math.max(nextNow(state), due)
 }
 
-/** Доверен канал на бота с изкуствено време (Етап 3Б: контекстът е { now }). */
-function botApply(state: DominoMatchState, command: unknown): DominoMatchCommandResult {
-  // Етап 3Г: runtime подава действието на бота не по-рано от срока му за хода (`timing.botActionAt`).
-  const timing = typeof state === 'object' && state !== null ? (state as { timing?: { botActionAt?: unknown } | null }).timing : null
-  const due = timing !== null && timing !== undefined && typeof timing.botActionAt === 'number' ? timing.botActionAt : 0
-  return applyDominoTrustedBotCommand(state, command, { now: Math.max(nextNow(state), due) })
+/**
+ * Ботът довършва ЦЕЛИЯ си ход чрез дължимото `bot-act` (Етап 3Д: няма единично действие на бот). Runtime го подава не по-рано от срока на бота за хода
+ * (`timing.botActionAt`). `strategy` е инжектиран ДОВЕРЕН СИМУЛАТОР (произволен позволен избор) — не продуктовата стратегия.
+ */
+function botApply(state: DominoMatchState, strategy?: DominoBotStrategy): DominoMatchCommandResult {
+  return runBotAct(state, strategy)
 }
 
 /** Runtime на времето: завършва сървърния интервал за раздаване точно в края му (deal-end). */
@@ -367,13 +376,13 @@ class Game {
     this.states.push(outcome.state)
     return outcome.events
   }
-  /** Един ход: човек, а на мястото на напусналия — доверен бот. */
+  /** Един ход: човек (едно действие), а на мястото на напусналия — бот (цял ход през `bot-act`, с доверен симулатор). */
   step(): DominoMatchEvent[] {
-    const command = nextGameCommand(this.state, this.rng)
-    if (getDominoBotTurn(this.state) !== null) {
+    if (getTestBotTurn(this.state) !== null) {
       this.botCommands += 1
-      return this.take(botApply(this.state, botCommand(this.state, command)), 'bot step')
+      return this.take(botApply(this.state, randomViewStrategy(this.rng)), 'bot step')
     }
+    const command = nextGameCommand(this.state, this.rng)
     return this.take(applyAsRuntime(this.state, command, { random: this.random }), 'step')
   }
   stepUntil(predicate: (state: DominoMatchState) => boolean, limit = 400): void {
@@ -442,7 +451,7 @@ check('[1] начално състояние: всички участници с
     eq(Object.keys(state.statuses), idsFor(n), 'one status per player, in table order')
     eq([state.lastRound, state.lastRoundAward, state.result, state.formatVersion, state.initialPlayerCount], [null, null, null, 1, n])
     eq(findDominoMatchViolations(state), [])
-    eq(getDominoBotTurn(state), null, 'nobody has left: no seat is played by the bot')
+    eq(getTestBotTurn(state), null, 'nobody has left: no seat is played by the bot')
     eq(createDominoStartNextRoundCommand(state), null)
     const view = createDominoMatchView(state, idsFor(n)[0]!)
     eq(view.players, idsFor(n).map((playerId) => ({ playerId, status: 'active', control: 'human', controlEpoch: 0, canResume: false, resumePending: false, score: 0 }))) // control — Етап 3В; resumePending — Етап 3Г
@@ -542,15 +551,15 @@ check('[3] четирима: напускане в рунд → leaving; рък�
       eq(result.events, [{ type: 'player-left', playerId: leaver, status: 'leaving', nextStarterId: null }])
       eq(findDominoMatchViolations(after), [])
       eq(after.playerOrder, ids, 'the original list and order are kept')
-      const botTurn = getDominoBotTurn(after)
+      const botTurn = getTestBotTurn(after)
       if (before.round.currentPlayerId === leaver) {
         onTurn += 1
         ok(botTurn !== null && botTurn.playerId === leaver, 'the bot must act for the leaver')
         eq(botTurn!.view.own!.hand, before.round.hands[leaver], 'the bot sees exactly the seat\'s own hand')
-        // Еквивалентност: същата команда от човек (преди напускането) и от бота (след него) дават един и същи рунд.
+        // Еквивалентност (Етап 3Д): целият ход на бота (`bot-act`) е същата последователност от действия, както ако човекът (преди напускането) ги беше изиграл.
         const command = nextGameCommand(before, makeRng(leaverIndex + 1))
-        const human = accepted(applyAsRuntime(before, command, { random: seeded(1) }))
-        const bot = accepted(botApply(after, botCommand(after, command)))
+        const human = humanTurnWith(before, randomViewStrategy(makeRng(leaverIndex + 1)))
+        const bot = accepted(botApply(after, randomViewStrategy(makeRng(leaverIndex + 1))))
         // Рундът и събитията на рунда са еднакви ВИНАГИ (и когато ходът приключва рунда: тогава се различава само начисляването по статуса).
         equivalent += 1
         eq(canon(bot.state.round), canon(human.state.round), 'the bot move has exactly the effect of the human move')
@@ -592,22 +601,23 @@ check('[4] напускане на играч на ход, извън хода �
   const after = accepted(applyAsRuntime(before, leaveOf(mover))).state
   eq(after.statuses[mover], 'leaving')
   eq(canon(after.round), canon(before.round), 'the unfinished draw is untouched')
-  const turn = getDominoBotTurn(after)!
+  const turn = getTestBotTurn(after)!
   eq(turn.view.turn, { roundNo: before.round.roundNo, turnSeq: before.round.turnSeq, step: before.round.step }, 'the identity of the turn is unchanged')
-  // Ботът довършва: същата команда от човека преди напускането и от бота след него дават същото.
+  // Ботът довършва: целият ход през `bot-act` дава същото като същите действия на човека преди напускането.
   const command = nextGameCommand(before, makeRng(4))
-  const human = accepted(applyAsRuntime(before, command, { random: seeded(1) }))
-  const trusted = botCommand(after, command)
-  eq([trusted.roundNo, trusted.turnSeq, trusted.step, trusted.playerId], [before.round.roundNo, before.round.turnSeq, before.round.step, mover], 'the factory takes the identity of the unfinished draw from the state')
-  const bot = accepted(botApply(after, trusted))
+  const human = humanTurnWith(before, randomViewStrategy(makeRng(4)))
+  const due = dueBotAct(after)!
+  eq([due.command.roundNo, due.command.turnSeq, due.command.playerId], [before.round.roundNo, before.round.turnSeq, mover], 'the due bot-act takes the identity of the unfinished turn from the state')
+  const bot = accepted(botApply(after, randomViewStrategy(makeRng(4))))
   eq(canon(bot.state.round), canon(human.state.round))
-  // Изпълнената доверена команда не важи повторно: идентичността ѝ вече е приета (или ходът е минал).
-  ok(['duplicate-command', 'stale-command'].includes(rejected(botApply(bot.state, trusted)).reason), 'a played trusted command is no longer valid')
+  // Изпълненото `bot-act` не важи повторно: ходът вече е минал (или рундът е приключил).
+  const replay = applyDominoSystemCommand(bot.state, due.command, { now: bot.state.updatedAt + 1 })
+  ok(['stale-command', 'round-pause', 'match-finished'].includes(rejected(replay).reason), 'a played bot-act is no longer valid')
   // Извън хода: напуска играч, чийто ред още не е дошъл — ходът на другия остава непроменен.
   const other = before.round.playerOrder.find((id) => id !== mover && before.statuses[id] === 'active')!
   const quiet = accepted(applyAsRuntime(before, leaveOf(other))).state
   eq(quiet.round.currentPlayerId, mover)
-  eq(getDominoBotTurn(quiet), null, 'the player on turn is still a human')
+  eq(getTestBotTurn(quiet), null, 'the player on turn is still a human')
   const moved = accepted(applyAsRuntime(quiet, command, { random: seeded(1) })).state
   ok(moved.round.turnSeq >= quiet.round.turnSeq && moved.statuses[other] === 'leaving', 'the player on turn moves normally while another has left')
   // Когато редът на напусналия дойде, ботът е на ход.
@@ -619,7 +629,7 @@ check('[4] напускане на играч на ход, извън хода �
   g2.leave(other)
   for (let guard = 0; guard < 400 && g2.state.phase === 'round-active' && g2.state.round.currentPlayerId !== other; guard += 1) g2.step()
   eq(g2.state.phase, 'round-active', 'the leaver\'s turn came before the end of the round')
-  eq(getDominoBotTurn(g2.state)!.playerId, other, 'the leaver\'s turn came: the bot acts')
+  eq(getTestBotTurn(g2.state)!.playerId, other, 'the leaver\'s turn came: the bot acts')
   const turnBefore = g2.state.round.turnSeq
   g2.step()
   ok(g2.state.round.turnSeq > turnBefore || g2.state.round.step > 0 || g2.state.phase !== 'round-active', 'the bot acted on the leaver\'s turn')
@@ -668,7 +678,7 @@ check('[5] бот довършва рунда на напусналия → ел
   eq(r2.round.turnSeq, turnSeqAfterRound1 + 1, 'turnSeq continues monotonically')
   eq(r2.round.mandatoryTile, null)
   eq(r2.round.starterId, oracleStarter(ids, summary.nextStarter.playerId, (id) => id !== 'bob'))
-  eq(getDominoBotTurn(r2), null, 'nobody is played by a bot in the new round')
+  eq(getTestBotTurn(r2), null, 'nobody is played by a bot in the new round')
   // Втори напуснал: четирима → трима → двама.
   for (let i = 0; i < 5; i += 1) game.step()
   game.leave('cid')
@@ -980,12 +990,12 @@ check('[9] напускане между рундовете: веднага ел
     // Етап 3В: напусналият е винаги под бот (смяна от човек → поколение 1) и няма право на връщане.
     eq(createDominoMatchView(after, null).players.find((player) => player.playerId === leaver), { playerId: leaver, status: 'eliminated', control: 'bot', controlEpoch: 1, canResume: false, resumePending: false, score: before.scores[leaver]! })
     if (winner !== null && (summary.result as { awardedPoints: number }).awardedPoints > 0) withPoints += 1
-    eq(getDominoBotTurn(after), null, 'no bot in a pause')
+    eq(getTestBotTurn(after), null, 'no bot in a pause')
     // Следващият рунд: без бот и без напусналия.
     const next = accepted(applyAsRuntime(after, createDominoStartNextRoundCommand(after)!, { random: seeded(seed) })).state
     eq(next.round.playerOrder, ids.filter((id) => id !== leaver))
     eq(next.round.starterId, expectedStarter)
-    eq(getDominoBotTurn(next), null, 'the eliminated player is not played by a bot in the next round')
+    eq(getTestBotTurn(next), null, 'the eliminated player is not played by a bot in the next round')
     eq(next.scores, before.scores)
     // Игрови команда от елиминирания в паузата и в новия рунд — отказана.
     const dead = { type: 'place', playerId: leaver, roundNo: next.roundNo, turnSeq: next.round.turnSeq, step: 0, tile: next.round.hands[expectedStarter]![0]! }
@@ -1166,7 +1176,7 @@ check('[12] отказани команди: повторено напускан
   for (const context of [null, undefined, 5, 'ann', {}, { actorId: '' }, { actorId: '   ' }, { actorId: 5 }, { actorId: 'x'.repeat(129) }, { actorId: 'ann', random: 1 }]) {
     throwsEngine(() => applyDominoClientCommand(left, { ...leaveOf('ann'), matchId: left.matchId }, context as never), 'invalid-input', `a broken client context ${JSON.stringify(context) ?? String(context)}`)
   }
-  // Невалидна последователност и за бота: доверена команда от по-късен ход върху по-ранно състояние, повторена команда.
+  // Невалидна последователност и за бота: `bot-act` от по-късен ход върху по-ранно състояние, повторено `bot-act`.
   const seq = new Game(4, 62, { target: UNLIMITED })
   seq.stepUntil((state) => state.round.chain.ends !== null)
   const order = seq.state.round.playerOrder
@@ -1174,17 +1184,21 @@ check('[12] отказани команди: повторено напускан
   seq.leave(ahead) // напуска играчът след текущия — още не е на ход
   const earlier = seq.state
   seq.stepUntil((state) => state.round.currentPlayerId === ahead)
-  eq(getDominoBotTurn(seq.state)!.playerId, ahead, 'the leaver\'s turn came')
+  eq(getTestBotTurn(seq.state)!.playerId, ahead, 'the leaver\'s turn came')
   const later = seq.state
-  const trustedLater = botCommand(later, nextGameCommand(later, makeRng(2)))
-  eq(rejected(botApply(earlier, trustedLater)).reason, 'future-command', 'a trusted command of a later turn on an earlier state')
-  const played = accepted(botApply(later, trustedLater)).state
-  eq(rejected(botApply(played, trustedLater)).reason, 'duplicate-command', 'the same bot command twice')
+  const dueLater = dueBotAct(later)!
+  eq(rejected(applyDominoSystemCommand(earlier, dueLater.command, { now: dueLater.now })).reason, 'future-command', 'a bot-act of a later turn on an earlier state')
+  const played = accepted(botApply(later, randomViewStrategy(makeRng(2)))).state
+  ok(['stale-command', 'round-pause', 'match-finished'].includes(rejected(applyDominoSystemCommand(played, dueLater.command, { now: played.updatedAt + 1 })).reason), 'the same bot-act twice')
 })
 
-// ── [13] Защита на доверените бот действия ──────────────────────────────────
+// ── [13] Единственият механизъм за ход на бот ───────────────────────────────
 
-check('[13] доверени бот действия: само от createDominoTrustedBotCommand, само за напуснало място; поле, копие, JSON, наследник и прокси не стават доверени', () => {
+check('[13] няма канал за единично действие на бот (Етап 3Д): ботът играе само през turn-timeout / bot-act; поле, копие, JSON, наследник и прокси не дават привилегия', () => {
+  // Премахнатите имена не са част от интерфейса на двигателя.
+  for (const name of ['applyDominoTrustedBotCommand', 'createDominoTrustedBotCommand', 'isDominoTrustedBotCommand', 'getDominoTrustedBotCommandControlEpoch', 'getDominoBotTurn']) {
+    ok(!(name in engineApi), `${name} is not exported any more`)
+  }
   const game = new Game(4, 71, { target: UNLIMITED })
   game.stepUntil((state) => state.round.chain.ends !== null && state.round.currentPlayerId !== 'bob')
   game.leave('bob')
@@ -1192,69 +1206,84 @@ check('[13] доверени бот действия: само от createDomino
   ok(game.state.phase === 'round-active' && game.state.round.currentPlayerId === 'bob', 'it is the leaver\'s turn')
   const state = game.state
   const before = canon(state)
-  const turn = getDominoBotTurn(state)!
+  const turn = getTestBotTurn(state)!
   eq(turn.playerId, 'bob')
   const raw = commandFromView(turn.view, makeRng(9))
-  const trusted = botCommand(state, raw)
-  ok(isDominoTrustedBotCommand(trusted) && Object.isFrozen(trusted), 'a genuine trusted command is recognised and frozen')
-  eq(canon(trusted), canon({ ...raw, matchId: state.matchId }), 'the trusted command carries the same plain fields, bound to the match')
-  // Всичко останало не е доверено.
+  const matchRaw = { ...raw, matchId: state.matchId }
+  // Нищо, подадено като игрова команда на мястото на бота, не е привилегировано: клиентският вход го отказва, системният не знае такива команди.
   const forged: Array<[string, unknown]> = [
     ['the plain payload', raw],
-    ['a copy', { ...trusted }],
-    ['a JSON copy', json(trusted)],
-    ['a structured clone', structuredClone(trusted)],
-    ['Object.assign', Object.assign({}, trusted)],
-    ['an inheriting object', Object.create(trusted)],
-    ['a proxy of a trusted command', new Proxy(trusted, {})],
-    ['a frozen copy', Object.freeze({ ...raw })],
-    ['a payload with bot fields', { ...raw, bot: true, trusted: true, source: 'bot', actor: 'bot' }],
-    ['a symbol-tagged payload', { ...raw, [Symbol.for('trusted')]: true }],
-    ['null', null], ['a string', 'bot'], ['a number', 1], ['an array', [trusted]],
+    ['a payload with the match', matchRaw],
+    ['a JSON copy', json(matchRaw)],
+    ['a structured clone', structuredClone(matchRaw)],
+    ['Object.assign', Object.assign({}, matchRaw)],
+    ['an inheriting object', Object.create(matchRaw)],
+    ['a proxy', new Proxy(matchRaw, {})],
+    ['a frozen copy', Object.freeze({ ...matchRaw })],
+    ['a payload with bot fields', { ...matchRaw, bot: true, trusted: true, source: 'bot', actor: 'bot' }],
+    ['a symbol-tagged payload', { ...matchRaw, [Symbol.for('trusted')]: true }],
+    ['null', null], ['a string', 'bot'], ['a number', 1], ['an array', [matchRaw]],
   ]
   for (const [name, value] of forged) {
-    ok(!isDominoTrustedBotCommand(value), `${name}: not recognised as trusted`)
-    eq(rejected(botApply(state, value), name).reason, 'untrusted-command', `${name}: the trusted channel refuses it`)
+    const viaClient = applyAsRuntime(state, value)
+    ok(viaClient.status === 'rejected' && ['player-left', 'malformed-command', 'actor-mismatch'].includes(viaClient.reason), `${name}: the client channel refuses it (${viaClient.status === 'rejected' ? viaClient.reason : 'accepted'})`)
+    eq(rejected(applyDominoSystemCommand(state, value, { now: nextNow(state) }), name).reason, 'malformed-command', `${name}: the system channel has no such command`)
   }
   eq(canon(state), before, 'refusals change nothing')
-  // Клиентският канал: същата команда, вкл. доверената, е човешка команда на напуснал → отказана; никое поле не я прави бот.
-  eq(rejected(applyAsRuntime(state, raw)).reason, 'player-left')
-  eq(rejected(applyAsRuntime(state, trusted)).reason, 'player-left', 'a trusted object sent through the client channel gets no privilege')
+  // Същата команда през клиентския канал от името на напусналия е отказана; никое поле не я прави бот.
+  eq(rejected(applyAsRuntime(state, matchRaw)).reason, 'player-left')
   for (const extra of [{ bot: true }, { trusted: true }, { source: 'bot' }, { actor: 'bot' }, { control: 'bot' }]) eq(rejected(applyAsRuntime(state, { ...raw, ...extra })).reason, 'malformed-command')
   eq(rejected(applyAsRuntime(state, { type: 'bot-place', playerId: 'bob', roundNo: 1, turnSeq: 1, step: 0, tile: 0 })).reason, 'malformed-command', 'there is no bot command type')
-  // Решението на бота е само действието: не може да посочи участник, мач или идентичност на хода (Етап 3А).
+  // Планираното действие на бота е СИСТЕМНА команда: клиент не може да го подаде, а подправено е отказано по идентичността си.
+  const due = dueBotAct(state)!
+  const cmd = due.command
+  eq(rejected(applyDominoClientCommand(state, cmd, { actorId: 'bob', now: due.now })).reason, 'malformed-command', 'a client cannot submit the scheduled bot action')
+  eq(rejected(applyDominoSystemCommand(state, { ...cmd, playerId: 'ann' }, { now: due.now })).reason, 'not-your-turn', 'a bot-act for another seat')
+  eq(rejected(applyDominoSystemCommand(state, { ...cmd, controlEpoch: (cmd.controlEpoch as number) + 1 }, { now: due.now })).reason, 'future-command', 'a bot-act of a later control')
+  eq(rejected(applyDominoSystemCommand(state, { ...cmd, botActionAt: (cmd.botActionAt as number) + 1 }, { now: due.now + 1 })).reason, 'future-command', 'a bot-act of a later bot deadline')
+  eq(rejected(applyDominoSystemCommand(state, cmd, { now: (cmd.botActionAt as number) - 1 })).reason, 'too-early', 'the bot acts at its scheduled time')
+  for (const extra of [{ bot: true }, { trusted: true }, { decision: { action: 'place', tile: 0 } }, { tile: 0 }, { slotId: '0123456789abcdef' }]) {
+    eq(rejected(applyDominoSystemCommand(state, { ...cmd, ...extra }, { now: due.now })).reason, 'malformed-command', `a bot-act cannot carry ${Object.keys(extra)[0]!}`)
+  }
+  // Решението на стратегията е само действието: поле извън него (участник, мач, идентичност на хода) или нещо друго — невалидно → резервният ход.
+  const plainFallback = canon(accepted(botApply(state, FALLBACK_STRATEGY)).state)
   for (const extra of [{ playerId: 'ann' }, { playerId: 'bob' }, { matchId: 'other' }, { roundNo: 1 }, { turnSeq: state.round.turnSeq }, { step: 0 }, { type: 'place' }, { bot: true }]) {
-    throwsEngine(() => createDominoTrustedBotCommand(state, { ...decisionOf(raw), ...extra } as never), 'invalid-input', `the decision cannot carry ${Object.keys(extra)[0]!}`)
+    const withExtra: DominoBotStrategy = (view) => ({ ...chooseDominoFallbackBotDecision(view), ...extra })
+    eq(canon(accepted(botApply(state, withExtra)).state), plainFallback, `the decision cannot carry ${Object.keys(extra)[0]!}: the fallback is played`)
   }
-  // Ботът не може нищо друго: няма доверено напускане, започване на рунд или администриране.
+  // Ботът не може нищо друго: няма напускане, започване на рунд или администриране.
   for (const bad of [leaveOf('ann'), { type: 'start-next-round', roundNo: 1, turnSeq: 1 }, { type: 'leave' }, null, [], 5, { type: 'bot' }, { action: 'leave' }, { action: 'start-next-round' }, { action: 'place' }, { action: 'place', tile: 99 }, { action: 'place', tile: 1, end: 'north' }, { action: 'draw' }, { action: 'draw', slotId: 'zz' }]) {
-    throwsEngine(() => createDominoTrustedBotCommand(state, bad as never), 'invalid-input', `the factory refuses ${JSON.stringify(bad)}`)
+    eq(canon(accepted(botApply(state, (() => bad) as DominoBotStrategy)).state), plainFallback, `the bot can do nothing else than a game action: ${JSON.stringify(bad)}`)
   }
-  // Командата на бота важи само докато мястото е на бот и рундът тече със същата идентичност.
-  const done = accepted(botApply(state, trusted))
-  eq(rejected(botApply(done.state, trusted)).reason, 'duplicate-command', 'replaying a trusted command')
-  // Човешко място: фабриката отказва (няма доверена команда за участник с право).
+  // `bot-act` важи само докато мястото е на бот и ходът е същият: повторено — остаряло.
+  const done = accepted(botApply(state, FALLBACK_STRATEGY))
+  eq(rejected(applyDominoSystemCommand(done.state, cmd, { now: done.state.updatedAt + 1 })).reason, 'stale-command', 'replaying a bot-act')
+  // Човешко място: няма дължимо bot-act, а подправеното е отказано.
   const humanTurn = new Game(4, 72, { target: UNLIMITED })
   humanTurn.leave('cid')
   humanTurn.stepUntil((s) => s.round.currentPlayerId !== 'cid' && s.round.chain.ends !== null)
-  eq(getDominoBotTurn(humanTurn.state), null)
-  throwsEngine(() => createDominoTrustedBotCommand(humanTurn.state, decisionOf(nextGameCommand(humanTurn.state, makeRng(1)))), 'invalid-input', 'no trusted command for a human seat')
+  eq(getTestBotTurn(humanTurn.state), null)
+  eq(dueBotAct(humanTurn.state), null, 'no bot-act is due for a human seat')
+  const humanState = humanTurn.state
+  const humanId = humanState.round.currentPlayerId!
+  const forgedAct = { type: 'bot-act', matchId: humanState.matchId, roundNo: humanState.round.roundNo, turnSeq: humanState.round.turnSeq, playerId: humanId, controlEpoch: humanState.controlEpoch[humanId]!, botActionAt: humanState.updatedAt }
+  eq(rejected(applyDominoSystemCommand(humanState, forgedAct, { now: humanState.updatedAt + 1 })).reason, 'not-bot-turn', 'a forged bot-act for a human seat')
   game.playRound()
   eq(game.state.statuses.bob, 'eliminated')
-  eq(rejected(botApply(game.state, trusted)).reason, 'round-pause', 'in the pause nobody acts')
+  eq(rejected(applyDominoSystemCommand(game.state, cmd, { now: game.state.updatedAt + 1 })).reason, 'round-pause', 'in the pause nobody acts')
   game.startNext()
-  eq(rejected(botApply(game.state, trusted)).reason, 'not-bot-seat', 'an eliminated seat has no bot in the next round')
-  // Повредено състояние се отказва и на доверения канал.
-  throwsEngine(() => botApply({ ...state, phase: 'round-pause' } as DominoMatchState, trusted), 'invariant-violation', 'a corrupt state')
-  // Доверената команда не променя входовете (замразени).
+  eq(rejected(applyDominoSystemCommand(game.state, cmd, { now: game.state.updatedAt + 1 })).reason, 'stale-command', 'an old bot-act is refused in the next round')
+  // Повредено състояние се отказва и на системния канал.
+  throwsEngine(() => applyDominoSystemCommand({ ...state, phase: 'round-pause' } as DominoMatchState, cmd, { now: due.now }), 'invariant-violation', 'a corrupt state')
+  // Замразените входове не се променят.
   deepFreeze(state)
-  eq(accepted(botApply(state, trusted)).status, 'accepted')
+  eq(accepted(botApply(state, FALLBACK_STRATEGY)).status, 'accepted')
 })
 
 // ── [14] След края на мача ──────────────────────────────────────────────────
 
 /** След края на мача никоя команда няма ефект: нито игрова, нито напускане, нито системна, нито доверена; победителят и точките остават. */
-function afterEndBattery(state: DominoMatchState, label: string, pending?: DominoTrustedBotCommand): void {
+function afterEndBattery(state: DominoMatchState, label: string, pending?: { command: Record<string, unknown>; now: number }): void {
   const before = canon(state)
   const winner = state.result!.winnerId
   const counter = countingRandom(9)
@@ -1275,19 +1304,27 @@ function afterEndBattery(state: DominoMatchState, label: string, pending?: Domin
   if (round.status === 'playing') refused.push(nextGameCommand(state, makeRng(5)))
   for (const command of refused) eq(rejected(applyAsRuntime(state, command, env), `${label}: ${canon(command).slice(0, 60)}`).reason, 'match-finished', `${label}: ${canon(command).slice(0, 60)}`)
   for (const malformed of [null, { type: 'dance' }, { type: 'leave' }, { type: 'start-next-round' }, [], 5]) eq(rejected(applyAsRuntime(state, malformed, env)).reason, 'malformed-command', `${label}: malformed stays malformed`)
-  // След края няма бот на ход: доверена команда не може да се създаде, а създадена преди края — няма ефект.
-  for (const decision of [{ action: 'place', tile: 0 }, { action: 'place', tile: 0, end: 'left' }, { action: 'place', tile: 0, end: 'right' }, { action: 'draw', slotId: '0123456789abcdef' }] as DominoBotDecision[]) {
-    for (const playerId of state.playerOrder) throwsEngine(() => createDominoTrustedBotCommand(state, decision), 'invalid-input', `${label}: no trusted command for ${playerId} after the end (${decision.action})`)
+  // След края няма бот на ход: нито дължимо bot-act, нито ефект от системните команди на бота (стратегията изобщо не се пита); създадено преди края — също няма ефект.
+  eq(dueBotAct(state), null, `${label}: no bot-act is due after the end`)
+  let asked = 0
+  const spy: DominoBotStrategy = () => { asked += 1; return null }
+  for (const playerId of state.playerOrder) {
+    const botAct = { type: 'bot-act', matchId: state.matchId, roundNo: round.roundNo, turnSeq: round.turnSeq, playerId, controlEpoch: state.controlEpoch[playerId]!, botActionAt: state.updatedAt }
+    const timeout = { type: 'turn-timeout', matchId: state.matchId, roundNo: round.roundNo, turnSeq: round.turnSeq, controlEpoch: state.controlEpoch[playerId]! }
+    eq(rejected(applyDominoSystemCommand(state, botAct, { now: state.updatedAt + 1, botStrategy: spy })).reason, 'match-finished', `${label}: a bot-act for ${playerId} after the end`)
+    eq(rejected(applyDominoSystemCommand(state, timeout, { now: state.updatedAt + 1, botStrategy: spy })).reason, 'match-finished', `${label}: a turn-timeout for ${playerId} after the end`)
   }
-  if (pending !== undefined) eq(rejected(botApply(state, pending)).reason, 'match-finished', `${label}: a trusted command created before the end`)
+  eq(asked, 0, `${label}: the strategy is not asked after the end`)
+  if (pending !== undefined) eq(rejected(applyDominoSystemCommand(state, pending.command, { now: Math.max(pending.now, state.updatedAt + 1), botStrategy: spy })).reason, 'match-finished', `${label}: a bot-act due before the end`)
+  eq(asked, 0, `${label}: the strategy is not asked for a bot-act of a finished match`)
   eq(counter.calls(), 0, `${label}: nothing is reshuffled`)
   eq(canon(state), before, `${label}: the final state is unchanged`)
   eq(state.result!.winnerId, winner)
   eq(createDominoStartNextRoundCommand(state), null)
-  eq(getDominoBotTurn(state), null, `${label}: no bot after the end`)
+  eq(getTestBotTurn(state), null, `${label}: no bot after the end`)
 }
 
-check('[14] след финализиране никоя команда няма ефект (игрова, напускане, системна, доверена); победителят не се променя', () => {
+check('[14] след финализиране никоя команда няма ефект (игрова, напускане, системна, на бот); победителят не се променя', () => {
   // Край по цел с напуснали участници.
   const byTarget = searchSeeds(200, 'a match won by the target with an eliminated player', (seed) => {
     const game = new Game(4, seed, { target: 30 })
@@ -1301,8 +1338,8 @@ check('[14] след финализиране никоя команда няма
   const inRound = new Game(4, 7, { target: UNLIMITED })
   inRound.stepUntil((s) => s.round.chain.ends !== null && s.round.currentPlayerId === 'bob')
   inRound.leave('bob')
-  // Доверена команда, създадена ПРЕДИ финализирането (ботът на bob е на ход), не действа след него.
-  const pending = botCommand(inRound.state, nextGameCommand(inRound.state, makeRng(8)))
+  // `bot-act`, дължимо ПРЕДИ финализирането (ботът на bob е на ход), не действа след него.
+  const pending = dueBotAct(inRound.state)!
   for (const id of ['cid', 'dan']) inRound.leave(id)
   eq(inRound.state.result, { winnerId: 'ann', reason: 'last-remaining' })
   afterEndBattery(inRound.state, 'last-remaining in a round', pending)
@@ -1415,7 +1452,7 @@ function continueFrom(start: DominoMatchState, seed: number, steps: number): str
     let result: DominoMatchCommandResult
     if (state.phase === 'round-pause') result = applyAsRuntime(state, createDominoStartNextRoundCommand(state)!, { random })
     else if (i % 11 === 5 && activeIdsOf(state).length > 1) result = applyAsRuntime(state, leaveOf(pick(activeIdsOf(state), rng)), { random })
-    else if (getDominoBotTurn(state) !== null) result = botApply(state, botCommand(state, nextGameCommand(state, rng)))
+    else if (getTestBotTurn(state) !== null) result = botApply(state, randomViewStrategy(rng))
     else result = applyAsRuntime(state, nextGameCommand(state, rng), { random })
     const outcome = accepted(result, 'continue')
     state = outcome.state
@@ -1456,9 +1493,9 @@ check('[15] JSON възстановяване, замразени входове
       eq(canon(frozen), before, `${name}: writing to the result does not reach the input`)
     }
     if (state.phase === 'round-active') {
-      const turn = getDominoBotTurn(frozen)
+      const turn = getTestBotTurn(frozen)
       if (turn !== null) {
-        const bot = botApply(frozen, botCommand(frozen, nextGameCommand(frozen, makeRng(4))))
+        const bot = botApply(frozen, randomViewStrategy(makeRng(4)))
         eq(bot.status, 'accepted', `${name}: a frozen state works for the bot`)
         eq(canon(frozen), before)
       }
@@ -1574,7 +1611,7 @@ check('[16] защитени изгледи: напусналият вижда �
   eq(canon(createDominoMatchView(mid, 'bob')), canon(createDominoMatchView(mid, 'stranger')), 'a leaver sees exactly what a stranger sees')
   ok(createDominoMatchView(mid, 'ann').round.own !== null, 'an active player still has his hand')
   // Ботът (само сървърът) вижда своето място — не и чужди ръце.
-  const turn = getDominoBotTurn(SAMPLES.find((sample) => sample.name === 'r1-mid-leaving')!.state)
+  const turn = getTestBotTurn(SAMPLES.find((sample) => sample.name === 'r1-mid-leaving')!.state)
   if (turn !== null) {
     eq(turn.playerId, mid.round.currentPlayerId)
     const text = JSON.stringify(turn.view)
@@ -1769,9 +1806,8 @@ check('[17] повредени състояния: целеви повреди �
   throwsEngine(() => applyAsRuntime(corrupt, null), 'invariant-violation', 'even a malformed command on a corrupt state')
   throwsEngine(() => createDominoMatchView(corrupt, 'ann'), 'invariant-violation', 'view of a corrupt state')
   throwsEngine(() => createDominoStartNextRoundCommand(corrupt), 'invariant-violation', 'next-round command of a corrupt state')
-  throwsEngine(() => getDominoBotTurn(corrupt), 'invariant-violation', 'bot turn of a corrupt state')
-  throwsEngine(() => createDominoTrustedBotCommand(corrupt, { action: 'place', tile: 0 }), 'invariant-violation', 'the bot factory on a corrupt state')
-  throwsEngine(() => botApply(corrupt, null), 'invariant-violation', 'trusted channel on a corrupt state')
+  throwsEngine(() => getTestBotTurn(corrupt), 'invariant-violation', 'bot turn of a corrupt state')
+  throwsEngine(() => botApply(corrupt), 'invariant-violation', 'bot-act of a corrupt state')
 
   // Матрица.
   const matrixStates = ['r1-start', 'r1-mid-leaving', 'pause-departed-winner', 'pause-left-in-pause', 'r2-skipped-starter', 'r2-3p-mid-leaving', 'finished-target-eliminated', 'abandoned-r2', 'finished-last-in-pause'].map(byName)
@@ -1965,7 +2001,7 @@ function simulateMatch(n: 2 | 4, seed: number): SimStats {
     }
     if (state.phase === 'round-active') {
       const previous = state
-      // Понякога се опитва забранена команда — човешки ход на напуснал, доверена команда за човешко място.
+      // Понякога се опитва забранена команда — човешки ход на напуснал, подправено bot-act за човешко място.
       if (rng() < 0.03) {
         const dead = ids.find((id) => state.statuses[id] !== 'active')
         if (dead !== undefined) {
@@ -1976,18 +2012,18 @@ function simulateMatch(n: 2 | 4, seed: number): SimStats {
         }
         const human = state.round.currentPlayerId!
         if (state.statuses[human] === 'active') {
-          // Етап 3А: за човешко място фабриката изобщо не създава доверена команда.
-          let refusedByFactory = false
-          try { createDominoTrustedBotCommand(state, decisionOf(nextGameCommand(state, rng))) } catch (error) { refusedByFactory = error instanceof DominoEngineError && error.code === 'invalid-input' }
-          ok(refusedByFactory, 'a trusted command must not be created for a human seat')
-          if (!refusedByFactory) fail('a trusted command must not be created for a human seat')
+          // Етап 3Д: за човешко място няма дължимо bot-act, а подправено е отказано ('not-bot-turn').
+          if (dueBotAct(state) !== null) fail('no bot-act may be due for a human seat')
+          const forgedAct = { type: 'bot-act', matchId: state.matchId, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: human, controlEpoch: state.controlEpoch[human]!, botActionAt: state.updatedAt }
+          const forgedResult = applyDominoSystemCommand(state, forgedAct, { now: nextNow(state) })
+          ok(forgedResult.status === 'rejected' && forgedResult.reason === 'not-bot-turn', 'a bot-act for a human seat must be refused')
+          if (forgedResult.status !== 'rejected' || forgedResult.reason !== 'not-bot-turn') fail('a bot-act for a human seat must be refused')
           stat.refused += 1
         }
       }
-      const command = nextGameCommand(state, rng)
       const bot = state.statuses[state.round.currentPlayerId!] === 'leaving'
-      if (bot !== (getDominoBotTurn(state) !== null)) fail('the bot turn does not match the status of the player on turn')
-      const outcome = bot ? botApply(state, botCommand(state, command)) : applyAsRuntime(state, command, { random })
+      if (bot !== (getTestBotTurn(state) !== null)) fail('the bot turn does not match the status of the player on turn')
+      const outcome = bot ? botApply(state, randomViewStrategy(rng)) : applyAsRuntime(state, nextGameCommand(state, rng), { random })
       if (outcome.status !== 'accepted') throw new Error(`n=${n} seed=${seed}: rejected ${outcome.reason}: ${outcome.message}`)
       stat.commands += 1
       if (bot) stat.botCommands += 1
@@ -2046,7 +2082,7 @@ check('[19] симулации: 2500 пълни мача с напускания
     const rounds = stats(results.map((r) => r.rounds))
     const by = (reason: string): number => results.filter((r) => r.endedBy === reason).length
     console.log(`        ${label}: мачове ${results.length} (приключили ${results.length}), по цел ${by('target')}, последен останал ${by('last-remaining')} (от тях в недовършен рунд ${results.filter((r) => r.abandoned).length}), рундове средно ${rounds.mean.toFixed(2)}, медиана ${rounds.median}, p95 ${rounds.p95}, най-много ${rounds.max}`)
-    console.log(`          напускания ${results.reduce((s, r) => s + r.leaves, 0)} (повторени и отказани ${results.reduce((s, r) => s + r.repeatedLeaves, 0)}), доверени команди на бот ${results.reduce((s, r) => s + r.botCommands, 0)} от ${results.reduce((s, r) => s + r.commands, 0)}, рундове със 3 играчи ${results.reduce((s, r) => s + r.threePlayerRounds, 0)}, с 2 играчи след 4 ${results.reduce((s, r) => s + r.twoPlayerRoundsFromFour, 0)}`)
+    console.log(`          напускания ${results.reduce((s, r) => s + r.leaves, 0)} (повторени и отказани ${results.reduce((s, r) => s + r.repeatedLeaves, 0)}), ходове на бот (bot-act) ${results.reduce((s, r) => s + r.botCommands, 0)} от ${results.reduce((s, r) => s + r.commands, 0)} прехода, рундове със 3 играчи ${results.reduce((s, r) => s + r.threePlayerRounds, 0)}, с 2 играчи след 4 ${results.reduce((s, r) => s + r.twoPlayerRoundsFromFour, 0)}`)
     console.log(`          победа на бот на напуснал (без точки) ${results.reduce((s, r) => s + r.departedWinner, 0)}, равенства ${results.reduce((s, r) => s + r.ties, 0)}, прескочен започващ ${results.reduce((s, r) => s + r.skippedStarters, 0)}, най-голямо състояние ${Math.max(...results.map((r) => r.maxBytes))} байта`)
   }
   const all: SimStats[] = []
@@ -2094,7 +2130,7 @@ check('[20] модулите са само вътрешна чиста логи�
   const bot = readFileSync(join(engineDir, 'dominoMatchBot.ts'), 'utf8')
   ok(!/strategy|Strategy/.test(bot.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')), 'the engine contains no bot strategy in the code')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
-  for (const phrase of ['Етап 2В', 'dominoMatchPlayers.ts', 'dominoMatchBot.ts', 'applyDominoTrustedBotCommand', 'createDominoTrustedBotCommand', 'getDominoBotTurn', 'last-remaining', 'leaving', 'eliminated', 'lastRoundAward', 'departed-winner', 'player-left', 'check:domino-engine-stage2c', 'untrusted-command', 'not-bot-seat', 'already-left', 'player-left']) {
+  for (const phrase of ['Етап 2В', 'dominoMatchPlayers.ts', 'dominoMatchBot.ts', 'dominoBotStrategy.ts', 'bot-act', 'last-remaining', 'leaving', 'eliminated', 'lastRoundAward', 'departed-winner', 'player-left', 'check:domino-engine-stage2c', 'already-left', 'player-left']) {
     ok(doc.includes(phrase), `docs/domino-architecture.md: missing "${phrase}"`)
   }
 })

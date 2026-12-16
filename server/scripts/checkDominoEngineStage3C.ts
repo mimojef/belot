@@ -10,8 +10,8 @@
  *   [6]  Връщане при вече изтекъл срок (закъснял runtime; от Етап 3Г — отложено): без закъснял човешки ход; ботът довършва хода; човекът управлява следващия
  *   [7]  Повторено и неправилно връщане: без ефект; напуснал/елиминиран няма право; подател, мач, поколение
  *   [8]  Многократни замествания и връщания: без лимит, без елиминиране и без брояч на отсъствие
- *   [9]  Човешка команда под бот и бот команда под човек; управлението не се сменя с поле в клиентска команда; разделени канали
- *   [10] Остарели и повторени timeout и бот команди (поколение, ход, рунд, мач)
+ *   [9]  Човешка команда под бот и bot-act под човек; управлението не се сменя с поле в клиентска команда; разделени канали
+ *   [10] Остарели и повторени timeout и bot-act (поколение, ход, рунд, мач)
  *   [11] Напускане на временно заместен: без рестарт, без ново раздаване, без повторно действие на бота; последен останал
  *   [12] Конкуренция — и двата реда: напускане / timeout, връщане / бот, човешки ход / timeout, връщане / напускане, връщане / timeout
  *   [13] Победа на временно заместен: рунд (точките се начисляват), мач по цел (управлението замръзва), последен останал
@@ -33,16 +33,14 @@ import {
   DominoEngineError,
   applyDominoClientCommand,
   applyDominoSystemCommand,
-  applyDominoTrustedBotCommand,
+  chooseDominoBotDecision,
   chooseDominoFallbackBotDecision,
   completeDominoTurnByBot,
   computeDominoTurnOptions,
   createDominoMatchView,
   createDominoRoundView,
   createDominoStartNextRoundCommand,
-  createDominoTrustedBotCommand,
   findDominoMatchViolations,
-  getDominoBotTurn,
   getDominoNextDueAction,
   projectDominoMatchEvents,
   startDominoMatch,
@@ -57,6 +55,7 @@ import {
   type DominoRoundView,
 } from '../src/games/domino/engine/index.js'
 import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js'
+import { FALLBACK_STRATEGY, getTestBotTurn, randomViewStrategy } from './dominoTestBot.js' // Етап 3Д: ботът играе само през bot-act / turn-timeout
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
@@ -171,17 +170,16 @@ function gameCommand(state: DominoMatchState, rng: () => number): Obj {
   throw new Error('the round is finished')
 }
 
-function decisionOf(command: Obj): DominoBotDecision {
-  if (command.type === 'draw') return { action: 'draw', slotId: command.slotId as string }
-  return command.end === undefined ? { action: 'place', tile: command.tile as number } : { action: 'place', tile: command.tile as number, end: command.end as 'left' | 'right' }
-}
-
 const client = (state: DominoMatchState, command: unknown, now: number, actorId?: string): DominoMatchCommandResult =>
   applyDominoClientCommand(state, command, { actorId: actorId ?? ((command as Obj).playerId as string), now })
+/**
+ * Системният вход на тестовете на 3В. От Етап 3Д двигателят ползва ПРОДУКТОВАТА стратегия по подразбиране, а оракулите на тези проверки описват
+ * РЕЗЕРВНИЯ ход („първият позволен ход“) — затова без изрична стратегия тук се подава `FALLBACK_STRATEGY`. Продуктовата стратегия е в check:domino-engine-stage3e.
+ */
 const system = (state: DominoMatchState, command: unknown, now: number, extra: { random?: DominoRandomSource; botStrategy?: DominoBotStrategy } = {}): DominoMatchCommandResult =>
-  applyDominoSystemCommand(state, command, { now, ...extra })
-const trusted = (state: DominoMatchState, rng: () => number) => createDominoTrustedBotCommand(state, decisionOf(gameCommand(state, rng)))
-const botApply = (state: DominoMatchState, command: unknown, now: number): DominoMatchCommandResult => applyDominoTrustedBotCommand(state, command, { now })
+  applyDominoSystemCommand(state, command, { now, ...extra, botStrategy: 'botStrategy' in extra ? extra.botStrategy : FALLBACK_STRATEGY })
+/** Дължимото `bot-act` на мача (Етап 3Д: единично действие на бот няма; ботът довършва цял ход). */
+const botActOf = (state: DominoMatchState): Obj => getDominoNextDueAction(state)!.command as unknown as Obj
 const epochOnTurn = (state: DominoMatchState): number => (state.round.currentPlayerId === null ? 0 : state.controlEpoch[state.round.currentPlayerId]!)
 const timeoutOf = (state: DominoMatchState, overrides: Obj = {}): Obj => ({ type: 'turn-timeout', matchId: state.matchId, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, controlEpoch: epochOnTurn(state), ...overrides })
 const leaveOf = (state: DominoMatchState, playerId: string): Obj => ({ type: 'leave', matchId: state.matchId, playerId })
@@ -215,11 +213,11 @@ class Table {
     const timing = this.state.timing
     if (timing !== null && timing.kind === 'deal') this.take(system(this.state, { type: 'deal-end', matchId: this.state.matchId, roundNo: this.state.round.roundNo }, timing.endsAt), 'deal-end')
   }
-  /** Ход на мястото на ход след `delay` ms: човек — клиентски вход; място под бот — доверен канал. */
+  /** Ход на мястото на ход след `delay` ms: човек — клиентски вход; място под бот — цял ход през `bot-act` (доверен симулатор). */
   play(delay = 1): DominoMatchEvent[] {
     // Етап 3Г: ботът действа не по-рано от срока си за хода.
     const at = Math.max(this.now + delay, botAt(this.state))
-    if (getDominoBotTurn(this.state) !== null) return this.take(botApply(this.state, trusted(this.state, this.rng), at), 'bot')
+    if (getTestBotTurn(this.state) !== null) return this.take(system(this.state, botActOf(this.state), at, { botStrategy: randomViewStrategy(this.rng) }), 'bot')
     return this.take(client(this.state, gameCommand(this.state, this.rng), at), 'play')
   }
   timeout(extra = 0, botStrategy?: DominoBotStrategy): DominoMatchEvent[] {
@@ -358,10 +356,10 @@ check('[1] начално управление: всички active + human (п�
     for (const viewer of [...idsFor(n), null]) {
       eq(createDominoMatchView(state, viewer).players.map((player) => [player.status, player.control, player.controlEpoch, player.canResume]), idsFor(n).map(() => ['active', 'human', 0, false]))
     }
-    eq(getDominoBotTurn(state), null, 'no bot at the start')
+    eq(getTestBotTurn(state), null, 'no bot at the start')
     const table = new Table(n, 3)
     table.dealDone()
-    eq(getDominoBotTurn(table.state), null, 'no bot on the first turn')
+    eq(getTestBotTurn(table.state), null, 'no bot on the first turn')
     eq(getDominoNextDueAction(table.state)!.kind, 'turn-timeout', 'the first turn is a human turn')
   }
   // Входът няма поле за ботове: всяко непознато поле е отказ.
@@ -471,7 +469,7 @@ check('[3] довършване на хода срещу независим ор
   eq(returns.result.state.round.currentPlayerId, returns.mover)
   ok(returns.result.state.round.turnSeq > returns.before.round.turnSeq, 'a new turn')
   eq(returns.result.state.round.step, 0, 'nothing done in the new turn')
-  eq(getDominoBotTurn(returns.result.state)!.playerId, returns.mover, 'the new turn waits for the bot action (Stage 3G)')
+  eq(getTestBotTurn(returns.result.state)!.playerId, returns.mover, 'the new turn waits for the bot action (Stage 3G)')
   const returnsDue = getDominoNextDueAction(returns.result.state)!
   eq([returnsDue.kind, returnsDue.dueAt], ['bot-act', botAt(returns.result.state)], 'and has no human timeout: only the delayed bot action')
   ok(returnsDue.dueAt - startOf(returns.result.state) >= 1000 && returnsDue.dueAt - startOf(returns.result.state) <= 2000, 'delayed by 1000–2000 ms')
@@ -571,7 +569,7 @@ check('[4] инжектирана стратегия: само изгледът 
   const s = samples[0]!.before
   for (const badStrategy of [5, 'x', {}, null, [], true]) throwsEngine(() => system(s, timeoutOf(s), deadlineOf(s), { botStrategy: badStrategy as never }), 'invalid-input', `env.botStrategy ${String(badStrategy)}`)
   // Резервният ход: детерминиран, от изгледа; без действия → грешка на двигателя.
-  const view = getDominoBotTurn(replacedOnTurn(2, 41).table.state)!.view
+  const view = getTestBotTurn(replacedOnTurn(2, 41).table.state)!.view
   eq(canon(chooseDominoFallbackBotDecision(view)), canon(chooseDominoFallbackBotDecision(json(view))), 'deterministic')
   throwsEngine(() => chooseDominoFallbackBotDecision(createDominoRoundView(samples[0]!.before.round, null)), 'invariant-violation', 'a spectator view has no move')
   throwsEngine(() => chooseDominoFallbackBotDecision({ ...view, own: { hand: view.own!.hand, actions: { moves: [], draw: null } } }), 'invariant-violation', 'no action')
@@ -580,8 +578,11 @@ check('[4] инжектирана стратегия: само изгледът 
   const mover = frozen.currentPlayerId!
   const other = frozen.playerOrder.find((id) => id !== mover)!
   throwsEngine(() => completeDominoTurnByBot(frozen, other), 'invariant-violation', 'not the seat on turn')
-  const done = completeDominoTurnByBot(frozen, mover)
-  ok(done.actions >= 1 && done.fallbacks === 0, 'without a strategy no fallback is counted')
+  const done = completeDominoTurnByBot(frozen, mover, FALLBACK_STRATEGY)
+  ok(done.actions >= 1 && done.fallbacks === 0, 'a valid strategy: no fallback is counted')
+  // Без стратегия се ползва продуктовата (Етап 3Д): същото като подаването ѝ изрично; валидните ѝ решения не се броят като резервни.
+  eq(canon(completeDominoTurnByBot(frozen, mover)), canon(completeDominoTurnByBot(frozen, mover, chooseDominoBotDecision)), 'the default is the product strategy')
+  eq(completeDominoTurnByBot(frozen, mover).fallbacks, 0, 'the product strategy gives valid decisions')
   eq(completeDominoTurnByBot(frozen, mover, () => null).fallbacks, done.actions, 'every refused decision is counted')
   const corrupt = json(s.round) as Loose
   corrupt.hands[mover] = [...corrupt.hands[mover], corrupt.hands[mover][0]]
@@ -609,7 +610,7 @@ check('[5] връщане извън собствения ход и в собс�
     if (!table.until((state) => onTurn(state, mover))) throw new Error('mover not on turn')
     eq(deadlineOf(table.state) - startOf(table.state), turnSeconds * 1000, 'the next own turn has the normal time')
     eq(getDominoNextDueAction(table.state)!.playerId, mover, 'a human turn with a timeout')
-    eq(getDominoBotTurn(table.state), null, 'not played by the bot any more')
+    eq(getTestBotTurn(table.state), null, 'not played by the bot any more')
     accepted(client(table.state, gameCommand(table.state, makeRng(1)), deadlineOf(table.state) - 1), 'a human move in the last millisecond')
     // В собствения ход преди срока: същите startedAt / deadlineAt.
     const { table: own, mover: who } = replacedOnTurn(2, 210 + turnSeconds, { turnSeconds })
@@ -622,13 +623,10 @@ check('[5] връщане извън собствения ход и в собс�
     accepted(client(own.state, gameCommand(own.state, makeRng(2)), deadlineOf(own.state) - 1), 'in time')
     const retaken = accepted(system(own.state, timeoutOf(own.state), deadlineOf(own.state)))
     eq([retaken.state.control[who], retaken.state.controlEpoch[who]], ['bot', 3], 'a new expiry is a new takeover')
-    // Ботът вече е действал (теглене) в същия ход, после връщане: същият срок, човекът продължава.
+    // Етап 3Д: ботът не оставя частично изигран ход — `bot-act` довършва целия ход (теглене до ход и поставяне) в един преход.
     if (computeDominoTurnOptions(ownBefore.round).kind === 'draw') {
-      const drawn = accepted(botApply(ownBefore, trusted(ownBefore, makeRng(3)), Math.max(ownBefore.updatedAt + 1500, botAt(ownBefore))))
-      if (drawn.state.round.turnSeq === ownBefore.round.turnSeq) {
-        const back = accepted(client(drawn.state, resumeOf(drawn.state, who), drawn.state.updatedAt + 1, who))
-        eq(back.state.timing, { ...(ownBefore.timing as object), botActionAt: null } as typeof ownBefore.timing, 'a partial bot turn and a resume keep the deadline')
-      }
+      const drawn = accepted(system(ownBefore, botActOf(ownBefore), Math.max(ownBefore.updatedAt + 1500, botAt(ownBefore)), { botStrategy: randomViewStrategy(makeRng(3)) }))
+      ok(drawn.state.phase !== 'round-active' || drawn.state.round.turnSeq > ownBefore.round.turnSeq, 'the bot finished the whole turn: there is no partial bot turn')
     }
   }
   // В раздаването и в паузата: управлението се сменя, сроковете — не.
@@ -672,7 +670,7 @@ check('[6] връщане при вече изтекъл срок (закъсн�
     const timing = pending.timing!
     eq(timing, { ...(state.timing as object), resumeRequestedAt: deadline + lateBy } as typeof timing, 'no new deadline: only the request is recorded')
     eq([pending.control[mover], pending.controlEpoch[mover]], ['bot', 1], 'the bot keeps the control until the turn is finished')
-    eq(getDominoBotTurn(pending)!.playerId, mover, 'the bot still plays the seat')
+    eq(getTestBotTurn(pending)!.playerId, mover, 'the bot still plays the seat')
     eq(rejected(client(pending, resumeOf(pending, mover), deadline + lateBy + 1, mover)).reason, 'resume-pending', 'a repeated request has no effect')
     for (const at of [deadline + lateBy, deadline + lateBy + 1, deadline + lateBy + 60_000]) eq(rejected(client(pending, gameCommand(pending, makeRng(seed)), at)).reason, 'bot-controlled', 'no late human move')
     const due = getDominoNextDueAction(pending)!
@@ -707,7 +705,7 @@ check('[6] връщане при вече изтекъл срок (закъсн�
     valid(left, 'leave after a late resume')
     eq([left.statuses[mover] === 'leaving' || left.phase === 'finished', left.control[mover], left.controlEpoch[mover]], [true, 'bot', 1])
     if (left.phase === 'round-active') {
-      eq(getDominoBotTurn(left)!.playerId, mover)
+      eq(getTestBotTurn(left)!.playerId, mover)
       eq((left.timing as { resumeRequestedAt: number | null }).resumeRequestedAt, null, 'the departure cancels the request')
       const afterLeave = accepted(system(left, due.command, deadline + lateBy + 3)).state
       eq(afterLeave.control[mover], 'bot', 'no human control after the departure')
@@ -795,7 +793,7 @@ check('[8] многократни замествания и връщания: б
 
 // ── [9] Каналите ───────────────────────────────────────────────────────────
 
-check('[9] човешка команда под бот и бот команда под човек; управлението не се сменя с поле в клиентска команда; разделени канали', () => {
+check('[9] човешка команда под бот и bot-act под човек; управлението не се сменя с поле в клиентска команда; разделени канали', () => {
   const { table, mover } = replacedOnTurn(4, 600)
   const state = table.state
   const at = state.updatedAt + 3
@@ -808,29 +806,27 @@ check('[9] човешка команда под бот и бот команда 
   // Полета, които опитват да сменят управлението, са неправилна форма.
   for (const extra of [{ control: 'human' }, { controlEpoch: 1 }, { bot: true }, { trusted: true }, { resume: true }]) eq(rejected(client(state, { ...move, ...extra }, at)).reason, 'malformed-command', `a game command with ${Object.keys(extra)[0]!}`)
   for (const extra of [{ control: 'bot' }, { controlEpoch: 0 }]) eq(rejected(client(state, { ...leaveOf(state, mover), ...extra }, at, mover)).reason, 'malformed-command', `leave with ${Object.keys(extra)[0]!}`)
-  // Доверената команда, пусната през клиентския вход, не носи привилегия.
-  const command = trusted(state, makeRng(2))
-  eq(rejected(client(state, command, at, mover)).reason, 'bot-controlled', 'a trusted object through the client entry')
-  eq(rejected(system(state, command, at)).reason, 'malformed-command', 'a trusted object through the system entry')
-  // Системните команди не минават през клиента и през бота.
+  // Планираното действие на бота (системна команда) през клиентския вход не носи привилегия; игровата команда през системния вход — също.
+  const command = botActOf(state)
+  eq(rejected(client(state, command, at, mover)).reason, 'malformed-command', 'the scheduled bot action through the client entry')
+  eq(rejected(system(state, move, at)).reason, 'malformed-command', 'a game command through the system entry')
+  // Системните команди не минават през клиента.
   eq(rejected(client(state, timeoutOf(state), deadlineOf(state), mover)).reason, 'malformed-command')
-  eq(rejected(botApply(state, timeoutOf(state), deadlineOf(state))).reason, 'untrusted-command')
-  eq(rejected(botApply(state, resumeOf(state, mover), at)).reason, 'untrusted-command', 'resume is not a bot command')
-  // Бот команда под човек: създадена докато мястото е под бот; след връщане — отказана.
+  // bot-act под човек: създадено докато мястото е под бот; след връщане — остаряло (поколение); подправено с новото поколение — 'not-bot-turn'.
   const back = accepted(client(state, resumeOf(state, mover), at, mover)).state
-  eq(rejected(botApply(back, command, at + 1)).reason, 'not-bot-seat', 'a trusted command under human control')
-  throwsEngine(() => createDominoTrustedBotCommand(back, decisionOf(gameCommand(back, makeRng(3)))), 'invalid-input', 'no trusted command for a human seat')
+  eq(rejected(system(back, command, at + 1)).reason, 'stale-command', 'a bot-act after the seat went back to the human')
+  eq(rejected(system(back, { ...command, controlEpoch: back.controlEpoch[mover] }, at + 1)).reason, 'not-bot-turn', 'a forged bot-act for a human seat')
   // Човекът играе нормално след връщането; ботът на напуснал — също.
   accepted(client(back, gameCommand(back, makeRng(4)), at + 2), 'the human plays again')
-  ok(getDominoBotTurn(state) !== null && getDominoBotTurn(state)!.playerId === mover, 'the bot channel plays a temporarily replaced seat')
-  // Етап 3Г: доверената команда спазва срока на бота.
-  if (at < botAt(state)) eq(rejected(botApply(state, command, at)).reason, 'too-early', 'the trusted command before the bot deadline')
-  accepted(botApply(state, command, Math.max(at, botAt(state))), 'the trusted command of the replaced seat')
+  ok(getTestBotTurn(state) !== null && getTestBotTurn(state)!.playerId === mover, 'the bot plays a temporarily replaced seat')
+  // Етап 3Г: bot-act спазва срока на бота.
+  if (at < botAt(state)) eq(rejected(system(state, command, at)).reason, 'too-early', 'the bot-act before the bot deadline')
+  accepted(system(state, command, Math.max(at, botAt(state))), 'the bot-act of the replaced seat')
 })
 
 // ── [10] Остарели команди ──────────────────────────────────────────────────
 
-check('[10] остарели и повторени timeout и бот команди (поколение, ход, рунд, мач)', () => {
+check('[10] остарели и повторени timeout и bot-act (поколение, ход, рунд, мач)', () => {
   // Остарял timeout след смяна на управлението (напускане на човек на ход).
   const table = new Table(4, 700)
   table.dealDone()
@@ -867,33 +863,33 @@ check('[10] остарели и повторени timeout и бот коман�
   const rounds = new Table(2, 702)
   rounds.until((s) => s.phase === 'round-active' && s.round.roundNo === 2 && s.timing!.kind === 'turn')
   eq(rejected(system(rounds.state, timeoutOf(rounds.state, { roundNo: 1 }), deadlineOf(rounds.state))).reason, 'stale-command', 'a timeout of the previous round')
-  // Бот команда: повторена; от предишно поколение на същия ход и стъпка; от по-късно поколение; след напускане на заместен (без смяна).
+  // bot-act: повторено; от предишно поколение на същия ход; от по-късно поколение; след напускане на заместен (без смяна).
   const { table: replaced, mover: seat } = replacedOnTurn(4, 703)
   const s1 = replaced.state
-  const command1 = trusted(s1, makeRng(1))
+  const command1 = botActOf(s1)
   const onceAt = Math.max(s1.updatedAt + 1500, botAt(s1))
-  const once = accepted(botApply(s1, command1, onceAt)).state
-  const repeated = rejected(botApply(once, command1, onceAt + 100)).reason
-  ok(once.phase === 'round-active' ? ['duplicate-command', 'stale-command'].includes(repeated) : repeated === (once.phase === 'round-pause' ? 'round-pause' : 'match-finished'), `a repeated bot command (${repeated})`)
+  const once = accepted(system(s1, command1, onceAt)).state
+  const repeated = rejected(system(once, command1, onceAt + 100)).reason
+  eq(repeated, once.phase === 'round-active' ? 'stale-command' : once.phase === 'round-pause' ? 'round-pause' : 'match-finished', `a repeated bot-act (${repeated})`)
   const s2 = accepted(client(s1, resumeOf(s1, seat), s1.updatedAt + 10, seat)).state
   const s3 = accepted(client(s2, leaveOf(s2, seat), s1.updatedAt + 20, seat)).state
   eq([s3.control[seat], s3.controlEpoch[seat], s3.round.turnSeq, s3.round.step], ['bot', 3, s1.round.turnSeq, s1.round.step], 'the same seat, turn and step under the bot again')
-  eq(rejected(botApply(s3, command1, s1.updatedAt + 30)).reason, 'stale-command', 'a bot command of an earlier control of the seat')
-  const command3 = trusted(s3, makeRng(1))
-  eq(rejected(botApply(s1, command3, s1.updatedAt + 30)).reason, 'future-command', 'a bot command of a later control')
+  eq(rejected(system(s3, command1, s1.updatedAt + 30)).reason, 'stale-command', 'a bot-act of an earlier control of the seat')
+  const command3 = botActOf(s3)
+  eq(rejected(system(s1, command3, s1.updatedAt + 30)).reason, 'future-command', 'a bot-act of a later control')
   // Етап 3Г: човек, напуснал в собствения ход — ботът е насрочен 1000–2000 ms от напускането.
   eq(botAt(s3) - (s1.updatedAt + 20) >= 1000 && botAt(s3) - (s1.updatedAt + 20) <= 2000, true, 'the bot of a leaver is delayed from the departure')
-  eq(rejected(botApply(s3, command3, s1.updatedAt + 30)).reason, 'too-early', 'the current command before the bot deadline')
-  accepted(botApply(s3, command3, botAt(s3)), 'the current command')
+  eq(rejected(system(s3, command3, s1.updatedAt + 30)).reason, 'too-early', 'the current bot-act before the bot deadline')
+  accepted(system(s3, command3, botAt(s3)), 'the current bot-act')
   // Напускане на временно заместен: управлението не се сменя и чакащото действие на бота остава валидно (без повторение).
   const leftReplaced = accepted(client(s1, leaveOf(s1, seat), s1.updatedAt + 10, seat)).state
   eq([leftReplaced.statuses[seat], leftReplaced.control[seat], leftReplaced.controlEpoch[seat]], ['leaving', 'bot', 1])
   eq(botAt(leftReplaced), botAt(s1), 'the departure of a replaced seat keeps the bot deadline')
-  const applied = accepted(botApply(leftReplaced, command1, onceAt)).state
-  eq(canon(applied.round), canon(once.round), 'the pending action is applied once, exactly as before the departure')
+  const applied = accepted(system(leftReplaced, command1, onceAt)).state
+  eq(canon(applied.round), canon(once.round), 'the pending bot-act is applied once, exactly as before the departure')
   // Друг мач с еднакво състояние.
   const twin = replacedOnTurn(4, 703, { matchId: 'twin' })
-  eq(rejected(botApply(twin.table.state, command1, s1.updatedAt + 1500)).reason, 'wrong-match', 'a bot command of another match')
+  eq(rejected(system(twin.table.state, command1, s1.updatedAt + 1500)).reason, 'wrong-match', 'a bot-act of another match')
   eq(rejected(system(twin.table.state, timeoutOf(s1), s1.updatedAt + 99_999)).reason, 'wrong-match')
 })
 
@@ -978,13 +974,11 @@ check('[12] конкуренция — и двата реда: напускан�
     const s = table.state
     // Етап 3Г: в момента на действието на бота (срокът му е преди човешкия срок).
     const at = Math.max(s.updatedAt + 1000, botAt(s))
-    const command = trusted(s, makeRng(seed))
     const botAct = getDominoNextDueAction(s)!.command
     // (б) връщане срещу действие на бота: преди него — действието е остаряло (поколение); след него — връщане върху новото състояние.
     const resumeFirst = accepted(client(s, resumeOf(s, mover), at, mover)).state
-    eq(rejected(botApply(resumeFirst, command, at)).reason, 'not-bot-seat', '(b) resume → bot')
     eq(rejected(system(resumeFirst, botAct, at)).reason, 'stale-command', '(b) resume → bot-act: the scheduled bot action is stale')
-    const botFirst = accepted(botApply(s, command, at)).state
+    const botFirst = accepted(system(s, botAct, at)).state
     const resumeAfter = client(botFirst, resumeOf(botFirst, mover), at, mover)
     if (botFirst.phase === 'finished') eq(rejected(resumeAfter).reason, 'match-finished')
     else { const back = accepted(resumeAfter).state; valid(back, '(b) bot → resume'); eq(back.control[mover], 'human') }
@@ -1062,7 +1056,7 @@ check('[14] управлението се запазва между рундов
     eq(canon([table.state.control, table.state.controlEpoch]), control, 'the control survives the new deal')
     table.dealDone()
     if (table.until((s) => onTurn(s, first), 400)) {
-      eq(getDominoBotTurn(table.state)!.playerId, first, 'the bot plays the seat in the next round')
+      eq(getTestBotTurn(table.state)!.playerId, first, 'the bot plays the seat in the next round')
       eq(getDominoNextDueAction(table.state)!.kind, 'bot-act', 'without a human timeout: only the bot action (Stage 3G)')
     }
     // Връщане в паузата → следващият рунд с човека.
@@ -1142,11 +1136,14 @@ check('[15] JSON; повредени състояния: целеви повре
     eq(findDominoMatchViolations(restored), [], `${name}: valid after JSON`)
     const due = getDominoNextDueAction(state)
     if (due !== null) eq(canon(system(restored, due.command, Math.max(due.dueAt, state.updatedAt), { random: seeded(1) })), canon(system(state, due.command, Math.max(due.dueAt, state.updatedAt), { random: seeded(1) })), `${name}: the same continuation`)
-    const bot = getDominoBotTurn(state)
+    const bot = getTestBotTurn(state)
     if (bot !== null) {
-      const decision = chooseDominoFallbackBotDecision(bot.view)
       const botNow = Math.max(state.updatedAt + 1, botAt(state))
-      eq(canon(botApply(restored, createDominoTrustedBotCommand(restored, decision), botNow)), canon(botApply(state, createDominoTrustedBotCommand(state, decision), botNow)), `${name}: the same bot continuation`)
+      const botDue = getDominoNextDueAction(state)!
+      // Със стратегията по подразбиране (продуктовата) и с резервната: продължаването от възстановеното копие е същото.
+      for (const botStrategy of [FALLBACK_STRATEGY, chooseDominoBotDecision]) {
+        eq(canon(system(restored, botDue.command, botNow, { botStrategy })), canon(system(state, botDue.command, botNow, { botStrategy })), `${name}: the same bot continuation`)
+      }
     }
   }
   // Целеви повреди.
@@ -1174,12 +1171,12 @@ check('[15] JSON; повредени състояния: целеви повре
   expectCode(mutate(takeover, (s) => { s.control = [] }), 'match-players', 'control as an array')
   // Всички входове отказват повредено управление.
   const corrupt = mutate(rep, (s) => { s.controlEpoch[mover] = 2 }) as DominoMatchState
-  throwsEngine(() => getDominoBotTurn(corrupt), 'invariant-violation', 'bot turn')
+  throwsEngine(() => getTestBotTurn(corrupt), 'invariant-violation', 'bot turn')
   throwsEngine(() => getDominoNextDueAction(corrupt), 'invariant-violation', 'due action')
   throwsEngine(() => createDominoMatchView(corrupt, mover), 'invariant-violation', 'view')
   throwsEngine(() => client(corrupt, resumeOf(rep, mover), rep.updatedAt + 1, mover), 'invariant-violation', 'client entry')
   throwsEngine(() => system(corrupt, timeoutOf(rep), rep.updatedAt + 1), 'invariant-violation', 'system entry')
-  throwsEngine(() => botApply(corrupt, trusted(rep, makeRng(1)), rep.updatedAt + 1), 'invariant-violation', 'bot entry')
+  throwsEngine(() => system(corrupt, botActOf(rep), rep.updatedAt + 1), 'invariant-violation', 'bot-act entry')
   // Матрица: управление, поколение, статуси и записът на изтичане.
   const onTurnStatus = (state: DominoMatchState): string | null => (state.phase === 'round-active' && state.round.currentPlayerId !== null ? state.statuses[state.round.currentPlayerId]! : null)
   const allowed: Array<{ name: string; test: (path: string, state: DominoMatchState, mutated: Obj) => boolean }> = [
@@ -1383,7 +1380,7 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     }
     const mover = state.round.currentPlayerId!
     const due = getDominoNextDueAction(state)
-    const bot = getDominoBotTurn(state)
+    const bot = getTestBotTurn(state)
     if (bot !== null) {
       const roll = rng()
       const pending = timing.resumeRequestedAt !== null
@@ -1409,15 +1406,10 @@ function simulate(n: 2 | 4, seed: number): SimStats {
         stat.leaves += 1
         continue
       }
-      // Етап 3Г: ботът действа от срока си — понякога целия ход през системното `bot-act`, понякога по едно действие през доверения канал.
+      // Етап 3Г/3Д: ботът действа от срока си — целия ход през системното `bot-act` (единично действие на бот няма).
       const at = Math.max(now, due!.dueAt) + Math.floor(rng() * 300)
-      if (rng() < 0.5) {
-        take(system(state, due!.command, at, strategy === undefined ? {} : { botStrategy: strategy }), at, 'bot-act', mover)
-        if (state.phase === 'round-active' && state.round.turnSeq === (due!.turnSeq as number) && state.round.roundNo === due!.roundNo) fail('bot-act left the turn unfinished')
-      } else {
-        const decision = strategy === undefined ? chooseDominoFallbackBotDecision(bot.view) : decisionOrFallback(strategy, bot.view)
-        take(botApply(state, createDominoTrustedBotCommand(state, decision), at), at, 'bot', mover)
-      }
+      take(system(state, due!.command, at, strategy === undefined ? {} : { botStrategy: strategy }), at, 'bot-act', mover)
+      if (state.phase === 'round-active' && state.round.turnSeq === (due!.turnSeq as number) && state.round.roundNo === due!.roundNo) fail('bot-act left the turn unfinished')
       stat.botMoves += 1
       continue
     }
@@ -1449,16 +1441,6 @@ function simulate(n: 2 | 4, seed: number): SimStats {
   if (state.phase !== 'finished') fail('the match did not finish')
   stat.endedBy = state.result!.reason
   return stat
-}
-
-/** За доверения канал (по време — Етап 3Г) тестът сам избира: решението на стратегията, ако е точно позволено в изгледа, иначе резервният ход. */
-function decisionOrFallback(strategy: DominoBotStrategy, view: DominoRoundView): DominoBotDecision {
-  const raw = strategy(view) as Partial<{ action: string; tile: number; end: string; slotId: string }> | null
-  if (raw !== null && typeof raw === 'object') {
-    if (raw.action === 'place' && view.own!.actions.moves.some((move) => move.tile === raw.tile && (move.end === 'root' ? raw.end === undefined : raw.end === move.end))) return raw as DominoBotDecision
-    if (raw.action === 'draw' && view.own!.actions.draw !== null && view.own!.actions.draw.slotIds.includes(raw.slotId!)) return raw as DominoBotDecision
-  }
-  return chooseDominoFallbackBotDecision(view)
 }
 
 check('[17] детерминирани симулации на цели мачове (изкуствен часовник) с timeout, замествания, връщания, напускания и стратегии срещу независим модел; инварианти след всеки преход', () => {

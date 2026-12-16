@@ -1,13 +1,15 @@
-// Домино — КОМАНДИ И ПРЕХОДИ НА МАЧА (чиста логика; Етапи 2Б, 2В и 3А).
+// Домино — КОМАНДИ И ПРЕХОДИ НА МАЧА (чиста логика; Етапи 2Б, 2В, 3А и 3Д).
 //
-// ТРИ ОТДЕЛНИ КАНАЛА (Етап 3А). Каналът се определя от ФУНКЦИЯТА, която сървърът вика, никога от поле в данните:
-//   • клиентски — `applyDominoClientCommand(state, command, { actorId })`: само `place`, `draw` и `leave`. `actorId` е доверен аргумент
+// ДВА КАНАЛА (Етап 3А; отделният доверен канал на бот е премахнат в Етап 3Д). Каналът се определя от ФУНКЦИЯТА, която сървърът вика, никога от
+// поле в данните:
+//   • клиентски — `applyDominoClientCommand(state, command, { actorId })`: само `place`, `draw`, `leave` и `resume`. `actorId` е доверен аргумент
 //     от автентикираната сесия (runtime), а не от данните; командата трябва да е подписана от него (`playerId === actorId`). Всяка друга
 //     команда — включително системната `start-next-round` с вярна идентичност — е 'malformed-command'. Клиентският вход не ползва
-//     случайност и не препраща към системния;
-//   • системен — `applyDominoSystemCommand(state, command, env)`: само `start-next-round` (обвързана с КОНКРЕТНИЯ приключил рунд: носи
-//     `roundNo` и `turnSeq` на този рунд). Вика го само сървърът (в Етап 3Б — по таймера на паузата); единственият вход, който разбърква;
-//   • доверен бот — `applyDominoTrustedBotCommand(state, command)`: само команди от `createDominoTrustedBotCommand` (виж dominoMatchBot.ts).
+//     случайност и не препраща към системния. Той НИКОГА не задейства действие на бот;
+//   • системен — `applyDominoSystemCommand(state, command, env)`: `deal-end`, `turn-timeout`, `bot-act` и `start-next-round` (обвързана с
+//     КОНКРЕТНИЯ приключил рунд: носи `roundNo` и `turnSeq` на този рунд). Вика го само сървърът; единственият вход, който разбърква.
+// Ходът на бот се довършва САМО от системните `turn-timeout` и `bot-act` (цял ход в един преход, dominoMatchControl.ts) — друг начин за
+// действие на бот няма: нито единично действие, нито доверена команда.
 // Всяка команда носи `matchId` и се приема само от мача със същия идентификатор ('wrong-match') — дори когато два мача имат еднакви
 // участници, roundNo, turnSeq и step. Редът на проверките: неправилна форма → чужд мач → чужд подател (клиент) → фаза → статус → рунд.
 //
@@ -31,11 +33,12 @@
 //
 // Чистота: състоянието и командата не се променят; няма часовник, таймери и скрито състояние. Единственият източник на
 // недетерминираност е разбъркването при `start-next-round` — подава се като `env.random` САМО на системния вход (по подразбиране
-// криптографски). Реалното изчакване на паузата (3Б), решението на бота (3Д) и автоматичното пускане на системните команди са Етап 3.
+// криптографски). Реалното изчакване на паузата (3Б) и автоматичното пускане на системните команди са на runtime; решението на бота (3Д) е
+// чиста детерминирана функция на защитения му изглед (dominoBotStrategy.ts).
 //
 // Всеки отказ е без ефект: нищо не се променя, няма събития и случайният източник НЕ се ползва — всички проверки са преди разбъркването.
 //
-// ВРЕМЕ (Етап 3Б). Всеки вход получава доверено `now` от сървърния слой (клиентски — в контекста, системен — в средата, бот — в контекста) и
+// ВРЕМЕ (Етап 3Б). Всеки вход получава доверено `now` от сървърния слой (клиентски — в контекста, системен — в средата) и
 // го проверява: цяло число милисекунди, не по-рано от `updatedAt` (последния приет преход) — иначе 'invalid-input'. Нови системни команди:
 //   • `deal-end` (мач, рунд) — след сървърния интервал за раздаване започва първия ход; преди `endsAt` → 'too-early';
 //   • `turn-timeout` (мач, рунд, turnSeq) — изтичането на човешкия срок; преди `deadlineAt` → 'too-early' (от Етап 3В ботът поема и довършва хода);
@@ -47,19 +50,18 @@
 // ВРЕМЕННО ЗАМЕСТВАНЕ И ВРЪЩАНЕ (Етап 3В). Управлението (`control`: 'human' | 'bot') е отделно от статуса; `controlEpoch` е поколението му по място.
 //   • `turn-timeout` (мач, рунд, turnSeq, поколение на мястото) при ПЪРВОТО изтичане на човешкия ход: ботът поема мястото ('active' остава,
 //     управлението става 'bot', поколението +1, публично събитие `control-changed`) и в СЪЩИЯ преход довършва изтеклия ход (dominoMatchControl.ts)
-//     с инжектираната стратегия от `env.botStrategy` или с резервния ход. Междинно състояние „заместен, но ходът не е довършен“ не съществува.
+//     със стратегията на бота (продуктовата по подразбиране или инжектираната от `env.botStrategy`). Междинно състояние „заместен, но ходът не е довършен“ не съществува.
 //     Не се прилага преди срока, по време на раздаване, в пауза, за място под бот или на напуснал, след края и при остаряла идентичност.
 //   • `resume` (клиентски вход; мач, участник, поколение на мястото) — временно заместеният си връща управлението без нов срок. Извън своя ход —
 //     следващият му ход получава нормалното време. В своя ход преди срока — продължава със същите `startedAt` / `deadlineAt`. В своя ход СЛЕД срока
 //     (закъснял runtime) — от Етап 3Г връщането е ОТЛОЖЕНО (виж по-долу; записът `expiredAt` на 3В е премахнат). Нов срок не се дава никога.
-//   • Човешка игрова команда на място под бот е 'bot-controlled'; доверена бот команда на място под човек е 'not-bot-seat'; доверена команда от
-//     друго поколение на управлението е остаряла. Управлението не може да се смени с поле в клиентска команда.
+//   • Човешка игрова команда на място под бот е 'bot-controlled'. Управлението не може да се смени с поле в клиентска команда.
 //   • Напускане: мястото става 'bot' (от човек — поколението +1; от временно заместен — без промяна и без повторно действие на бота).
 //
 // ПЛАНИРАНЕ НА БОТА (Етап 3Г). Всеки нов ход на място под бот (временно заместен или напуснал) получава ВЕДНЪЖ абсолютен срок
 // `timing.botActionAt` = началото на хода + реакция 1–2 s (детерминирана от скритото семе на мача, рунда, хода и участника — dominoRandom.ts).
 //   • Системната команда `bot-act` (мач, рунд, ход, участник, поколение, срок) при `now >= botActionAt` довършва ЦЕЛИЯ ход на бота в един преход
-//     (тегления, поставяне или автоматичен пас) с `env.botStrategy` или резервния ход; следващ ход на бот получава свой срок — не се играе тук.
+//     (тегления, поставяне или автоматичен пас) със стратегията на бота; следващ ход на бот получава свой срок — не се играе тук.
 //   • Първото поемане при `turn-timeout` остава незабавно (довършва изтеклия човешки ход без закъснение); следващите ходове на бота — с реакция.
 //   • Човек, който напусне в своя ход (мачът продължава) → срок на бота от момента на напускането. Временно заместен, който напусне → срокът не се пипа.
 //   • `getDominoNextDueAction` дава ТОЧНО ЕДНО действие за всяка активна фаза: deal-end, turn-timeout (ход на човек), bot-act (ход на бот) или
@@ -69,7 +71,7 @@
 //     записва (`timing.resumeRequestedAt`, събитие `resume-deferred`), `bot-act` е вече дължим (срокът на бота е преди човешкия) и довършва хода; след
 //     това, ако мачът продължава, управлението става 'human' (`control-changed`, 'resume'); ако мачът приключи — остава такова, каквото е при края.
 //     Напускане на чакащия отменя заявката; край на мача (вкл. последен останал) я премахва; тя не преминава в следващ ход или рунд.
-//   • Доверената бот команда (от 2В) също спазва срока на бота: преди `botActionAt` — 'too-early'.
+//   • `bot-act` преди `botActionAt` е 'too-early'. Единичното действие на бот (доверена команда от 2В) е премахнато в Етап 3Д.
 
 import { DOMINO_MAX_PLAYER_ID_LENGTH } from './dominoDeal.js'
 import {
@@ -93,7 +95,7 @@ import {
   type DominoMatchScoreEntry,
   type DominoMatchState,
 } from './dominoMatch.js'
-import { getDominoTrustedBotCommandControlEpoch, isDominoTrustedBotCommand, readDominoCommandSnapshot } from './dominoMatchBot.js'
+import { readDominoCommandSnapshot } from './dominoMatchBot.js'
 import { completeDominoTurnByBot, type DominoBotStrategy } from './dominoMatchControl.js'
 import {
   countDominoStatuses,
@@ -185,16 +187,11 @@ export type DominoClientCommand = (DominoPlaceCommand & { matchId: string }) | (
  */
 export type DominoClientContext = { actorId: string; now: number }
 
-/** Доверен контекст на канала на бота: само времето (Етап 3Б). */
-export type DominoBotContext = { now: number }
-
 /**
  * Причини за отказ. Игровите команди са отказани с причините на рунда, освен че всяка добре оформена команда по време на
  * паузата е 'round-pause', а след края на мача — 'match-finished' ('round-finished' на рунда не се показва). Нови в Етап 2В:
  *   • 'player-left'       — игрова команда от клиент на участник, който е напуснал ('leaving' или 'eliminated');
  *   • 'already-left'      — повторено напускане;
- *   • 'untrusted-command' — вход на доверения канал на бот, който не е направен от `createDominoTrustedBotCommand`;
- *   • 'not-bot-seat'      — доверена команда на бот за място, което не се довършва от бот.
  * Нови в Етап 3А:
  *   • 'wrong-match'       — командата е за друг мач (`matchId` не съвпада);
  *   • 'actor-mismatch'    — клиентската команда е от името на друг участник (`playerId` ≠ `actorId` на сесията).
@@ -209,8 +206,8 @@ export type DominoBotContext = { now: number }
  * Нови в Етап 3Г:
  *   • 'not-bot-turn'      — `bot-act` за ход на място под човек (напр. след връщане);
  *   • 'resume-pending'    — повторено `resume`, докато чака отложеното връщане (без допълнителен ефект).
- * `bot-act` преди срока на бота (и доверена бот команда преди него) е 'too-early'; за друго място — 'not-your-turn'.
- * Остаряло или бъдещо поколение на управлението (timeout, доверена бот команда, `resume`) е 'stale-command' / 'future-command'; `resume` от
+ * `bot-act` преди срока на бота е 'too-early'; за друго място — 'not-your-turn'.
+ * Остаряло или бъдещо поколение на управлението (timeout, `bot-act`, `resume`) е 'stale-command' / 'future-command'; `resume` от
  * напуснал или елиминиран е 'player-left'.
  * (Непознат участник в `leave` / `resume` е 'unknown-player'; системна команда през клиентския вход — 'malformed-command'.)
  */
@@ -221,8 +218,6 @@ export type DominoMatchRejectionReason =
   | 'match-finished'
   | 'player-left'
   | 'already-left'
-  | 'untrusted-command'
-  | 'not-bot-seat'
   | 'wrong-match'
   | 'actor-mismatch'
   | 'deal-in-progress'
@@ -263,8 +258,8 @@ export type DominoMatchEnv = {
   /** Източникът на случайност за новото разбъркване; по подразбиране криптографски (единственият производствен източник). */
   random?: DominoRandomSource
   /**
-   * Инжектираната чиста стратегия на бота за довършване на изтекъл ход (Етап 3В; реалната стратегия е Етап 3Д). Получава само защитения изглед на
-   * мястото; без стратегия или при невалидно решение — детерминираният резервен ход. Сървърна настройка, никога от клиент.
+   * Инжектираната чиста стратегия на бота (тестова среда; Етап 3В). Без нея ботът ползва продуктовата стратегия (`chooseDominoBotDecision`, Етап 3Д).
+   * Получава само защитения изглед на мястото; при изключение или невалидно решение — детерминираният резервен ход. Сървърна настройка, никога от клиент.
    */
   botStrategy?: DominoBotStrategy
 }
@@ -288,8 +283,6 @@ type ParsedSystemFields = { type: string; matchId: string; roundNo: number; turn
 type ParsedSystemCommand = { ok: true; command: ParsedSystemFields } | { ok: false; message: string }
 type ParsedLeaveCommand = { ok: true; matchId: string; playerId: string } | { ok: false; message: string }
 type ParsedResumeCommand = { ok: true; matchId: string; playerId: string; controlEpoch: number } | { ok: false; message: string }
-/** Кой подава командата: клиент от името на автентикирания `actorId` или доверен бот (с поколението на управлението, към което е вързан). */
-type Authority = { channel: 'client'; actorId: string } | { channel: 'bot'; controlEpoch: number }
 
 const SYSTEM_KEYS: Record<string, readonly string[]> = {
   'start-next-round': ['type', 'matchId', 'roundNo', 'turnSeq'],
@@ -300,7 +293,6 @@ const SYSTEM_KEYS: Record<string, readonly string[]> = {
 const LEAVE_KEYS = ['type', 'matchId', 'playerId']
 const RESUME_KEYS = ['type', 'matchId', 'playerId', 'controlEpoch']
 const CONTEXT_KEYS = ['actorId', 'now']
-const BOT_CONTEXT_KEYS = ['now']
 const SYSTEM_COMMAND_TYPES: readonly unknown[] = ['start-next-round', 'deal-end', 'turn-timeout', 'bot-act']
 
 /**
@@ -329,7 +321,7 @@ export function applyDominoClientCommand(state: DominoMatchState, command: unkno
   const type = snapshot.type
   if (type === 'leave') return applyLeave(state, snapshot, actorId, now)
   if (type === 'resume') return applyResume(state, snapshot, actorId, now)
-  if (type === 'place' || type === 'draw') return applyRoundCommand(state, snapshot, { channel: 'client', actorId }, now)
+  if (type === 'place' || type === 'draw') return applyRoundCommand(state, snapshot, actorId, now)
   if (SYSTEM_COMMAND_TYPES.includes(type)) return reject('malformed-command', 'command: system commands are not accepted from clients')
   return reject('malformed-command', 'command.type: expected "place", "draw", "leave" or "resume"')
 }
@@ -356,23 +348,6 @@ export function applyDominoSystemCommand(state: DominoMatchState, command: unkno
   if (parsed.command.type === 'turn-timeout') return applyTurnTimeout(state, parsed.command.roundNo, parsed.command.turnSeq!, parsed.command.controlEpoch!, env, now)
   if (parsed.command.type === 'bot-act') return applyBotAct(state, parsed.command, env, now)
   return applyStartNextRound(state, parsed.command.roundNo, parsed.command.turnSeq!, env, now)
-}
-
-/**
- * ДОВЕРЕН вход на бот за място под управление на бот — доброволно напуснал ('leaving') или временно заместен ('active' + 'bot', Етап 3В) — само за
- * команди, направени от `createDominoTrustedBotCommand`. Всяка друга стойност (обикновен обект, копие, JSON, наследник, прокси) е 'untrusted-command'.
- * Командата минава през същите правила на играта като човешката (мач, идентичност на хода, право на ход, легалност) и е вързана с поколението на
- * управлението на мястото: на място под човек — 'not-bot-seat'; от друго поколение — 'stale-command' / 'future-command'. Не разбърква.
- */
-export function applyDominoTrustedBotCommand(state: DominoMatchState, command: unknown, context: DominoBotContext): DominoMatchCommandResult {
-  const now = readBotContext(context)
-  assertDominoMatchState(state)
-  assertDominoClockNotBackwards(state.updatedAt, now)
-  if (!isDominoTrustedBotCommand(command)) return reject('untrusted-command', 'the command was not created for the trusted bot channel')
-  const controlEpoch = getDominoTrustedBotCommandControlEpoch(command)!
-  const snapshot = readDominoCommandSnapshot(command)
-  if (snapshot === null) return reject('malformed-command', 'command: expected a plain object with a few fields')
-  return applyRoundCommand(state, snapshot, { channel: 'bot', controlEpoch }, now)
 }
 
 /**
@@ -405,41 +380,29 @@ export function getDominoNextDueAction(state: DominoMatchState): DominoDueAction
   }
 }
 
-function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, authority: Authority, now: number): DominoMatchCommandResult {
+/** Игровата команда на клиент (`place` / `draw`) от името на автентикирания `actorId`. Единственият вход за игрови команди — ботът играе само през `turn-timeout` и `bot-act`. */
+function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, actorId: string, now: number): DominoMatchCommandResult {
   // Двигателят на рунда не знае за мачове: получава командата без `matchId`. Първо той проверява формата (неправилно оформената остава
   // такава във всяка фаза); приетият резултат може да се изхвърли — проверките на мача решават дали да се ползва.
   const attempt = applyDominoRoundCommand(state.round, withoutField(snapshot, 'matchId'))
   if (attempt.status === 'rejected' && attempt.reason === 'malformed-command') return reject('malformed-command', attempt.message)
   if (!isValidId(snapshot.matchId)) return reject('malformed-command', 'command.matchId: expected the id of the match')
   if (snapshot.matchId !== state.matchId) return reject('wrong-match', 'the command belongs to another match')
-  if (authority.channel === 'client' && snapshot.playerId !== authority.actorId) return reject('actor-mismatch', 'the command is not sent by its player')
+  if (snapshot.playerId !== actorId) return reject('actor-mismatch', 'the command is not sent by its player')
   if (state.phase === 'finished') return reject('match-finished', 'the match is over')
   if (state.phase === 'round-pause') {
     // Рундът е приключил: той никога не приема команда.
     if (attempt.status === 'accepted') throw new DominoEngineError('invariant-violation', 'a finished round accepted a command')
     return reject('round-pause', 'game actions are not allowed between rounds')
   }
-  // Рундът тече: право на действие има само човекът с право на място под човек (клиент) или ботът на място под бот, което още е в рунда —
-  // временно заместен или напуснал в този рунд (доверен канал, вързан с поколението на управлението на мястото).
+  // Рундът тече: право на действие има само човекът с право на място под човек. Място под бот (временно заместен или напуснал) не приема човешка
+  // команда — ботът играе само през `turn-timeout` и `bot-act`.
   const actorStatus = getDominoPlayerStatus(state.statuses, snapshot.playerId)
-  if (authority.channel === 'client') {
-    if (actorStatus !== null && actorStatus !== 'active') return reject('player-left', 'the player has left the match and cannot act')
-    if (actorStatus !== null && state.control[snapshot.playerId as string] === 'bot') return reject('bot-controlled', 'the seat is played by the bot: resume first')
-  } else if (actorStatus !== null) {
-    const playerId = snapshot.playerId as string
-    if (actorStatus === 'eliminated' || state.control[playerId] !== 'bot') return reject('not-bot-seat', 'the seat is not played by the bot')
-    const epoch = state.controlEpoch[playerId]!
-    if (authority.controlEpoch < epoch) return reject('stale-command', 'the command belongs to an earlier control of the seat')
-    if (authority.controlEpoch > epoch) return reject('future-command', 'the command belongs to a later control of the seat')
-  }
+  if (actorStatus !== null && actorStatus !== 'active') return reject('player-left', 'the player has left the match and cannot act')
+  if (actorStatus !== null && state.control[snapshot.playerId as string] === 'bot') return reject('bot-controlled', 'the seat is played by the bot: resume first')
   // Време: по време на раздаването никой не играе; човешкият ход е навреме само при now < deadlineAt.
   if (state.timing !== null && state.timing.kind === 'deal') return reject('deal-in-progress', 'the tiles are being dealt')
-  if (authority.channel === 'client' && isDominoTurnExpired(state.timing, now)) return reject('turn-expired', 'the time for this turn is over')
-  // Етап 3Г: и доверената команда спазва срока на бота за хода (един срок; без действие преди реакцията).
-  const timing = state.timing
-  if (authority.channel === 'bot' && timing !== null && timing.kind === 'turn' && timing.botActionAt !== null && snapshot.playerId === state.round.currentPlayerId && now < timing.botActionAt) {
-    return reject('too-early', 'the bot acts at its scheduled time')
-  }
+  if (isDominoTurnExpired(state.timing, now)) return reject('turn-expired', 'the time for this turn is over')
   if (attempt.status === 'rejected') {
     if (attempt.reason === 'round-finished') throw new DominoEngineError('invariant-violation', 'a playing round reported itself as finished')
     return reject(attempt.reason, attempt.message)
@@ -833,14 +796,6 @@ function readClientContext(context: unknown): { actorId: string; now: number } {
   const actorId: unknown = record.actorId
   if (!isValidId(actorId)) throw new DominoEngineError('invalid-input', 'context.actorId: expected the id of the authenticated player')
   return { actorId, now: readDominoNow(record.now, 'context.now') }
-}
-
-/** Довереният контекст на канала на бота: точно `{ now }`. */
-function readBotContext(context: unknown): number {
-  if (typeof context !== 'object' || context === null || Array.isArray(context)) throw new DominoEngineError('invalid-input', 'context: expected { now } from the server clock')
-  const keys = Object.keys(context)
-  if (keys.length !== BOT_CONTEXT_KEYS.length || keys[0] !== 'now') throw new DominoEngineError('invalid-input', 'context: expected exactly { now }')
-  return readDominoNow((context as Record<string, unknown>).now, 'context.now')
 }
 
 /** Копие на моментната снимка без едно поле (обект без прототип). */

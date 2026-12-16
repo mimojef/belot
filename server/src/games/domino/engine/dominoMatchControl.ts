@@ -1,17 +1,18 @@
-// Домино — ДОВЪРШВАНЕ НА ХОДА ОТ БОТ при поемане на мястото (чиста логика; Етап 3В).
+// Домино — ДОВЪРШВАНЕ НА ХОДА ОТ БОТ (чиста логика; Етапи 3В и 3Д).
 //
 // При ПЪРВОТО изтичане на времето на човешки ход ботът поема мястото и в същия преход ДОВЪРШВА текущия ход: тегли, докато получи позволен
 // ход или купчината свърши, после поставя; без ход и с празна купчина — съществуващият автоматичен пас. Ботът довършва САМО текущия ход
 // (един `turnSeq`): ако след автоматични пасове редът се върне към същото място, това е нов ход и не се играе в този преход.
 //
-// Решението идва от ИНЖЕКТИРАНА чиста стратегия (`DominoBotStrategy`), която получава САМО защитения изглед на мястото (собствена ръка,
-// верига, брой на чуждите плочки, размер на купчината, разрешени действия) — никога състоянието на мача, чужди ръце или стойностите в купчината.
-// Изгледът е ново копие при всяко решение (след всяко теглене). Реалната стратегия е Етап 3Д; дотогава сървърът може да подаде своя или да
-// не подаде никаква — тогава се ползва резервният ход.
+// Решението идва от чиста стратегия (`DominoBotStrategy`), която получава САМО защитения изглед на мястото (собствена ръка, верига, брой на
+// чуждите плочки, размер на купчината, разрешени действия) — никога състоянието на мача, чужди ръце или стойностите в купчината. Изгледът е ново
+// копие при всяко решение (след всяко теглене). От Етап 3Д нормалният избор е ПРОДУКТОВАТА стратегия (`chooseDominoBotDecision`,
+// dominoBotStrategy.ts): тя се ползва при първо поемане (`turn-timeout`), при планиран ход (`bot-act`), при отложено връщане и за бота на напуснал.
+// Сървърът (тестова среда) може да инжектира своя стратегия през `env.botStrategy`.
 //
 // РЕЗЕРВЕН ХОД (детерминиран, само от изгледа): първият позволен ход по реда на `own.actions.moves` (реда на ръката, 'left' преди 'right'),
-// иначе тегленето от първата позиция в `own.actions.draw.slotIds`. Ползва се, когато стратегията липсва, хвърли, върне нещо, което не е точно
-// решение, или върне ход, който правилата отказват. Грешка в инвариантите на самия двигател НЕ се прикрива: тя излиза като 'invariant-violation'
+// иначе тегленето от първата позиция в `own.actions.draw.slotIds`. Ползва се, когато стратегията хвърли, върне нещо, което не е точно решение,
+// или върне ход, който правилата отказват. Грешка в инвариантите на самия двигател НЕ се прикрива: тя излиза като 'invariant-violation'
 // (а не се заменя с резервен ход); отказан резервен ход също е 'invariant-violation'.
 //
 // Ограничение на вътрешните операции: в един ход има най-много `купчина + 1` действия (всяко теглене намалява купчината; после поставяне или пас),
@@ -22,14 +23,15 @@ import { createDominoRoundView, type DominoRoundView } from './dominoRoundView.j
 import type { DominoRoundState } from './dominoRound.js'
 import { DominoEngineError } from './dominoTiles.js'
 import { readDominoBotDecision, type DominoBotDecision } from './dominoMatchBot.js'
+import { chooseDominoBotDecision } from './dominoBotStrategy.js'
 
 /**
- * Инжектирана чиста стратегия на бота: от защитения изглед на мястото → решение (`DominoBotDecision`). Резултатът е недоверен: всичко, което
- * не е точно решение или е нелегално, се заменя с резервния ход. Трябва да е чиста и бърза (вика се синхронно в прехода).
+ * Чиста стратегия на бота: от защитения изглед на мястото → решение (`DominoBotDecision`). Резултатът е недоверен: всичко, което не е точно
+ * решение или е нелегално, се заменя с резервния ход. Трябва да е чиста и бърза (вика се синхронно в прехода).
  */
 export type DominoBotStrategy = (view: DominoRoundView) => unknown
 
-/** Резултатът от довършването: новият рунд, подредените СЪРВЪРНИ събития, броят действия и колко пъти е ползван резервният ход вместо стратегията. */
+/** Резултатът от довършването: новият рунд, подредените СЪРВЪРНИ събития, броят действия и колко пъти е ползван резервният ход вместо решението на стратегията. */
 export type DominoBotTurnCompletion = { round: DominoRoundState; events: DominoRoundEvent[]; actions: number; fallbacks: number }
 
 /**
@@ -49,9 +51,9 @@ export function chooseDominoFallbackBotDecision(view: DominoRoundView): DominoBo
 /**
  * Довършва ТЕКУЩИЯ ход на `playerId` в рунда (чиста функция; входът не се променя). Всяко действие минава през правилата на рунда
  * (`applyDominoRoundCommand`) с идентичността на хода в момента; стратегията получава само изгледа на мястото. Спира, когато ходът приключи
- * (нов `turnSeq` — включително когато след пасове редът се върне към същото място) или рундът приключи.
+ * (нов `turnSeq` — включително когато след пасове редът се върне към същото място) или рундът приключи. Без `strategy` се ползва продуктовата.
  */
-export function completeDominoTurnByBot(round: DominoRoundState, playerId: string, strategy?: DominoBotStrategy): DominoBotTurnCompletion {
+export function completeDominoTurnByBot(round: DominoRoundState, playerId: string, strategy: DominoBotStrategy = chooseDominoBotDecision): DominoBotTurnCompletion {
   if (round.status !== 'playing' || round.currentPlayerId !== playerId) throw new DominoEngineError('invariant-violation', 'the bot can only finish the turn of the seat on turn')
   const turnSeq = round.turnSeq
   const limit = round.boneyard.length + 1
@@ -64,10 +66,8 @@ export function completeDominoTurnByBot(round: DominoRoundState, playerId: strin
     const fallback = chooseDominoFallbackBotDecision(createDominoRoundView(current, playerId))
     let decision = fallback
     let usedFallback = true
-    if (strategy !== undefined) {
-      const chosen = askStrategy(strategy, createDominoRoundView(current, playerId))
-      if (chosen !== null) { decision = chosen; usedFallback = false }
-    }
+    const chosen = askStrategy(strategy, createDominoRoundView(current, playerId))
+    if (chosen !== null) { decision = chosen; usedFallback = false }
     let result = applyDominoRoundCommand(current, roundCommandOf(current, playerId, decision))
     if (result.status === 'rejected' && !usedFallback) {
       // Нелегално решение на стратегията (напр. чужда плочка, липсващ край, теглене при наличен ход): резервният ход.
@@ -75,7 +75,7 @@ export function completeDominoTurnByBot(round: DominoRoundState, playerId: strin
       result = applyDominoRoundCommand(current, roundCommandOf(current, playerId, fallback))
     }
     if (result.status === 'rejected') throw new DominoEngineError('invariant-violation', `the fallback move of the bot was refused: ${result.reason}`)
-    if (usedFallback && strategy !== undefined) fallbacks += 1
+    if (usedFallback) fallbacks += 1
     current = result.state
     events.push(...result.events)
     actions += 1

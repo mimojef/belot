@@ -32,17 +32,13 @@ import {
   DominoEngineError,
   applyDominoClientCommand,
   applyDominoSystemCommand,
-  applyDominoTrustedBotCommand,
   computeDominoTurnOptions,
   createDominoMatchView,
   createDominoStartNextRoundCommand,
-  createDominoTrustedBotCommand,
   findDominoMatchViolations,
-  getDominoBotTurn,
   getDominoNextDueAction,
   projectDominoMatchEvents,
   startDominoMatch,
-  type DominoBotDecision,
   type DominoMatchCommandResult,
   type DominoMatchEvent,
   type DominoMatchStartInput,
@@ -50,6 +46,7 @@ import {
   type DominoRandomSource,
 } from '../src/games/domino/engine/index.js'
 import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js'
+import { getTestBotTurn, randomViewStrategy } from './dominoTestBot.js' // Етап 3Д: ботът играе само през bot-act
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
@@ -153,17 +150,13 @@ function gameCommand(state: DominoMatchState, rng: () => number): Obj {
   throw new Error('the round is finished')
 }
 
-function decisionOf(command: Obj): DominoBotDecision {
-  if (command.type === 'draw') return { action: 'draw', slotId: command.slotId as string }
-  return command.end === undefined ? { action: 'place', tile: command.tile as number } : { action: 'place', tile: command.tile as number, end: command.end as 'left' | 'right' }
-}
-
 const client = (state: DominoMatchState, command: unknown, now: number, actorId?: string): DominoMatchCommandResult =>
   applyDominoClientCommand(state, command, { actorId: actorId ?? ((command as Obj).playerId as string), now })
 const system = (state: DominoMatchState, command: unknown, now: number, random?: DominoRandomSource): DominoMatchCommandResult =>
   applyDominoSystemCommand(state, command, random === undefined ? { now } : { now, random })
+/** Ботът довършва цял ход през дължимото `bot-act` (Етап 3Д: единично действие на бот няма); доверен симулатор с произволен позволен избор. */
 const bot = (state: DominoMatchState, now: number, rng: () => number): DominoMatchCommandResult =>
-  applyDominoTrustedBotCommand(state, createDominoTrustedBotCommand(state, decisionOf(gameCommand(state, rng))), { now })
+  applyDominoSystemCommand(state, getDominoNextDueAction(state)!.command, { now, botStrategy: randomViewStrategy(rng) })
 const dealEnd = (state: DominoMatchState, roundNo = state.round.roundNo): Obj => ({ type: 'deal-end', matchId: state.matchId, roundNo })
 // Етап 3В: timeout-ът носи и поколението на управлението на мястото на ход.
 const epochOnTurn = (state: DominoMatchState): number => (state.round.currentPlayerId === null ? 0 : state.controlEpoch[state.round.currentPlayerId]!)
@@ -199,7 +192,7 @@ class Clocked {
     const timing = this.state.timing
     // Етап 3Г: ботът действа не по-рано от срока си за хода.
     const at = Math.max(this.now + delay, timing !== null && timing.kind === 'turn' && timing.botActionAt !== null ? timing.botActionAt : 0)
-    const result = getDominoBotTurn(this.state) !== null ? bot(this.state, at, this.rng) : client(this.state, gameCommand(this.state, this.rng), at)
+    const result = getTestBotTurn(this.state) !== null ? bot(this.state, at, this.rng) : client(this.state, gameCommand(this.state, this.rng), at)
     const outcome = accepted(result, 'play')
     this.state = outcome.state
     return outcome.events
@@ -309,19 +302,20 @@ check('[2] довереното now: невалидни стойности на 
   eq(canon(ready), before, 'nothing changed')
   // Същата милисекунда е позволена.
   eq(accepted(client(ready, move, ready.updatedAt)).state.updatedAt, ready.updatedAt)
-  // Бот канал: контекстът е точно { now }.
+  // Ботът играе само през системното bot-act (Етап 3Д): контекстът е средата с доверено `now`.
   const botGame = new Clocked(4, 8)
   botGame.dealDone()
   botGame.leave(botGame.state.round.currentPlayerId!)
-  const trusted = createDominoTrustedBotCommand(botGame.state, decisionOf(gameCommand(botGame.state, makeRng(3))))
-  for (const context of [undefined, null, {}, { now: -1 }, { now: 1.5 }, { now: botGame.state.updatedAt - 1 }, { now: T0, random: seeded(1) }]) {
-    throwsEngine(() => applyDominoTrustedBotCommand(botGame.state, trusted, context as never), 'invalid-input', `bot context ${JSON.stringify(context) ?? String(context)}`)
+  const dueBot = getDominoNextDueAction(botGame.state)!
+  eq(dueBot.kind, 'bot-act')
+  for (const env of [undefined, null, {}, { now: -1 }, { now: 1.5 }, { now: botGame.state.updatedAt - 1 }]) {
+    throwsEngine(() => applyDominoSystemCommand(botGame.state, dueBot.command, env as never), 'invalid-input', `bot-act environment ${JSON.stringify(env) ?? String(env)}`)
   }
   // Етап 3Г: ботът на напусналия действа от срока си (1000–2000 ms след напускането).
   const botTiming = botGame.state.timing!
   if (botTiming.kind !== 'turn' || botTiming.botActionAt === null) throw new Error('a bot turn')
-  eq(rejected(applyDominoTrustedBotCommand(botGame.state, trusted, { now: botTiming.botActionAt - 1 })).reason, 'too-early')
-  eq(accepted(applyDominoTrustedBotCommand(botGame.state, trusted, { now: botTiming.botActionAt + 5 })).state.updatedAt, botTiming.botActionAt + 5)
+  eq(rejected(system(botGame.state, dueBot.command, botTiming.botActionAt - 1)).reason, 'too-early')
+  eq(accepted(system(botGame.state, dueBot.command, botTiming.botActionAt + 5)).state.updatedAt, botTiming.botActionAt + 5)
   // Числови граници: до самата граница сроковете са точни безопасни цели числа; време след границата не се приема.
   const edgeStart = DOMINO_MAX_TIME_MS - 60_000
   const edge = startDominoMatch({ matchId: 'edge', playerIds: idsFor(2), now: edgeStart, random: seeded(4), dealMs: 30_000, turnSeconds: 30 })
@@ -347,7 +341,7 @@ check('[3] интервал за раздаване: без игра, срок �
     const move = gameCommand(state, makeRng(1))
     // Никакви игрови действия — дори дълго след края, докато сървърът не обработи deal-end (без потвърждение от клиента).
     for (const at of [T0, T0 + 1, T0 + 1199, T0 + 1200, T0 + 60_000]) eq(rejected(client(state, move, at), `move at +${at - T0}`).reason, 'deal-in-progress')
-    eq(getDominoBotTurn(state), null, 'no bot during the deal')
+    eq(getTestBotTurn(state), null, 'no bot during the deal')
     eq(rejected(system(state, timeout(state), T0 + 60_000)).reason, 'deal-in-progress', 'no timeout during the deal')
     const due = getDominoNextDueAction(state)!
     eq([due.kind, due.dueAt, due.roundNo, due.turnSeq, due.matchId], ['deal-end', T0 + 1200, 1, null, state.matchId])
@@ -553,7 +547,7 @@ check('[7] turn-timeout: преждевременен, точен, повтор�
   const left = accepted(client(late.state, leaveOf(late.state, late.mover), late.deadline + 20)).state
   eq(left.statuses[late.mover], 'leaving')
   eq(left.timing!.kind === 'turn' ? [left.timing!.resumeRequestedAt, left.timing!.botActionAt] : null, [null, lateTiming.botActionAt], 'the departure cancels the deferred resume and keeps the bot deadline')
-  ok(getDominoBotTurn(left) !== null, 'the bot can play the expired turn of a leaver')
+  ok(getTestBotTurn(left) !== null, 'the bot can play the expired turn of a leaver')
   eq(getDominoNextDueAction(left)!.kind, 'bot-act', 'no human deadline for the seat of a leaver: only the bot action')
   const played = accepted(bot(left, late.deadline + 1500, makeRng(2))).state
   ok(played.timing === null || played.timing.kind !== 'turn' || played.round.turnSeq === left.round.turnSeq || played.timing.startedAt === late.deadline + 1500, 'the next turn starts when the bot acted')
@@ -626,10 +620,10 @@ check('[9] напускане по време на раздаване, при и
     const left = accepted(client(dealing, leaveOf(dealing, starter), T0 + 300, starter)).state
     eq(left.timing, dealing.timing, 'the deal goes on')
     eq(left.statuses[starter], 'leaving')
-    eq(getDominoBotTurn(left), null, 'no bot during the deal')
+    eq(getTestBotTurn(left), null, 'no bot during the deal')
     eq(rejected(system(left, dealEnd(left), T0 + 999)).reason, 'too-early')
     const ready = accepted(system(left, dealEnd(left), T0 + 1000)).state
-    eq(getDominoBotTurn(ready)!.playerId, starter, 'after the deal the bot plays the first turn of the leaver')
+    eq(getTestBotTurn(ready)!.playerId, starter, 'after the deal the bot plays the first turn of the leaver')
     eq(getDominoNextDueAction(ready)!.kind, 'bot-act', 'no human timeout for the bot seat: only the bot action')
   }
   // Двама: напускане по време на раздаването → незабавна победа, без активен срок.
@@ -765,7 +759,7 @@ check('[12] JSON: сроковете запазват точните си сто
     // Продължаване: същото действие в същия момент дава същия резултат.
     const due = getDominoNextDueAction(state)
     const at = due === null ? state.updatedAt + 1 : Math.max(due.dueAt, state.updatedAt) // при отложено връщане срокът на бота вече е минал
-    const command = due !== null ? due.command : state.phase === 'round-active' && state.timing!.kind === 'turn' && getDominoBotTurn(state) === null ? gameCommand(state, makeRng(1)) : null
+    const command = due !== null ? due.command : state.phase === 'round-active' && state.timing!.kind === 'turn' && getTestBotTurn(state) === null ? gameCommand(state, makeRng(1)) : null
     if (command === null) continue
     const run = (s: DominoMatchState): string => canon(due !== null ? system(s, command, at, seeded(5)) : client(s, command, at))
     eq(run(restored), run(state), 'the same continuation from the restored state')
@@ -1006,7 +1000,7 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     const mover = state.round.currentPlayerId!
     // Закъснели ходове само в половината мачове — другата половина стига до целта.
     const lateAllowed = seed % 2 === 1
-    if (getDominoBotTurn(state) !== null) {
+    if (getTestBotTurn(state) !== null) {
       // Място под бот (Етап 3Г): временно заместеният понякога се връща (навреме — срокът на бота се отменя; закъснял — заявката се записва)
       // или напуска; иначе — дължимото действие на бота (понякога и преждевременен опит). Напусналият — винаги ботът.
       const roll = rng()
