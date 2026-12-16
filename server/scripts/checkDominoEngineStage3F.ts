@@ -226,14 +226,6 @@ class Table {
   }
 }
 
-/** Търси по семена, докато `make` върне нещо (до `limit` семена); иначе грешка на теста. */
-function find<T>(label: string, from: number, limit: number, make: (seed: number) => T | null): T {
-  for (let seed = from; seed < from + limit; seed += 1) {
-    const found = make(seed)
-    if (found !== null) return found
-  }
-  throw new Error(`${label}: no seed in [${from}, ${from + limit}) gives the scenario`)
-}
 /** Събира до `count` случая по семена. */
 function collect<T>(from: number, limit: number, count: number, make: (seed: number) => T | null): T[] {
   const found: T[] = []

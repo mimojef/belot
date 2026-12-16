@@ -1186,7 +1186,8 @@ check('[11] двигателят има само вътрешни зависим
   const stage3DFiles = ['dominoBotStrategy.ts'] // Етап 3Д: продуктова стратегия на бота (проверява се и от check:domino-engine-stage3e)
   const expectedFiles = [...stage1AFiles, ...stage1BFiles, ...stage2AFiles, ...stage2BFiles, ...stage2CFiles, ...stage3BFiles, ...stage3CFiles, ...stage3DFiles]
   const dominoRoot = resolve(__dirname, '../src/games/domino')
-  eq(readdirSync(dominoRoot).sort(), ['engine'], 'src/games/domino contains only the engine folder')
+  // Етап 3Ж добавя отделната папка runtime (проверява се от check:domino-engine-stage3g); двигателят остава в engine.
+  eq(readdirSync(dominoRoot).sort(), ['engine', 'runtime'], 'src/games/domino contains the engine and the runtime folders')
   const engineDir = join(dominoRoot, 'engine')
   eq(readdirSync(engineDir).sort(), [...expectedFiles].sort(), 'exactly the approved engine files')
   const allowedBuiltins = new Set(['node:crypto'])

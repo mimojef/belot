@@ -22,7 +22,6 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DOMINO_BOT_WEIGHTS,
-  DOMINO_MAX_PIPS,
   DOMINO_TILE_COUNT,
   DominoEngineError,
   applyDominoClientCommand,
@@ -704,7 +703,7 @@ check('[7] защита на скритите данни: близнаци с е
   // Стратегията получава точно един аргумент — изгледа на мястото — и той е изгледът на двигателя за това място.
   const calls: Array<{ args: number; self: unknown; view: string; expected: string }> = []
   let verified = 0
-  forEachRealState(60, 777, (round, playerId, view) => {
+  forEachRealState(60, 777, (round, playerId) => {
     const spy = function (this: unknown, ...args: unknown[]): unknown { calls.push({ args: args.length, self: this, view: canon(args[0]), expected: canon(createDominoRoundView(round, playerId)) }); return chooseDominoBotDecision(args[0] as DominoRoundView) }
     const completion = completeDominoTurnByBot(round, playerId, spy)
     eq(completion.fallbacks, 0)

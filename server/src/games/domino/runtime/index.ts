@@ -1,0 +1,24 @@
+// Домино — runtime в паметта (Етап 3Ж): продукционният вход и типовете. Вътрешният вход с подменими зависимости (createDominoRuntimeWithDependencies)
+// умишлено НЕ се реекспортира: той е за тестовете и сървърния код, който го създава изрично. Не е регистриран в основния сървър.
+export { createDominoRuntime } from './dominoRuntime.js'
+export {
+  DOMINO_RUNTIME_DEFAULT_LIMITS,
+  DOMINO_RUNTIME_LIMIT_BOUNDS,
+  DominoRuntimeError,
+  type DominoRuntime,
+  type DominoRuntimeAction,
+  type DominoRuntimeCommandResult,
+  type DominoRuntimeDelivery,
+  type DominoRuntimeLifecycle,
+  type DominoRuntimeLimits,
+  type DominoRuntimeListener,
+  type DominoRuntimeMatchInfo,
+  type DominoRuntimeNotification,
+  type DominoRuntimeOptions,
+  type DominoRuntimeRejectionReason,
+  type DominoRuntimeStartRejection,
+  type DominoRuntimeStartRequest,
+  type DominoRuntimeStartResult,
+  type DominoRuntimeStats,
+} from './dominoRuntimeCore.js'
+export { createDominoMonotonicClock, type DominoClockSources, type DominoRuntimeClock } from './dominoRuntimeTime.js'

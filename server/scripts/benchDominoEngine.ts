@@ -214,7 +214,6 @@ measure('защитен изглед: играч', COUNT, (index) => { const sta
 measure('защитен изглед: наблюдател', COUNT, (index) => createDominoRoundView(at(allStates, index), null).players.length)
 measure('проекция на събития (теглене)', COUNT, (index) => projectDominoRoundEvents(at(drawEvents, index), 'ann').length)
 const jsonStates = allStates.map((state) => JSON.stringify(state))
-const jsonViews = allStates.map((state) => JSON.stringify(createDominoRoundView(state, state.playerOrder[0]!)))
 measure('JSON.stringify на състояние', COUNT, (index) => JSON.stringify(at(allStates, index)).length)
 measure('JSON.parse на състояние', COUNT, (index) => (JSON.parse(at(jsonStates, index)) as DominoRoundState).roundNo)
 measure('JSON.stringify на изглед', COUNT, (index) => { const state = at(allStates, index); return JSON.stringify(createDominoRoundView(state, state.playerOrder[0]!)).length })
