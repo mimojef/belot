@@ -325,7 +325,13 @@ function measureLayers(): Record<string, string> {
   const scheduler = new FakeScheduler(clock)
   const rt = createDominoRuntimeWithDependencies(
     { clock, scheduler, random: createSeededDominoRandomSourceForTests(5), seedSource: createSeededDominoRandomSourceForTests(6), seatRandom: createSeededDominoRandomSourceForTests(7) },
-    { limits: { maxClientCommandsPerMatchPerTurn: 1024, maxClientCommandsPerActorPerTurn: 1024, maxClientCommandsPerTurn: 100_000 }, onNotification: () => undefined },
+    {
+      limits: { maxClientCommandsPerMatchPerTurn: 1024, maxClientCommandsPerActorPerTurn: 1024, maxClientCommandsPerTurn: 100_000 },
+      // Интеграцията потвърждава резултата — иначе releaseMatch по-долу не освобождава приключилия мач.
+      onNotification: (note) => {
+        if (note.kind === 'match-finished') rt.acknowledgeMatchResult(note.matchId, note.instance, note.revision)
+      },
+    },
   )
   const total: number[] = []
   const engine: number[] = []

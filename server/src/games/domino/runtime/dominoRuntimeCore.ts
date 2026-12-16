@@ -18,10 +18,13 @@
 //
 // РЕЗУЛТАТ. Уведомлението 'match-finished' НЕ е потвърждение. Интеграцията потвърждава предаването изрично (acknowledgeMatchResult с
 // instance и revision на мача); само потвърден резултат се освобождава автоматично (след finishedRetentionMs). Непотвърдените резултати и
-// повредените мачове се задържат (ограничено: maxRetainedMatches — над него новите стартове се отказват) и никога не се изтриват автоматично.
+// повредените мачове се задържат (ограничено: maxRetainedMatches — над него новите стартове се отказват) и никога не се изтриват автоматично;
+// releaseMatch отказва непотвърден краен резултат при всяко състояние (и след спиране) — без параметър за заобикаляне.
 //
 // ГРЕШКИ НА SCHEDULER-А. Неуспешно планиране след приет преход → мачът е fail-closed ('scheduler-failure'): преходът не се повтаря,
 // ревизията и резултатът не се връщат. Callback-ите на таймерите са изцяло защитени: изключение от Домино не стига до event loop.
+// Подновяването на бюджета и общият таймер на опашката имат резервен механизъм (setImmediate ↔ setTimer(0)); ако и двата откажат,
+// бюджетите НЕ отпадат (fail-closed), а чакащите срокове остават в опашката до следващ успешен опит (без вътрешен повод — fail-closed на мача).
 //
 // Този модул е ВЪТРЕШЕН вход с подменими зависимости (часовник, scheduler, източници на случайност, тестова стратегия). Продукционният вход е
 // createDominoRuntime (dominoRuntime.ts) — той не приема нито една от тези настройки. Нищо в протокола не бива да вика ядрото с клиентски данни.
@@ -147,8 +150,9 @@ export type DominoRuntimeNotification =
   | { kind: 'match-faulted'; matchId: string; instance: number; revision: number; faultCode: DominoRuntimeFaultCode }
 
 /**
- * Получателят на уведомленията. Синхронно изключение и отхвърлен върнат Promise се броят като неуспешно уведомяване (без unhandledRejection);
- * успешно върнат или изпълнен Promise НЕ потвърждава предаването на резултата.
+ * Получателят на уведомленията. ДОГОВОР: връща `undefined` (синхронен получател) или НАТИВЕН Promise (async функция). Синхронно изключение и
+ * отхвърлен нативен Promise се броят като неуспешно уведомяване (без unhandledRejection). Друг thenable е нарушение на договора: неговият
+ * `then` НЕ се извиква, уведомяването се брои за неуспешно. Успешно извикване или изпълнен Promise НЕ потвърждава предаването на резултата.
  */
 export type DominoRuntimeListener = (notification: DominoRuntimeNotification) => unknown
 
@@ -271,7 +275,9 @@ export type DominoRuntimeStats = {
   notifications: number
   notificationErrors: number
   asyncNotificationErrors: number
+  listenerContractErrors: number
   resultsConfirmed: number
+  releaseRefusals: number
   duplicateAcknowledgements: number
   rejectedAcknowledgements: number
   capacityRejections: number
@@ -314,7 +320,10 @@ export interface DominoRuntime {
   getMatchInfo(matchId: unknown): DominoRuntimeMatchInfo | null
   /** Дълбоко копие на авторитетното състояние — САМО за сървъра (бъдещото persistence); съдържа скрити данни, никога към клиент. */
   getMatchStateCopy(matchId: unknown): DominoMatchState | null
-  /** Изрично освобождаване на приключил или повреден мач (след спиране — всеки). Активен мач не се освобождава. */
+  /**
+   * Изрично освобождаване: приключил мач — САМО с потвърден резултат (непотвърден — никога, включително след спиране); повреден мач без
+   * краен резултат; след спиране — и активен. Активен мач на работещ runtime не се освобождава. false — отказ (нищо не се променя).
+   */
   releaseMatch(matchId: unknown): boolean
   /** Броячите. */
   getStats(): DominoRuntimeStats
@@ -328,6 +337,9 @@ export interface DominoRuntime {
 /** Игровият срок на мача: Node таймер или (при претоварване) място в подредената опашка на просрочените срокове. */
 type GameTimer = { handle: DominoTimerHandle | null; queued: boolean; key: string; kind: DominoDueAction['kind']; dueAt: number; generation: number }
 type LifecycleTimer = { handle: DominoTimerHandle; generation: number }
+/** Отложено извикване „скоро“: setImmediate или резервно setTimer(0) (за правилната отмяна). */
+type SoonCall = { handle: DominoTimerHandle; viaTimer: boolean }
+type DrainCall = SoonCall & { generation: number }
 type Category = 'active' | 'confirmed' | 'undelivered' | 'faulted'
 
 type MatchEntry = {
@@ -441,11 +453,18 @@ function readStartRequest(request: unknown): { matchId: string; playerIds: unkno
   }
 }
 
-/** Върнатият от получателя обект е thenable? (Прочитането на `then` може да хвърли — тогава уведомяването е неуспешно.) */
-function thenOf(value: unknown): ((onFulfilled: undefined, onRejected: () => void) => unknown) | null {
-  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return null
-  const then: unknown = (value as { then?: unknown }).then
-  return typeof then === 'function' ? (then as (onFulfilled: undefined, onRejected: () => void) => unknown).bind(value) : null
+/** Вграденият `then` на нативния Promise, взет при зареждането (не зависи от подменен `then` на конкретен обект). */
+const NATIVE_THEN = Promise.prototype.then
+
+/** Какво е върнал получателят: нищо (или обикновена стойност), нативен Promise или чужд thenable (нарушение на договора). */
+function classifyOutcome(value: unknown): 'plain' | 'promise' | 'foreign-thenable' {
+  if ((typeof value !== 'object' && typeof value !== 'function') || value === null) return 'plain'
+  if (value instanceof Promise) return 'promise'
+  try {
+    return typeof (value as { then?: unknown }).then === 'function' ? 'foreign-thenable' : 'plain'
+  } catch {
+    return 'foreign-thenable' // хвърлящ getter за `then`
+  }
 }
 
 // ── Ядрото ─────────────────────────────────────────────────────────────────
@@ -474,7 +493,7 @@ class DominoMatchRuntime implements DominoRuntime {
   readonly #confirmed = new Set<MatchEntry>()
   /** Подредената опашка на просрочените срокове (по срок, после по реда на постъпване); всеки мач — най-много веднъж. */
   readonly #overdue: MatchEntry[] = []
-  #drainTimer: LifecycleTimer | null = null
+  #drainTimer: DrainCall | null = null
   #stopped = false
   /** Вътре в преход или в уведомяването: всяко повторно влизане е отказано / отложено. */
   #busy = false
@@ -485,7 +504,8 @@ class DominoMatchRuntime implements DominoRuntime {
   #activeGameTimers = 0
   #releaseTimers = 0
   // Бюджетът на текущия цикъл на event loop.
-  #turnResetHandle: DominoTimerHandle | null = null
+  /** Подновяването на бюджета (setImmediate или резервно setTimer(0)); null — няма планирано. */
+  #turnReset: SoonCall | null = null
   #turnClientCount = 0
   #turnSystemCount = 0
   readonly #turnTouched = new Set<MatchEntry>()
@@ -496,7 +516,7 @@ class DominoMatchRuntime implements DominoRuntime {
     timersArmed: 0, timersKept: 0, timersCancelled: 0, timerCallbacks: 0, staleCallbacks: 0, prematureCallbacks: 0, deferredCallbacks: 0,
     transitions: 0, clientAccepted: 0, clientRejected: 0, nonParticipantRejections: 0, systemAccepted: 0, overloadRejections: 0,
     actorOverloadRejections: 0, busyRejections: 0, clockRegressions: 0, notifications: 0, notificationErrors: 0, asyncNotificationErrors: 0,
-    resultsConfirmed: 0, duplicateAcknowledgements: 0, rejectedAcknowledgements: 0, capacityRejections: 0, retentionRejections: 0, evictions: 0,
+    listenerContractErrors: 0, releaseRefusals: 0, resultsConfirmed: 0, duplicateAcknowledgements: 0, rejectedAcknowledgements: 0, capacityRejections: 0, retentionRejections: 0, evictions: 0,
     schedulerErrors: 0, callbackErrors: 0, startErrors: 0, viewsBuilt: 0, viewCacheHits: 0, viewErrors: 0, maxTurnClientLoad: 0,
     maxTurnSystemLoad: 0, faults: 0, released: 0,
   }
@@ -537,6 +557,7 @@ class DominoMatchRuntime implements DominoRuntime {
       this.#stats.busyRejections += 1
       return rejected('runtime-busy')
     }
+    this.#recoverScheduling()
     const parsed = readStartRequest(request)
     if (parsed === null) return rejected('invalid-request')
     if (this.#matches.has(parsed.matchId)) return rejected('duplicate-match')
@@ -633,6 +654,7 @@ class DominoMatchRuntime implements DominoRuntime {
       this.#stats.busyRejections += 1
       return rejected('runtime-busy')
     }
+    this.#recoverScheduling()
     if (!isId(matchId) || !isId(actorId)) return rejected('invalid-request')
     const entry = this.#matches.get(matchId)
     if (entry === undefined) return rejected('unknown-match')
@@ -693,6 +715,7 @@ class DominoMatchRuntime implements DominoRuntime {
   // ── Предаване на резултата ──
 
   acknowledgeMatchResult(matchId: unknown, instance: unknown, revision: unknown): DominoRuntimeAcknowledgeResult {
+    this.#recoverScheduling()
     if (!isId(matchId) || !Number.isSafeInteger(instance) || !Number.isSafeInteger(revision)) return this.#ackRejected('invalid-request')
     const entry = this.#matches.get(matchId)
     if (entry === undefined) return this.#ackRejected('unknown-match')
@@ -762,6 +785,12 @@ class DominoMatchRuntime implements DominoRuntime {
     const entry = this.#matches.get(matchId)
     if (entry === undefined) return false
     if (!this.#stopped && entry.lifecycle === 'active') return false
+    // Фиксиран краен резултат се освобождава САМО след изрично потвърждение — при всяко състояние (pending, failed, спрян runtime,
+    // повреден мач с резултат). Без параметър за заобикаляне. Повреден мач без краен резултат — по отделната политика (изрично).
+    if (entry.result !== null && entry.delivery !== 'confirmed') {
+      this.#stats.releaseRefusals += 1
+      return false
+    }
     this.#remove(entry)
     return true
   }
@@ -790,15 +819,9 @@ class DominoMatchRuntime implements DominoRuntime {
     }
     this.#overdue.length = 0
     this.#cancelDrain()
-    if (this.#turnResetHandle !== null) {
-      const handle = this.#turnResetHandle
-      this.#turnResetHandle = null
-      try {
-        this.#scheduler.clearImmediate(handle)
-      } catch {
-        this.#stats.schedulerErrors += 1
-      }
-    }
+    const reset = this.#turnReset
+    this.#turnReset = null
+    if (reset !== null) this.#cancelSoon(reset)
     this.#turnTouched.clear()
     this.#turnActors.clear()
   }
@@ -979,8 +1002,15 @@ class DominoMatchRuntime implements DominoRuntime {
       let failed = false
       try {
         const outcome = this.#listener(notification)
-        const then = thenOf(outcome)
-        if (then !== null) then(undefined, () => this.#onAsyncFailure(entry, notification))
+        const kind = classifyOutcome(outcome)
+        if (kind === 'promise') {
+          // Вграденият then на нативния Promise: обработчикът не хвърля, производният Promise винаги се изпълнява — без unhandledRejection.
+          NATIVE_THEN.call(outcome as Promise<unknown>, undefined, () => this.#onAsyncFailure(entry, notification))
+        } else if (kind === 'foreign-thenable') {
+          // Нарушение на договора: чуждият then НЕ се извиква (той би могъл сам да върне отхвърлен Promise).
+          this.#stats.listenerContractErrors += 1
+          failed = true
+        }
       } catch {
         failed = true
       }
@@ -1029,26 +1059,56 @@ class DominoMatchRuntime implements DominoRuntime {
   // ── Бюджет на цикъла ──
 
   /**
-   * Подновяването на бюджета в следващия цикъл. Ако scheduler-ът не може да го планира, бюджетът се подновява веднага (временно не ограничава),
-   * вместо runtime да остане блокиран с изчерпан бюджет.
+   * Подновяването на бюджета в следващия цикъл: setImmediate, при отказ — резервно setTimer(0). Ако и двата механизма откажат, бюджетът
+   * НЕ се подновява (fail-closed): броячите остават в сила, претоварващите клиентски команди получават 'overloaded', а системните действия
+   * над бюджета чакат в опашката. Всяко следващо извикване опитва отново — при възстановен scheduler бюджетът се подновява нормално.
    */
   #noteTurn(): void {
-    if (this.#turnResetHandle !== null || this.#stopped) return
-    try {
-      this.#turnResetHandle = this.#scheduler.setImmediate(() => this.#resetTurn())
-    } catch {
-      this.#stats.schedulerErrors += 1
-      this.#resetTurn()
-    }
+    if (this.#turnReset !== null || this.#stopped) return
+    this.#turnReset = this.#scheduleSoon(() => this.#resetTurn(), 'immediate-first')
   }
 
   #resetTurn(): void {
-    this.#turnResetHandle = null
-    this.#turnClientCount = 0
-    this.#turnSystemCount = 0
-    for (const entry of this.#turnTouched) entry.turnClientCount = 0
-    this.#turnTouched.clear()
-    this.#turnActors.clear()
+    try {
+      this.#turnReset = null
+      this.#turnClientCount = 0
+      this.#turnSystemCount = 0
+      for (const entry of this.#turnTouched) entry.turnClientCount = 0
+      this.#turnTouched.clear()
+      this.#turnActors.clear()
+      this.#recoverScheduling()
+    } catch {
+      this.#stats.callbackErrors += 1
+    }
+  }
+
+  /** Извикване „скоро“ с резервен механизъм (setImmediate ↔ setTimer(0)); null — и двата отказаха. Не хвърля. */
+  #scheduleSoon(callback: () => void, order: 'immediate-first' | 'timer-first'): SoonCall | null {
+    for (const viaTimer of order === 'immediate-first' ? [false, true] : [true, false]) {
+      try {
+        return { handle: viaTimer ? this.#scheduler.setTimer(callback, 0) : this.#scheduler.setImmediate(callback), viaTimer }
+      } catch {
+        this.#stats.schedulerErrors += 1
+      }
+    }
+    return null
+  }
+
+  #cancelSoon(call: SoonCall): void {
+    try {
+      if (call.viaTimer) this.#scheduler.clearTimer(call.handle)
+      else this.#scheduler.clearImmediate(call.handle)
+    } catch {
+      this.#stats.schedulerErrors += 1
+    }
+  }
+
+  /**
+   * Повторен опит за планиране след отказ на scheduler-а: чакащи срокове без общ таймер → нов опит. Вика се при всяка активност на runtime
+   * (команда, старт, потвърждение, callback на таймер, подновяване на бюджета). O(1), не хвърля.
+   */
+  #recoverScheduling(): void {
+    if (!this.#stopped && this.#drainTimer === null && this.#overdue.length > 0) this.#armDrain()
   }
 
   // ── Таймери ──
@@ -1102,6 +1162,7 @@ class DominoMatchRuntime implements DominoRuntime {
   #onTimer(matchId: string, generation: number): void {
     try {
       this.#stats.timerCallbacks += 1
+      this.#recoverScheduling()
       const entry = this.#matches.get(matchId)
       if (this.#stopped || entry === undefined || entry.timer === null || entry.timer.queued || entry.timer.generation !== generation) {
         this.#stats.staleCallbacks += 1
@@ -1188,28 +1249,32 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#armDrain()
   }
 
-  /** Общият таймер на опашката. Ако scheduler-ът откаже, чакащите срокове нямат кой да ги изпълни → съответните мачове са fail-closed. */
+  /** Общият извикващ механизъм на опашката: setTimer(0), резервно setImmediate. */
   #armDrain(): void {
     if (this.#drainTimer !== null || this.#stopped || this.#overdue.length === 0) return
     this.#generation += 1
     const generation = this.#generation
-    try {
-      this.#drainTimer = { handle: this.#scheduler.setTimer(() => this.#onDrain(generation), 0), generation }
-    } catch {
-      this.#stats.schedulerErrors += 1
-      this.#faultAndNotify([...this.#overdue], SCHEDULER_FAILURE)
+    const call = this.#scheduleSoon(() => this.#onDrain(generation), 'timer-first')
+    if (call !== null) {
+      this.#drainTimer = { ...call, generation }
+      return
     }
+    // И двата механизма отказаха. Сроковете остават в опашката (без загуба и без дублиране) и се обработват при следващата активност, ако
+    // има вътрешен повод за нов опит (зареден Node таймер на runtime). Без такъв повод изпълнението не може да бъде гарантирано →
+    // явен fail-closed на чакащите мачове ('scheduler-failure').
+    if (!this.#hasInternalTrigger()) this.#faultAndNotify([...this.#overdue], SCHEDULER_FAILURE)
+  }
+
+  /** Има ли зареден таймер на runtime, чийто callback ще опита отново (игрови Node таймер, таймер за освобождаване, подновяване на бюджета). */
+  #hasInternalTrigger(): boolean {
+    return this.#activeGameTimers > this.#overdue.length || this.#releaseTimers > 0 || this.#turnReset !== null
   }
 
   #cancelDrain(): void {
     const drain = this.#drainTimer
     if (drain === null) return
     this.#drainTimer = null
-    try {
-      this.#scheduler.clearTimer(drain.handle)
-    } catch {
-      this.#stats.schedulerErrors += 1
-    }
+    this.#cancelSoon(drain)
   }
 
   /** Обработка на опашката: най-старите срокове първи, до системния бюджет на цикъла; остатъкът — в следващия цикъл (един общ таймер). */
@@ -1269,6 +1334,7 @@ class DominoMatchRuntime implements DominoRuntime {
 
   #onRelease(matchId: string, generation: number): void {
     try {
+      this.#recoverScheduling()
       const entry = this.#matches.get(matchId)
       if (this.#stopped || entry === undefined || entry.releaseTimer === null || entry.releaseTimer.generation !== generation) return
       entry.releaseTimer = null

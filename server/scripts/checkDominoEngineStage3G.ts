@@ -940,10 +940,16 @@ check('[18] грешки в получателя на уведомленията
   // Резултатът при неуспешно предаване не се освобождава автоматично.
   submit(env, 'm1', cur(env), leaveCmd('m1', cur(env)))
   eq(S(env).phase, 'finished')
-  eq(info(env).releaseScheduled, false, 'an undelivered result is kept until an explicit release')
+  eq(info(env).releaseScheduled, false, 'an undelivered result is kept')
   env.scheduler.advanceBy(RETENTION * 2)
-  ok(env.rt.getMatchResult('m1') !== null)
-  ok(env.rt.releaseMatch('m1'))
+  const kept = env.rt.getMatchResult('m1')
+  ok(kept !== null)
+  // Непотвърден резултат не се освобождава и изрично; само след потвърждение.
+  eq(env.rt.releaseMatch('m1'), false, 'an unconfirmed result cannot be released')
+  ok(env.rt.getMatchResult('m1') === kept && info(env).resultDelivery === 'failed', 'the result is unchanged and still undelivered')
+  const finished = env.notes.find((note) => note.kind === 'match-finished') as Loose
+  eq(env.rt.acknowledgeMatchResult('m1', finished.instance, finished.revision), { status: 'confirmed' })
+  ok(env.rt.releaseMatch('m1'), 'released after the acknowledgement')
   // Стратегия, която хвърля: резервният ход на двигателя; мачът продължава.
   const faulty = setup({ seed: 72, botStrategy: () => { throw new Error('strategy failure') } })
   start(faulty)

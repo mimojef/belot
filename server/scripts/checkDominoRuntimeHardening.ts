@@ -20,6 +20,12 @@
  *   [16] R1 + отмяна: срок в опашката, отменен от клиентски ход, освобождаване, повреда и спиране — опашката остава съгласувана
  *   [17] Продукционен вход: задължителен получател; реални таймери на Node.js при продължително претоварване (подреден ред, без останали таймери)
  *   [18] Изолация и документация
+ *   [19] B: releaseMatch не освобождава непотвърден резултат (pending, failed, незавършен Promise, спрян runtime); повреден мач без резултат
+ *   [20] A: трайно отказващ setImmediate — резервно setTimer(0); 2000 срока по 64 на цикъл; 5000 команди на подател по 4; възстановяване
+ *   [21] A: отказ и на резервния механизъм — бюджетите не отпадат (fail-closed), сроковете се пазят; без вътрешен повод — явен fail-closed
+ *   [22] C: договорът на получателя — всички видове синхронни и асинхронни грешки, чужди thenable-и; без unhandledRejection
+ *   [23] resume при bot-act, който чака в опашката (същото решение като двигателя; без изпълнение на отменения bot-act)
+ *   [24] 2000 едновременно дължими срока с границите по подразбиране; без загубени резултати и останали таймери
  *
  * Пускане: npm run check:domino-runtime-hardening (от папка server)
  */
@@ -27,7 +33,7 @@ import { strict as assert } from 'node:assert'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { chooseDominoFallbackBotDecision, getDominoNextDueAction, type DominoMatchState, type DominoRoundView } from '../src/games/domino/engine/index.js'
+import { applyDominoClientCommand, chooseDominoFallbackBotDecision, getDominoNextDueAction, type DominoMatchState, type DominoRoundView } from '../src/games/domino/engine/index.js'
 import { createDominoRuntimeWithDependencies, type DominoRuntime, type DominoRuntimeLimits, type DominoRuntimeNotification } from '../src/games/domino/runtime/dominoRuntimeCore.js'
 import { DOMINO_RUNTIME_DEFAULT_LIMITS, DominoRuntimeError, createDominoMonotonicClock, createDominoRuntime } from '../src/games/domino/runtime/index.js'
 import { createNodeDominoScheduler } from '../src/games/domino/runtime/dominoRuntimeTime.js'
@@ -327,17 +333,17 @@ check('[6] D1: грешка при старт, при преждевремене
   env.scheduler.fire(timer)
   env.scheduler.failSetTimer = null
   eq([info(env).lifecycle, info(env).faultCode, info(env).revision], ['faulted', 'scheduler-failure', 1], 'premature + scheduler failure → fail-closed, no transition')
-  // Опашката: срокът влиза в опашката, но общият таймер не може да бъде планиран → чакащите мачове са fail-closed (не остават без срок).
+  // Опашката: общият таймер (setTimer(0)) отказва → резервно setImmediate; чакащите срокове се изпълняват точно веднъж, без повреда.
   const queue = setup({ seed: 13, limits: { maxSystemActionsPerTurn: 1 } })
   for (const id of ['q1', 'q2', 'q3']) start(queue, id)
   queue.clock.value = START + 1000
   queue.scheduler.failSetTimer = (delay) => delay === 0
   queue.scheduler.turn()
+  for (let index = 0; index < 5; index += 1) queue.scheduler.runImmediates()
   queue.scheduler.failSetTimer = null
-  eq(['q1', 'q2', 'q3'].map((id) => info(queue, id).lifecycle), ['active', 'faulted', 'faulted'])
-  eq(['q2', 'q3'].map((id) => info(queue, id).faultCode), ['scheduler-failure', 'scheduler-failure'])
-  eq([queue.rt.getStats().overdueQueue, gameTimerCount(queue)], [0, 1])
-  ok(info(queue, 'q1').timer !== null, 'the processed match has its next deadline')
+  eq(['q1', 'q2', 'q3'].map((id) => [info(queue, id).lifecycle, info(queue, id).revision]), [['active', 2], ['active', 2], ['active', 2]], 'the fallback drained the queue')
+  eq([queue.rt.getStats().overdueQueue, gameTimerCount(queue), queue.rt.getStats().maxTurnSystemLoad], [0, 3, 1])
+  ok(queue.rt.getStats().schedulerErrors >= 1)
   // Callback на таймера при неочаквана грешка (часовник, който хвърля) не стига до event loop.
   const clockFail = setup({ seed: 14 })
   start(clockFail, 'c1')
@@ -405,15 +411,19 @@ check('[8] D2: грешки на clearTimer и setImmediate — без блок�
   env.scheduler.fire(oldTimer)
   eq(info(env, 'm1').revision, revision, 'the not-cleared old timer is stale')
   ok(env.rt.getStats().staleCallbacks >= 1)
-  // setImmediate хвърля: бюджетът не може да бъде подновен в следващия цикъл → подновява се веднага (не ограничава), вместо да блокира.
+  // setImmediate хвърля: подновяването на бюджета минава през резервното setTimer(0) — ограничението остава в сила.
   nextCycle(env)
   env.scheduler.failSetImmediate = true
   let processed = 0
   for (let index = 0; index < 600; index += 1) if ((env.rt.submitClientCommand('m2', 'cid', junk('m2', 'cid', index)) as Loose).reason !== 'overloaded') processed += 1
-  eq(processed, 600, 'never blocked: the budget is refreshed instead')
+  eq(processed, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerActorPerTurn, 'the budget stays in force (fallback reset)')
+  env.scheduler.turn() // резервното подновяване (setTimer(0))
+  let next = 0
+  for (let index = 0; index < 10; index += 1) if ((env.rt.submitClientCommand('m2', 'cid', junk('m2', 'cid', index)) as Loose).reason !== 'overloaded') next += 1
+  eq(next, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerActorPerTurn, 'the next cycle has a fresh budget')
   env.scheduler.failSetImmediate = false
-  ok(env.rt.getStats().schedulerErrors >= 600)
-  env.rt.submitClientCommand('m2', 'cid', junk('m2', 'cid')) // планира подновяването отново
+  ok(env.rt.getStats().schedulerErrors >= 2)
+  env.scheduler.turn() // чакащото резервно подновяване (setTimer(0)); следващото вече е чрез setImmediate
   nextCycle(env)
   let limited = 0
   for (let index = 0; index < 10; index += 1) if ((env.rt.submitClientCommand('m2', 'cid', junk('m2', 'cid', index)) as Loose).reason !== 'overloaded') limited += 1
@@ -792,11 +802,305 @@ check('[18] изолация и документация: стабилизаци
   const core = readFileSync(resolve(__dirname, '../src/games/domino/runtime/dominoRuntimeCore.ts'), 'utf8')
   ok(!/dominoTest|createSeeded|console\.|process\.on/.test(core), 'the core has no test helpers, logging or process handlers')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
-  for (const phrase of ['check:domino-runtime-hardening', 'acknowledgeMatchResult', 'maxClientCommandsPerActorPerTurn', 'maxRetainedMatches', 'retention-exceeded', 'not-participant', 'scheduler-failure', 'опашка на просрочените срокове', 'GC']) ok(doc.includes(phrase), `docs: missing "${phrase}"`)
+  for (const phrase of ['check:domino-runtime-hardening', 'acknowledgeMatchResult', 'maxClientCommandsPerActorPerTurn', 'maxRetainedMatches', 'retention-exceeded', 'not-participant', 'scheduler-failure', 'опашка на просрочените срокове', 'GC', 'releaseRefusals', 'listenerContractErrors', '26.12']) ok(doc.includes(phrase), `docs: missing "${phrase}"`)
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-runtime-hardening'], 'tsx scripts/checkDominoRuntimeHardening.ts')
   // getDominoNextDueAction остава единственият източник на сроковете (runtime не изчислява срокове сам).
   ok(core.includes('getDominoNextDueAction(') && typeof getDominoNextDueAction === 'function')
+})
+
+// ── [19] B: releaseMatch и непотвърденият резултат ─────────────────────────
+
+check('[19] B: releaseMatch не освобождава непотвърден резултат (pending, failed, незавършен Promise, спрян runtime); само след потвърждение', async () => {
+  const variants: Array<[string, (note: DominoRuntimeNotification) => unknown]> = [
+    ['pending', () => undefined],
+    ['failed', (note) => { if (note.kind === 'match-finished') throw new Error('down') }],
+    ['hanging', () => new Promise(() => undefined)],
+  ]
+  for (const [label, listener] of variants) {
+    const env = setup({ seed: 200, listener, acknowledge: false })
+    start(env, 'm1')
+    start(env, 'm2', ['cid', 'dan'])
+    endDeals(env)
+    const note = finish(env, 'm1')
+    await sleep(5)
+    const before = { info: info(env, 'm1'), result: env.rt.getMatchResult('m1'), stats: env.rt.getStats(), list: env.rt.listUndeliveredResults() }
+    eq(before.info.resultDelivery, label === 'failed' ? 'failed' : 'pending', label)
+    eq(env.rt.releaseMatch('m1'), false, `${label}: an unconfirmed result is not released`)
+    const after = { info: info(env, 'm1'), result: env.rt.getMatchResult('m1'), stats: env.rt.getStats(), list: env.rt.listUndeliveredResults() }
+    ok(after.result === before.result, `${label}: the same result`)
+    eq([after.info.revision, after.info.lifecycle, after.info.resultDelivery], [before.info.revision, 'finished', before.info.resultDelivery])
+    eq([after.stats.matches, after.stats.finishedUndelivered, after.stats.retainedMatches, after.stats.released], [before.stats.matches, before.stats.finishedUndelivered, before.stats.retainedMatches, before.stats.released], `${label}: the counters are unchanged`)
+    eq(after.stats.releaseRefusals, before.stats.releaseRefusals + 1)
+    eq(after.list.map((entry) => entry.matchId), ['m1'], `${label}: still listed as undelivered`)
+    ok(env.rt.getDelivery('m1', null) !== null, `${label}: the match stays accessible`)
+    // Спрян runtime: пак отказ; потвърждение след спирането → освобождаване.
+    env.rt.stop()
+    eq(env.rt.releaseMatch('m1'), false, `${label}: refused also after the stop`)
+    ok(env.rt.getMatchResult('m1') === before.result)
+    eq(env.rt.releaseMatch('m2'), true, 'after the stop an active match (no result) is released')
+    eq(env.rt.acknowledgeMatchResult('m1', note.instance, note.revision), { status: 'confirmed' })
+    eq(env.rt.releaseMatch('m1'), true, `${label}: released after the acknowledgement`)
+    eq([env.rt.getStats().matches, env.rt.getStats().retainedMatches, env.rt.listUndeliveredResults().length], [0, 0, 0])
+  }
+  // Потвърден резултат: изрично освобождаване на работещ runtime.
+  const confirmed = setup({ seed: 201 })
+  start(confirmed, 'c')
+  endDeals(confirmed)
+  finish(confirmed, 'c')
+  eq(info(confirmed, 'c').resultDelivery, 'confirmed')
+  eq(confirmed.rt.releaseMatch('c'), true)
+  // Повреден мач без краен резултат: отделната политика (изрично освобождаване).
+  const faulted = setup({ seed: 202 })
+  start(faulted, 'f')
+  faulted.scheduler.failSetTimer = () => true
+  faulted.clock.value = START + 1000
+  faulted.scheduler.turn()
+  faulted.scheduler.failSetTimer = null
+  eq([info(faulted, 'f').lifecycle, info(faulted, 'f').result], ['faulted', null], 'a faulted match never holds a final result')
+  eq(faulted.rt.releaseMatch('f'), true)
+  // Повреда настъпва само в активен мач: приключил мач с непотвърден резултат не може да стане „повреден“ и да заобиколи защитата.
+  const late = setup({ seed: 203, listener: () => undefined, acknowledge: false })
+  start(late, 'l')
+  endDeals(late)
+  const lateNote = finish(late, 'l')
+  late.scheduler.failSetTimer = () => true
+  late.scheduler.failClearTimer = true
+  late.scheduler.advanceBy(RETENTION * 3)
+  late.scheduler.failSetTimer = null
+  late.scheduler.failClearTimer = false
+  eq([info(late, 'l').lifecycle, info(late, 'l').resultDelivery, late.rt.releaseMatch('l')], ['finished', 'pending', false])
+  ok(late.rt.getMatchResult('l') === lateNote.result)
+})
+
+// ── [20] A: трайно отказващ setImmediate ───────────────────────────────────
+
+check('[20] A: трайно отказващ setImmediate — резервно setTimer(0); 2000 срока по 64 на цикъл и 5000 команди на подател по 4 на цикъл', () => {
+  const env = setup({ seed: 210 })
+  for (let index = 0; index < 2000; index += 1) start(env, `s${index}`, [`s${index}-a`, `s${index}-b`])
+  env.scheduler.failSetImmediate = true
+  env.clock.value = START + 1000
+  let cycles = 0
+  let maxPerCycle = 0
+  let previous = 0
+  while (cycles < 100) {
+    env.scheduler.turn()
+    cycles += 1
+    const accepted = env.rt.getStats().systemAccepted
+    maxPerCycle = Math.max(maxPerCycle, accepted - previous)
+    previous = accepted
+    if (env.rt.getStats().overdueQueue === 0 && accepted >= 2000) break
+  }
+  eq(env.rt.getStats().systemAccepted, 2000, 'every deadline ran')
+  ok(Array.from({ length: 2000 }, (_, index) => info(env, `s${index}`).revision).every((revision) => revision === 2), 'exactly once')
+  eq([maxPerCycle, env.rt.getStats().maxTurnSystemLoad], [64, 64], 'the system budget stays in force')
+  eq(env.rt.getStats().deferredCallbacks, 2000 - 64)
+  eq(cycles, 1 + Math.ceil((2000 - 64) / 64), 'one drain per cycle, no busy loop')
+  // 5000 команди на един подател в един цикъл.
+  let processed = 0
+  for (let index = 0; index < 5000; index += 1) if ((env.rt.submitClientCommand('s0', 's0-a', junk('s0', 's0-a', index)) as Loose).reason !== 'overloaded') processed += 1
+  eq(processed, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerActorPerTurn, 'the actor budget stays in force')
+  // Общ бюджет: 600 различни податели-участници в един цикъл.
+  env.scheduler.turn()
+  let total = 0
+  for (let index = 0; index < 300; index += 1) for (const actor of [`s${index}-a`, `s${index}-b`]) if ((env.rt.submitClientCommand(`s${index}`, actor, junk(`s${index}`, actor)) as Loose).reason !== 'overloaded') total += 1
+  eq(total, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerTurn, 'the total budget stays in force')
+  // Възстановяване.
+  env.scheduler.failSetImmediate = false
+  env.scheduler.turn()
+  env.rt.submitClientCommand('s0', 's0-a', junk('s0', 's0-a'))
+  nextCycle(env)
+  let recovered = 0
+  for (let index = 0; index < 10; index += 1) if ((env.rt.submitClientCommand('s0', 's0-a', junk('s0', 's0-a', index)) as Loose).reason !== 'overloaded') recovered += 1
+  eq(recovered, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerActorPerTurn)
+  env.rt.stop()
+  eq([env.scheduler.pending().length, env.scheduler.pendingImmediates(), env.rt.getStats().activeGameTimers], [0, 0, 0], 'no timer left')
+})
+
+// ── [21] A: отказ и на резервния механизъм ─────────────────────────────────
+
+check('[21] A: отказ и на setImmediate, и на setTimer(0) — бюджетите не отпадат (fail-closed), сроковете се пазят, възстановяване без загуба и дублиране', () => {
+  const env = setup({ seed: 220, limits: { maxSystemActionsPerTurn: 1 } })
+  for (const id of ['a', 'b', 'c']) start(env, id)
+  env.clock.value += 500
+  start(env, 'd') // по-късен срок: зареден Node таймер — вътрешен повод за нов опит
+  env.scheduler.failSetImmediate = true
+  env.scheduler.failSetTimer = (delay) => delay === 0
+  env.clock.value = START + 1000
+  env.scheduler.turn()
+  eq(['a', 'b', 'c'].map((id) => info(env, id).revision), [2, 1, 1], 'one action (budget 1)')
+  eq(['b', 'c'].map((id) => [info(env, id).lifecycle, info(env, id).timerQueued]), [['active', true], ['active', true]], 'the waiting deadlines are kept in the queue')
+  // Бюджетите остават изчерпани (няма подновяване) — fail-closed, не неограничени.
+  for (let cycle = 0; cycle < 5; cycle += 1) {
+    env.scheduler.turn()
+    nextCycle(env)
+  }
+  eq(['b', 'c'].map((id) => info(env, id).revision), [1, 1], 'no system action beyond the budget while nothing can refresh it')
+  let processed = 0
+  for (let index = 0; index < 50; index += 1) {
+    if ((env.rt.submitClientCommand('a', 'ann', junk('a', 'ann', index)) as Loose).reason !== 'overloaded') processed += 1
+    if (index % 10 === 0) env.scheduler.turn()
+  }
+  eq(processed, DOMINO_RUNTIME_DEFAULT_LIMITS.maxClientCommandsPerActorPerTurn, 'the actor budget is not refreshed while the scheduler is down: overloaded')
+  eq(env.rt.submitClientCommand('a', 'bob', junk('a', 'bob')).status, 'rejected', 'never runtime-busy')
+  ok(env.rt.getStats().busyRejections === 0)
+  // Възстановяване: следващата активност планира подновяването и опашката; всеки срок — точно веднъж.
+  env.scheduler.failSetImmediate = false
+  env.scheduler.failSetTimer = null
+  env.rt.submitClientCommand('a', 'bob', junk('a', 'bob'))
+  env.scheduler.advanceTo(env.clock.value)
+  for (let index = 0; index < 5; index += 1) env.scheduler.turn()
+  eq(['a', 'b', 'c'].map((id) => [info(env, id).lifecycle, info(env, id).revision]), [['active', 2], ['active', 2], ['active', 2]], 'recovered: every queued deadline ran exactly once')
+  eq(env.rt.getStats().overdueQueue, 0)
+  // Без вътрешен повод (никакъв зареден таймер): изпълнението не може да бъде гарантирано → явен fail-closed на чакащите мачове.
+  const none = setup({ seed: 221, limits: { maxSystemActionsPerTurn: 1 } })
+  for (const id of ['x', 'y']) start(none, id)
+  none.scheduler.failSetImmediate = true
+  none.scheduler.failSetTimer = () => true
+  none.clock.value = START + 1000
+  none.scheduler.turn()
+  none.scheduler.failSetImmediate = false
+  none.scheduler.failSetTimer = null
+  eq(['x', 'y'].map((id) => [info(none, id).lifecycle, info(none, id).faultCode]), [['faulted', 'scheduler-failure'], ['faulted', 'scheduler-failure']])
+  eq([none.rt.getStats().overdueQueue, none.rt.getStats().activeGameTimers], [0, 0])
+  eq(none.rt.startMatch({ matchId: 'z', playerIds: ['ann', 'bob'] }).status, 'started', 'the runtime is usable again')
+})
+
+// ── [22] C: договорът на получателя ────────────────────────────────────────
+
+check('[22] C: получатели — синхронно изключение, отхвърлен Promise, async, thenable с хвърлящ then, then с отхвърлен Promise (сценарият от одита), подклас на Promise; късна грешка след потвърждение', async () => {
+  const unhandled: unknown[] = []
+  const uncaught: unknown[] = []
+  const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
+  const onUncaught = (error: unknown): void => { uncaught.push(error) }
+  process.on('unhandledRejection', onUnhandled)
+  process.on('uncaughtExceptionMonitor', onUncaught)
+  try {
+    let thenCalls = 0
+    class EvilPromise<T> extends Promise<T> {
+      override then<A = T, B = never>(): Promise<A | B> {
+        thenCalls += 1
+        return Promise.reject(new Error('evil then')) as Promise<A | B>
+      }
+    }
+    const cases: Array<[string, (note: DominoRuntimeNotification) => unknown, string]> = [
+      ['sync throw', (note) => { if (note.kind === 'match-finished') throw new Error('sync') }, 'failed'],
+      ['rejected promise', (note) => (note.kind === 'match-finished' ? Promise.reject(new Error('rejected')) : undefined), 'failed'],
+      ['async throw', async (note) => { if (note.kind === 'match-finished') throw new Error('async') }, 'failed'],
+      ['async ok', async () => 'stored', 'pending'],
+      ['thenable, throwing then', (note) => (note.kind === 'match-finished' ? { then: () => { thenCalls += 1; throw new Error('then') } } : undefined), 'failed'],
+      ['thenable, then returns a rejected promise (audit)', (note) => (note.kind === 'match-finished' ? { then: () => { thenCalls += 1; return Promise.reject(new Error('derived')) } } : undefined), 'failed'],
+      ['throwing then getter', (note) => (note.kind === 'match-finished' ? Object.defineProperty({}, 'then', { get: () => { throw new Error('getter') } }) : undefined), 'failed'],
+      ['promise subclass with an evil then', (note) => (note.kind === 'match-finished' ? new EvilPromise((_, reject) => reject(new Error('evil'))) : undefined), 'failed'],
+      ['plain value', () => 42, 'pending'],
+    ]
+    for (const [label, listener, expected] of cases) {
+      const env = setup({ seed: 230, listener, acknowledge: false })
+      start(env, 'm')
+      endDeals(env)
+      finish(env, 'm')
+      await sleep(10)
+      eq(info(env, 'm').resultDelivery, expected, label)
+      ok(env.rt.getMatchResult('m') !== null, `${label}: the result is kept`)
+      eq(env.rt.startMatch({ matchId: 'n', playerIds: ['ann', 'bob'] }).status, 'started', `${label}: the runtime is not blocked`)
+    }
+    eq(thenCalls, 0, 'a foreign or overridden then is never called')
+    // Късна грешка след потвърждение (синхронно потвърждение в получателя, после отказ на Promise и синхронно изключение).
+    let rejectLater: (reason: unknown) => void = () => undefined
+    const late = setup({
+      seed: 231,
+      acknowledge: false,
+      listener: (note, self) => {
+        if (note.kind !== 'match-finished') return undefined
+        self.rt.acknowledgeMatchResult(note.matchId, note.instance, note.revision)
+        return new Promise((_, reject) => { rejectLater = reject })
+      },
+    })
+    start(late, 'l')
+    endDeals(late)
+    finish(late, 'l')
+    rejectLater(new Error('late'))
+    await sleep(10)
+    eq([info(late, 'l').resultDelivery, info(late, 'l').releaseScheduled], ['confirmed', true], 'a late error never cancels a confirmed result')
+    const thrower = setup({ seed: 232, acknowledge: false, listener: (note, self) => { if (note.kind === 'match-finished') { self.rt.acknowledgeMatchResult(note.matchId, note.instance, note.revision); throw new Error('after ack') } } })
+    start(thrower, 't')
+    endDeals(thrower)
+    finish(thrower, 't')
+    eq(info(thrower, 't').resultDelivery, 'confirmed')
+    await sleep(20)
+    eq([unhandled.length, uncaught.length], [0, 0], 'no unhandledRejection and no uncaught exception')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    process.off('uncaughtExceptionMonitor', onUncaught)
+  }
+})
+
+// ── [23] Resume при чакащ bot-act ───────────────────────────────────────────
+
+check('[23] resume при bot-act, който чака в опашката: същото решение като двигателя, срокът напуска опашката, bot-act не се изпълнява', () => {
+  for (const lateBy of [0, 50, 5000]) {
+    const env = setup({ seed: 4, limits: { maxSystemActionsPerTurn: 1 } })
+    for (const id of ['x', 'y']) start(env, id, [`${id}a`, `${id}b`])
+    endDeals(env)
+    env.scheduler.advanceTo(Math.max(info(env, 'x').timer.dueAt, info(env, 'y').timer.dueAt))
+    for (const id of ['x', 'y']) {
+      const player = cur(env, id)
+      if (S(env, id).control[player] === 'human') env.rt.submitClientCommand(id, player, cmdFor(env, id, player))
+    }
+    nextCycle(env)
+    eq(['x', 'y'].map((id) => info(env, id).timer.kind), ['bot-act', 'bot-act'])
+    env.clock.value = Math.max(info(env, 'x').timer.dueAt, info(env, 'y').timer.dueAt) + lateBy
+    env.scheduler.turn()
+    const queued = ['x', 'y'].find((id) => info(env, id).timerQueued)!
+    ok(queued !== undefined, 'one bot-act waits in the queue')
+    const state = S(env, queued)
+    const seat = state.round.currentPlayerId!
+    const command = { type: 'resume', matchId: queued, playerId: seat, controlEpoch: state.controlEpoch[seat] }
+    const direct = applyDominoClientCommand(state, command, { actorId: seat, now: env.clock.value })
+    const result = env.rt.submitClientCommand(queued, seat, command)
+    eq(result.status, direct.status, `lateBy ${lateBy}: the runtime decides like the engine`)
+    if (direct.status === 'accepted') eq(S(env, queued), direct.state)
+    eq([info(env, queued).timerQueued, env.rt.getStats().overdueQueue], [false, 0], 'the queued deadline left the queue')
+    const revision = info(env, queued).revision
+    env.scheduler.advanceTo(env.clock.value)
+    eq(info(env, queued).revision, revision, 'the cancelled bot-act never runs')
+    eq(env.notes.filter((note) => note.kind === 'match-updated' && note.matchId === queued && note.action === 'bot-act').length, 0)
+  }
+})
+
+// ── [24] 2000 едновременни срока ────────────────────────────────────────────
+
+check('[24] 2000 едновременно дължими срока (границите по подразбиране): точно веднъж, по реда на сроковете, без загубени резултати и останали таймери', () => {
+  const env = setup({ seed: 240, listener: () => undefined, acknowledge: false })
+  const n = 2000
+  for (let index = 0; index < n; index += 1) {
+    start(env, `p${index}`, [`p${index}-a`, `p${index}-b`])
+    if (index % 100 === 99) env.clock.value += 1
+  }
+  const due = new Map(Array.from({ length: n }, (_, index) => [`p${index}`, info(env, `p${index}`).timer.dueAt as number]))
+  env.notes.length = 0
+  env.clock.value = START + 1000 + 50
+  let cycles = 0
+  do {
+    env.scheduler.turn()
+    cycles += 1
+  } while (env.rt.getStats().overdueQueue > 0 && cycles < 100)
+  const order = env.notes.filter((note) => note.kind === 'match-updated' && note.action === 'deal-end').map((note) => note.matchId)
+  eq([order.length, new Set(order).size], [n, n], 'exactly once')
+  const dues = order.map((id) => due.get(id)!)
+  eq(dues, [...dues].sort((a, b) => a - b), 'the oldest deadlines first')
+  eq([env.rt.getStats().deferredCallbacks, env.rt.getStats().maxOverdueQueue, env.rt.getStats().maxTurnSystemLoad, cycles], [n - 64, n - 64, 64, 1 + Math.ceil((n - 64) / 64)])
+  // Всички приключват без потвърждение: нито един резултат не се губи.
+  for (let index = 0; index < n; index += 1) {
+    eq(env.rt.submitClientCommand(`p${index}`, `p${index}-a`, leaveCmd(`p${index}`, `p${index}-a`)).status, 'accepted')
+    if (index % 200 === 199) nextCycle(env) // общият бюджет (256) за цикъл
+  }
+  eq([env.rt.getStats().finishedUndelivered, env.rt.listUndeliveredResults().length], [n, n], 'every result is kept')
+  env.rt.stop()
+  let refused = 0
+  for (let index = 0; index < n; index += 1) if (!env.rt.releaseMatch(`p${index}`)) refused += 1
+  eq(refused, n, 'no unconfirmed result is released, also after the stop')
+  eq([env.scheduler.pending().length, env.scheduler.pendingImmediates(), env.rt.getStats().activeGameTimers, env.rt.getStats().releaseTimers], [0, 0, 0, 0], 'no timer left')
 })
 
 // ── Изпълнение ──────────────────────────────────────────────────────────────
