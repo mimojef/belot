@@ -629,22 +629,22 @@ check('[9] напускане по време на раздаване, при и
   // Двама: напускане по време на раздаването → незабавна победа, без активен срок.
   const two = start(2, 60)
   const won = accepted(client(two, leaveOf(two, 'bob'), T0 + 10, 'bob')).state
-  eq([won.phase, won.result, won.timing], ['finished', { winnerId: 'ann', reason: 'last-remaining' }, null])
+  eq([won.phase, won.result, won.timing], ['finished', { winnerId: 'ann', reason: 'last-remaining', winnerControlledByBot: false }, null])
   eq(getDominoNextDueAction(won), null)
   // При изтекъл срок: преди timeout и след него (Етап 3В — мястото е поето от бота; Етап 3Г — и при отложено връщане).
   const late = afterDeal(start(2, 61))
   const deadline = late.timing!.kind === 'turn' ? late.timing!.deadlineAt : 0
   const mover = late.round.currentPlayerId!
   const other = idsFor(2).find((id) => id !== mover)!
-  eq(accepted(client(late, leaveOf(late, mover), deadline + 5)).state.result, { winnerId: other, reason: 'last-remaining' })
+  eq(accepted(client(late, leaveOf(late, mover), deadline + 5)).state.result, { winnerId: other, reason: 'last-remaining', winnerControlledByBot: false })
   const recorded = accepted(system(late, timeout(late), deadline)).state
   if (recorded.phase !== 'finished') {
-    eq(accepted(client(recorded, leaveOf(recorded, other), deadline + 1)).state.result, { winnerId: mover, reason: 'last-remaining' }, 'the player who timed out (now played by the bot) still wins when the other one leaves')
+    eq(accepted(client(recorded, leaveOf(recorded, other), deadline + 1)).state.result, { winnerId: mover, reason: 'last-remaining', winnerControlledByBot: true }, 'the player who timed out (now played by the bot) still wins when the other one leaves')
   }
   const lateResumed = deferredResume(2, 63)
   const opponent = idsFor(2).find((id) => id !== lateResumed.mover)!
   const lastOne = accepted(client(lateResumed.state, leaveOf(lateResumed.state, opponent), lateResumed.state.updatedAt + 1)).state
-  eq(lastOne.result, { winnerId: lateResumed.mover, reason: 'last-remaining' }, 'with a deferred resume too')
+  eq(lastOne.result, { winnerId: lateResumed.mover, reason: 'last-remaining', winnerControlledByBot: true }, 'with a deferred resume too')
   eq([lastOne.control[lateResumed.mover], lastOne.timing], ['bot', null], 'the control at the end stays the one at finalization')
   // В паузата: последният останал.
   const pauseGame = new Clocked(2, 62)

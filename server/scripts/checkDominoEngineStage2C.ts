@@ -465,7 +465,7 @@ check('[1] начално състояние: всички участници с
     const odd = startReadyMatch({ matchId: 'odd', playerIds: ['__proto__', 'constructor'], random: seeded(3) })
     eq(Object.keys(odd.statuses).sort(), ['__proto__', 'constructor'])
     const left = accepted(applyAsRuntime(odd, leaveOf('constructor')))
-    eq(left.state.result, { winnerId: '__proto__', reason: 'last-remaining' })
+    eq(left.state.result, { winnerId: '__proto__', reason: 'last-remaining', winnerControlledByBot: false })
     eq(Object.keys(left.state.statuses).sort(), ['__proto__', 'constructor'])
   }
 })
@@ -501,11 +501,11 @@ check('[2] двама: напускането завършва мача ведн
         const after = result.state
         eq(counter.calls(), 0, 'leaving does not shuffle')
         eq(after.phase, 'finished')
-        eq(after.result, { winnerId: winner, reason: 'last-remaining' })
+        eq(after.result, { winnerId: winner, reason: 'last-remaining', winnerControlledByBot: false })
         eq(after.statuses, { [leaver]: 'eliminated', [winner]: 'active' })
         eq(result.events.map((event) => event.type), ['player-left', 'match-finished'])
         eq(result.events[0], { type: 'player-left', playerId: leaver, status: 'eliminated', nextStarterId: null })
-        eq(result.events[1], { type: 'match-finished', winnerId: winner, reason: 'last-remaining', scores: before.playerOrder.map((playerId) => ({ playerId, score: before.scores[playerId]! })) })
+        eq(result.events[1], { type: 'match-finished', winnerId: winner, reason: 'last-remaining', winnerControlledByBot: false, scores: before.playerOrder.map((playerId) => ({ playerId, score: before.scores[playerId]! })) })
         // Нищо за рунда: същият рунд, същите точки, същото обобщение и начисляване; няма нито точкуване, нито ново обобщение.
         eq(canon(after.round), canon(before.round), 'the round is left as it was')
         eq(after.scores, before.scores)
@@ -526,7 +526,7 @@ check('[2] двама: напускането завършва мача ведн
   const fresh = new Game(2, 1, { target: 50 })
   const early = accepted(applyAsRuntime(fresh.state, leaveOf('ann'))).state
   eq(early.scores, { ann: 0, bob: 0 })
-  eq(early.result, { winnerId: 'bob', reason: 'last-remaining' })
+  eq(early.result, { winnerId: 'bob', reason: 'last-remaining', winnerControlledByBot: false })
 })
 
 // ── [3] Напускане при четирима в рунд ───────────────────────────────────────
@@ -699,7 +699,7 @@ check('[5] бот довършва рунда на напусналия → ел
   // Последният: напуска единият от двамата → другият печели.
   game.stepUntil(() => false, 3)
   const finalLeave = accepted(applyAsRuntime(game.state, leaveOf('ann')))
-  eq(finalLeave.state.result, { winnerId: 'dan', reason: 'last-remaining' })
+  eq(finalLeave.state.result, { winnerId: 'dan', reason: 'last-remaining', winnerControlledByBot: false })
   eq(finalLeave.state.scores, game.state.scores, 'no scoring of the unfinished round')
   eq(finalLeave.state.statuses, { ann: 'eliminated', bob: 'eliminated', cid: 'eliminated', dan: 'active' })
 })
@@ -716,7 +716,7 @@ check('[6] всички редове на напускане при 2 и 4 иг�
       const scores = { ...game.state.scores }
       game.leave(order[0]!)
       eq(game.state.phase, 'finished')
-      eq(game.state.result, { winnerId: order[1]!, reason: 'last-remaining' })
+      eq(game.state.result, { winnerId: order[1]!, reason: 'last-remaining', winnerControlledByBot: false })
       eq(game.state.scores, scores)
       eq(rejected(applyAsRuntime(game.state, leaveOf(order[1]!))).reason, 'match-finished', 'the winner cannot change by a later departure')
     }
@@ -749,7 +749,7 @@ check('[6] всички редове на напускане при 2 и 4 иг�
               else leavingFirst += 1
             } else {
               eq(after.phase, 'finished')
-              eq(after.result, { winnerId: order[3]!, reason: 'last-remaining' })
+              eq(after.result, { winnerId: order[3]!, reason: 'last-remaining', winnerControlledByBot: false })
               eq(after.scores, before.scores, 'no points for the unfinished round')
               eq(after.statuses, { [order[0]!]: 'eliminated', [order[1]!]: 'eliminated', [order[2]!]: 'eliminated', [order[3]!]: 'active' })
               eq(canon(after.round), canon(before.round))
@@ -811,7 +811,7 @@ check('[7] практически едновременни напускания:
     }
     eq(accepted_, 3, 'exactly the first three departures were accepted')
     const last = results[results.length - 1]!.state
-    eq(last.result, { winnerId: winner, reason: 'last-remaining' }, 'exactly one winner: the one who never left')
+    eq(last.result, { winnerId: winner, reason: 'last-remaining', winnerControlledByBot: false }, 'exactly one winner: the one who never left')
     eq(last.statuses[winner], 'active')
     eq(findDominoMatchViolations(last), [])
   }
@@ -837,7 +837,7 @@ check('[7] практически едновременни напускания:
   paused.leave('ann')
   paused.leave('bob')
   paused.leave('cid')
-  eq(paused.state.result, { winnerId: 'dan', reason: 'last-remaining' })
+  eq(paused.state.result, { winnerId: 'dan', reason: 'last-remaining', winnerControlledByBot: false })
   eq(rejected(applyAsRuntime(paused.state, startCommand, { random: seeded(1) })).reason, 'match-finished', 'the pending next-round command has no effect after the final departure')
   // Системната команда преди напускане в паузата остава валидна и започва рунда без напусналия.
   const keep = new Game(4, 44, { target: UNLIMITED })
@@ -920,7 +920,7 @@ check('[8] победа на бот на доброволно напуснал: 
     const quick = roundWithLeavers(withRemainders.seed, ['bob'], Math.max(1, expected.kind === 'winner' ? expected.points : 1))
     if (expected.kind === 'winner' && expected.points >= 1) {
       eq(quick.game.state.phase, 'finished')
-      eq(quick.game.state.result, { winnerId: winner, reason: 'target' })
+      eq(quick.game.state.result, { winnerId: winner, reason: 'target', winnerControlledByBot: false })
       eq(quick.game.state.statuses[winner], 'active')
       eq(quick.game.state.statuses.bob, 'eliminated')
     }
@@ -1009,7 +1009,7 @@ check('[9] напускане между рундовете: веднага ел
   const before = game.state
   const loser = before.lastRound!.result.kind === 'winner' ? idsFor(2).find((id) => id !== (before.lastRound!.result as { winnerId: string }).winnerId)! : 'ann'
   const done = accepted(applyAsRuntime(before, leaveOf(loser))).state
-  eq(done.result, { winnerId: idsFor(2).find((id) => id !== loser)!, reason: 'last-remaining' })
+  eq(done.result, { winnerId: idsFor(2).find((id) => id !== loser)!, reason: 'last-remaining', winnerControlledByBot: false })
   eq([done.scores, done.lastRound, done.lastRoundAward], [before.scores, before.lastRound, before.lastRoundAward])
 })
 
@@ -1341,12 +1341,12 @@ check('[14] след финализиране никоя команда няма
   // `bot-act`, дължимо ПРЕДИ финализирането (ботът на bob е на ход), не действа след него.
   const pending = dueBotAct(inRound.state)!
   for (const id of ['cid', 'dan']) inRound.leave(id)
-  eq(inRound.state.result, { winnerId: 'ann', reason: 'last-remaining' })
+  eq(inRound.state.result, { winnerId: 'ann', reason: 'last-remaining', winnerControlledByBot: false })
   afterEndBattery(inRound.state, 'last-remaining in a round', pending)
   const inPause = new Game(4, 8, { target: UNLIMITED })
   inPause.playRound()
   for (const id of ['dan', 'cid', 'ann']) inPause.leave(id)
-  eq(inPause.state.result, { winnerId: 'bob', reason: 'last-remaining' })
+  eq(inPause.state.result, { winnerId: 'bob', reason: 'last-remaining', winnerControlledByBot: false })
   afterEndBattery(inPause.state, 'last-remaining in a pause')
   // Победителят не може да смени резултата с по-късно напускане, нито друг да стане победител.
   for (const state of [byTarget.value.state, inRound.state, inPause.state]) {
@@ -1659,7 +1659,7 @@ check('[16б] проекция на събитията: напусналият �
             eq(canon(view), canon(raw), 'departure events are public')
             ok(JSON.stringify(raw).length > 2, 'and serialisable')
           }
-          if (raw.type === 'match-finished') eq(Object.keys(view).sort(), ['reason', 'scores', 'type', 'winnerId'])
+          if (raw.type === 'match-finished') eq(Object.keys(view).sort(), ['reason', 'scores', 'type', 'winnerControlledByBot', 'winnerId'])
         }
       }
       for (const event of events) {
@@ -1799,7 +1799,7 @@ check('[17] повредени състояния: целеви повреди �
   expectCode(mutate(abandoned2, (s) => { s.phase = 'round-active' }), 'match-players', 'an abandoned round with a running phase')
   expectCode(mutate(abandoned2, (s) => { s.scores[s.result.winnerId] = s.config.targetScore }), 'match-result', 'a last-remaining match with a score that reached the target')
   expectCode(mutate(lastInPause, (s) => { s.round.status = 'playing' }), 'match-round', 'a corrupt round')
-  expectCode(mutate(departed, (s) => { s.result = { winnerId: 'ann', reason: 'last-remaining' } }), 'match-result', 'a result before the end')
+  expectCode(mutate(departed, (s) => { s.result = { winnerId: 'ann', reason: 'last-remaining', winnerControlledByBot: false } }), 'match-result', 'a result before the end')
   // Всички функции отказват повредено състояние.
   const corrupt = mutate(departed, (s) => { s.phase = 'round-active' }) as DominoMatchState
   throwsEngine(() => applyAsRuntime(corrupt, leaveOf('ann')), 'invariant-violation', 'apply on a corrupt state')
@@ -1882,7 +1882,7 @@ check('[18] компактност: състоянието не расте с б
   const beforeEnd = game.state
   game.leave('ann') // последен останал
   record()
-  eq(game.state.result, { winnerId: 'dan', reason: 'last-remaining' })
+  eq(game.state.result, { winnerId: 'dan', reason: 'last-remaining', winnerControlledByBot: false })
   eq(game.state.scores, beforeEnd.scores)
   ok(allPaths.size < 200, `a bounded set of fields over all rounds (${allPaths.size})`)
   ok([...allPaths].every((path) => !/\.\d+(\.|$|\[)/.test(path)), 'no field is named after a round, a command or a player number')
@@ -1904,7 +1904,8 @@ class Model {
   readonly status: Record<string, 'active' | 'leaving' | 'eliminated'>
   readonly scores: Record<string, number>
   phase: 'active' | 'pause' | 'finished' = 'active'
-  result: { winnerId: string; reason: 'target' | 'last-remaining' } | null = null
+  /** Активните в този модел са само хора (ботове има само на напусналите), затова победата никога не е чрез бот (Етап 3Е). */
+  result: { winnerId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean } | null = null
   intended: string | null = null
   roundNo = 1
   constructor(readonly order: string[], readonly target: number) {
@@ -1917,7 +1918,7 @@ class Model {
     if (remaining.length === 1) {
       for (const other of this.order) if (other !== remaining[0]) this.status[other] = 'eliminated'
       this.phase = 'finished'
-      this.result = { winnerId: remaining[0]!, reason: 'last-remaining' }
+      this.result = { winnerId: remaining[0]!, reason: 'last-remaining', winnerControlledByBot: false }
     } else this.status[id] = this.phase === 'active' ? 'leaving' : 'eliminated'
   }
   endRound(round: DominoRoundState): { playerId: string | null; points: number; reason: 'winner' | 'tie' | 'departed-winner' } {
@@ -1933,7 +1934,7 @@ class Model {
     this.intended = outcome.kind === 'winner' ? outcome.winnerId : round.starterId
     if (award.playerId !== null && this.scores[award.playerId]! >= this.target) {
       this.phase = 'finished'
-      this.result = { winnerId: award.playerId, reason: 'target' }
+      this.result = { winnerId: award.playerId, reason: 'target', winnerControlledByBot: false }
     } else this.phase = 'pause'
     return award
   }

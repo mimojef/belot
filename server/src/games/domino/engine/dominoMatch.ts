@@ -103,8 +103,11 @@ export type DominoMatchConfig = { targetScore: number; roundPauseMs: number; tur
 /**
  * Резултат на приключил мач: точно един победител с право да печели. 'target' — достигнал или надхвърлил целта; 'last-remaining' — единственият
  * ненапуснал участник (целта не е условие; текущият рунд не се довършва и не се точкува).
+ * `winnerControlledByBot` (Етап 3Е) — дали победителят е под управление на бот В МОМЕНТА НА ФИНАЛИЗИРАНЕ. Фиксира се атомарно в същия преход, който
+ * определя победителя (`control[winnerId] === 'bot'`), и никога не се преизчислява: след края на мача управлението не може да се промени, а
+ * валидаторът изисква съгласуваност с него. Не зависи от онлайн статус, история на заместванията, брой ходове на бота или връщания.
  */
-export type DominoMatchResult = { winnerId: string; reason: 'target' | 'last-remaining' }
+export type DominoMatchResult = { winnerId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean }
 
 export type DominoMatchState = {
   formatVersion: 1
@@ -188,7 +191,7 @@ export type DominoMatchPlayerEntry = {
 const MATCH_KEYS = ['formatVersion', 'matchId', 'playerOrder', 'initialPlayerCount', 'config', 'scores', 'statuses', 'control', 'controlEpoch', 'botSeed', 'phase', 'roundNo', 'turnSeq', 'round', 'lastRound', 'lastRoundAward', 'result', 'timing', 'updatedAt'] as const
 const START_INPUT_KEYS: readonly string[] = ['matchId', 'playerIds', 'targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs', 'now', 'random', 'seedSource']
 const CONFIG_KEYS = ['targetScore', 'roundPauseMs', 'turnSeconds', 'dealMs'] as const
-const RESULT_KEYS = ['winnerId', 'reason'] as const
+const RESULT_KEYS = ['winnerId', 'reason', 'winnerControlledByBot'] as const
 const AWARD_KEYS = ['playerId', 'points', 'reason'] as const
 const CHAIN_KEYS = ['tiles', 'ends'] as const
 const CHAIN_ENTRY_KEYS = ['tile', 'side', 'flipped'] as const
@@ -302,13 +305,26 @@ export function cloneDominoMatchStateWithRound(state: DominoMatchState, round: D
     round,
     lastRound: state.lastRound === null ? null : cloneDominoRoundSummary(state.lastRound),
     lastRoundAward: state.lastRoundAward === null ? null : cloneDominoRoundAward(state.lastRoundAward),
-    result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason },
+    result: state.result === null ? null : cloneDominoMatchResult(state.result),
     timing: cloneDominoMatchTiming(state.timing),
     updatedAt: state.updatedAt,
   }
 }
 
 /** Дълбоко копие на състоянието на мача. Предполага валидно състояние. */
+/** Копие на крайния резултат (обикновени данни). */
+export function cloneDominoMatchResult(result: DominoMatchResult): DominoMatchResult {
+  return { winnerId: result.winnerId, reason: result.reason, winnerControlledByBot: result.winnerControlledByBot }
+}
+
+/**
+ * Крайният резултат за победителя `winnerId` по `reason` в състоянието, което ТОЧНО СЕГА се финализира (Етап 3Е): видът на победата е управлението
+ * на победителя в този момент. Единственото място, където се определя `winnerControlledByBot`.
+ */
+export function createDominoMatchResult(state: DominoMatchState, winnerId: string, reason: DominoMatchResult['reason']): DominoMatchResult {
+  return { winnerId, reason, winnerControlledByBot: state.control[winnerId] === 'bot' }
+}
+
 export function cloneDominoMatchState(state: DominoMatchState): DominoMatchState {
   return cloneDominoMatchStateWithRound(state, cloneDominoRoundState(state.round))
 }
@@ -585,11 +601,17 @@ function inspectMatch(input: unknown, add: AddViolation): void {
   if (phase === 'finished') {
     if (!isRecord(result) || !hasExactKeys(result, RESULT_KEYS) || (result.reason !== 'target' && result.reason !== 'last-remaining') || typeof result.winnerId !== 'string' || (order !== null && !order.includes(result.winnerId))) {
       add('match-result', 'result: a finished match has exactly one winner among the players')
+    } else if (typeof result.winnerControlledByBot !== 'boolean') {
+      add('match-result', 'result.winnerControlledByBot: expected a boolean fixed at finalization')
     } else outcome = result as DominoMatchResult
   } else if (result !== null) add('match-result', 'result: must be null until the match is finished')
 
   if (outcome !== null && status !== null && counts !== null) {
     if (getDominoPlayerStatus(status, outcome.winnerId) !== 'active') add('match-result', 'result: the winner must be a player with the right to win')
+    // Етап 3Е: управлението е замразено от финализирането, затова видът на победата трябва да съвпада с него.
+    if (controls !== null && outcome.winnerControlledByBot !== (controls[outcome.winnerId] === 'bot')) {
+      add('match-result', 'result.winnerControlledByBot: must match the control of the winner at finalization')
+    }
     if (outcome.reason === 'last-remaining') {
       if (counts.active !== 1) add('match-result', 'result: the last remaining player is the only one with the right to win')
     } else {

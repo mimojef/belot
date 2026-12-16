@@ -88,7 +88,7 @@ export type DominoMatchView = {
   /** Само при 'round-pause': колко трае паузата и кой започва следващия рунд (с отчитане на елиминираните). */
   pause: { roundNo: number; durationMs: number; nextStarterId: string } | null
   /** Само при 'finished'. */
-  result: { winnerId: string; reason: 'target' | 'last-remaining' } | null
+  result: { winnerId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean } | null
 }
 
 /** Събитие така, както го вижда конкретен получател. */
@@ -136,7 +136,7 @@ export function createDominoMatchView(state: DominoMatchState, viewerId: string 
     pause: state.phase === 'round-pause'
       ? { roundNo: state.round.roundNo, durationMs: state.config.roundPauseMs, nextStarterId: resolveDominoNextStarterOfMatch(state)! }
       : null,
-    result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason },
+    result: state.result === null ? null : { winnerId: state.result.winnerId, reason: state.result.reason, winnerControlledByBot: state.result.winnerControlledByBot },
   }
 }
 
@@ -164,7 +164,7 @@ export function projectDominoMatchEvents(events: readonly DominoMatchEvent[], vi
       case 'round-pause-started':
         return { type: 'round-pause-started', roundNo: event.roundNo, durationMs: event.durationMs, nextStarterId: event.nextStarterId }
       case 'match-finished':
-        return { type: 'match-finished', winnerId: event.winnerId, reason: event.reason, scores: event.scores.map((entry) => ({ playerId: entry.playerId, score: entry.score })) }
+        return { type: 'match-finished', winnerId: event.winnerId, reason: event.reason, winnerControlledByBot: event.winnerControlledByBot, scores: event.scores.map((entry) => ({ playerId: entry.playerId, score: entry.score })) }
       case 'round-started':
         return { type: 'round-started', roundNo: event.roundNo, starterId: event.starterId, turnSeq: event.turnSeq }
       case 'player-left':

@@ -761,7 +761,7 @@ check('[7] повторено и неправилно връщане: без е�
   const winner = two.mover
   const loser = two.table.state.playerOrder.find((id) => id !== winner)!
   two.table.leave(loser)
-  eq(two.table.state.result, { winnerId: winner, reason: 'last-remaining' })
+  eq(two.table.state.result, { winnerId: winner, reason: 'last-remaining', winnerControlledByBot: true }, 'a win of a replaced player is a bot win (Етап 3Е)')
   eq(rejected(client(two.table.state, resumeOf(two.table.state, winner), two.table.now + 1, winner)).reason, 'match-finished', 'the control is frozen after the end')
 })
 
@@ -921,7 +921,7 @@ check('[11] напускане на временно заместен: без р
   const two = replacedOnTurn(2, 821)
   const other = two.table.state.playerOrder.find((id) => id !== two.mover)!
   two.table.leave(other)
-  eq([two.table.state.phase, two.table.state.result], ['finished', { winnerId: two.mover, reason: 'last-remaining' }])
+  eq([two.table.state.phase, two.table.state.result], ['finished', { winnerId: two.mover, reason: 'last-remaining', winnerControlledByBot: true }])
   eq(two.table.state.control[two.mover], 'bot', 'the control at the end is kept')
   // Заместеният напуска, остава един: другият печели.
   const three = replacedOnTurn(2, 822)
@@ -1032,7 +1032,8 @@ check('[13] победа на временно заместен: рунд (то�
       }
     }
     if (table.state.result !== null && table.state.result.winnerId === ann && table.state.result.reason === 'target') {
-      eq(table.state.control[ann], 'bot', 'the control at the end is kept (winnerControlledByBot is Stage 3E)')
+      eq(table.state.control[ann], 'bot', 'the control at the end is kept')
+      eq(table.state.result.winnerControlledByBot, true, 'and the win is recorded as a bot win (Етап 3Е)')
       eq(createDominoMatchView(table.state, ann).players.find((player) => player.playerId === ann)!.canResume, false)
       eq(rejected(client(table.state, resumeOf(table.state, ann), table.now + 1, ann)).reason, 'match-finished')
       eq(table.state.statuses[ann], 'active')

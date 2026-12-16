@@ -574,7 +574,7 @@ check('[5] цел: точно на целта, над целта (62 при це
     const exactEvents = exact.playRound()
     eq(exact.state.scores[winnerId], target, 'exactly the target')
     eq(exact.state.phase, 'finished')
-    eq(exact.state.result, { winnerId, reason: 'target' })
+    eq(exact.state.result, { winnerId, reason: 'target', winnerControlledByBot: false })
     eq(exactEvents[exactEvents.length - 1]!.type, 'match-finished')
     for (const id of losers) eq(exact.state.scores[id], target - 1, 'only the winner receives points')
     eq(createDominoStartNextRoundCommand(exact.state), null, 'no next round after the end')
@@ -584,7 +584,7 @@ check('[5] цел: точно на целта, над целта (62 при це
     eq(over.state.scores[winnerId], target - 1 + points, 'the score is not clamped to the target')
     ok(over.state.scores[winnerId]! > target, 'above the target')
     eq(over.state.phase, 'finished')
-    eq(over.state.result, { winnerId, reason: 'target' })
+    eq(over.state.result, { winnerId, reason: 'target', winnerControlledByBot: false })
     // Под целта.
     const under = new Session(n, seed, { target, scores: { ...loserScores, [winnerId]: target - points - 1 } })
     under.playRound()
@@ -605,7 +605,7 @@ check('[5] цел: точно на целта, над целта (62 при це
   example.playRound()
   eq(example.state.scores[out24.winnerId], 62, '38 + 24 = 62 with target 50')
   eq(example.state.phase, 'finished')
-  eq(example.state.result, { winnerId: out24.winnerId, reason: 'target' })
+  eq(example.state.result, { winnerId: out24.winnerId, reason: 'target', winnerControlledByBot: false })
   eq(example.state.lastRound!.result, { kind: 'winner', winnerId: out24.winnerId, awardedPoints: 24 })
   // Победа без точки (противникът държи само 0:0) не променя резултата и не приключва мача.
   const zeroSeed = findSeed(2, (outcome) => outcome.kind === 'winner' && outcome.points === 0, 60000)
@@ -1230,7 +1230,7 @@ check('[14б] проекция на събитията: сървърните с�
               ok(view.summary !== raw.summary && view.scores !== raw.scores, 'no shared objects with the raw event')
               eq(Object.keys(view).sort(), ['award', 'scores', 'summary', 'type'])
             }
-            if (raw.type === 'match-finished') eq(Object.keys(view).sort(), ['reason', 'scores', 'type', 'winnerId'])
+            if (raw.type === 'match-finished') eq(Object.keys(view).sort(), ['reason', 'scores', 'type', 'winnerControlledByBot', 'winnerId'])
           }
         }
         // Суровите събития на рунда не се изпращат: сериализацията им се проваля, а събитията на мача са публични.
@@ -1390,11 +1390,11 @@ check('[15] повредени състояния: целеви повреди �
   expectCode(mutate(laterPause, (s) => { s.lastRound = json(pause.lastRound) }), 'match-summary', 'a summary of a different round')
   if (pause.lastRound!.result.kind === 'winner') expectCode(mutate(pause, (s) => { s.lastRound.result.awardedPoints += 1 }), 'match-summary', 'wrong awarded points')
   // Резултат и край.
-  expectCode(mutate(pause, (s) => { s.result = { winnerId: 'ann', reason: 'target' } }), 'match-result', 'a result before the end')
+  expectCode(mutate(pause, (s) => { s.result = { winnerId: 'ann', reason: 'target', winnerControlledByBot: false } }), 'match-result', 'a result before the end')
   expectCode(mutate(finished, (s) => { s.result = null }), 'match-result', 'a finished match without a winner')
-  expectCode(mutate(finished, (s) => { s.result = { winnerId: 'ghost', reason: 'target' } }), 'match-result', 'an unknown winner')
+  expectCode(mutate(finished, (s) => { s.result = { winnerId: 'ghost', reason: 'target', winnerControlledByBot: false } }), 'match-result', 'an unknown winner')
   expectCode(mutate(finished, (s) => { s.result.reason = 'last-remaining' }), 'match-result', 'an unsupported reason')
-  expectCode(mutate(finished, (s) => { const other = s.playerOrder.find((id: string) => id !== s.result.winnerId)!; s.result = { winnerId: other, reason: 'target' } }), 'match-result', 'the wrong winner')
+  expectCode(mutate(finished, (s) => { const other = s.playerOrder.find((id: string) => id !== s.result.winnerId)!; s.result = { winnerId: other, reason: 'target', winnerControlledByBot: false } }), 'match-result', 'the wrong winner')
   expectCode(mutate(finished, (s) => { const w = s.result.winnerId as string; s.scores[w] = s.config.targetScore - 1 }), 'match-result', 'the winner has not reached the target')
   expectCode(mutate(finished, (s) => { const w = s.result.winnerId as string; const other = s.playerOrder.find((id: string) => id !== w)!; s.scores[other] = s.config.targetScore }), 'match-result', 'two players reached the target')
   expectCode(mutate(finished, (s) => { const w = s.result.winnerId as string; s.scores[w] = s.scores[w] + 500 }), 'match-result', 'a score that implies the target was reached earlier')

@@ -26,6 +26,7 @@
     "check:domino-engine-stage3c": "tsx scripts/checkDominoEngineStage3C.ts",
     "check:domino-engine-stage3d": "tsx scripts/checkDominoEngineStage3D.ts",
     "check:domino-engine-stage3e": "tsx scripts/checkDominoEngineStage3E.ts",
+    "check:domino-engine-stage3f": "tsx scripts/checkDominoEngineStage3F.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "check:svara-chips-2b2a": "tsx scripts/checkSvaraChips2B2A.ts",
     "check:svara-match-2b2b": "tsx scripts/checkSvaraMatch2B2B.ts",

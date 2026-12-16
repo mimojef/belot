@@ -715,7 +715,7 @@ check('[9] отложено връщане: заявка без нов срок;
     if (n === 2) {
       const other = state.playerOrder.find((id) => id !== mover)!
       const last = accepted(client(state, leaveOf(state, other), state.updatedAt + 1, other)).state
-      eq([last.phase, last.result, last.control[mover], last.timing], ['finished', { winnerId: mover, reason: 'last-remaining' }, 'bot', null])
+      eq([last.phase, last.result, last.control[mover], last.timing], ['finished', { winnerId: mover, reason: 'last-remaining', winnerControlledByBot: true }, 'bot', null])
       eq(getDominoNextDueAction(last), null, 'no deadline after finalization')
     }
     // Напускане отменя заявката; bot-act със същата идентичност довършва хода; управлението остава у бота.

@@ -955,7 +955,7 @@ check('[10] повредени snapshots при равенство и пауза
   expectCode(mutate(tieState, (s) => { s.lastRound.nextStarter.reason = 'winner' }), 'match-summary', 'the repeat starter turned into a winner')
   expectCode(mutate(tieState, (s) => { s.phase = 'round-active' }), 'match-phase', 'an active phase on a finished round')
   expectCode(mutate(tieState, (s) => { s.statuses.bob = 'leaving' }), 'match-players', 'leaving in a pause')
-  expectCode(mutate(tieState, (s) => { s.result = { winnerId: 'ann', reason: 'target' } }), 'match-result', 'a result in a pause')
+  expectCode(mutate(tieState, (s) => { s.result = { winnerId: 'ann', reason: 'target', winnerControlledByBot: false } }), 'match-result', 'a result in a pause')
   expectCode(mutate(winState, (s) => { s.lastRoundAward.reason = 'tie'; s.lastRoundAward.playerId = null; s.lastRoundAward.points = 0 }), 'match-summary', 'a tie award on a win')
   expectCode(mutate(winState, (s) => { s.scores[s.lastRoundAward.playerId] = 0 }), 'match-scores', 'the award is missing from the scores')
   expectCode(mutate(winState, (s) => { s.lastRoundAward.reason = 'departed-winner'; s.lastRoundAward.playerId = null; s.lastRoundAward.points = 0 }), 'match-summary', 'a departed award for a player with the right to win')

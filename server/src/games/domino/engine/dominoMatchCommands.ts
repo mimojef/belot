@@ -90,6 +90,7 @@ import {
   cloneDominoMatchStateWithRound,
   cloneDominoRoundAward,
   cloneDominoRoundSummary,
+  createDominoMatchResult,
   listDominoMatchScores,
   resolveDominoNextStarterOfMatch,
   type DominoMatchScoreEntry,
@@ -233,7 +234,8 @@ export type DominoMatchRejectionReason =
 export type DominoMatchLevelEvent =
   | { type: 'round-scored'; summary: DominoRoundSummary; scores: DominoMatchScoreEntry[]; award: DominoRoundAward }
   | { type: 'round-pause-started'; roundNo: number; durationMs: number; nextStarterId: string }
-  | { type: 'match-finished'; winnerId: string; reason: 'target' | 'last-remaining'; scores: DominoMatchScoreEntry[] }
+  /** `winnerControlledByBot` — същата фиксирана стойност като в `result` (Етап 3Е), не отделно изчислена. */
+  | { type: 'match-finished'; winnerId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean; scores: DominoMatchScoreEntry[] }
   | { type: 'round-started'; roundNo: number; starterId: string; turnSeq: number }
   | { type: 'player-left'; playerId: string; status: 'leaving' | 'eliminated'; nextStarterId: string | null }
   | { type: 'player-eliminated'; playerId: string }
@@ -472,14 +474,21 @@ function concludeRound(next: DominoMatchState, events: DominoMatchEvent[], now: 
   }
   if (award.playerId !== null && scores[award.playerId]! >= next.config.targetScore) {
     next.phase = 'finished'
-    next.result = { winnerId: award.playerId, reason: 'target' }
+    // Етап 3Е: видът на победата се фиксира тук — преди всяка следваща смяна на управлението (отложеното връщане не се изпълнява при край на мача).
+    next.result = createDominoMatchResult(next, award.playerId, 'target')
     next.timing = null
-    events.push({ type: 'match-finished', winnerId: award.playerId, reason: 'target', scores: listDominoMatchScores(next) })
+    events.push(matchFinishedEvent(next))
   } else {
     next.phase = 'round-pause'
     next.timing = createDominoPauseTiming(next.roundNo, now, next.config.roundPauseMs)
     events.push({ type: 'round-pause-started', roundNo: next.roundNo, durationMs: next.config.roundPauseMs, nextStarterId: resolveDominoNextStarterOfMatch(next)! })
   }
+}
+
+/** Събитието за край на мача — от вече фиксирания резултат (същата стойност на `winnerControlledByBot`). */
+function matchFinishedEvent(next: DominoMatchState): DominoMatchEvent {
+  const result = next.result!
+  return { type: 'match-finished', winnerId: result.winnerId, reason: result.reason, winnerControlledByBot: result.winnerControlledByBot, scores: listDominoMatchScores(next) }
 }
 
 function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string, now: number): DominoMatchCommandResult {
@@ -518,9 +527,10 @@ function applyLeave(state: DominoMatchState, snapshot: Snapshot, actorId: string
       events.push({ type: 'player-eliminated', playerId: id })
     }
     next.phase = 'finished'
-    next.result = { winnerId, reason: 'last-remaining' }
+    // Етап 3Е: управлението на последния останал в този момент (временно заместен или с отложено връщане — бот; иначе човек).
+    next.result = createDominoMatchResult(next, winnerId, 'last-remaining')
     next.timing = null
-    events.push({ type: 'match-finished', winnerId, reason: 'last-remaining', scores: listDominoMatchScores(next) })
+    events.push(matchFinishedEvent(next))
   } else if (state.phase === 'round-active') {
     next.statuses[playerId] = 'leaving'
     events.push({ type: 'player-left', playerId, status: 'leaving', nextStarterId: null })
