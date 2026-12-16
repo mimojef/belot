@@ -6,9 +6,11 @@ export {
   DOMINO_RUNTIME_LIMIT_BOUNDS,
   DominoRuntimeError,
   type DominoRuntime,
+  type DominoRuntimeAcknowledgeResult,
   type DominoRuntimeAction,
   type DominoRuntimeCommandResult,
   type DominoRuntimeDelivery,
+  type DominoRuntimeFaultCode,
   type DominoRuntimeLifecycle,
   type DominoRuntimeLimits,
   type DominoRuntimeListener,
@@ -16,9 +18,11 @@ export {
   type DominoRuntimeNotification,
   type DominoRuntimeOptions,
   type DominoRuntimeRejectionReason,
+  type DominoRuntimeResultDelivery,
   type DominoRuntimeStartRejection,
   type DominoRuntimeStartRequest,
   type DominoRuntimeStartResult,
   type DominoRuntimeStats,
+  type DominoRuntimeUndeliveredResult,
 } from './dominoRuntimeCore.js'
 export { createDominoMonotonicClock, type DominoClockSources, type DominoRuntimeClock } from './dominoRuntimeTime.js'

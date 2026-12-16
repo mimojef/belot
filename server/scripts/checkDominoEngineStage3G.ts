@@ -109,6 +109,8 @@ type SetupOptions = {
   limits?: Partial<DominoRuntimeLimits>
   listener?: (notification: DominoRuntimeNotification, env: Env) => void
   botStrategy?: DominoBotStrategy
+  /** Тестовата интеграция потвърждава предадения резултат след успешния си получател (по подразбиране — да). */
+  acknowledge?: boolean
 }
 
 /** Runtime с изкуствен часовник, контролиран scheduler, детерминирани и броени източници и броена (продуктова по подразбиране) стратегия. */
@@ -133,6 +135,8 @@ function setup(options: SetupOptions = {}): Env {
       onNotification: (notification) => {
         env.notes.push(notification)
         options.listener?.(notification, env)
+        // Потвърждение САМО след успешния получател (получател, който хвърля, оставя резултата непотвърден и задържан).
+        if (notification.kind === 'match-finished' && options.acknowledge !== false) env.rt.acknowledgeMatchResult(notification.matchId, notification.instance, notification.revision)
       },
     },
   )
@@ -262,11 +266,11 @@ check('[1] старт: 2 и 4 реални участници, места от r
   endDeal(proto, '__proto__')
   eq(humanMove(proto, '__proto__').status, 'accepted')
   // Продукционният вход не приема тестови настройки.
-  for (const options of [{ random: seeded(1) }, { seedSource: seeded(1) }, { seatRandom: seeded(1) }, { botStrategy: () => null }, { clock: new FakeClock(0) }, { scheduler: {} }, { limits: { maxMatches: 0 } }, { limits: { unknown: 1 } }, { limits: { maxClientCommandsPerMatchPerTurn: 300, maxClientCommandsPerTurn: 200 } }, { onNotification: 5 }]) {
+  for (const options of [{ random: seeded(1) }, { seedSource: seeded(1) }, { seatRandom: seeded(1) }, { botStrategy: () => null }, { clock: new FakeClock(0) }, { scheduler: {} }, { limits: { maxMatches: 0 } }, { limits: { unknown: 1 } }, { limits: { maxClientCommandsPerMatchPerTurn: 300, maxClientCommandsPerTurn: 200 } }, { limits: { maxClientCommandsPerActorPerTurn: 300, maxClientCommandsPerTurn: 200 } }, { onNotification: 5 }, {}, { limits: { maxMatches: 5 } }, undefined]) {
     assert.throws(() => createDominoRuntime(options as Loose), (error: unknown) => error instanceof DominoRuntimeError && error.code === 'invalid-config')
     assertions += 1
   }
-  const product = createDominoRuntime({ limits: { maxMatches: 5 } })
+  const product = createDominoRuntime({ limits: { maxMatches: 5 }, onNotification: () => undefined })
   eq(product.startMatch({ matchId: 'p1', playerIds: ['ann', 'bob'], random: seeded(1) }), { status: 'rejected', reason: 'invalid-request' } as Loose, 'the product runtime refuses a test source in the request')
   eq(product.startMatch({ matchId: 'p1', playerIds: ['ann', 'bob'] }).status, 'started')
   product.stop()
@@ -469,14 +473,15 @@ check('[7] промяна на системния часовник: runtime не
   env.clock.value = t1 - 5000
   eq(humanMove(env).status, 'accepted')
   eq(S(env).updatedAt, t1, 'the clock moved back: the trusted time stays at the last value')
-  ok(env.rt.getStats().clockRegressions >= 1)
+  eq(env.rt.getStats().clockRegressions, 1, 'the clock moved back once')
   for (const broken of [Number.NaN, Infinity, -1, 2 ** 51]) {
     env.clock.value = broken
     const revision = info(env).revision
-    const result = humanMove(env)
-    ok(result.status === 'accepted' || result.status === 'rejected', 'a broken clock is not fatal')
-    if (result.status === 'accepted') eq(S(env).updatedAt, t1)
-    ok(info(env).revision >= revision)
+    const regressions = env.rt.getStats().clockRegressions
+    eq(humanMove(env).status, 'accepted', `a broken clock reading (${broken}) is not fatal: the trusted time stays valid`)
+    eq(S(env).updatedAt, t1, 'the transition uses the last trusted time')
+    eq(info(env).revision, revision + 1, 'exactly one transition')
+    eq(env.rt.getStats().clockRegressions, regressions + 1, 'the broken reading is counted')
   }
   // Изтекъл срок не става отново валиден при връщане на часовника.
   const env2 = setup({ seed: 9 })
@@ -914,7 +919,7 @@ check('[17] подправени команди и идентичности: act
   eq(refused('m1', other, { ...resumeCmd(env, 'm1', other), botStrategy: 'smart' }), 'malformed-command')
   // Продукционният runtime не изнася вътрешни функции.
   eq(Object.keys(runtimeApi).sort(), ['DOMINO_RUNTIME_DEFAULT_LIMITS', 'DOMINO_RUNTIME_LIMIT_BOUNDS', 'DominoRuntimeError', 'createDominoMonotonicClock', 'createDominoRuntime'])
-  const product = createDominoRuntime()
+  const product = createDominoRuntime({ onNotification: () => undefined })
   for (const name of ['transact', 'onTimer', 'matches', 'state', 'clock', 'scheduler', 'random', 'botStrategy']) ok(!(name in product), `no ${name} on the runtime object`)
   product.stop()
 })
@@ -1007,7 +1012,7 @@ check('[19] повторно влизане: listener и стратегия не
 // ── [20] Претоварване ───────────────────────────────────────────────────────
 
 check('[20] претоварване: бюджет на мач и общ бюджет за цикъл; системните срокове не се губят и не гладуват; без busy loop', () => {
-  const env = setup({ seed: 91, limits: { maxClientCommandsPerMatchPerTurn: 4, maxClientCommandsPerTurn: 10, maxSystemActionsPerTurn: 5 } })
+  const env = setup({ seed: 91, limits: { maxClientCommandsPerMatchPerTurn: 4, maxClientCommandsPerActorPerTurn: 10, maxClientCommandsPerTurn: 10, maxSystemActionsPerTurn: 5 } })
   for (const id of ['m1', 'm2', 'm3', 'm4']) start(env, id)
   for (const id of ['m1', 'm2', 'm3', 'm4']) endDeal(env, id)
   const garbage = (id: string): Obj => ({ type: 'place', matchId: id, playerId: 'ann', roundNo: 1, turnSeq: 99, step: 0, tile: 3 })
@@ -1065,6 +1070,7 @@ check('[21] независимост между мачовете: товар и 
   // m2 стига до паузата; m1 и m3 са в ход.
   ok(driveUntil(env, 'm2', () => S(env, 'm2').phase === 'round-pause'), 'm2 in the pause')
   const before = { m1: snapshotOf(env, 'm1'), m3: snapshotOf(env, 'm3') }
+  const dueBefore = { m1: info(env, 'm1').timer.dueAt as number, m3: info(env, 'm3').timer.dueAt as number }
   // Източникът на разбъркването връща невалидна стойност при следващото теглене → двигателят хвърля при start-next-round на m2.
   env.random.failNext = true
   const pauseEnd = info(env, 'm2').timer.dueAt
@@ -1078,21 +1084,32 @@ check('[21] независимост между мачовете: товар и 
   eq(env.rt.submitClientCommand('m2', 'ann', leaveCmd('m2', 'ann')), { status: 'rejected', reason: 'match-unavailable' })
   eq(env.rt.getDelivery('m2', null), null)
   eq(env.rt.releaseMatch('m2'), true, 'a faulted match is released explicitly (Stage 4: quarantine)')
-  // Остарели мачове продължават без промяна, после нормално.
-  const now = env.clock.value
-  ok(now < info(env, 'm1').timer.dueAt || true)
-  eq(info(env, 'm1').lifecycle, 'active')
-  eq(info(env, 'm3').lifecycle, 'active')
-  ok(snapshotOf(env, 'm1').revision >= before.m1.revision && snapshotOf(env, 'm3').revision >= before.m3.revision)
+  // Останалите мачове: в цикъла на повредата е изпълнен най-много собственият им изтекъл срок (точно един преход), иначе — без промяна.
+  for (const id of ['m1', 'm3'] as const) {
+    eq(info(env, id).lifecycle, 'active')
+    if (dueBefore[id] > pauseEnd) {
+      eq(snapshotOf(env, id), before[id], `${id}: unchanged by the fault of m2`)
+      eq(info(env, id).timer.dueAt, dueBefore[id], `${id}: its deadline is kept`)
+    } else eq(info(env, id).revision, before[id].revision + 1, `${id}: only its own expired deadline ran`)
+    ok(info(env, id).timer !== null, `${id}: still has a deadline`)
+  }
   for (let index = 0; index < 30; index += 1) {
     for (const id of ['m1', 'm3']) if (S(env, id).phase !== 'finished') step(env, id)
   }
   eq([info(env, 'm1').lifecycle, info(env, 'm3').lifecycle], ['active', 'active'])
   eq(env.rt.getStats().faults, 1)
-  // Командите на един мач не променят ревизията на друг.
-  const revision3 = info(env, 'm3').revision
-  for (let index = 0; index < 10; index += 1) if (S(env, 'm1').phase !== 'finished') step(env, 'm1')
-  ok(info(env, 'm3').revision >= revision3)
+  // Командите на един мач не променят друг (без движение на часовника — сроковете на m3 не могат да изтекат междувременно).
+  const snapshot3 = snapshotOf(env, 'm3')
+  for (let index = 0; index < 10; index += 1) {
+    const state = S(env, 'm1')
+    if (state.phase !== 'round-active' || state.timing?.kind !== 'turn' || state.control[state.round.currentPlayerId!] !== 'human') break
+    eq(humanMove(env, 'm1').status, 'accepted')
+  }
+  const leaver = S(env, 'm1').playerOrder.find((id) => S(env, 'm1').statuses[id] === 'active')!
+  const revision1 = info(env, 'm1').revision
+  eq(submit(env, 'm1', leaver, leaveCmd('m1', leaver)).status, 'accepted')
+  eq(info(env, 'm1').revision, revision1 + 1)
+  eq(snapshotOf(env, 'm3'), snapshot3, 'the commands of m1 do not touch m3')
 })
 
 // ── [22] Защитени изгледи ───────────────────────────────────────────────────
