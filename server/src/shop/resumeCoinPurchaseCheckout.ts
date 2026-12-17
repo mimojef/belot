@@ -2,6 +2,7 @@ import type Stripe from 'stripe'
 import type { CoinPurchaseSnapshot, CoinPurchaseStore } from '../db/coinPurchaseStore.js'
 import { buildCoinCheckoutSessionParams } from './checkoutSessionParams.js'
 import { getPendingPurchaseCheckoutIdempotencyKey } from './obtainPendingPurchaseCheckoutSession.js'
+import { settleGuardedCheckoutAttach } from './guardedCheckoutAttach.js'
 
 export type ResumeCoinPurchaseCheckoutParams = {
   store: CoinPurchaseStore
@@ -14,7 +15,7 @@ export type ResumeCoinPurchaseCheckoutParams = {
 
 export type ResumeCoinPurchaseCheckoutResult =
   | { ok: true; checkoutUrl: string; purchase: CoinPurchaseSnapshot }
-  | { ok: false; status: number; message: string; code?: 'price_changed' }
+  | { ok: false; status: number; message: string; code?: 'price_changed' | 'checkout_session_not_recorded' }
 
 const STALE_OFFER_MESSAGE =
   'Условията на този пакет са променени след създаването на поръчката. Купи пакета отново от магазина, за да получиш актуалното количество жълтици.'
@@ -163,15 +164,24 @@ export async function resumeCoinPurchaseCheckout(
     }
   }
 
-  const attached = store.attachCheckoutSession(purchase.purchaseId, newStripeSession.id)
+  // URL се връща само след потвърден запис (CAS срещу очакваната предишна сесия);
+  // иначе новосъздадената неизползвана сесия се прекратява.
+  const settled = await settleGuardedCheckoutAttach({
+    stripe,
+    session: newStripeSession,
+    reused: false,
+    purchaseId: purchase.purchaseId,
+    logLabel: 'resumeCoinPurchaseCheckout',
+    attach: () => store.attachCheckoutSessionGuarded(
+      purchase.purchaseId,
+      newStripeSession.id,
+      purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    return {
-      ok: false,
-      status: 500,
-      message: 'Checkout сесията не беше записана към покупката.',
-    }
+  if (!settled.ok) {
+    return { ok: false, status: settled.status, code: settled.code, message: settled.message }
   }
 
-  return { ok: true, checkoutUrl: newStripeSession.url, purchase: attached }
+  return { ok: true, checkoutUrl: newStripeSession.url, purchase: settled.purchase }
 }

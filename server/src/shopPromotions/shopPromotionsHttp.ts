@@ -67,6 +67,14 @@ const FAILURE_STATUS: Record<PromotionFailure['reason'], number> = {
 type LifecycleAction = 'activate' | 'unschedule' | 'stop' | 'duplicate' | 'archive' | 'unarchive'
 const LIFECYCLE_ACTIONS: readonly LifecycleAction[] = ['activate', 'unschedule', 'stop', 'duplicate', 'archive', 'unarchive']
 
+const DISABLED_MODE_ACTION_PATTERN = new RegExp(`^${SHOP_PROMOTIONS_ADMIN_BASE}/(?:discounts|offers)/${UUID_SEGMENT}/(?:stop|unschedule)$`)
+
+/** Административни заявки, разрешени при изключен SHOP_PROMOTIONS_ENABLED. */
+function isAllowedWhileDisabled(method: string, pathname: string): boolean {
+  if (method === 'GET') return pathname === SHOP_PROMOTIONS_ADMIN_BASE || pathname === `${SHOP_PROMOTIONS_ADMIN_BASE}/`
+  return method === 'POST' && DISABLED_MODE_ACTION_PATTERN.test(pathname)
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -244,8 +252,12 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
       send(res, 403, { ok: false, message: 'Нямаш достъп до „Празнични оферти“.' })
       return true
     }
-    if (!service.isEnabled()) {
-      send(res, 403, { ok: false, code: 'feature_disabled', message: '„Празнични оферти“ са изключени (SHOP_PROMOTIONS_ENABLED).' })
+    // Изключен флаг: администраторът трябва да може да СПИРА (не да създава,
+    // стартира или променя). Позволени са само четене на състоянието и
+    // прекратяване/връщане в чернова — действия, които единствено свалят
+    // промоция. Всичко останало остава забранено до включване на флага.
+    if (!service.isEnabled() && !isAllowedWhileDisabled(req.method ?? 'GET', pathname)) {
+      send(res, 403, { ok: false, code: 'feature_disabled', message: '„Празнични оферти“ са изключени (SHOP_PROMOTIONS_ENABLED). При изключен флаг е позволено само прекратяване.' })
       return true
     }
 

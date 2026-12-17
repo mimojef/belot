@@ -1,3 +1,4 @@
+import { classifyFailedAttach, type GuardedAttachResult } from '../shop/guardedCheckoutAttach.js'
 import { randomUUID } from 'node:crypto'
 import type { PurchaseFulfillmentFailure } from '../db/purchaseFulfillmentFailure.js'
 import { isTransientDatabaseError } from '../db/classifyFulfillmentError.js'
@@ -66,6 +67,11 @@ export type FulfillPaidShopOfferParams = {
   stripePaymentStatus: string
   stripeCurrency: string
   stripeAmountTotalCents: number
+  /**
+   * metadata.profileId от подписаното събитие. Нужно САМО за присъединяване на
+   * осиротяла сесия (ред без сесия): трябва да съвпада с купувача на реда.
+   */
+  metadataProfileId?: string
 }
 
 export type FulfillPaidShopOfferResult =
@@ -103,6 +109,12 @@ export type ShopOfferPurchaseStore = {
   isPurchaseOfferCurrent: (purchaseId: string, currentOffer: ShopOfferTerms | null) => boolean
   retirePendingPurchase: (purchaseId: string) => boolean
   attachCheckoutSession: (purchaseId: string, checkoutSessionId: string) => ShopOfferPurchaseSnapshot | null
+  /** Хендлърите: CAS запис на нова сесия (виж shop/guardedCheckoutAttach.ts). */
+  attachCheckoutSessionGuarded: (
+    purchaseId: string,
+    checkoutSessionId: string,
+    expectedPreviousSessionId: string | null,
+  ) => GuardedAttachResult<ShopOfferPurchaseSnapshot>
   findByCheckoutSessionId: (checkoutSessionId: string) => ShopOfferPurchaseSnapshot | null
   findProfilePurchaseByCheckoutSessionId: (profileId: string, checkoutSessionId: string) => ShopOfferPurchaseSnapshot | null
   markPurchaseCanceledByCheckoutSessionId: (checkoutSessionId: string) => void
@@ -281,6 +293,17 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
     LIMIT 1;
   `)
 
+  // CAS за хендлърите: нова сесия се записва само върху pending, НЕскрит ред, чиято
+  // сесия е очакваната предишна (или вече е точно тази). Виж shop/guardedCheckoutAttach.ts.
+  const attachCheckoutSessionGuardedStatement = database.prepare(`
+    UPDATE shop_offer_purchase_ledger
+    SET provider_checkout_session_id = ?1, updated_at = CURRENT_TIMESTAMP
+    WHERE purchase_id = ?2
+      AND status = 'pending'
+      AND hidden_at IS NULL
+      AND (provider_checkout_session_id IS ?3 OR provider_checkout_session_id = ?1);
+  `)
+
   const attachCheckoutSessionStatement = database.prepare(`
     UPDATE shop_offer_purchase_ledger
     SET provider_checkout_session_id = ?, updated_at = CURRENT_TIMESTAMP
@@ -293,12 +316,16 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
   // webhook-а да присъедини ТОЧНО тази сесия (идентичност: подписано събитие +
   // metadata.purchaseId + съвпадение на сума/валута по-късно), без никога да
   // презапише вече закачена друга сесия.
+  // Присъединяването е валидирано (сума, валута, купувач) преди този UPDATE; сумата
+  // и валутата са повторени и в условието, за да е цялата проверка атомарна.
   const attachCheckoutSessionIfUnsetStatement = database.prepare(`
     UPDATE shop_offer_purchase_ledger
     SET provider_checkout_session_id = ?, updated_at = CURRENT_TIMESTAMP
     WHERE purchase_id = ?
       AND status = 'pending'
-      AND provider_checkout_session_id IS NULL;
+      AND provider_checkout_session_id IS NULL
+      AND price_cents = ?
+      AND UPPER(currency) = ?;
   `)
 
   const markCanceledBySessionStatement = database.prepare(`
@@ -498,6 +525,21 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
     return (result.changes ?? 0) > 0
   }
 
+  function attachCheckoutSessionGuarded(
+    purchaseId: string,
+    checkoutSessionId: string,
+    expectedPreviousSessionId: string | null,
+  ): GuardedAttachResult<ShopOfferPurchaseSnapshot> {
+    const result = attachCheckoutSessionGuardedStatement.run(
+      checkoutSessionId,
+      purchaseId,
+      expectedPreviousSessionId,
+    ) as { changes?: number | bigint }
+    const row = getPurchaseById(purchaseId)
+    if (Number(result.changes ?? 0) > 0 && row !== null) return { ok: true, purchase: row }
+    return classifyFailedAttach(row, expectedPreviousSessionId)
+  }
+
   function attachCheckoutSession(purchaseId: string, checkoutSessionId: string): ShopOfferPurchaseSnapshot | null {
     attachCheckoutSessionStatement.run(checkoutSessionId, purchaseId)
     return getPurchaseById(purchaseId)
@@ -650,7 +692,7 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
   }
 
   function fulfillPaidPurchase(params: FulfillPaidShopOfferParams): FulfillPaidShopOfferResult {
-    const { checkoutSessionId, purchaseId, stripePaymentStatus, stripeCurrency, stripeAmountTotalCents } = params
+    const { checkoutSessionId, purchaseId, stripePaymentStatus, stripeCurrency, stripeAmountTotalCents, metadataProfileId } = params
 
     if (!checkoutSessionId) {
       return { ok: false, reason: 'purchase_not_found', message: 'Липсва checkout session id.' }
@@ -661,11 +703,42 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
     if (internalRow === null && purchaseId && stripePaymentStatus === 'paid') {
       // Сесията не е закачена към нито един ред. Ако metadata.purchaseId сочи
       // pending ред БЕЗ сесия (прекъсване между създаването на сесията и записа
-      // на id-то), присъединяваме точно тази сесия. Сумата/валутата се проверяват
-      // по-долу спрямо snapshot-а на реда; вече закачена друга сесия не се пипа.
+      // на id-то), присъединяваме точно тази сесия — но САМО след като купувачът,
+      // валутата и сумата съвпадат със snapshot-а на реда. Невалидна сесия не
+      // се записва и така не блокира по-късното присъединяване на валидна;
+      // вече закачена друга сесия не се пипа.
       const candidate = getPurchaseWithProfileById(purchaseId)
       if (candidate !== null && candidate.status === 'pending' && candidate.provider_checkout_session_id === null) {
-        const attached = attachCheckoutSessionIfUnsetStatement.run(checkoutSessionId, candidate.purchase_id) as { changes?: number }
+        if (candidate.profile_id === null || metadataProfileId === undefined || metadataProfileId !== candidate.profile_id) {
+          return {
+            ok: false,
+            reason: 'purchase_id_mismatch',
+            ...failureContext(candidate),
+            message: 'Осиротялата сесия не съвпада с купувача на покупката — не е присъединена.',
+          }
+        }
+        if (stripeCurrency.toUpperCase() !== candidate.currency.toUpperCase()) {
+          return {
+            ok: false,
+            reason: 'currency_mismatch',
+            ...failureContext(candidate),
+            message: `Валутата от Stripe (${stripeCurrency}) не съвпада с очакваната (${candidate.currency}) — сесията не е присъединена.`,
+          }
+        }
+        if (stripeAmountTotalCents !== candidate.price_cents) {
+          return {
+            ok: false,
+            reason: 'amount_mismatch',
+            ...failureContext(candidate),
+            message: `Платената сума от Stripe (${stripeAmountTotalCents}) не съвпада с очакваната цена (${candidate.price_cents}) — сесията не е присъединена.`,
+          }
+        }
+        const attached = attachCheckoutSessionIfUnsetStatement.run(
+          checkoutSessionId,
+          candidate.purchase_id,
+          candidate.price_cents,
+          candidate.currency.toUpperCase(),
+        ) as { changes?: number }
         if ((attached.changes ?? 0) > 0) {
           internalRow = getPurchaseWithProfileBySessionId(checkoutSessionId)
         }
@@ -961,6 +1034,7 @@ export async function createShopOfferPurchaseStore(databaseFilePath: string): Pr
     isPurchaseOfferCurrent,
     retirePendingPurchase,
     attachCheckoutSession,
+    attachCheckoutSessionGuarded,
     findByCheckoutSessionId,
     findProfilePurchaseByCheckoutSessionId,
     markPurchaseCanceledByCheckoutSessionId,

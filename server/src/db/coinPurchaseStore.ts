@@ -1,3 +1,4 @@
+import { classifyFailedAttach, type GuardedAttachResult } from '../shop/guardedCheckoutAttach.js'
 import { randomUUID } from 'node:crypto'
 import {
   REGULAR_PURCHASE_PRICING_RESOLVER,
@@ -244,6 +245,12 @@ export type CoinPurchaseStore = {
     purchaseId: string,
     checkoutSessionId: string,
   ) => CoinPurchaseSnapshot | null
+  /** Хендлърите: CAS запис на нова сесия (виж shop/guardedCheckoutAttach.ts). */
+  attachCheckoutSessionGuarded: (
+    purchaseId: string,
+    checkoutSessionId: string,
+    expectedPreviousSessionId: string | null,
+  ) => GuardedAttachResult<CoinPurchaseSnapshot>
   findByCheckoutSessionId: (checkoutSessionId: string) => CoinPurchaseSnapshot | null
   markPurchaseCanceledByCheckoutSessionId: (checkoutSessionId: string) => void
   markPurchaseFailedByCheckoutSessionId: (checkoutSessionId: string) => void
@@ -663,6 +670,17 @@ export async function createCoinPurchaseStore(
     LIMIT 1;
   `)
 
+  // CAS за хендлърите: нова сесия се записва само върху pending, НЕскрит ред, чиято
+  // сесия е очакваната предишна (или вече е точно тази). Виж shop/guardedCheckoutAttach.ts.
+  const attachCheckoutSessionGuardedStatement = database.prepare(`
+    UPDATE coin_purchase_ledger
+    SET provider_checkout_session_id = ?1, updated_at = CURRENT_TIMESTAMP
+    WHERE purchase_id = ?2
+      AND status = 'pending'
+      AND hidden_at IS NULL
+      AND (provider_checkout_session_id IS ?3 OR provider_checkout_session_id = ?1);
+  `)
+
   const attachCheckoutSessionStatement = database.prepare(`
     UPDATE coin_purchase_ledger
     SET
@@ -1015,6 +1033,21 @@ export async function createCoinPurchaseStore(
       ok: true,
       purchase,
     }
+  }
+
+  function attachCheckoutSessionGuarded(
+    purchaseId: string,
+    checkoutSessionId: string,
+    expectedPreviousSessionId: string | null,
+  ): GuardedAttachResult<CoinPurchaseSnapshot> {
+    const result = attachCheckoutSessionGuardedStatement.run(
+      checkoutSessionId,
+      purchaseId,
+      expectedPreviousSessionId,
+    ) as { changes?: number | bigint }
+    const row = getPurchaseById(purchaseId)
+    if (Number(result.changes ?? 0) > 0 && row !== null) return { ok: true, purchase: row }
+    return classifyFailedAttach(row, expectedPreviousSessionId)
   }
 
   function attachCheckoutSession(
@@ -1630,6 +1663,7 @@ export async function createCoinPurchaseStore(
     getPurchaseById,
     getPurchaseWithOwnerCheck,
     attachCheckoutSession,
+    attachCheckoutSessionGuarded,
     findByCheckoutSessionId,
     markPurchaseCanceledByCheckoutSessionId,
     markPurchaseFailedByCheckoutSessionId,

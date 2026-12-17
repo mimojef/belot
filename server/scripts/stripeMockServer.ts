@@ -9,6 +9,7 @@
  *   POST /v1/checkout/sessions        — създаване (идемпотентен по Idempotency-Key;
  *                                       същият ключ с различни параметри → грешка като при Stripe)
  *   GET  /v1/checkout/sessions/:id    — retrieve (статусът се управлява от теста)
+ *   POST /v1/checkout/sessions/:id/expire — прекратява отворена сесия (като Stripe)
  *   GET  /v1/payment_intents/:id      — за payment-method enrichment
  *   GET  /v1/charges/:id
  */
@@ -44,6 +45,8 @@ export type StripeMock = {
   baseUrl: string
   sessions: Map<string, MockCheckoutSession>
   createCalls: MockCreateCall[]
+  /** Идентификатори на сесии, за които е извикан expire (по ред на извикване). */
+  expireCalls: string[]
   /** Следващите n създавания връщат 500 (без да създадат сесия). */
   failNextCreates(count: number): void
   /** Следващото създаване СЪЗДАВА сесията, но връща 500 (прекъсване след create). */
@@ -98,6 +101,7 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 export async function startStripeMock(): Promise<StripeMock> {
   const sessions = new Map<string, MockCheckoutSession>()
   const createCalls: MockCreateCall[] = []
+  const expireCalls: string[] = []
   const idempotency = new Map<string, { fingerprint: string; sessionId: string }>()
   let failCreates = 0
   let dropNextResponse = false
@@ -178,6 +182,23 @@ export async function startStripeMock(): Promise<StripeMock> {
         return
       }
 
+      const expireMatch = /^\/v1\/checkout\/sessions\/([^/]+)\/expire$/.exec(path)
+      if (req.method === 'POST' && expireMatch !== null) {
+        const target = sessions.get(decodeURIComponent(expireMatch[1]))
+        if (target === undefined) {
+          sendJson(res, 404, { error: { type: 'invalid_request_error', message: 'No such checkout.session' } })
+          return
+        }
+        if (target.status !== 'open') {
+          sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Only open Checkout Sessions can be expired.' } })
+          return
+        }
+        expireCalls.push(target.id)
+        target.status = 'expired'
+        sendJson(res, 200, { ...target, url: null })
+        return
+      }
+
       const sessionMatch = /^\/v1\/checkout\/sessions\/([^/]+)$/.exec(path)
       if (req.method === 'GET' && sessionMatch !== null) {
         const session = sessions.get(decodeURIComponent(sessionMatch[1]))
@@ -228,6 +249,7 @@ export async function startStripeMock(): Promise<StripeMock> {
     baseUrl: `http://127.0.0.1:${address.port}`,
     sessions,
     createCalls,
+    expireCalls,
     failNextCreates(count: number) { failCreates = count },
     dropNextCreateResponse() { dropNextResponse = true },
     setSessionStatus(id, status, paymentStatus) {

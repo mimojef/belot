@@ -103,6 +103,13 @@ export type ShopPromotionService = {
   /** Публично активното (кеш). Празно при изключен флаг. */
   getPublicState(): PublicPromotionState
   invalidate(): void
+  /**
+   * Само при ИЗКЛЮЧЕН флаг: приключва изтеклите активни промоции (освобождава
+   * каталога) и, ако има активна с краен час, насрочва един таймер до него. Не
+   * стартира насрочени и не създава публично състояние. Без промоции — нито
+   * заявка след първата проверка, нито таймер.
+   */
+  settleWhileDisabled(): void
   onChange(listener: () => void): () => void
   // ─── Изгледи за клиента ───
   getDiscountView(viewer: ViewerContext): ShopDiscountView | null
@@ -160,6 +167,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
 
   let cache: { state: PublicPromotionState; nextBoundaryMs: number | null } | null = null
   let timerHandle: unknown = null
+  let disabledTimerHandle: unknown = null
   const listeners = new Set<() => void>()
   const previews = new Map<string, PreviewSelection>()
 
@@ -180,6 +188,36 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     }
   }
 
+  function disarmDisabledTimer(): void {
+    if (disabledTimerHandle !== null) {
+      clearTimer(disabledTimerHandle)
+      disabledTimerHandle = null
+    }
+  }
+
+  function settleWhileDisabled(): void {
+    disarmDisabledTimer()
+    if (isEnabled()) return
+    try {
+      store.finishExpiredActive()
+      const endIso = store.getNextActiveEndIso()
+      if (endIso === null) return
+      const endMs = Date.parse(endIso)
+      if (!Number.isFinite(endMs)) return
+      // Край в миналото след приключването = неуспешен опит: повторение след 1 мин, не в плътен цикъл.
+      const untilEndMs = endMs - nowFn().getTime()
+      const delay = untilEndMs <= 0
+        ? RETRY_STALE_BOUNDARY_MS
+        : Math.min(untilEndMs + TIMER_SLACK_MS, MAX_TIMER_DELAY_MS)
+      disabledTimerHandle = setTimer(() => {
+        disabledTimerHandle = null
+        settleWhileDisabled()
+      }, delay)
+    } catch (error) {
+      logError('[shop-promotions] settle while disabled failed', error)
+    }
+  }
+
   function armTimer(nextBoundaryMs: number | null): void {
     disarmTimer()
     if (nextBoundaryMs === null) return
@@ -196,6 +234,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
   }
 
   function refresh(): PublicPromotionState {
+    disarmDisabledTimer()
     const state = store.loadPublicState()
     const boundaryIso = store.getNextBoundaryIso()
     let nextBoundaryMs: number | null = boundaryIso === null ? null : Date.parse(boundaryIso)
@@ -230,6 +269,8 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
   function invalidate(): void {
     if (!isEnabled()) {
       cache = null
+      // След административна промяна (напр. прекратяване) при изключен флаг.
+      settleWhileDisabled()
       return
     }
     refresh()
@@ -500,6 +541,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
 
   function dispose(): void {
     disarmTimer()
+    disarmDisabledTimer()
     listeners.clear()
     previews.clear()
     cache = null
@@ -509,6 +551,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     isEnabled,
     getPublicState,
     invalidate,
+    settleWhileDisabled,
     onChange,
     getDiscountView,
     getBannerOffersView,

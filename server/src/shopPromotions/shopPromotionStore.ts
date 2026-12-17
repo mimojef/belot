@@ -206,6 +206,10 @@ export type ShopPromotionStore = {
   // ─── Време / публично състояние ───
   /** Прилага дължимите преходи (scheduled→active, active→finished). true = има промяна. */
   advanceDueTransitions(): boolean
+  /** Само приключване на изтекли активни (за изключен флаг; не стартира насрочени). */
+  finishExpiredActive(): boolean
+  /** Най-близкият край на активна промоция или null. */
+  getNextActiveEndIso(): string | null
   /** Публично активните към момента (след advanceDueTransitions). */
   loadPublicState(): PublicPromotionState
   /** Най-ранният бъдещ момент на смяна на състояние (начало/край) или null. */
@@ -698,12 +702,14 @@ export async function createShopPromotionStore(
 
   // ─── Автоматични преходи ───
 
-  function advanceModule(spec: ModuleSpec, nowIso: string): boolean {
+  // Фаза „край“: изтекли активни → finished (освобождава слота и каталога).
+  // Отделна от фазата „начало“, за да може при ИЗКЛЮЧЕН флаг (и при ръчно
+  // прекратяване) да се приключва изтекло, без никога да се стартира насрочено.
+  function finishExpiredModule(spec: ModuleSpec, nowIso: string): boolean {
     let changed = false
     const system: PromotionActor = { type: 'system' }
     const isDiscount = spec.table === 'shop_discount_campaigns'
 
-    // 1) Изтекли активни → finished (освобождава слота преди нови стартове).
     const dueEnd = all<{ id: string; ends_at: string }>(
       `SELECT ${spec.idColumn} AS id, ends_at FROM ${spec.table}
         WHERE status = 'active' AND ends_at IS NOT NULL AND ends_at <= ?`,
@@ -719,6 +725,14 @@ export async function createShopPromotionStore(
       appendEvent(spec.subject, row.id, 'auto_finished', system, { endsAt: row.ends_at }, nowIso)
       changed = true
     }
+    return changed
+  }
+
+  function advanceModule(spec: ModuleSpec, nowIso: string): boolean {
+    // 1) Изтекли активни → finished (освобождава слота преди нови стартове).
+    let changed = finishExpiredModule(spec, nowIso)
+    const system: PromotionActor = { type: 'system' }
+    const isDiscount = spec.table === 'shop_discount_campaigns'
 
     // 2) Насрочени, чието време е дошло.
     const dueStart = all<{ id: string; starts_at: string; ends_at: string | null }>(
@@ -802,6 +816,37 @@ export async function createShopPromotionStore(
       return { ok: true, value: changedDiscount || changedOffer }
     })
     return result.ok ? result.value : false
+  }
+
+  // При ИЗКЛЮЧЕН флаг: приключва само изтеклите активни (освобождава каталога),
+  // без да стартира насрочени и без да създава публично състояние.
+  function finishExpiredActive(): boolean {
+    const nowIso = nowFn().toISOString()
+    const row = get<{ due: number }>(
+      `SELECT (
+         EXISTS (SELECT 1 FROM shop_discount_campaigns WHERE status = 'active' AND ends_at IS NOT NULL AND ends_at <= ?1)
+         OR EXISTS (SELECT 1 FROM shop_banner_offers WHERE status = 'active' AND ends_at IS NOT NULL AND ends_at <= ?1)
+       ) AS due`,
+      nowIso,
+    )
+    if (row === undefined || row.due !== 1) return false
+    const result = transaction<boolean>(() => {
+      const changedDiscount = finishExpiredModule(DISCOUNT_SPEC, nowIso)
+      const changedOffer = finishExpiredModule(OFFER_SPEC, nowIso)
+      return { ok: true, value: changedDiscount || changedOffer }
+    })
+    return result.ok ? result.value : false
+  }
+
+  // Най-близкият край на активна промоция (ISO) или null — таймерът при изключен флаг.
+  function getNextActiveEndIso(): string | null {
+    const row = get<{ boundary: string | null }>(
+      `SELECT MIN(boundary) AS boundary FROM (
+         SELECT MIN(ends_at) AS boundary FROM shop_discount_campaigns WHERE status = 'active' AND ends_at IS NOT NULL
+         UNION ALL SELECT MIN(ends_at) FROM shop_banner_offers WHERE status = 'active' AND ends_at IS NOT NULL
+       )`,
+    )
+    return row?.boundary ?? null
   }
 
   // ─── Общи преходи ───
@@ -1006,7 +1051,9 @@ export async function createShopPromotionStore(
   function stopDiscountCampaign(campaignId: string, actor: PromotionActor): StoreResult<DiscountCampaignSnapshot> {
     return transaction<DiscountCampaignSnapshot>(() => {
       const nowIso = nowFn().toISOString()
-      advanceModule(DISCOUNT_SPEC, nowIso)
+      // Само приключване на изтеклото: ръчното прекратяване (вкл. при изключен
+      // флаг) никога не стартира насрочена промоция като страничен ефект.
+      finishExpiredModule(DISCOUNT_SPEC, nowIso)
       const row = lockRow(DISCOUNT_SPEC, campaignId)
       if (row === undefined) return NOT_FOUND()
       if (row.status !== 'active') {
@@ -1206,7 +1253,7 @@ export async function createShopPromotionStore(
   function stopBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
     return transaction<BannerOfferSnapshot>(() => {
       const nowIso = nowFn().toISOString()
-      advanceModule(OFFER_SPEC, nowIso)
+      finishExpiredModule(OFFER_SPEC, nowIso)
       const row = lockRow(OFFER_SPEC, offerId)
       if (row === undefined) return NOT_FOUND()
       if (row.status !== 'active') {
@@ -1512,6 +1559,8 @@ export async function createShopPromotionStore(
     getBannerOffer,
     listBannerOffers,
     advanceDueTransitions,
+    finishExpiredActive,
+    getNextActiveEndIso,
     loadPublicState,
     getNextBoundaryIso,
     getImage,

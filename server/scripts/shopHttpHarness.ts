@@ -133,7 +133,9 @@ export async function httpJson(
 ): Promise<HttpResult> {
   const response = await fetch(`http://127.0.0.1:${port}${pathname}`, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(options.cookie ? { Cookie: options.cookie } : {}) },
+    // Connection: close — без реупотреба на keep-alive сокет (сървърът го затваря след 5 s, а брутфорсът
+    // на кода за потвърждение държи теста зает по-дълго → иначе спорадичен ECONNRESET).
+    headers: { 'Content-Type': 'application/json', Connection: 'close', ...(options.cookie ? { Cookie: options.cookie } : {}) },
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   })
   let body: Record<string, any> = {}
@@ -170,7 +172,7 @@ export async function registerUser(port: number, databaseFile: string, suffix: s
   const code = bruteForceVerificationCode(databaseFile, pendingRegistrationId)
   const response = await fetch(`http://127.0.0.1:${port}/api/auth/verify-registration-email`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', Connection: 'close' },
     body: JSON.stringify({ pendingRegistrationId, code, rememberMe: true }),
   })
   const h = response.headers as Headers & { getSetCookie?: () => string[] }
@@ -198,7 +200,7 @@ export async function postWebhookEvent(port: number, object: Record<string, unkn
     type: options.type ?? 'checkout.session.completed',
     data: { object: { object: 'checkout.session', ...object } },
   })
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+  const headers: Record<string, string> = { 'Content-Type': 'application/json', Connection: 'close' }
   if (options.unsigned !== true) {
     headers['Stripe-Signature'] = signer.webhooks.generateTestHeaderString({
       payload,

@@ -654,6 +654,7 @@ import { setSendJsonMessageMonitoringHook } from './core/sendJsonMessage.js'
 import { resumeCoinPurchaseCheckout } from './shop/resumeCoinPurchaseCheckout.js'
 import { obtainBuyCheckoutSession } from './shop/obtainPendingPurchaseCheckoutSession.js'
 import { createStripeClient } from './shop/createStripeClient.js'
+import { settleGuardedCheckoutAttach } from './shop/guardedCheckoutAttach.js'
 import {
   buildBundleCheckoutSessionParams,
   buildCoinCheckoutSessionParams,
@@ -4546,6 +4547,10 @@ bundlePurchaseStore.setPurchasePricingResolver((product) => shopPromotionService
 // Само при включен флаг: първо зареждане + един таймер до най-близката граница.
 if (isShopPromotionsEnabled()) {
   shopPromotionService.getPublicState()
+} else {
+  // Изключен флаг: само приключване на изтекли активни промоции (освобождава
+  // каталога) + таймер, ако има активна с краен час. Нищо публично.
+  shopPromotionService.settleWhileDisabled()
 }
 const campaignScheduler = campaignsStore !== null
   ? createCampaignScheduler({
@@ -16218,6 +16223,10 @@ async function handleShopPurchasesRequest(
   }
 
   if (req.method === 'POST') {
+    if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
+      return true
+    }
+
     const body = await readJsonRequestBody(req)
 
     if (!isRecord(body)) {
@@ -16280,6 +16289,10 @@ async function handleShopCheckoutRequest(
       ok: false,
       message: 'Трябва да влезеш в профила си, за да купуваш жълтици.',
     })
+    return true
+  }
+
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
     return true
   }
 
@@ -16379,16 +16392,23 @@ async function handleShopCheckoutRequest(
 
   const checkoutSession = obtained.session
 
-  const attached = coinPurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/checkout',
+    attach: () => coinPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -16396,7 +16416,7 @@ async function handleShopCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -16508,6 +16528,10 @@ async function handleVipCheckoutRequest(
     return true
   }
 
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
+    return true
+  }
+
   const body = await readJsonRequestBody(req)
 
   if (!isRecord(body)) {
@@ -16610,16 +16634,23 @@ async function handleVipCheckoutRequest(
 
   const checkoutSession = obtained.session
 
-  const attached = vipPurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'vip/checkout',
+    attach: () => vipPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -16627,7 +16658,7 @@ async function handleVipCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -16800,6 +16831,20 @@ function parseCheckoutExpectedPrice(
   }
 
   return { expectedPriceCents: parsed.value }
+}
+
+// Режим „Преглед“ (администратор разглежда непубликувана кампания/оферта): никаква
+// покупка от сайта — монети, VIP, пакети, подаръци, продължаване на плащане. Вече
+// започнато плащане извън сайта и неговият webhook не минават оттук и не се засягат.
+// Същият отговор като при банер офертите.
+function rejectPurchaseInPreviewMode(res: ServerResponse, profileId: string): boolean {
+  if (!shopPromotionService.isViewerInPreview(profileId)) return false
+  sendJsonResponse(res, 409, {
+    ok: false,
+    code: 'preview_mode',
+    message: 'Не можеш да купуваш, докато си в режим „Преглед“.',
+  })
+  return true
 }
 
 // Отказ от createPendingPurchase: price_changed → 409 (с текущата сума, без
@@ -16997,16 +17042,23 @@ async function handleShopOfferCheckoutRequest(
 
   const checkoutSession = obtained.session
 
-  const attached = shopOfferPurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/offer-checkout',
+    attach: () => shopOfferPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -17014,7 +17066,7 @@ async function handleShopOfferCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -17039,6 +17091,10 @@ async function handleShopBundleCheckoutRequest(
       ok: false,
       message: 'Трябва да влезеш в профила си, за да купиш пакет.',
     })
+    return true
+  }
+
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
     return true
   }
 
@@ -17135,16 +17191,23 @@ async function handleShopBundleCheckoutRequest(
 
   const checkoutSession = obtained.session
 
-  const attached = bundlePurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/bundle-checkout',
+    attach: () => bundlePurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -17152,7 +17215,7 @@ async function handleShopBundleCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -21775,6 +21838,10 @@ async function handleShopResumeCheckoutRequest(
   const purchaseId = match[1]
   const profileId = session.profile.profileId
 
+  if (rejectPurchaseInPreviewMode(res, profileId)) {
+    return true
+  }
+
   const stripe = createStripeClient(stripeSecretKey)
 
   const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173'
@@ -22549,6 +22616,7 @@ async function settleShopOfferCheckoutWebhook(
     stripePaymentStatus: stripeSession.payment_status,
     stripeCurrency: (stripeSession.currency ?? '').toUpperCase(),
     stripeAmountTotalCents: stripeSession.amount_total ?? -1,
+    metadataProfileId: stripeSession.metadata?.profileId?.trim() ?? '',
   }))
 
   if (!result.ok) {

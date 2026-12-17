@@ -169,8 +169,14 @@ await t.check('всички отговори са no-store (персонализ
 await t.check('изключен флаг: админ 403 feature_disabled; публично празно; без банери', async () => {
   const draftId = await createDraftDiscount('флаг тест')
   enabled = false
+  // Финална корекция M2: при изключен флаг администраторът ВИЖДА състоянието (за да може да спира), но
+  // не може да създава, редактира, активира, преглежда или чете журнала; спирането е позволено
+  // (проверено в checkShopPromotionsFinalFixesHttp).
   const admin = await call('GET', ADMIN, 'admin1')
-  t.assertEqual([admin.status, admin.json?.code], [403, 'feature_disabled'], 'админ при изключен флаг')
+  t.assertEqual([admin.status, admin.json?.enabled], [200, false], 'админ вижда състоянието при изключен флаг')
+  const createWhileOff = await call('POST', `${ADMIN}/discounts`, 'admin1', { name: 'X', rules: { globalPercent: 10 } })
+  t.assertEqual([createWhileOff.status, createWhileOff.json?.code], [403, 'feature_disabled'], 'създаване при изключен флаг')
+  t.assertEqual((await call('GET', `${ADMIN}/events`, 'admin1')).status, 403, 'журналът е забранен при изключен флаг')
   t.assertEqual((await call('POST', `${ADMIN}/discounts/${draftId}/activate`, 'admin1', { confirm: true })).status, 403, 'без активиране при изключен флаг')
   const pub = await call('GET', PUBLIC, 'player')
   t.assertEqual([pub.status, pub.json?.enabled, pub.json?.discount], [200, false, null], 'публично: изключено')

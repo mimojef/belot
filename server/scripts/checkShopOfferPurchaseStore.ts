@@ -93,13 +93,15 @@ function withSession(purchaseId: string): string {
   store.attachCheckoutSession(purchaseId, id)
   return id
 }
-function fulfill(sessionId: string, purchaseId: string, amount: number, extra: Partial<{ paymentStatus: string; currency: string }> = {}) {
+// profile = metadata.profileId от подписаното събитие (задължително при присъединяване на осиротяла сесия).
+function fulfill(sessionId: string, purchaseId: string, amount: number, extra: Partial<{ paymentStatus: string; currency: string; profile: string }> = {}) {
   return store.fulfillPaidPurchase({
     checkoutSessionId: sessionId,
     purchaseId,
     stripePaymentStatus: extra.paymentStatus ?? 'paid',
     stripeCurrency: extra.currency ?? 'eur',
     stripeAmountTotalCents: amount,
+    ...(extra.profile === undefined ? {} : { metadataProfileId: extra.profile }),
   })
 }
 const wallet = (profileId: string): number =>
@@ -322,7 +324,7 @@ await t.check('[17] прекъсване след създаване на Stripe
   const purchase = pending('buyer-a', offer) // сесия НЕ е записана (симулира срив)
   t.assertEqual(ledger(purchase.purchaseId).provider_checkout_session_id, null, 'без сесия')
   const before = wallet('buyer-a')
-  const result = fulfill('cs_test_orphan_1', purchase.purchaseId, 299)
+  const result = fulfill('cs_test_orphan_1', purchase.purchaseId, 299, { profile: 'buyer-a' })
   t.assert(result.ok && !result.alreadyCredited, JSON.stringify(result))
   t.assertEqual(wallet('buyer-a') - before, 250_000, 'кредит')
   t.assertEqual(ledger(purchase.purchaseId).provider_checkout_session_id, 'cs_test_orphan_1', 'сесията е присъединена')
@@ -332,7 +334,7 @@ await t.check('[18] adoption със грешна сума → отказ, без
   const offer = newOffer('Прекъсната 2', 250_000, 0, 299)
   const orphan = pending('buyer-b', offer)
   const before = wallet('buyer-b')
-  const wrongAmount = fulfill('cs_test_orphan_2', orphan.purchaseId, 100)
+  const wrongAmount = fulfill('cs_test_orphan_2', orphan.purchaseId, 100, { profile: 'buyer-b' })
   t.assert(!wrongAmount.ok && wrongAmount.reason === 'amount_mismatch', JSON.stringify(wrongAmount))
   t.assertEqual(wallet('buyer-b'), before, 'без кредит')
 
