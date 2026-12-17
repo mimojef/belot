@@ -1436,7 +1436,8 @@ const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*
 check('[27] изолация: runtime ползва само двигателя; не е регистриран в сървъра; без тестови помощници; документацията описва Етап 3Ж', () => {
   const runtimeDir = resolve(__dirname, '../src/games/domino/runtime')
   eq(readdirSync(runtimeDir).sort(), ['dominoRuntime.ts', 'dominoRuntimeCore.ts', 'dominoRuntimeTime.ts', 'index.ts'])
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'runtime'])
+  // Етап 4А добавя отделната папка persistence (проверява се от check:domino-persistence-stage4a).
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'runtime'])
   for (const file of readdirSync(runtimeDir)) {
     const source = readFileSync(join(runtimeDir, file), 'utf8')
     const imports = [...source.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((match) => match[1]!)

@@ -29,6 +29,7 @@
     "check:domino-engine-stage3f": "tsx scripts/checkDominoEngineStage3F.ts",
     "check:domino-engine-stage3g": "tsx scripts/checkDominoEngineStage3G.ts",
     "check:domino-runtime-hardening": "tsx scripts/checkDominoRuntimeHardening.ts",
+    "check:domino-persistence-stage4a": "tsx scripts/checkDominoPersistenceStage4A.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "bench:domino-runtime": "tsx scripts/benchDominoRuntime.ts",
     "check:svara-chips-2b2a": "tsx scripts/checkSvaraChips2B2A.ts",

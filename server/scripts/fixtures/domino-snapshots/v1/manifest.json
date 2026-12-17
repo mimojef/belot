@@ -1,0 +1,425 @@
+{
+  "version": 1,
+  "fixtures": [
+    {
+      "file": "deal-2p.json",
+      "name": "deal-2p",
+      "description": "Начало на мач с двама: интервалът за раздаване, ревизия 1",
+      "facts": {
+        "matchId": "fx-deal-2p",
+        "revision": 1,
+        "savedAt": 1700000000000,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "deal",
+        "step": 0,
+        "boneyard": 14,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "human-turn-2p.json",
+      "name": "human-turn-2p",
+      "description": "Ход на човек в първия рунд (три плочки във веригата)",
+      "facts": {
+        "matchId": "fx-human-turn-2p",
+        "revision": 5,
+        "savedAt": 1700000004600,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "human-turn",
+        "step": 0,
+        "boneyard": 14,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "draw-2p.json",
+      "name": "draw-2p",
+      "description": "Човек след теглене в същия ход (стъпка > 0; срокът не е рестартиран)",
+      "facts": {
+        "matchId": "fx-draw-2p",
+        "revision": 12,
+        "savedAt": 1700000013000,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "human-turn",
+        "step": 1,
+        "boneyard": 13,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "bot-turn-2p.json",
+      "name": "bot-turn-2p",
+      "description": "Ход на временно заместен (бот със срок botActionAt след 1–2 s)",
+      "facts": {
+        "matchId": "fx-bot-turn-2p",
+        "revision": 4,
+        "savedAt": 1700000017200,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "bot-turn",
+        "step": 0,
+        "boneyard": 14,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "bot",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "deferred-resume-2p.json",
+      "name": "deferred-resume-2p",
+      "description": "Отложено връщане: поискано след човешкия срок, ботът още не е действал",
+      "facts": {
+        "matchId": "fx-deferred-2p",
+        "revision": 5,
+        "savedAt": 1700000034700,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "bot-turn",
+        "step": 0,
+        "boneyard": 14,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "bot"
+        },
+        "resumePending": true,
+        "scores": {
+          "ann": 0,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "round-pause-2p.json",
+      "name": "round-pause-2p",
+      "description": "Пауза между рундовете (обобщение и начисляване на рунда)",
+      "facts": {
+        "matchId": "fx-pause-2p",
+        "revision": 39,
+        "savedAt": 1700000045400,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "round-pause",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": "pause",
+        "step": 0,
+        "boneyard": 2,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 2,
+          "bob": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "finished-human-2p.json",
+      "name": "finished-human-2p",
+      "description": "Приключил мач: човешка победа по цел (winnerControlledByBot = false)",
+      "facts": {
+        "matchId": "fx-finished-human-2p",
+        "revision": 52,
+        "savedAt": 1700000064600,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "finished",
+        "roundNo": 2,
+        "roundPlayers": 2,
+        "timing": null,
+        "step": 0,
+        "boneyard": 0,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 36,
+          "bob": 14
+        },
+        "result": {
+          "winnerId": "ann",
+          "reason": "target",
+          "winnerControlledByBot": false
+        }
+      }
+    },
+    {
+      "file": "finished-bot-2p.json",
+      "name": "finished-bot-2p",
+      "description": "Приключил мач: победа чрез бот по цел (winnerControlledByBot = true)",
+      "facts": {
+        "matchId": "fx-finished-bot-2p",
+        "revision": 21,
+        "savedAt": 1700000040094,
+        "stoppedAt": null,
+        "players": 2,
+        "phase": "finished",
+        "roundNo": 1,
+        "roundPlayers": 2,
+        "timing": null,
+        "step": 0,
+        "boneyard": 8,
+        "statuses": {
+          "ann": "active",
+          "bob": "active"
+        },
+        "control": {
+          "ann": "bot",
+          "bob": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 25,
+          "bob": 0
+        },
+        "result": {
+          "winnerId": "ann",
+          "reason": "target",
+          "winnerControlledByBot": true
+        }
+      }
+    },
+    {
+      "file": "leaving-4p.json",
+      "name": "leaving-4p",
+      "description": "Доброволно напуснал в рунда (leaving): ботът довършва мястото му",
+      "facts": {
+        "matchId": "fx-leaving-4p",
+        "revision": 5,
+        "savedAt": 1700000003900,
+        "stoppedAt": null,
+        "players": 4,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 4,
+        "timing": "human-turn",
+        "step": 0,
+        "boneyard": 0,
+        "statuses": {
+          "ann": "leaving",
+          "bob": "active",
+          "cid": "active",
+          "dan": "active"
+        },
+        "control": {
+          "ann": "bot",
+          "bob": "human",
+          "cid": "human",
+          "dan": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0,
+          "cid": 0,
+          "dan": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "three-remaining-4p.json",
+      "name": "three-remaining-4p",
+      "description": "Мач, започнал с четирима: рунд с трима оставащи (купчина 7 в началото)",
+      "facts": {
+        "matchId": "fx-three-remaining-4p",
+        "revision": 28,
+        "savedAt": 1700000037723,
+        "stoppedAt": null,
+        "players": 4,
+        "phase": "round-active",
+        "roundNo": 2,
+        "roundPlayers": 3,
+        "timing": "human-turn",
+        "step": 0,
+        "boneyard": 7,
+        "statuses": {
+          "ann": "eliminated",
+          "bob": "active",
+          "cid": "active",
+          "dan": "active"
+        },
+        "control": {
+          "ann": "bot",
+          "bob": "human",
+          "cid": "human",
+          "dan": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0,
+          "cid": 27,
+          "dan": 0
+        },
+        "result": null
+      }
+    },
+    {
+      "file": "last-remaining-4p.json",
+      "name": "last-remaining-4p",
+      "description": "Приключил мач: победа на последния останал (last-remaining)",
+      "facts": {
+        "matchId": "fx-last-remaining-4p",
+        "revision": 5,
+        "savedAt": 1700000001900,
+        "stoppedAt": null,
+        "players": 4,
+        "phase": "finished",
+        "roundNo": 1,
+        "roundPlayers": 4,
+        "timing": null,
+        "step": 0,
+        "boneyard": 0,
+        "statuses": {
+          "ann": "eliminated",
+          "bob": "eliminated",
+          "cid": "eliminated",
+          "dan": "active"
+        },
+        "control": {
+          "ann": "bot",
+          "bob": "bot",
+          "cid": "bot",
+          "dan": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0,
+          "cid": 0,
+          "dan": 0
+        },
+        "result": {
+          "winnerId": "dan",
+          "reason": "last-remaining",
+          "winnerControlledByBot": false
+        }
+      }
+    },
+    {
+      "file": "stopped-human-turn-4p.json",
+      "name": "stopped-human-turn-4p",
+      "description": "Ход на човек при контролирано спиране (stoppedAt = 3 s след последния запис)",
+      "facts": {
+        "matchId": "fx-stopped-4p",
+        "revision": 6,
+        "savedAt": 1700000005800,
+        "stoppedAt": 1700000008800,
+        "players": 4,
+        "phase": "round-active",
+        "roundNo": 1,
+        "roundPlayers": 4,
+        "timing": "human-turn",
+        "step": 0,
+        "boneyard": 0,
+        "statuses": {
+          "ann": "active",
+          "bob": "active",
+          "cid": "active",
+          "dan": "active"
+        },
+        "control": {
+          "ann": "human",
+          "bob": "human",
+          "cid": "human",
+          "dan": "human"
+        },
+        "resumePending": false,
+        "scores": {
+          "ann": 0,
+          "bob": 0,
+          "cid": 0,
+          "dan": 0
+        },
+        "result": null
+      }
+    }
+  ]
+}
