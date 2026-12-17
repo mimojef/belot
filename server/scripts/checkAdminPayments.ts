@@ -1173,6 +1173,9 @@ async function makeIsolated(root: string) {
   }
 }
 
+// Секретът е нужен на authStore.register() (иначе „Регистрацията временно не е налична“, 400).
+const REGISTRATION_TEST_SECRET = 'registration-test-secret-0123456789abcdef'
+
 function startSrv(serverDir: string, port: number): { child: ChildProcessWithoutNullStreams; output(): string } {
   const chunks: string[] = []
   const child = spawn(
@@ -1180,7 +1183,13 @@ function startSrv(serverDir: string, port: number): { child: ChildProcessWithout
     [join('node_modules', 'tsx', 'dist', 'cli.mjs'), join('src', 'index.ts')],
     {
       cwd: serverDir,
-      env: { ...process.env, PORT: String(port), BELOT_GAME_WORKER_TICK_MODE: 'worker-candidate', BELOT_GAME_WORKER_COUNT: '1' },
+      env: {
+        ...process.env,
+        PORT: String(port),
+        BELOT_GAME_WORKER_TICK_MODE: 'worker-candidate',
+        BELOT_GAME_WORKER_COUNT: '1',
+        PASSWORD_RESET_RATE_LIMIT_SECRET: REGISTRATION_TEST_SECRET,
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
   )
@@ -1220,15 +1229,21 @@ try {
   const adminEmail    = `admin-payments-${runId}@example.test`
   const nonAdminEmail = `player-payments-${runId}@example.test`
 
+  // Регистрацията по подразбиране е „email_code“ (без сесия) и иска visitorId —
+  // тестът ползва direct режима, както другите HTTP harness-и.
+  const dbForMode = new DatabaseSync(iso.dbFile)
+  dbForMode.prepare(`UPDATE admin_settings SET setting_value = 'direct' WHERE setting_key = 'registration_verification_mode'`).run()
+  dbForMode.close()
+
   const regAdmin = await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: adminEmail, password: PASSWORD, displayName: 'PayAdmin', gender: 'male' }),
+    body: JSON.stringify({ email: adminEmail, password: PASSWORD, displayName: 'PayAdmin', gender: 'male', visitorId: randomUUID() }),
   })
   if (regAdmin.status !== 200) throw new Error(`Register admin ${regAdmin.status}`)
 
   const regPlayer = await fetch(`http://127.0.0.1:${port}/api/auth/register`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: nonAdminEmail, password: PASSWORD, displayName: 'PayPlayer', gender: 'male' }),
+    body: JSON.stringify({ email: nonAdminEmail, password: PASSWORD, displayName: 'PayPlayer', gender: 'male', visitorId: randomUUID() }),
   })
   if (regPlayer.status !== 200) throw new Error(`Register player ${regPlayer.status}`)
 

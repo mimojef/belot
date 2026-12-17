@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { catalogLockedFailure, isCatalogLockedError } from '../shopPromotions/catalogLock.js'
 import { isValidBundlePackageVisualKey, type BundlePackageVisualKey } from '../shared/bundlePackageVisualKeys.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
@@ -310,19 +311,25 @@ export async function createShopBundlePackageStore(
       return { ok: false, message: 'Непозната визия на картата.' }
     }
 
-    upsertPackageStatement.run(
-      packageId,
-      packageKey,
-      title,
-      description,
-      yellowCoinsAmount,
-      vipDays,
-      priceCents,
-      currency,
-      status,
-      sortOrder,
-      visualKey,
-    )
+    try {
+      upsertPackageStatement.run(
+        packageId,
+        packageKey,
+        title,
+        description,
+        yellowCoinsAmount,
+        vipDays,
+        priceCents,
+        currency,
+        status,
+        sortOrder,
+        visualKey,
+      )
+    } catch (error) {
+      // Активна промоция обхваща продукта: цена/съдържание/наличност са заключени.
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
+      throw error
+    }
 
     const savedPackage =
       listAdminPackages().find((bundlePackage) => bundlePackage.packageKey === packageKey) ??
@@ -346,7 +353,12 @@ export async function createShopBundlePackageStore(
       return { ok: false, message: 'Невалиден пакет или статус.' }
     }
 
-    updateStatusStatement.run(normalizedStatus, normalizedPackageId)
+    try {
+      updateStatusStatement.run(normalizedStatus, normalizedPackageId)
+    } catch (error) {
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
+      throw error
+    }
 
     const updatedPackage = getPackageById(normalizedPackageId)
 

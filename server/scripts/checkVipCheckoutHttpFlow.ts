@@ -57,6 +57,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { createServer } from 'node:net'
+import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -177,6 +178,8 @@ function startSrv(serverDir: string, port: number): { child: ChildProcessWithout
         // Stripe-not-configured 500-ката (виж top-of-file коментара).
         STRIPE_SECRET_KEY: '',
         STRIPE_WEBHOOK_SECRET: '',
+        // Нужен на authStore.register() (иначе 400 „Регистрацията временно не е налична“).
+        PASSWORD_RESET_RATE_LIMIT_SECRET: 'registration-test-secret-0123456789abcdef',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -242,13 +245,19 @@ try {
   const playerEmail = `vip-checkout-player-${runId}@example.test`
   const adminEmail = `vip-checkout-admin-${runId}@example.test`
 
+  // Регистрацията по подразбиране е „email_code“ (без сесия) и иска visitorId —
+  // тестът ползва direct режима, както другите HTTP harness-и.
+  const modeDb = new DatabaseSync(join(iso.serverDir, 'database', 'data', 'belot-v2.sqlite'))
+  modeDb.prepare(`UPDATE admin_settings SET setting_value = 'direct' WHERE setting_key = 'registration_verification_mode'`).run()
+  modeDb.close()
+
   const regPlayer = await httpJson(port, 'POST', '/api/auth/register', {
-    body: { email: playerEmail, password: PASSWORD, displayName: 'VipCheckoutPlayer', gender: 'male' },
+    body: { email: playerEmail, password: PASSWORD, displayName: 'VipCheckoutPlayer', gender: 'male', visitorId: randomUUID() },
   })
   assert(regPlayer.status === 200, `player register status=${regPlayer.status}`)
 
   const regAdmin = await httpJson(port, 'POST', '/api/auth/register', {
-    body: { email: adminEmail, password: PASSWORD, displayName: 'VipCheckoutAdmin', gender: 'male' },
+    body: { email: adminEmail, password: PASSWORD, displayName: 'VipCheckoutAdmin', gender: 'male', visitorId: randomUUID() },
   })
   assert(regAdmin.status === 200, `admin register status=${regAdmin.status}`)
 

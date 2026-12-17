@@ -667,6 +667,8 @@ export async function createProfileDeletionExecutor(
     `UPDATE vip_grants SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
     `UPDATE vip_purchase_ledger SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
     `UPDATE bundle_purchase_ledger SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
+    // Банер оферти (20261217_001): платежният запис остава (FK SET NULL).
+    `UPDATE shop_offer_purchase_ledger SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
     `UPDATE table_exit_penalties SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
     `UPDATE profile_match_results SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,
     `UPDATE belot_match_completion_ledger SET deleted_profile_id_snapshot = ?1 WHERE profile_id = ?1;`,

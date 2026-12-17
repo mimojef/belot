@@ -1,0 +1,503 @@
+import { getSofiaDayBoundsUtc } from '../db/sofiaDayBounds.js'
+import { isShopPromotionsEnabled } from './shopPromotionsFeatureFlag.js'
+import {
+  resolveCatalogPrices,
+  resolveEffectivePrice,
+  type ResolvedShopPrice,
+  type ShopCatalogProduct,
+  type ShopCategory,
+} from './shopPricing.js'
+import type {
+  BannerFrequency,
+  BannerOfferSnapshot,
+  DiscountCampaignSnapshot,
+  PromotionImageRecord,
+  PublicPromotionState,
+  ShopPromotionStore,
+} from './shopPromotionStore.js'
+
+// Кеш + публични изгледи + режим „Преглед“ на „Празнични оферти“.
+//
+// Производителност:
+//   * Игровите ходове не пипат този модул изобщо.
+//   * Активното състояние живее в паметта; зарежда се от DB само при старт на
+//     първия достъп, при административна промяна и при достигане на следващата
+//     времева граница. Няма периодично сканиране и няма polling.
+//   * ЕДИН setTimeout до най-близката граница (начало/край). Таймерът е само
+//     оптимизация за известяване — валидността се проверява спрямо ДЕЙСТВИТЕЛНОТО
+//     време при всеки достъп (now >= nextBoundary → презареждане), така че
+//     закъснял/изгубен таймер никога не дава остаряла цена или оферта.
+//   * При изключен флаг: нито DB заявка, нито таймер.
+//
+// Режим „Преглед“ (само admin): изолиран по profileId на администратора, само
+// в паметта (изчиства се при рестарт). Показва НЕПУБЛИКУВАНИ (чернова /
+// насрочени) елементи САМО на този администратор; никога не влиза в кеша,
+// никога не се връща на друг профил, а покупките са блокирани (виж
+// resolvePurchasePrice / assertOfferPurchasable — те виждат само публично
+// активните).
+
+const MAX_TIMER_DELAY_MS = 2_000_000_000
+const TIMER_SLACK_MS = 25
+const MAX_PREVIEW_OFFERS = 20
+const RETRY_STALE_BOUNDARY_MS = 60_000
+
+export type ShopDiscountItemView = {
+  category: ShopCategory
+  productId: string
+  regularPriceCents: number
+  salePriceCents: number
+  currency: string
+  percent: number | null
+}
+
+export type ShopDiscountView = {
+  campaignId: string
+  isPreview: boolean
+  imageUrl: string | null
+  startsAt: string | null
+  endsAt: string | null
+  items: ShopDiscountItemView[]
+}
+
+export type BannerOfferView = {
+  offerId: string
+  isPreview: boolean
+  imageUrl: string
+  coinsAmount: number
+  vipDays: number
+  priceCents: number
+  currency: 'EUR'
+  frequency: BannerFrequency
+  priority: number
+}
+
+export type PreviewSelection = {
+  discountCampaignId: string | null
+  offerIds: string[]
+}
+
+export type ViewerContext = { profileId: string | null; isAdmin: boolean }
+
+export type OfferPurchasabilityResult =
+  | { ok: true; offer: BannerOfferSnapshot }
+  | { ok: false; reason: 'disabled' | 'not_found' | 'not_active' | 'ended' }
+
+export type ImageAccessRef = { imageId: string }
+
+export type ShopPromotionServiceDeps = {
+  store: ShopPromotionStore
+  getCatalog: () => ShopCatalogProduct[]
+  /** По подразбиране SHOP_PROMOTIONS_ENABLED. */
+  isEnabled?: () => boolean
+  now?: () => Date
+  /** Сървърна проверка „профилът е в игра / има ангажимент“ (в паметта на процеса). */
+  hasActiveGameCommitment: (profileId: string) => boolean
+  setTimer?: (fn: () => void, ms: number) => unknown
+  clearTimer?: (handle: unknown) => void
+  logError?: (message: string, error: unknown) => void
+}
+
+export type ShopPromotionService = {
+  isEnabled(): boolean
+  /** Публично активното (кеш). Празно при изключен флаг. */
+  getPublicState(): PublicPromotionState
+  invalidate(): void
+  onChange(listener: () => void): () => void
+  // ─── Изгледи за клиента ───
+  getDiscountView(viewer: ViewerContext): ShopDiscountView | null
+  getBannerOffersView(viewer: { profileId: string; isAdmin: boolean }): BannerOfferView[]
+  recordOfferShown(viewer: { profileId: string; isAdmin: boolean }, offerId: string): { ok: boolean }
+  // ─── Гаранции за покупки (Етап 2) ───
+  /** Цена за ПОКУПКА: само публично активна кампания, никога „Преглед“. */
+  resolvePurchasePrice(product: ShopCatalogProduct): ResolvedShopPrice
+  /** Банер офертата може ли да се купи в момента (само публично активна). */
+  assertOfferPurchasable(offerId: string): OfferPurchasabilityResult
+  /** true = администраторът има избран непубликуван елемент за преглед. */
+  isViewerInPreview(profileId: string): boolean
+  // ─── Преглед ───
+  getPreview(adminProfileId: string): PreviewSelection
+  setPreview(adminProfileId: string, selection: PreviewSelection): { ok: true; value: PreviewSelection } | { ok: false; message: string }
+  clearPreview(adminProfileId: string): void
+  // ─── Изображения ───
+  resolveImageRef(kind: 'discount' | 'offer', id: string, viewer: ViewerContext): ImageAccessRef | null
+  loadImage(imageId: string): PromotionImageRecord | null
+  /** URL на изображението за администратора (всякакъв статус; достъпът е само за admin). */
+  buildImageUrl(kind: 'discount' | 'offer', id: string, imageId: string | null): string | null
+  dispose(): void
+}
+
+export const SHOP_PROMOTION_IMAGE_ROUTE_PREFIX = '/api/shop/promotions/images'
+
+function isUnpublished(status: string): boolean {
+  return status === 'draft' || status === 'scheduled'
+}
+
+/** Началото на текущия ден по София като UTC ISO низ. */
+export function getSofiaDayStartIso(now: Date): string {
+  return `${getSofiaDayBoundsUtc(now).todayStart.replace(' ', 'T')}.000Z`
+}
+
+export function createShopPromotionService(deps: ShopPromotionServiceDeps): ShopPromotionService {
+  const { store } = deps
+  const nowFn = deps.now ?? (() => new Date())
+  const isEnabled = deps.isEnabled ?? (() => isShopPromotionsEnabled())
+  const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => {
+    const handle = setTimeout(fn, ms)
+    handle.unref()
+    return handle
+  })
+  const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as NodeJS.Timeout))
+  const logError = deps.logError ?? ((message: string, error: unknown) => console.error(message, error))
+
+  const EMPTY_STATE: PublicPromotionState = { discount: null, offers: [] }
+
+  let cache: { state: PublicPromotionState; nextBoundaryMs: number | null } | null = null
+  let timerHandle: unknown = null
+  const listeners = new Set<() => void>()
+  const previews = new Map<string, PreviewSelection>()
+
+  function notify(): void {
+    for (const listener of listeners) {
+      try {
+        listener()
+      } catch (error) {
+        logError('[shop-promotions] change listener failed', error)
+      }
+    }
+  }
+
+  function disarmTimer(): void {
+    if (timerHandle !== null) {
+      clearTimer(timerHandle)
+      timerHandle = null
+    }
+  }
+
+  function armTimer(nextBoundaryMs: number | null): void {
+    disarmTimer()
+    if (nextBoundaryMs === null) return
+    const delay = Math.min(Math.max(nextBoundaryMs - nowFn().getTime() + TIMER_SLACK_MS, 1), MAX_TIMER_DELAY_MS)
+    timerHandle = setTimer(() => {
+      timerHandle = null
+      try {
+        refresh()
+        notify()
+      } catch (error) {
+        logError('[shop-promotions] boundary refresh failed', error)
+      }
+    }, delay)
+  }
+
+  function refresh(): PublicPromotionState {
+    const state = store.loadPublicState()
+    const boundaryIso = store.getNextBoundaryIso()
+    let nextBoundaryMs: number | null = boundaryIso === null ? null : Date.parse(boundaryIso)
+    if (nextBoundaryMs !== null && !Number.isFinite(nextBoundaryMs)) nextBoundaryMs = null
+    // Граница в миналото след презареждане = преход, който не успя да се приложи
+    // (напр. блокиран старт). Повторен опит най-рано след 1 минута, а не при
+    // всяка заявка.
+    const nowMs = nowFn().getTime()
+    if (nextBoundaryMs !== null && nextBoundaryMs <= nowMs) nextBoundaryMs = nowMs + RETRY_STALE_BOUNDARY_MS
+    cache = { state, nextBoundaryMs }
+    armTimer(cache.nextBoundaryMs)
+    return state
+  }
+
+  function getPublicState(): PublicPromotionState {
+    if (!isEnabled()) {
+      if (timerHandle !== null) disarmTimer()
+      cache = null
+      return EMPTY_STATE
+    }
+    const nowMs = nowFn().getTime()
+    if (cache === null || (cache.nextBoundaryMs !== null && nowMs >= cache.nextBoundaryMs)) {
+      // Достигната граница (или първо зареждане): задължително презареждане по
+      // действителното време, независимо дали таймерът е стрелял.
+      const changedByBoundary = cache !== null
+      refresh()
+      if (changedByBoundary) notify()
+    }
+    return (cache as { state: PublicPromotionState }).state
+  }
+
+  function invalidate(): void {
+    if (!isEnabled()) {
+      cache = null
+      return
+    }
+    refresh()
+    notify()
+  }
+
+  function onChange(listener: () => void): () => void {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }
+
+  // ─── Изображения ───
+
+  function buildImageUrl(kind: 'discount' | 'offer', id: string, imageId: string | null): string | null {
+    if (imageId === null) return null
+    return `${SHOP_PROMOTION_IMAGE_ROUTE_PREFIX}/${kind}/${id}?v=${imageId}`
+  }
+
+  // ─── Преглед ───
+
+  function getPreview(adminProfileId: string): PreviewSelection {
+    const selection = previews.get(adminProfileId)
+    if (selection === undefined) return { discountCampaignId: null, offerIds: [] }
+    // Чистим елементи, които вече са станали публични / изтрити.
+    const discount = selection.discountCampaignId === null ? null : store.getDiscountCampaign(selection.discountCampaignId)
+    const offerIds = selection.offerIds.filter((id) => {
+      const offer = store.getBannerOffer(id)
+      return offer !== null && isUnpublished(offer.status)
+    })
+    const cleaned: PreviewSelection = {
+      discountCampaignId: discount !== null && isUnpublished(discount.status) ? discount.campaignId : null,
+      offerIds,
+    }
+    if (cleaned.discountCampaignId === null && cleaned.offerIds.length === 0) previews.delete(adminProfileId)
+    else previews.set(adminProfileId, cleaned)
+    return cleaned
+  }
+
+  function setPreview(
+    adminProfileId: string,
+    selection: PreviewSelection,
+  ): { ok: true; value: PreviewSelection } | { ok: false; message: string } {
+    if (selection.offerIds.length > MAX_PREVIEW_OFFERS) {
+      return { ok: false, message: `Най-много ${MAX_PREVIEW_OFFERS} оферти за преглед.` }
+    }
+    if (selection.discountCampaignId !== null) {
+      const campaign = store.getDiscountCampaign(selection.discountCampaignId)
+      if (campaign === null) return { ok: false, message: 'Кампанията за преглед не е намерена.' }
+      if (!isUnpublished(campaign.status)) {
+        return { ok: false, message: 'Прегледът е само за непубликувани кампании (чернова или насрочена).' }
+      }
+    }
+    const uniqueOfferIds = Array.from(new Set(selection.offerIds))
+    for (const offerId of uniqueOfferIds) {
+      const offer = store.getBannerOffer(offerId)
+      if (offer === null) return { ok: false, message: 'Офертата за преглед не е намерена.' }
+      if (!isUnpublished(offer.status)) {
+        return { ok: false, message: 'Прегледът е само за непубликувани оферти (чернова или насрочена).' }
+      }
+    }
+    const value: PreviewSelection = { discountCampaignId: selection.discountCampaignId, offerIds: uniqueOfferIds }
+    if (value.discountCampaignId === null && value.offerIds.length === 0) previews.delete(adminProfileId)
+    else previews.set(adminProfileId, value)
+    return { ok: true, value }
+  }
+
+  function clearPreview(adminProfileId: string): void {
+    previews.delete(adminProfileId)
+  }
+
+  function isViewerInPreview(profileId: string): boolean {
+    if (!previews.has(profileId)) return false
+    const cleaned = getPreview(profileId)
+    return cleaned.discountCampaignId !== null || cleaned.offerIds.length > 0
+  }
+
+  // ─── Изглед на намаленията ───
+
+  function buildDiscountView(campaign: DiscountCampaignSnapshot, isPreview: boolean): ShopDiscountView {
+    const prices = resolveCatalogPrices(deps.getCatalog(), campaign.rules)
+    const items: ShopDiscountItemView[] = []
+    for (const price of prices) {
+      if (!price.discounted) continue
+      items.push({
+        category: price.category,
+        productId: price.productId,
+        regularPriceCents: price.regularPriceCents,
+        salePriceCents: price.salePriceCents,
+        currency: price.currency,
+        percent: price.percent,
+      })
+    }
+    return {
+      campaignId: campaign.campaignId,
+      isPreview,
+      imageUrl: buildImageUrl('discount', campaign.campaignId, campaign.imageId),
+      startsAt: campaign.startsAt,
+      endsAt: campaign.endsAt,
+      items,
+    }
+  }
+
+  function getDiscountView(viewer: ViewerContext): ShopDiscountView | null {
+    if (!isEnabled()) return null
+
+    if (viewer.isAdmin && viewer.profileId !== null) {
+      const preview = getPreview(viewer.profileId)
+      if (preview.discountCampaignId !== null) {
+        const campaign = store.getDiscountCampaign(preview.discountCampaignId)
+        if (campaign !== null && isUnpublished(campaign.status)) return buildDiscountView(campaign, true)
+      }
+    }
+
+    const active = getPublicState().discount
+    return active === null ? null : buildDiscountView(active, false)
+  }
+
+  // ─── Банер оферти ───
+
+  function toBannerView(offer: BannerOfferSnapshot, isPreview: boolean): BannerOfferView | null {
+    const imageUrl = buildImageUrl('offer', offer.offerId, offer.imageId)
+    if (imageUrl === null) return null
+    return {
+      offerId: offer.offerId,
+      isPreview,
+      imageUrl,
+      coinsAmount: offer.coinsAmount,
+      vipDays: offer.vipDays,
+      priceCents: offer.priceCents,
+      currency: offer.currency,
+      frequency: offer.frequency,
+      priority: offer.priority,
+    }
+  }
+
+  function getBannerOffersView(viewer: { profileId: string; isAdmin: boolean }): BannerOfferView[] {
+    if (!isEnabled()) return []
+    // Никога по време на игра, reconnect или resume: сървърна защита в
+    // дълбочина (клиентът също не показва).
+    if (deps.hasActiveGameCommitment(viewer.profileId)) return []
+
+    const now = nowFn()
+    const nowMs = now.getTime()
+    const publicOffers = getPublicState().offers.filter(
+      (offer) => offer.endsAt === null || Date.parse(offer.endsAt) > nowMs,
+    )
+
+    const result: Array<{ view: BannerOfferView; order: number; created: string }> = []
+
+    if (publicOffers.length > 0) {
+      const frequencyChecked = publicOffers.filter((offer) => offer.frequency !== 'every_session')
+      const lastShown = store.getLastShownAt(viewer.profileId, frequencyChecked.map((offer) => offer.offerId))
+      const dayStartIso = getSofiaDayStartIso(now)
+      for (const offer of publicOffers) {
+        const shownAt = lastShown.get(offer.offerId)
+        let eligible = true
+        if (offer.frequency === 'once_per_profile') eligible = shownAt === undefined
+        else if (offer.frequency === 'daily') eligible = shownAt === undefined || shownAt < dayStartIso
+        if (!eligible) continue
+        const view = toBannerView(offer, false)
+        if (view !== null) result.push({ view, order: offer.priority, created: offer.createdAt })
+      }
+    }
+
+    if (viewer.isAdmin) {
+      for (const offerId of getPreview(viewer.profileId).offerIds) {
+        const offer = store.getBannerOffer(offerId)
+        if (offer === null || !isUnpublished(offer.status)) continue
+        const view = toBannerView(offer, true)
+        if (view !== null) result.push({ view, order: offer.priority, created: offer.createdAt })
+      }
+    }
+
+    result.sort((a, b) => a.order - b.order || (a.created < b.created ? -1 : a.created > b.created ? 1 : 0))
+    return result.map((entry) => entry.view)
+  }
+
+  function recordOfferShown(viewer: { profileId: string; isAdmin: boolean }, offerId: string): { ok: boolean } {
+    if (!isEnabled()) return { ok: false }
+    if (deps.hasActiveGameCommitment(viewer.profileId)) return { ok: false }
+
+    const nowMs = nowFn().getTime()
+    const offer = getPublicState().offers.find((candidate) => candidate.offerId === offerId)
+    if (offer !== undefined && (offer.endsAt === null || Date.parse(offer.endsAt) > nowMs)) {
+      // „При всяка нова сесия“ не оставя следа на сървъра.
+      if (offer.frequency !== 'every_session') store.recordShown(viewer.profileId, offer.offerId)
+      return { ok: true }
+    }
+
+    // Преглед на непубликувана оферта: валидно за администратора, без запис.
+    if (viewer.isAdmin && getPreview(viewer.profileId).offerIds.includes(offerId)) return { ok: true }
+    return { ok: false }
+  }
+
+  // ─── Гаранции за покупки ───
+
+  function resolvePurchasePrice(product: ShopCatalogProduct): ResolvedShopPrice {
+    if (!isEnabled()) return resolveEffectivePrice(product, null)
+    const active = getPublicState().discount
+    const nowMs = nowFn().getTime()
+    if (active === null || (active.endsAt !== null && Date.parse(active.endsAt) <= nowMs)) {
+      return resolveEffectivePrice(product, null)
+    }
+    return resolveEffectivePrice(product, active.rules)
+  }
+
+  function assertOfferPurchasable(offerId: string): OfferPurchasabilityResult {
+    if (!isEnabled()) return { ok: false, reason: 'disabled' }
+    const offer = getPublicState().offers.find((candidate) => candidate.offerId === offerId)
+    if (offer === undefined) {
+      const known = store.getBannerOffer(offerId)
+      return { ok: false, reason: known === null ? 'not_found' : 'not_active' }
+    }
+    if (offer.endsAt !== null && Date.parse(offer.endsAt) <= nowFn().getTime()) {
+      return { ok: false, reason: 'ended' }
+    }
+    return { ok: true, offer }
+  }
+
+  // ─── Достъп до изображения ───
+
+  function resolveImageRef(kind: 'discount' | 'offer', id: string, viewer: ViewerContext): ImageAccessRef | null {
+    if (!isEnabled()) return null
+
+    // Публично активно (от кеша, без DB).
+    const state = getPublicState()
+    const nowMs = nowFn().getTime()
+    if (kind === 'discount') {
+      const active = state.discount
+      if (active !== null && active.campaignId === id && active.imageId !== null
+        && (active.endsAt === null || Date.parse(active.endsAt) > nowMs)) {
+        return { imageId: active.imageId }
+      }
+    } else {
+      const active = state.offers.find((offer) => offer.offerId === id)
+      if (active !== undefined && active.imageId !== null
+        && (active.endsAt === null || Date.parse(active.endsAt) > nowMs)) {
+        return { imageId: active.imageId }
+      }
+    }
+
+    // Всичко останало (чернови, насрочени, приключили) — само за администратор.
+    if (!viewer.isAdmin) return null
+    const imageId = kind === 'discount'
+      ? store.getDiscountCampaign(id)?.imageId ?? null
+      : store.getBannerOffer(id)?.imageId ?? null
+    return imageId === null ? null : { imageId }
+  }
+
+  function dispose(): void {
+    disarmTimer()
+    listeners.clear()
+    previews.clear()
+    cache = null
+  }
+
+  return {
+    isEnabled,
+    getPublicState,
+    invalidate,
+    onChange,
+    getDiscountView,
+    getBannerOffersView,
+    recordOfferShown,
+    resolvePurchasePrice,
+    assertOfferPurchasable,
+    isViewerInPreview,
+    getPreview,
+    setPreview,
+    clearPreview,
+    resolveImageRef,
+    loadImage: (imageId: string) => store.getImage(imageId),
+    buildImageUrl,
+    dispose,
+  }
+}

@@ -1,3 +1,4 @@
+import { catalogLockedFailure, isCatalogLockedError } from '../shopPromotions/catalogLock.js'
 import {
   SERVER_ANTI_BAD_LUCK_DEFAULT_THRESHOLD,
   isServerAntiBadLuckThreshold,
@@ -717,6 +718,9 @@ export async function createAdminSettingsStore(
       } catch {
         // Preserve the original failure.
       }
+      // Активна промоция обхваща VIP продукта: цената му е заключена. Целият
+      // PATCH е върнат (rollback) — нищо от него не е записано частично.
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
       throw error
     }
 

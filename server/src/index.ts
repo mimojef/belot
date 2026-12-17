@@ -150,6 +150,11 @@ import {
 } from './uploads/campaignThemeAssets.js'
 import { createCampaignScheduler } from './campaigns/campaignScheduler.js'
 import { isCampaignsFeatureEnabled } from './campaigns/campaignsFeatureFlag.js'
+import { createShopPromotionStore } from './shopPromotions/shopPromotionStore.js'
+import { createShopPromotionService } from './shopPromotions/shopPromotionService.js'
+import { createShopPromotionsHttpHandler } from './shopPromotions/shopPromotionsHttp.js'
+import { isShopPromotionsEnabled } from './shopPromotions/shopPromotionsFeatureFlag.js'
+import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
@@ -4455,6 +4460,77 @@ const campaignsStore = isCampaignsFeatureEnabled()
 const campaignAdminStore = isCampaignsFeatureEnabled()
   ? await createCampaignAdminStore(databaseBootstrap.databaseFilePath)
   : null
+// „Празнични оферти“ (Етап 1): store + кеш + HTTP. Създават се винаги (евтино,
+// без таймер и без DB заявки при изключен флаг SHOP_PROMOTIONS_ENABLED); в
+// Етап 1 НЕ са свързани с checkout/webhook — магазинът и плащанията са
+// непроменени. Каталогът идва от СЪЩИТЕ store-ове, които ползва checkout-ът.
+function readShopPromotionCatalog(): ShopCatalogProduct[] {
+  const products: ShopCatalogProduct[] = []
+  for (const coinPackage of coinPackageStore.listAdminPackages()) {
+    if (coinPackage.status !== 'active') continue
+    products.push({
+      category: 'coins',
+      productId: coinPackage.packageId,
+      title: coinPackage.title,
+      regularPriceCents: coinPackage.priceCents,
+      currency: coinPackage.currency.toUpperCase(),
+      coinsAmount: coinPackage.yellowCoinsAmount,
+      vipDays: 0,
+    })
+  }
+  for (const packageId of Object.keys(VIP_PACKAGE_CATALOG) as VipPackageId[]) {
+    products.push({
+      category: 'vip',
+      productId: packageId,
+      title: VIP_PACKAGE_CATALOG[packageId].title,
+      regularPriceCents: getVipPackagePriceCents(packageId),
+      currency: 'EUR',
+      coinsAmount: 0,
+      vipDays: VIP_PACKAGE_CATALOG[packageId].days,
+    })
+  }
+  for (const bundlePackage of shopBundlePackageStore.listPublicPackages()) {
+    products.push({
+      category: 'bundle',
+      productId: bundlePackage.packageId,
+      title: bundlePackage.title,
+      regularPriceCents: bundlePackage.priceCents,
+      currency: bundlePackage.currency.toUpperCase(),
+      coinsAmount: bundlePackage.yellowCoinsAmount,
+      vipDays: bundlePackage.vipDays,
+    })
+  }
+  return products
+}
+const shopPromotionStore = await createShopPromotionStore(databaseBootstrap.databaseFilePath, {
+  getCatalog: readShopPromotionCatalog,
+})
+const shopPromotionService = createShopPromotionService({
+  store: shopPromotionStore,
+  getCatalog: readShopPromotionCatalog,
+  // Сървърна проверка в паметта: профил на маса / в игра / с ангажимент не получава банери.
+  hasActiveGameCommitment: (profileId) => hasProfileActiveGameCommitment(profileId),
+})
+const handleShopPromotionsRequest = createShopPromotionsHttpHandler({
+  service: shopPromotionService,
+  store: shopPromotionStore,
+  getCatalog: readShopPromotionCatalog,
+  getSession: (request) => {
+    const promotionSession = authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie))
+    if (promotionSession === null) return null
+    return {
+      profileId: promotionSession.profile.profileId,
+      isAdmin: isFullAdminSession(promotionSession),
+      displayName: promotionSession.profile.displayName,
+    }
+  },
+  readJsonBody: (request, maxBytes) => readJsonRequestBody(request, maxBytes),
+  sendJson: (response, status, payload, headers) => sendJsonResponse(response, status, payload, headers),
+})
+// Само при включен флаг: първо зареждане + един таймер до най-близката граница.
+if (isShopPromotionsEnabled()) {
+  shopPromotionService.getPublicState()
+}
 const campaignScheduler = campaignsStore !== null
   ? createCampaignScheduler({
       store: campaignsStore,
@@ -28209,6 +28285,10 @@ async function handleHttpRequest(
   }
 
   if (await handleProfileCustomizationRequest(req, res, requestUrl)) {
+    return
+  }
+
+  if (await handleShopPromotionsRequest(req, res, requestUrl.pathname, requestUrl)) {
     return
   }
 
