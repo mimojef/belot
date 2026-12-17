@@ -184,6 +184,8 @@ function makeSchema(db: DatabaseSync): void {
       recipient_display_name_snapshot TEXT NULL,
       deleted_recipient_profile_id_snapshot TEXT NULL
     );
+    ALTER TABLE coin_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE coin_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
   `)
 }
 

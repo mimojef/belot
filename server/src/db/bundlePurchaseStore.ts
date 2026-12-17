@@ -1,4 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import {
+  REGULAR_PURCHASE_PRICING_RESOLVER,
+  evaluateExpectedPrice,
+  isPendingPricingCurrent,
+  type CreatePendingPurchaseOptions,
+  type PriceChangedFailure,
+  type PurchasePricing,
+  type PurchasePricingResolver,
+} from '../shopPromotions/purchasePricing.js'
 import type { PurchaseFulfillmentFailure } from './purchaseFulfillmentFailure.js'
 import { isTransientDatabaseError } from './classifyFulfillmentError.js'
 import { dbDateToUtc } from './dbDate.js'
@@ -30,6 +39,10 @@ export type BundlePurchaseSnapshot = {
   /** Mirror на coinPurchaseStore.CoinPurchaseSnapshot recipient полетата — виж коментара там. */
   recipientProfileId: string | null
   recipientDisplayNameSnapshot: string | null
+  /** Кампанията, определила цената (Празнични оферти); null = редовна цена. */
+  promotionId: string | null
+  /** Редовната цена към момента на покупката; null за редове от преди Етап 2. */
+  regularPriceCents: number | null
   /** Mirror на coinPurchaseStore.CoinPurchaseSnapshot.payerSuccessText — виж коментара там. */
   payerSuccessText: string | null
 }
@@ -54,8 +67,17 @@ export type BundlePurchaseStore = {
     profileId: string,
     packageId: string,
     recipientProfileId?: string | null,
-  ) => { ok: true; purchase: BundlePurchaseSnapshot } | { ok: false; message: string }
+    options?: CreatePendingPurchaseOptions,
+  ) => { ok: true; purchase: BundlePurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure
   getPurchaseById: (purchaseId: string) => BundlePurchaseSnapshot | null
+  /** Свързва ценовото ядро на „Празнични оферти“ (виж coinPurchaseStore.setPurchasePricingResolver). */
+  setPurchasePricingResolver: (resolver: PurchasePricingResolver) => void
+  /**
+   * true САМО ако пакетът е активен и снимката на pending реда (съдържание,
+   * ефективна цена, кампания) съвпада с текущите условия. Ползва се
+   * непосредствено преди създаване на нова Stripe сесия.
+   */
+  isPurchaseOfferCurrent: (purchaseId: string) => boolean
   attachCheckoutSession: (purchaseId: string, checkoutSessionId: string) => BundlePurchaseSnapshot | null
   findByCheckoutSessionId: (checkoutSessionId: string) => BundlePurchaseSnapshot | null
   markPurchaseCanceledByCheckoutSessionId: (checkoutSessionId: string) => void
@@ -137,6 +159,8 @@ type BundlePurchaseRow = {
   updated_at: string
   recipient_profile_id: string | null
   recipient_display_name_snapshot: string | null
+  promotion_id: string | null
+  regular_price_cents: number | null
 }
 
 type BundlePurchaseInternalRow = BundlePurchaseRow & {
@@ -185,7 +209,9 @@ const SELECT_COLUMNS = `
   created_at,
   updated_at,
   recipient_profile_id,
-  recipient_display_name_snapshot
+  recipient_display_name_snapshot,
+  promotion_id,
+  regular_price_cents
 `
 
 function rowToSnapshot(row: BundlePurchaseRow): BundlePurchaseSnapshot {
@@ -212,19 +238,39 @@ function rowToSnapshot(row: BundlePurchaseRow): BundlePurchaseSnapshot {
     updatedAt: dbDateToUtc(row.updated_at),
     recipientProfileId: row.recipient_profile_id ?? null,
     recipientDisplayNameSnapshot: row.recipient_display_name_snapshot ?? null,
+    promotionId: row.promotion_id ?? null,
+    regularPriceCents: row.regular_price_cents ?? null,
     payerSuccessText,
   }
 }
 
-function isPendingSnapshotCurrent(row: BundlePurchaseRow, activePackage: ActiveBundlePackageRow): boolean {
+// Съдържание (ключ, заглавие, жълтици, VIP дни, валута) + ефективна цена и
+// кампания. Цената в каталога е РЕДОВНАТА; таксуваната идва от pricing.
+function isPendingSnapshotCurrent(
+  row: BundlePurchaseRow,
+  activePackage: ActiveBundlePackageRow,
+  pricing: PurchasePricing,
+): boolean {
   return (
     row.package_key_snapshot === activePackage.package_key &&
     row.title_snapshot === activePackage.title &&
     row.yellow_coins_amount === activePackage.yellow_coins_amount &&
     row.vip_days_snapshot === activePackage.vip_days &&
-    row.price_cents === activePackage.price_cents &&
-    row.currency === activePackage.currency
+    row.currency === activePackage.currency &&
+    isPendingPricingCurrent(row, pricing)
   )
+}
+
+function resolveBundlePricing(resolver: PurchasePricingResolver, activePackage: ActiveBundlePackageRow): PurchasePricing {
+  return resolver({
+    category: 'bundle',
+    productId: activePackage.package_id,
+    title: activePackage.title,
+    regularPriceCents: activePackage.price_cents,
+    currency: activePackage.currency.toUpperCase(),
+    coinsAmount: activePackage.yellow_coins_amount,
+    vipDays: activePackage.vip_days,
+  })
 }
 
 // Контекст на намерения ledger ред за payment_review_issues (виж
@@ -258,6 +304,9 @@ export async function createBundlePurchaseStore(
   database.exec('PRAGMA foreign_keys = ON;')
   database.exec('PRAGMA journal_mode = WAL;')
   database.exec('PRAGMA busy_timeout = 5000;')
+
+  // Ценово ядро на „Празнични оферти“ (Етап 2); по подразбиране редовната цена.
+  let purchasePricingResolver: PurchasePricingResolver = REGULAR_PURCHASE_PRICING_RESOLVER
 
   const selectProfilePurchasesStatement = database.prepare(`
     SELECT ${SELECT_COLUMNS}
@@ -310,8 +359,10 @@ export async function createBundlePurchaseStore(
       provider,
       status,
       recipient_profile_id,
-      recipient_display_name_snapshot
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stripe', 'pending', ?, ?);
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'stripe', 'pending', ?, ?, ?, ?);
   `)
 
   // Recipient eligibility — идентичен pattern на
@@ -520,7 +571,8 @@ export async function createBundlePurchaseStore(
     profileId: string,
     packageId: string,
     recipientProfileId?: string | null,
-  ): { ok: true; purchase: BundlePurchaseSnapshot } | { ok: false; message: string } {
+    options?: CreatePendingPurchaseOptions,
+  ): { ok: true; purchase: BundlePurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure {
     const normalizedProfileId = normalizeId(profileId)
     const normalizedPackageId = normalizeId(packageId)
 
@@ -555,6 +607,13 @@ export async function createBundlePurchaseStore(
       return { ok: false, message: 'Този пакет не е активен в магазина.' }
     }
 
+    // Крайната цена — синхронно и ПРЕДИ транзакцията (виж коментара в
+    // coinPurchaseStore.createPendingPurchase и purchasePricing.ts).
+    const pricing = resolveBundlePricing(purchasePricingResolver, activePackage)
+
+    const priceChanged = evaluateExpectedPrice(pricing, options?.expectedPriceCents)
+    if (priceChanged !== null) return priceChanged
+
     const purchaseId = randomUUID()
 
     try {
@@ -570,7 +629,7 @@ export async function createBundlePurchaseStore(
         normalizedRecipientProfileId,
       ) as BundlePurchaseRow | undefined
 
-      if (existingPending && isPendingSnapshotCurrent(existingPending, activePackage)) {
+      if (existingPending && isPendingSnapshotCurrent(existingPending, activePackage, pricing)) {
         database.exec('COMMIT;')
         return { ok: true, purchase: rowToSnapshot(existingPending) }
       }
@@ -587,10 +646,12 @@ export async function createBundlePurchaseStore(
         activePackage.title,
         activePackage.yellow_coins_amount,
         activePackage.vip_days,
-        activePackage.price_cents,
+        pricing.priceCents,
         activePackage.currency,
         normalizedRecipientProfileId,
         recipientDisplayName,
+        pricing.promotionId,
+        pricing.regularPriceCents,
       )
 
       database.exec('COMMIT;')
@@ -610,6 +671,20 @@ export async function createBundlePurchaseStore(
     }
 
     return { ok: true, purchase }
+  }
+
+  function isPurchaseOfferCurrent(purchaseId: string): boolean {
+    const row = selectPurchaseStatement.get(normalizeId(purchaseId)) as BundlePurchaseRow | undefined
+    if (!row || row.package_id === null) return false
+
+    const activePackage = selectActivePackageStatement.get(row.package_id) as ActiveBundlePackageRow | undefined
+    if (activePackage === undefined) return false
+
+    return isPendingSnapshotCurrent(row, activePackage, resolveBundlePricing(purchasePricingResolver, activePackage))
+  }
+
+  function setPurchasePricingResolver(resolver: PurchasePricingResolver): void {
+    purchasePricingResolver = resolver
   }
 
   function attachCheckoutSession(purchaseId: string, checkoutSessionId: string): BundlePurchaseSnapshot | null {
@@ -1233,6 +1308,8 @@ export async function createBundlePurchaseStore(
     needsPaymentMethodSnapshot,
     updatePaymentMethodSnapshot,
     retirePendingPurchase,
+    isPurchaseOfferCurrent,
+    setPurchasePricingResolver,
     hidePurchaseForUser,
     findProfilePurchaseByCheckoutSessionId,
     getAdminPaymentListByPeriod,

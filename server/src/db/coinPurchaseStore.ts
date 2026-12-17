@@ -1,4 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import {
+  REGULAR_PURCHASE_PRICING_RESOLVER,
+  evaluateExpectedPrice,
+  isPendingPricingCurrent,
+  type CreatePendingPurchaseOptions,
+  type PriceChangedFailure,
+  type PurchasePricing,
+  type PurchasePricingResolver,
+} from '../shopPromotions/purchasePricing.js'
 import type { PurchaseFulfillmentFailure } from './purchaseFulfillmentFailure.js'
 import { isTransientDatabaseError } from './classifyFulfillmentError.js'
 import { dbDateToUtc } from './dbDate.js'
@@ -33,6 +42,10 @@ export type CoinPurchaseSnapshot = {
   recipientProfileId: string | null
   /** Display name snapshot на получателя В МОМЕНТА на покупката — преживява recipient hard-delete. */
   recipientDisplayNameSnapshot: string | null
+  /** Кампанията, определила цената (Празнични оферти); null = редовна цена. */
+  promotionId: string | null
+  /** Редовната цена към момента на покупката; null за редове от преди Етап 2. */
+  regularPriceCents: number | null
   /**
    * §3 в брифа — payer success popup текст ("Вие успешно подарихте на
    * <recipient> <reward>."), computed от immutable snapshot данни. Non-null
@@ -89,7 +102,9 @@ export type AdminPaymentPeriod = SharedAdminPaymentPeriod
 // 'profile_customization' — ЕДНА Stripe поръчка за 1..4 персонализации =
 // ЕДИН ред (profileCustomizationStore.getAdminPaymentListByPeriod); без
 // жълтици/VIP дни. Безплатните admin предоставяния НЕ са плащания.
-export type AdminPaymentSource = 'coin' | 'vip' | 'bundle' | 'profile_customization'
+// 'offer' — банер оферта („Празнични оферти“, shopOfferPurchaseStore): coins и/или
+// VIP дни (поне едното), без подаръци.
+export type AdminPaymentSource = 'coin' | 'vip' | 'bundle' | 'profile_customization' | 'offer'
 
 /** Само за source 'profile_customization' — редовете на поръчката в "Детайли". */
 export type AdminPaymentCustomizationDetail = {
@@ -212,7 +227,14 @@ export type CoinPurchaseStore = {
     profileId: string,
     packageId: string,
     recipientProfileId?: string | null,
-  ) => { ok: true; purchase: CoinPurchaseSnapshot } | { ok: false; message: string }
+    options?: CreatePendingPurchaseOptions,
+  ) => { ok: true; purchase: CoinPurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure
+  /**
+   * Свързва ценовото ядро на „Празнични оферти“. Без извикване цената е
+   * редовната (поведение преди Етап 2). Resolver-ът е синхронен и се вика
+   * ПРЕДИ BEGIN IMMEDIATE (може да чете/пише през собствената си връзка).
+   */
+  setPurchasePricingResolver: (resolver: PurchasePricingResolver) => void
   getPurchaseById: (purchaseId: string) => CoinPurchaseSnapshot | null
   getPurchaseWithOwnerCheck: (
     purchaseId: string,
@@ -282,6 +304,8 @@ type CoinPurchaseRow = {
   card_country: string | null
   recipient_profile_id: string | null
   recipient_display_name_snapshot: string | null
+  promotion_id: string | null
+  regular_price_cents: number | null
 }
 
 type CoinPurchaseInternalRow = CoinPurchaseRow & {
@@ -328,17 +352,26 @@ function rowToSnapshot(row: CoinPurchaseRow): CoinPurchaseSnapshot {
     updatedAt: dbDateToUtc(row.updated_at),
     recipientProfileId: row.recipient_profile_id ?? null,
     recipientDisplayNameSnapshot: row.recipient_display_name_snapshot ?? null,
+    promotionId: row.promotion_id ?? null,
+    regularPriceCents: row.regular_price_cents ?? null,
     payerSuccessText,
   }
 }
 
-function isPendingSnapshotCurrent(row: CoinPurchaseRow, activePackage: ActivePackageRow): boolean {
+// Pending ред е актуален само ако съдържанието (ключ, заглавие, жълтици, валута)
+// ПЛЮС ефективната цена и кампанията съвпадат с текущите. Цената на пакета в
+// каталога е РЕДОВНАТА; таксуваната идва от pricing (намаление или редовна).
+function isPendingSnapshotCurrent(
+  row: CoinPurchaseRow,
+  activePackage: ActivePackageRow,
+  pricing: PurchasePricing,
+): boolean {
   return (
     row.package_key_snapshot === activePackage.package_key &&
     row.title_snapshot === activePackage.title &&
     row.yellow_coins_amount === activePackage.yellow_coins_amount &&
-    row.price_cents === activePackage.price_cents &&
-    row.currency === activePackage.currency
+    row.currency === activePackage.currency &&
+    isPendingPricingCurrent(row, pricing)
   )
 }
 
@@ -362,6 +395,10 @@ export async function createCoinPurchaseStore(
   database.exec('PRAGMA busy_timeout = 5000;')
   database.exec('PRAGMA journal_mode = WAL;')
 
+  // Ценово ядро на „Празнични оферти“ (Етап 2). По подразбиране — редовната
+  // цена, т.е. поведение преди Етап 2; index.ts го свързва със service-а.
+  let purchasePricingResolver: PurchasePricingResolver = REGULAR_PURCHASE_PRICING_RESOLVER
+
   const selectProfilePurchasesStatement = database.prepare(`
     SELECT
       purchase_id,
@@ -379,7 +416,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE profile_id = ?
       AND hidden_at IS NULL
@@ -417,7 +456,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE profile_id = ?
       AND package_id = ?
@@ -446,7 +487,9 @@ export async function createCoinPurchaseStore(
       provider,
       status,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     ) VALUES (
       ?,
       ?,
@@ -458,6 +501,8 @@ export async function createCoinPurchaseStore(
       ?,
       'stripe',
       'pending',
+      ?,
+      ?,
       ?,
       ?
     );
@@ -507,7 +552,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE purchase_id = ?
     LIMIT 1;
@@ -531,7 +578,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE purchase_id = ?
     LIMIT 1;
@@ -554,7 +603,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE purchase_id = ?
       AND profile_id = ?
@@ -578,7 +629,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE provider_checkout_session_id = ?
     LIMIT 1;
@@ -602,7 +655,9 @@ export async function createCoinPurchaseStore(
       created_at,
       updated_at,
       recipient_profile_id,
-      recipient_display_name_snapshot
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
     FROM coin_purchase_ledger
     WHERE provider_checkout_session_id = ?
     LIMIT 1;
@@ -812,7 +867,8 @@ export async function createCoinPurchaseStore(
     profileId: string,
     packageId: string,
     recipientProfileId?: string | null,
-  ): { ok: true; purchase: CoinPurchaseSnapshot } | { ok: false; message: string } {
+    options?: CreatePendingPurchaseOptions,
+  ): { ok: true; purchase: CoinPurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure {
     const normalizedProfileId = normalizeId(profileId)
     const normalizedPackageId = normalizeId(packageId)
 
@@ -868,6 +924,24 @@ export async function createCoinPurchaseStore(
       }
     }
 
+    // Крайната цена се определя СИНХРОННО и ПРЕДИ транзакцията: resolver-ът
+    // може да презареди кеша на кампаниите през собствената си DB връзка, а
+    // това би блокирало срещу write lock-а, който държим след BEGIN IMMEDIATE.
+    // Между това извикване и COMMIT няма await → кампания не може да се смени
+    // по средата („момент на приемане на покупката“, виж purchasePricing.ts).
+    const pricing = purchasePricingResolver({
+      category: 'coins',
+      productId: activePackage.package_id,
+      title: activePackage.title,
+      regularPriceCents: activePackage.price_cents,
+      currency: activePackage.currency.toUpperCase(),
+      coinsAmount: activePackage.yellow_coins_amount,
+      vipDays: 0,
+    })
+
+    const priceChanged = evaluateExpectedPrice(pricing, options?.expectedPriceCents)
+    if (priceChanged !== null) return priceChanged
+
     const purchaseId = randomUUID()
 
     try {
@@ -887,7 +961,7 @@ export async function createCoinPurchaseStore(
       // реда) старият ред би се платил по стари условия, докато магазинът
       // показва новите — инцидент Meri86 (Елит: показани 2 250 000, начислени
       // 1 500 000 от pending ред, създаден 20 дни по-рано).
-      if (existingPending && isPendingSnapshotCurrent(existingPending, activePackage)) {
+      if (existingPending && isPendingSnapshotCurrent(existingPending, activePackage, pricing)) {
         database.exec('COMMIT;')
         return {
           ok: true,
@@ -910,10 +984,12 @@ export async function createCoinPurchaseStore(
         activePackage.package_key,
         activePackage.title,
         activePackage.yellow_coins_amount,
-        activePackage.price_cents,
+        pricing.priceCents,
         activePackage.currency,
         normalizedRecipientProfileId,
         recipientDisplayName,
+        pricing.promotionId,
+        pricing.regularPriceCents,
       )
 
       database.exec('COMMIT;')
@@ -1296,7 +1372,25 @@ export async function createCoinPurchaseStore(
 
     const activePackage = selectActivePackageStatement.get(row.package_id) as ActivePackageRow | undefined
 
-    return activePackage !== undefined && isPendingSnapshotCurrent(row, activePackage)
+    if (activePackage === undefined) {
+      return false
+    }
+
+    const pricing = purchasePricingResolver({
+      category: 'coins',
+      productId: activePackage.package_id,
+      title: activePackage.title,
+      regularPriceCents: activePackage.price_cents,
+      currency: activePackage.currency.toUpperCase(),
+      coinsAmount: activePackage.yellow_coins_amount,
+      vipDays: 0,
+    })
+
+    return isPendingSnapshotCurrent(row, activePackage, pricing)
+  }
+
+  function setPurchasePricingResolver(resolver: PurchasePricingResolver): void {
+    purchasePricingResolver = resolver
   }
 
   function getAdminPaymentStats(now: Date = new Date()): AdminPaymentStats {
@@ -1532,6 +1626,7 @@ export async function createCoinPurchaseStore(
     getAdminPaymentStats,
     getAdminPaymentListByPeriod,
     createPendingPurchase,
+    setPurchasePricingResolver,
     getPurchaseById,
     getPurchaseWithOwnerCheck,
     attachCheckoutSession,

@@ -2,12 +2,14 @@ import type Stripe from 'stripe'
 import type { CoinPurchaseSnapshot } from '../db/coinPurchaseStore.js'
 import type { VipPurchaseSnapshot } from '../db/vipPurchaseStore.js'
 import type { BundlePurchaseSnapshot } from '../db/bundlePurchaseStore.js'
+import type { ShopOfferPurchaseSnapshot } from '../shopPromotions/shopOfferPurchaseStore.js'
 import type { ProfileCustomizationOrderSnapshot } from '../profileCustomization/profileCustomizationStore.js'
 import { PROFILE_CUSTOMIZATION_KIND_LABELS, getProfileCustomizationItemType } from '../profileCustomization/profileCustomizationCatalog.js'
 import {
   buildBundleCheckoutProductName,
   buildCoinCheckoutProductName,
   buildProfileCustomizationCheckoutProductName,
+  buildShopOfferCheckoutProductName,
   buildVipCheckoutProductName,
 } from './checkoutProductNames.js'
 
@@ -24,6 +26,12 @@ import {
 //   metadata е за debugging/Stripe dashboard.
 
 type SessionUrls = { successUrl: string; cancelUrl: string }
+
+// promotionId само за покупки с намаление: редовните сесии остават с
+// непроменени параметри (важно за idempotency ключа при deploy).
+function promotionMetadata(promotionId: string | null | undefined): Record<string, string> {
+  return promotionId ? { promotionId } : {}
+}
 
 function lineItem(currency: string, priceCents: number, productName: string): NonNullable<Stripe.Checkout.SessionCreateParams['line_items']>[number] {
   return {
@@ -57,6 +65,7 @@ export function buildCoinCheckoutSessionParams(
       packageId: purchase.packageId ?? '',
       packageKey: purchase.packageKey,
       coins: String(purchase.yellowCoinsAmount),
+      ...promotionMetadata(purchase.promotionId),
     },
   }
 }
@@ -78,6 +87,7 @@ export function buildVipCheckoutSessionParams(
       profileId,
       recipientProfileId: purchase.recipientProfileId ?? '',
       packageId: purchase.packageId,
+      ...promotionMetadata(purchase.promotionId),
     },
   }
 }
@@ -100,6 +110,37 @@ export function buildBundleCheckoutSessionParams(
       profileId,
       recipientProfileId: purchase.recipientProfileId ?? '',
       packageId: purchase.packageId ?? '',
+      ...promotionMetadata(purchase.promotionId),
+    },
+  }
+}
+
+/**
+ * Банер оферта („Празнични оферти“, Етап 2). Само карта (включително
+ * Apple/Google Pay, които минават през 'card'): асинхронно потвърдени методи
+ * (SEPA debit, банков превод и др.) не са доказано съвместими с кредитирането,
+ * затова за оферти не се допускат. webhook-ът има собствен клон
+ * (purchaseType='shop_offer') ПРЕДИ coin fallback-а. Сумата, съдържанието и
+ * купувачът идват САМО от ledger snapshot-а; metadata е pointer + debugging.
+ */
+export function buildShopOfferCheckoutSessionParams(
+  purchase: ShopOfferPurchaseSnapshot,
+  profileId: string,
+  urls: SessionUrls,
+): Stripe.Checkout.SessionCreateParams {
+  return {
+    mode: 'payment',
+    success_url: urls.successUrl,
+    cancel_url: urls.cancelUrl,
+    payment_method_types: ['card'],
+    line_items: [lineItem(purchase.currency, purchase.priceCents, buildShopOfferCheckoutProductName(purchase))],
+    metadata: {
+      purchaseType: 'shop_offer',
+      purchaseId: purchase.purchaseId,
+      profileId,
+      offerId: purchase.offerId,
+      coins: String(purchase.yellowCoinsAmount),
+      vipDays: String(purchase.vipDays),
     },
   }
 }

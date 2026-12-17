@@ -1,4 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import {
+  REGULAR_PURCHASE_PRICING_RESOLVER,
+  evaluateExpectedPrice,
+  isPendingPricingCurrent,
+  type CreatePendingPurchaseOptions,
+  type PriceChangedFailure,
+  type PurchasePricing,
+  type PurchasePricingResolver,
+} from '../shopPromotions/purchasePricing.js'
 import type { PurchaseFulfillmentFailure } from './purchaseFulfillmentFailure.js'
 import { isTransientDatabaseError } from './classifyFulfillmentError.js'
 import { dbDateToUtc } from './dbDate.js'
@@ -49,6 +58,10 @@ export type VipPurchaseSnapshot = {
   /** Mirror на coinPurchaseStore.CoinPurchaseSnapshot recipient полетата — виж коментара там. */
   recipientProfileId: string | null
   recipientDisplayNameSnapshot: string | null
+  /** Кампанията, определила цената (Празнични оферти); null = редовна цена. */
+  promotionId: string | null
+  /** Редовната цена към момента на покупката; null за редове от преди Етап 2. */
+  regularPriceCents: number | null
   /** Mirror на coinPurchaseStore.CoinPurchaseSnapshot.payerSuccessText — виж коментара там. */
   payerSuccessText: string | null
 }
@@ -74,10 +87,20 @@ export type VipPurchaseStore = {
   createPendingPurchase: (
     profileId: string,
     packageId: VipPackageId,
+    /** РЕДОВНАТА цена на пакета (от настройките); крайната се определя от ценовото ядро. */
     priceCents: number,
     recipientProfileId?: string | null,
-  ) => { ok: true; purchase: VipPurchaseSnapshot } | { ok: false; message: string }
+    options?: CreatePendingPurchaseOptions,
+  ) => { ok: true; purchase: VipPurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure
   getPurchaseById: (purchaseId: string) => VipPurchaseSnapshot | null
+  /** Свързва ценовото ядро на „Празнични оферти“ (виж coinPurchaseStore.setPurchasePricingResolver). */
+  setPurchasePricingResolver: (resolver: PurchasePricingResolver) => void
+  /**
+   * true САМО ако снимката на pending реда (дни, валута, ефективна цена,
+   * кампания) съвпада с текущите условия при подадена текуща РЕДОВНА цена.
+   * Ползва се непосредствено преди създаване на нова Stripe сесия.
+   */
+  isPurchaseOfferCurrent: (purchaseId: string, currentRegularPriceCents: number) => boolean
   /**
    * Скрива pending ред, чиято сесия вече е complete, за да може „Купи“ да
    * създаде нов ред. Webhook-ът за старата сесия пак намира реда по
@@ -146,6 +169,8 @@ type VipPurchaseRow = {
   updated_at: string
   recipient_profile_id: string | null
   recipient_display_name_snapshot: string | null
+  promotion_id: string | null
+  regular_price_cents: number | null
 }
 
 type VipPurchaseInternalRow = VipPurchaseRow & {
@@ -177,8 +202,21 @@ function rowToSnapshot(row: VipPurchaseRow): VipPurchaseSnapshot {
     updatedAt: dbDateToUtc(row.updated_at),
     recipientProfileId: row.recipient_profile_id ?? null,
     recipientDisplayNameSnapshot: row.recipient_display_name_snapshot ?? null,
+    promotionId: row.promotion_id ?? null,
+    regularPriceCents: row.regular_price_cents ?? null,
     payerSuccessText,
   }
+}
+
+function isVipPendingPricingCurrent(row: VipPurchaseRow, pricing: PurchasePricing): boolean {
+  return (
+    row.days_snapshot === VIP_PACKAGE_CATALOG[row.package_id].days
+    && row.currency === 'EUR'
+    && isPendingPricingCurrent(
+      { price_cents: row.price_cents_snapshot, promotion_id: row.promotion_id, regular_price_cents: row.regular_price_cents },
+      pricing,
+    )
+  )
 }
 
 // Контекст на намерения ledger ред за payment_review_issues (виж
@@ -214,7 +252,9 @@ const SELECT_COLUMNS = `
   created_at,
   updated_at,
   recipient_profile_id,
-  recipient_display_name_snapshot
+  recipient_display_name_snapshot,
+  promotion_id,
+  regular_price_cents
 `
 
 export async function createVipPurchaseStore(
@@ -229,6 +269,9 @@ export async function createVipPurchaseStore(
   database.exec('PRAGMA foreign_keys = ON;')
   database.exec('PRAGMA journal_mode = WAL;')
   database.exec('PRAGMA busy_timeout = 5000;')
+
+  // Ценово ядро на „Празнични оферти“ (Етап 2); по подразбиране редовната цена.
+  let purchasePricingResolver: PurchasePricingResolver = REGULAR_PURCHASE_PRICING_RESOLVER
 
   const selectProfilePurchasesStatement = database.prepare(`
     SELECT ${SELECT_COLUMNS}
@@ -264,8 +307,10 @@ export async function createVipPurchaseStore(
       provider,
       status,
       recipient_profile_id,
-      recipient_display_name_snapshot
-    ) VALUES (?, ?, ?, ?, ?, ?, 'stripe', 'pending', ?, ?);
+      recipient_display_name_snapshot,
+      promotion_id,
+      regular_price_cents
+    ) VALUES (?, ?, ?, ?, ?, ?, 'stripe', 'pending', ?, ?, ?, ?);
   `)
 
   // Recipient eligibility — идентичен pattern на
@@ -450,7 +495,8 @@ export async function createVipPurchaseStore(
     packageId: VipPackageId,
     priceCents: number,
     recipientProfileId?: string | null,
-  ): { ok: true; purchase: VipPurchaseSnapshot } | { ok: false; message: string } {
+    options?: CreatePendingPurchaseOptions,
+  ): { ok: true; purchase: VipPurchaseSnapshot } | { ok: false; message: string } | PriceChangedFailure {
     const normalizedProfileId = normalizeId(profileId)
     if (normalizedProfileId.length === 0) {
       return { ok: false, message: 'Невалидна заявка за покупка.' }
@@ -483,8 +529,24 @@ export async function createVipPurchaseStore(
       recipientDisplayName = recipientRow.display_name
     }
 
-    const purchaseId = randomUUID()
     const days = VIP_PACKAGE_CATALOG[packageId].days
+
+    // Крайната цена — синхронно и ПРЕДИ транзакцията (виж коментара в
+    // coinPurchaseStore.createPendingPurchase и purchasePricing.ts).
+    const pricing = purchasePricingResolver({
+      category: 'vip',
+      productId: packageId,
+      title: VIP_PACKAGE_CATALOG[packageId].title,
+      regularPriceCents: priceCents,
+      currency: 'EUR',
+      coinsAmount: 0,
+      vipDays: days,
+    })
+
+    const priceChanged = evaluateExpectedPrice(pricing, options?.expectedPriceCents)
+    if (priceChanged !== null) return priceChanged
+
+    const purchaseId = randomUUID()
 
     try {
       // Mirror на coinPurchaseStore.createPendingPurchase (инцидент Meri86):
@@ -501,12 +563,7 @@ export async function createVipPurchaseStore(
         normalizedRecipientProfileId,
       ) as VipPurchaseRow | undefined
 
-      if (
-        existingPending &&
-        existingPending.price_cents_snapshot === priceCents &&
-        existingPending.days_snapshot === days &&
-        existingPending.currency === 'EUR'
-      ) {
+      if (existingPending && isVipPendingPricingCurrent(existingPending, pricing)) {
         database.exec('COMMIT;')
         return { ok: true, purchase: rowToSnapshot(existingPending) }
       }
@@ -520,10 +577,12 @@ export async function createVipPurchaseStore(
         normalizedProfileId,
         packageId,
         days,
-        priceCents,
+        pricing.priceCents,
         'EUR',
         normalizedRecipientProfileId,
         recipientDisplayName,
+        pricing.promotionId,
+        pricing.regularPriceCents,
       )
 
       database.exec('COMMIT;')
@@ -542,6 +601,27 @@ export async function createVipPurchaseStore(
     }
 
     return { ok: true, purchase }
+  }
+
+  function isPurchaseOfferCurrent(purchaseId: string, currentRegularPriceCents: number): boolean {
+    const row = selectPurchaseStatement.get(normalizeId(purchaseId)) as VipPurchaseRow | undefined
+    if (!row || !isVipPackageId(row.package_id)) return false
+
+    const pricing = purchasePricingResolver({
+      category: 'vip',
+      productId: row.package_id,
+      title: VIP_PACKAGE_CATALOG[row.package_id].title,
+      regularPriceCents: currentRegularPriceCents,
+      currency: 'EUR',
+      coinsAmount: 0,
+      vipDays: VIP_PACKAGE_CATALOG[row.package_id].days,
+    })
+
+    return isVipPendingPricingCurrent(row, pricing)
+  }
+
+  function setPurchasePricingResolver(resolver: PurchasePricingResolver): void {
+    purchasePricingResolver = resolver
   }
 
   function retirePendingPurchase(purchaseId: string): boolean {
@@ -1081,6 +1161,8 @@ export async function createVipPurchaseStore(
     listProfilePurchases,
     createPendingPurchase,
     getPurchaseById,
+    isPurchaseOfferCurrent,
+    setPurchasePricingResolver,
     retirePendingPurchase,
     attachCheckoutSession,
     findByCheckoutSessionId,

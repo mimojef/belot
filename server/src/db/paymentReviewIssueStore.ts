@@ -16,7 +16,10 @@ export type PaymentReviewIssueKind =
   | 'not_creditable'
   | 'credit_failed'
 
-export type PaymentReviewIssuePurchaseType = 'coin' | 'vip' | 'bundle' | 'profile_customization'
+// 'offer' = банер оферта („Празнични оферти“, metadata.purchaseType='shop_offer');
+// 'unknown' = плащане с изрично зададен, но непознат purchaseType (никога не се
+// кредитира автоматично; виж handleStripeWebhookRequest и migration 20261217_004).
+export type PaymentReviewIssuePurchaseType = 'coin' | 'vip' | 'bundle' | 'profile_customization' | 'offer' | 'unknown'
 
 export type RecordPaymentReviewIssueInput = {
   checkoutSessionId: string

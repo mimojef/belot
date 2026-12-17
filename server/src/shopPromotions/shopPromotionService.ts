@@ -1,4 +1,5 @@
 import { getSofiaDayBoundsUtc } from '../db/sofiaDayBounds.js'
+import type { PurchasePricing } from './purchasePricing.js'
 import { isShopPromotionsEnabled } from './shopPromotionsFeatureFlag.js'
 import {
   resolveCatalogPrices,
@@ -110,6 +111,12 @@ export type ShopPromotionService = {
   // ─── Гаранции за покупки (Етап 2) ───
   /** Цена за ПОКУПКА: само публично активна кампания, никога „Преглед“. */
   resolvePurchasePrice(product: ShopCatalogProduct): ResolvedShopPrice
+  /**
+   * Крайна цена за покупка + коя кампания я определя (promotionId). Единствен
+   * вход за store-овете на монети / VIP / пакети; чист, синхронен, без DB заявки
+   * освен презареждането на кеша при достигната граница.
+   */
+  resolvePurchasePricing(product: ShopCatalogProduct): PurchasePricing
   /** Банер офертата може ли да се купи в момента (само публично активна). */
   assertOfferPurchasable(offerId: string): OfferPurchasabilityResult
   /** true = администраторът има избран непубликуван елемент за преглед. */
@@ -431,6 +438,23 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     return resolveEffectivePrice(product, active.rules)
   }
 
+  function resolvePurchasePricing(product: ShopCatalogProduct): PurchasePricing {
+    if (!isEnabled()) {
+      return { priceCents: product.regularPriceCents, regularPriceCents: product.regularPriceCents, promotionId: null }
+    }
+    const active = getPublicState().discount
+    const nowMs = nowFn().getTime()
+    if (active === null || (active.endsAt !== null && Date.parse(active.endsAt) <= nowMs)) {
+      return { priceCents: product.regularPriceCents, regularPriceCents: product.regularPriceCents, promotionId: null }
+    }
+    const price = resolveEffectivePrice(product, active.rules)
+    return {
+      priceCents: price.salePriceCents,
+      regularPriceCents: price.regularPriceCents,
+      promotionId: price.discounted ? active.campaignId : null,
+    }
+  }
+
   function assertOfferPurchasable(offerId: string): OfferPurchasabilityResult {
     if (!isEnabled()) return { ok: false, reason: 'disabled' }
     const offer = getPublicState().offers.find((candidate) => candidate.offerId === offerId)
@@ -490,6 +514,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     getBannerOffersView,
     recordOfferShown,
     resolvePurchasePrice,
+    resolvePurchasePricing,
     assertOfferPurchasable,
     isViewerInPreview,
     getPreview,

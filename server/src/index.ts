@@ -653,13 +653,18 @@ import { createGcMetrics, type GcMetrics } from './monitoring/gcMetrics.js'
 import { setSendJsonMessageMonitoringHook } from './core/sendJsonMessage.js'
 import { resumeCoinPurchaseCheckout } from './shop/resumeCoinPurchaseCheckout.js'
 import { obtainBuyCheckoutSession } from './shop/obtainPendingPurchaseCheckoutSession.js'
+import { createStripeClient } from './shop/createStripeClient.js'
 import {
   buildBundleCheckoutSessionParams,
   buildCoinCheckoutSessionParams,
   buildProfileCustomizationCheckoutSessionParams,
   buildProfileCustomizationReturnUrls,
+  buildShopOfferCheckoutSessionParams,
   buildVipCheckoutSessionParams,
 } from './shop/checkoutSessionParams.js'
+import { createShopOfferPurchaseStore, type ShopOfferTerms } from './shopPromotions/shopOfferPurchaseStore.js'
+import { parseExpectedPriceCents, type CreatePendingPurchaseOptions } from './shopPromotions/purchasePricing.js'
+import type { BannerOfferSnapshot } from './shopPromotions/shopPromotionStore.js'
 import { runFulfillment, settleCreditedPaidCheckout, settleUncreditedPaidCheckout } from './shop/recordUncreditedPaidCheckout.js'
 import { createPaymentReviewIssueStore } from './db/paymentReviewIssueStore.js'
 import type { PaymentReviewIssuePurchaseType } from './db/paymentReviewIssueStore.js'
@@ -1485,6 +1490,12 @@ const shopBundlePackageStore = await createShopBundlePackageStore(
   databaseBootstrap.databaseFilePath,
 )
 const bundlePurchaseStore = await createBundlePurchaseStore(
+  databaseBootstrap.databaseFilePath,
+)
+// „Празнични оферти“ (Етап 2): покупки на банер оферти. Създава се винаги —
+// webhook-ът трябва да може да кредитира вече започнати покупки и при
+// изключен SHOP_PROMOTIONS_ENABLED.
+const shopOfferPurchaseStore = await createShopOfferPurchaseStore(
   databaseBootstrap.databaseFilePath,
 )
 const paidGiftNotificationStore = await createPaidGiftNotificationStore(
@@ -4527,6 +4538,11 @@ const handleShopPromotionsRequest = createShopPromotionsHttpHandler({
   readJsonBody: (request, maxBytes) => readJsonRequestBody(request, maxBytes),
   sendJson: (response, status, payload, headers) => sendJsonResponse(response, status, payload, headers),
 })
+// Етап 2: единното ценово ядро. Всички checkout пътища (монети, VIP, пакети,
+// подаръци) получават крайната цена САМО оттук. При изключен флаг resolver-ът
+// връща редовната цена (поведение преди „Празнични оферти“).
+coinPurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
+bundlePurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
 // Само при включен флаг: първо зареждане + един таймер до най-близката граница.
 if (isShopPromotionsEnabled()) {
   shopPromotionService.getPublicState()
@@ -4636,6 +4652,8 @@ if (campaignArchiveStore !== null) {
 }
 const vipStore = await createVipStore(databaseBootstrap.databaseFilePath)
 const vipPurchaseStore = await createVipPurchaseStore(databaseBootstrap.databaseFilePath)
+// „Празнични оферти“ (Етап 2): единното ценово ядро и за VIP (виж блока при shopPromotionService).
+vipPurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
 const paymentReviewIssueStore = await createPaymentReviewIssueStore(databaseBootstrap.databaseFilePath)
 const missionStore = await createMissionStore(databaseBootstrap.databaseFilePath)
 const supportStore = await createSupportStore(databaseBootstrap.databaseFilePath, {
@@ -16210,13 +16228,20 @@ async function handleShopPurchasesRequest(
       return true
     }
 
+    const legacyOptions = parseCheckoutExpectedPrice(res, body)
+    if (legacyOptions === null) {
+      return true
+    }
+
     const result = coinPurchaseStore.createPendingPurchase(
       session.profile.profileId,
       getStringField(body, 'packageId'),
+      undefined,
+      legacyOptions,
     )
 
     if (!result.ok) {
-      sendJsonResponse(res, 400, result)
+      sendPendingPurchaseFailure(res, result)
       return true
     }
 
@@ -16289,14 +16314,20 @@ async function handleShopCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
   const pendingResult = coinPurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16319,7 +16350,7 @@ async function handleShopCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Reuse на отворената сесия на pending реда (ако има) вместо нова — виж
   // obtainPendingPurchaseCheckoutSession.ts. Параметрите са общи с resume.
@@ -16329,12 +16360,20 @@ async function handleShopCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildCoinCheckoutSessionParams(p, payerProfileId, successUrl, cancelUrl),
     retirePendingPurchase: (id) => coinPurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => coinPurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId),
+    createReplacementPurchase: () => coinPurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId, checkoutOptions),
+    // Финална синхронна проверка непосредствено преди НОВА Stripe сесия.
+    isPurchaseCurrent: (id) => coinPurchaseStore.isPurchaseOfferCurrent(id),
     logLabel: 'shop/checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
@@ -16503,15 +16542,23 @@ async function handleVipCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
+  // priceCents е РЕДОВНАТА цена от настройките; store-ът определя крайната през
+  // ценовото ядро (намаление) и сверява с потвърдената от клиента сума.
   const pendingResult = vipPurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     priceCents,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16534,7 +16581,7 @@ async function handleVipCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Reuse на отворената сесия на pending реда (ако има) — VIP webhook-ът търси
   // реда СТРОГО по session id, затова не бива да остава платима „осиротяла“
@@ -16545,12 +16592,19 @@ async function handleVipCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildVipCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
     retirePendingPurchase: (id) => vipPurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => vipPurchaseStore.createPendingPurchase(payerProfileId, packageId, priceCents, recipientProfileId),
+    createReplacementPurchase: () => vipPurchaseStore.createPendingPurchase(payerProfileId, packageId, priceCents, recipientProfileId, checkoutOptions),
+    isPurchaseCurrent: (id) => vipPurchaseStore.isPurchaseOfferCurrent(id, getVipPackagePriceCents(packageId)),
     logLabel: 'vip/checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
@@ -16729,6 +16783,243 @@ async function handleShopBundlePurchasesRequest(
   return true
 }
 
+// ─── „Празнични оферти“ (Етап 2): цени, потвърдена цена и банер оферти ───────
+
+// Потвърдената от клиента цена (expectedPriceCents) е САМО съгласие: сървърът
+// определя цената и сравнява. Липсва → стар клиент (виж evaluateExpectedPrice).
+// Подадена, но невалидна (низ/дробно/отрицателно) → 400, не „липсваща“.
+function parseCheckoutExpectedPrice(
+  res: ServerResponse,
+  body: Record<string, unknown>,
+): CreatePendingPurchaseOptions | null {
+  const parsed = parseExpectedPriceCents(body)
+
+  if (!parsed.ok) {
+    sendJsonResponse(res, 400, { ok: false, message: parsed.message })
+    return null
+  }
+
+  return { expectedPriceCents: parsed.value }
+}
+
+// Отказ от createPendingPurchase: price_changed → 409 (с текущата сума, без
+// Stripe сесия); всичко друго → 400 (непроменено поведение).
+function sendPendingPurchaseFailure(
+  res: ServerResponse,
+  failure: { message: string; code?: string },
+): void {
+  sendJsonResponse(res, failure.code === 'price_changed' ? 409 : 400, failure)
+}
+
+function toShopOfferTerms(offer: BannerOfferSnapshot): ShopOfferTerms {
+  return {
+    offerId: offer.offerId,
+    name: offer.name,
+    coinsAmount: offer.coinsAmount,
+    vipDays: offer.vipDays,
+    priceCents: offer.priceCents,
+    currency: offer.currency,
+  }
+}
+
+// GET /api/shop/offer-purchases[?checkoutSessionId=…] — собствената история на
+// покупките на оферти + (по желание) покупката по сесия след Stripe redirect
+// (webhook-ът е единственият източник на истина; redirect-ът сам не кредитира).
+async function handleShopOfferPurchasesRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+): Promise<boolean> {
+  if (pathname !== '/api/shop/offer-purchases' || req.method !== 'GET') {
+    return false
+  }
+
+  const sessionToken = getSessionTokenFromCookieHeader(req.headers.cookie)
+  const session = authStore.getSession(sessionToken)
+
+  if (session === null || session.profile.profileId === null) {
+    sendJsonResponse(res, 401, { ok: false, message: 'Трябва да влезеш в профила си.' })
+    return true
+  }
+
+  sendJsonResponse(res, 200, {
+    ok: true,
+    purchases: withPolledCheckoutSessionPurchase(
+      shopOfferPurchaseStore.listProfilePurchases(session.profile.profileId),
+      shopOfferPurchaseStore.findProfilePurchaseByCheckoutSessionId(
+        session.profile.profileId,
+        getCheckoutSessionIdQueryParam(req),
+      ),
+    ),
+  })
+  return true
+}
+
+// POST /api/shop/offer-checkout — покупка на банер оферта.
+//
+// Клиентът праща САМО { offerId, expectedPriceCents }: цената, жълтиците и VIP
+// дните идват от сървърния snapshot на офертата. Блокира се когато: няма валидна
+// сесия, функцията е изключена, офертата не е активна/е изтекла, или профилът е
+// в режим „Преглед“. Двойно натискане/конкурентни заявки получават ЕДИН pending
+// ред и ЕДНА Stripe сесия (уникален индекс + idempotency key).
+async function handleShopOfferCheckoutRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+): Promise<boolean> {
+  if (pathname !== '/api/shop/offer-checkout' || req.method !== 'POST') {
+    return false
+  }
+
+  const sessionToken = getSessionTokenFromCookieHeader(req.headers.cookie)
+  const session = authStore.getSession(sessionToken)
+
+  if (session === null || session.profile.profileId === null) {
+    sendJsonResponse(res, 401, {
+      ok: false,
+      message: 'Трябва да влезеш в профила си, за да купиш оферта.',
+    })
+    return true
+  }
+
+  const body = await readJsonRequestBody(req)
+
+  if (!isRecord(body)) {
+    sendJsonResponse(res, 400, { ok: false, message: 'Invalid request body.' })
+    return true
+  }
+
+  const offerId = getStringField(body, 'offerId').trim()
+
+  if (offerId.length === 0 || offerId.length > 96) {
+    sendJsonResponse(res, 400, { ok: false, message: 'Невалидна оферта.' })
+    return true
+  }
+
+  const parsedExpected = parseExpectedPriceCents(body)
+
+  if (!parsedExpected.ok) {
+    sendJsonResponse(res, 400, { ok: false, message: parsedExpected.message })
+    return true
+  }
+
+  const payerProfileId = session.profile.profileId
+
+  // Режим „Преглед“: администраторът вижда непубликувани оферти САМО за
+  // преглед — покупка в този режим никога не започва.
+  if (shopPromotionService.isViewerInPreview(payerProfileId)) {
+    sendJsonResponse(res, 409, {
+      ok: false,
+      code: 'preview_mode',
+      message: 'Не можеш да купуваш, докато си в режим „Преглед“.',
+    })
+    return true
+  }
+
+  const readCurrentOfferTerms = (): ShopOfferTerms | null => {
+    const purchasable = shopPromotionService.assertOfferPurchasable(offerId)
+    return purchasable.ok ? toShopOfferTerms(purchasable.offer) : null
+  }
+
+  const offerTerms = readCurrentOfferTerms()
+
+  if (offerTerms === null) {
+    // Една и съща формулировка за „няма такава“, „изключено“, „не е активна“ и
+    // „изтекла“ — не разкрива състоянието на флага.
+    sendJsonResponse(res, 409, {
+      ok: false,
+      code: 'offer_unavailable',
+      message: 'Тази оферта вече не е налична.',
+    })
+    return true
+  }
+
+  const pendingResult = shopOfferPurchaseStore.createPendingPurchase(
+    payerProfileId,
+    offerTerms,
+    parsedExpected.value,
+  )
+
+  if (!pendingResult.ok) {
+    sendPendingPurchaseFailure(res, pendingResult)
+    return true
+  }
+
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY
+
+  if (!stripeSecretKey) {
+    sendJsonResponse(res, 500, {
+      ok: false,
+      message: 'Stripe не е конфигуриран на сървъра. Моля, свържи се с администратор.',
+    })
+    return true
+  }
+
+  const { purchase } = pendingResult
+
+  const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173'
+  const successUrl =
+    process.env.STRIPE_SUCCESS_URL ??
+    `${clientOrigin}/lobby?payment=success&session_id={CHECKOUT_SESSION_ID}`
+  const cancelUrl =
+    process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
+
+  const stripe = createStripeClient(stripeSecretKey)
+
+  const obtained = await obtainBuyCheckoutSession({
+    stripe,
+    purchase,
+    buildCreateParams: (p) => buildShopOfferCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
+    retirePendingPurchase: (id) => shopOfferPurchaseStore.retirePendingPurchase(id),
+    createReplacementPurchase: () => {
+      const currentTerms = readCurrentOfferTerms()
+      if (currentTerms === null) {
+        return { ok: false, code: 'price_changed', message: 'Тази оферта вече не е налична.' } as const
+      }
+      return shopOfferPurchaseStore.createPendingPurchase(payerProfileId, currentTerms, parsedExpected.value)
+    },
+    // Финална синхронна проверка непосредствено преди НОВА сесия: спряна/изтекла
+    // оферта (или изключена функция) не създава сесия по стари условия.
+    isPurchaseCurrent: (id) => shopOfferPurchaseStore.isPurchaseOfferCurrent(id, readCurrentOfferTerms()),
+    logLabel: 'shop/offer-checkout',
+  })
+
+  if (!obtained.ok) {
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
+    return true
+  }
+
+  const checkoutSession = obtained.session
+
+  const attached = shopOfferPurchaseStore.attachCheckoutSession(
+    obtained.purchase.purchaseId,
+    checkoutSession.id,
+  )
+
+  if (attached === null) {
+    sendJsonResponse(res, 500, {
+      ok: false,
+      message: 'Checkout сесията не беше записана към покупката.',
+    })
+    return true
+  }
+
+  sendJsonResponse(res, 200, {
+    ok: true,
+    checkoutUrl: checkoutSession.url,
+    checkoutSessionId: checkoutSession.id,
+    purchase: attached,
+  })
+
+  return true
+}
+
 async function handleShopBundleCheckoutRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -16780,14 +17071,20 @@ async function handleShopBundleCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
   const pendingResult = bundlePurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16810,7 +17107,7 @@ async function handleShopBundleCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Mirror на VIP checkout-а: reuse на отворената сесия (bundle webhook-ът
   // също търси реда СТРОГО по session id).
@@ -16820,12 +17117,19 @@ async function handleShopBundleCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildBundleCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
     retirePendingPurchase: (id) => bundlePurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => bundlePurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId),
+    createReplacementPurchase: () => bundlePurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId, checkoutOptions),
+    isPurchaseCurrent: (id) => bundlePurchaseStore.isPurchaseOfferCurrent(id),
     logLabel: 'shop/bundle-checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
@@ -21471,7 +21775,7 @@ async function handleShopResumeCheckoutRequest(
   const purchaseId = match[1]
   const profileId = session.profile.profileId
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173'
   const successUrl =
@@ -21490,7 +21794,13 @@ async function handleShopResumeCheckoutRequest(
   })
 
   if (!result.ok) {
-    sendJsonResponse(res, result.status, { ok: false, message: result.message })
+    sendJsonResponse(
+      res,
+      result.status,
+      result.code === undefined
+        ? { ok: false, message: result.message }
+        : { ok: false, code: result.code, message: result.message },
+    )
     return true
   }
 
@@ -21530,7 +21840,7 @@ async function handleShopHidePurchaseRequest(
     return true
   }
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
   const purchaseId = match[1]
   const profileId = session.profile.profileId
 
@@ -21745,7 +22055,7 @@ async function handleStripeWebhookRequest(
     return true
   }
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   let event: Stripe.Event
 
@@ -21773,6 +22083,15 @@ async function handleStripeWebhookRequest(
     if (stripeSession.metadata?.purchaseType === 'profile_customization') {
       const customizationStatus = await settleProfileCustomizationCheckoutWebhook(stripe, stripeSession, event.id)
       sendJsonResponse(res, customizationStatus, { ok: customizationStatus === 200 })
+      return true
+    }
+
+    // „Празнични оферти“ — собствен клон ПРЕДИ vip/bundle и преди coin
+    // fallback-а. НЕ зависи от флага SHOP_PROMOTIONS_ENABLED (виж
+    // settleShopOfferCheckoutWebhook).
+    if (stripeSession.metadata?.purchaseType === 'shop_offer') {
+      const offerStatus = await settleShopOfferCheckoutWebhook(stripe, stripeSession, event.id)
+      sendJsonResponse(res, offerStatus, { ok: offerStatus === 200 })
       return true
     }
 
@@ -22008,6 +22327,16 @@ async function handleStripeWebhookRequest(
       return true
     }
 
+    // Изрично зададен, но непознат purchaseType НИКОГА не стига до coin
+    // fallback-а: стари сесии (без purchaseType) и изрично 'coin' продължават
+    // по стария път; всичко друго се записва за преглед и не се кредитира.
+    const explicitPurchaseType = (stripeSession.metadata?.purchaseType ?? '').trim()
+    if (explicitPurchaseType !== '' && explicitPurchaseType !== 'coin') {
+      const unknownTypeStatus = settleUnknownPurchaseTypeCheckoutWebhook(stripeSession, event.id, explicitPurchaseType)
+      sendJsonResponse(res, unknownTypeStatus, { ok: unknownTypeStatus === 200 })
+      return true
+    }
+
     if (stripeSession.payment_status === 'paid') {
       const purchaseId = stripeSession.metadata?.purchaseId ?? ''
       const checkoutSessionId = stripeSession.id
@@ -22135,7 +22464,9 @@ async function handleStripeWebhookRequest(
       vipPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
     } else if (stripeSession.metadata?.purchaseType === 'bundle') {
       bundlePurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
-    } else {
+    } else if (stripeSession.metadata?.purchaseType === 'shop_offer') {
+      shopOfferPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
+    } else if (((stripeSession.metadata?.purchaseType ?? '').trim()) === '' || stripeSession.metadata?.purchaseType === 'coin') {
       coinPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
     }
   } else if (
@@ -22155,6 +22486,22 @@ async function handleStripeWebhookRequest(
     }
     profileCustomizationStore.markOrderFailedByCheckoutSessionId(stripeSession.id)
     console.log(`[stripe/webhook] profile customization async payment failed session=${stripeSession.id}`)
+  } else if (
+    (event.type === 'checkout.session.async_payment_succeeded' || event.type === 'checkout.session.async_payment_failed')
+    && (event.data.object as Stripe.Checkout.Session).metadata?.purchaseType === 'shop_offer'
+  ) {
+    // Оферти са само с карта (синхронно потвърждение) — тези събития не би
+    // трябвало да идват. Ако все пак дойдат (напр. променена настройка в
+    // Dashboard), успехът минава през СЪЩОТО идемпотентно кредитиране, а
+    // неуспехът маркира покупката 'failed'.
+    const offerSession = event.data.object as Stripe.Checkout.Session
+    if (event.type === 'checkout.session.async_payment_succeeded') {
+      const offerAsyncStatus = await settleShopOfferCheckoutWebhook(stripe, offerSession, event.id)
+      sendJsonResponse(res, offerAsyncStatus, { ok: offerAsyncStatus === 200 })
+      return true
+    }
+    shopOfferPurchaseStore.markPurchaseFailedByCheckoutSessionId(offerSession.id)
+    console.log(`[stripe/webhook] shop offer async payment failed session=${offerSession.id}`)
   } else if (
     (event.type as string) === 'refund.failed'
     || (event.type as string) === 'refund.updated'
@@ -22176,6 +22523,116 @@ async function handleStripeWebhookRequest(
 
   sendJsonResponse(res, webhookRetryRequested ? 500 : 200, { ok: !webhookRetryRequested })
   return true
+}
+
+// ─── „Празнични оферти“: webhook ───────────────────────────────────────────
+
+// checkout.session.completed / async_payment_succeeded за
+// purchaseType='shop_offer'. НЕ зависи от SHOP_PROMOTIONS_ENABLED: изключването
+// на функцията спира показването/започването на нови покупки, но вече
+// започнато плащане се кредитира, историята се пази, а повторен webhook е
+// идемпотентен. Сумата, валутата и наградата идват САМО от ledger snapshot-а —
+// metadata е pointer. Връща HTTP статуса (500 само при временна грешка или
+// неуспешен запис на проблем → Stripe опитва отново; вторият опит вижда
+// alreadyCredited, без повторен кредит).
+async function settleShopOfferCheckoutWebhook(
+  stripe: Stripe,
+  stripeSession: Stripe.Checkout.Session,
+  stripeEventId: string,
+): Promise<200 | 500> {
+  const purchaseId = stripeSession.metadata?.purchaseId ?? ''
+  const checkoutSessionId = stripeSession.id
+
+  const result = runFulfillment(() => shopOfferPurchaseStore.fulfillPaidPurchase({
+    checkoutSessionId,
+    purchaseId,
+    stripePaymentStatus: stripeSession.payment_status,
+    stripeCurrency: (stripeSession.currency ?? '').toUpperCase(),
+    stripeAmountTotalCents: stripeSession.amount_total ?? -1,
+  }))
+
+  if (!result.ok) {
+    console.error(
+      `[stripe/webhook] Offer fulfillPaidPurchase failed session=${checkoutSessionId} purchaseId=${purchaseId} message=${result.message}`,
+    )
+    return reportUncreditedPaidCheckout('offer', stripeSession, stripeEventId, result)
+  }
+
+  if (result.alreadyCredited) {
+    console.log(`[stripe/webhook] Offer already credited session=${checkoutSessionId} purchaseId=${purchaseId}`)
+  } else {
+    console.log(
+      `[stripe/webhook] Offer fulfilled purchaseId=${result.purchase.purchaseId} offerId=${result.purchase.offerId} coins=${result.purchase.yellowCoinsAmount} vipDays=${result.purchase.vipDays} newActiveUntil=${result.newActiveUntil}`,
+    )
+  }
+
+  // Кампаниите за покупки (recordPurchaseForCampaign) НЕ се викат за оферти:
+  // те са отделен търговски канал и не са „пакет“ от каталога на кампаниите.
+  const httpStatus: 200 | 500 = settleCreditedWebhookCheckout(checkoutSessionId) ? 200 : 500
+
+  // Payment-method enrichment — display-only, никога не влияе на кредита.
+  const fulfilledPurchaseId = result.purchase.purchaseId
+  const paymentIntentId = typeof stripeSession.payment_intent === 'string'
+    ? stripeSession.payment_intent
+    : (stripeSession.payment_intent as { id?: string } | null)?.id ?? null
+
+  if (paymentIntentId && shopOfferPurchaseStore.needsPaymentMethodSnapshot(fulfilledPurchaseId)) {
+    try {
+      const paymentIntent = await trackHttpWait('io', stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] }))
+      let charge: Stripe.Charge | null = null
+      if (paymentIntent.latest_charge && typeof paymentIntent.latest_charge === 'object') {
+        charge = paymentIntent.latest_charge as Stripe.Charge
+      } else if (paymentIntent.latest_charge && typeof paymentIntent.latest_charge === 'string') {
+        charge = await trackHttpWait('io', stripe.charges.retrieve(paymentIntent.latest_charge))
+      }
+      const details = charge?.payment_method_details ?? null
+      shopOfferPurchaseStore.updatePaymentMethodSnapshot(fulfilledPurchaseId, {
+        stripePaymentIntentId: paymentIntentId,
+        stripeChargeId: charge?.id ?? null,
+        paymentMethodType: details?.type ?? null,
+        walletType: details?.card?.wallet?.type ?? null,
+        cardBrand: details?.card?.brand ?? null,
+        cardLast4: details?.card?.last4 ?? null,
+        cardCountry: details?.card?.country ?? null,
+      })
+    } catch (enrichErr) {
+      console.warn(
+        `[stripe/webhook] Offer payment method enrichment failed purchaseId=${fulfilledPurchaseId}:`,
+        enrichErr instanceof Error ? enrichErr.message : String(enrichErr),
+      )
+    }
+  }
+
+  return httpStatus
+}
+
+// Изрично зададен, но непознат metadata.purchaseType (напр. сесия от по-нова
+// версия на сървъра след връщане към стара). НИКОГА не се третира като
+// жълтици и не се кредитира. Потвърдено плащане → устойчив запис в
+// payment_review_issues (purchase_type='unknown') и 200; неуспешен запис → 500
+// (Stripe опитва отново). Неплатено събитие → само лог.
+function settleUnknownPurchaseTypeCheckoutWebhook(
+  stripeSession: Stripe.Checkout.Session,
+  stripeEventId: string,
+  explicitPurchaseType: string,
+): 200 | 500 {
+  console.error(
+    `[stripe/webhook] unknown purchaseType="${explicitPurchaseType.slice(0, 64)}" session=${stripeSession.id} paymentStatus=${stripeSession.payment_status} — not credited`,
+  )
+
+  if (stripeSession.payment_status !== 'paid') {
+    return 200
+  }
+
+  const failure: PurchaseFulfillmentFailure = {
+    ok: false,
+    reason: 'not_creditable',
+    purchaseId: stripeSession.metadata?.purchaseId?.trim() || null,
+    payerProfileId: stripeSession.metadata?.profileId?.trim() || null,
+    message: `Непознат purchaseType "${explicitPurchaseType.slice(0, 64)}" — плащането не е кредитирано автоматично; необходим е ръчен преглед.`,
+  }
+
+  return reportUncreditedPaidCheckout('unknown', stripeSession, stripeEventId, failure)
 }
 
 // ─── Персонализация на профила: webhook ────────────────────────────────────
@@ -23705,7 +24162,7 @@ async function handleProfileCustomizationRequest(
   }
 
   const { successUrl, cancelUrl } = buildProfileCustomizationReturnUrls(process.env)
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
   // obtainBuyCheckoutSession работи с { purchaseId, providerCheckoutSessionId } —
   // тук "покупката" е цялата поръчка (една сесия за всички редове).
   const asCheckoutTarget = (order: ProfileCustomizationOrderSnapshot) => ({ purchaseId: order.orderId, providerCheckoutSessionId: order.providerCheckoutSessionId, order })
@@ -26111,6 +26568,7 @@ async function handleAdminStatsRequest(
     coinPurchaseStore.getAdminPaymentStats(),
     vipPurchaseStore.getAdminPaymentStats(),
     bundlePurchaseStore.getAdminPaymentStats(),
+    shopOfferPurchaseStore.getAdminPaymentStats(),
     profileCustomizationStore.getAdminPaymentStats(),
   )
 
@@ -26431,6 +26889,13 @@ async function handleAdminPaymentsListRequest(
     .sort((a, b) => (Date.parse(b.creditedAt ?? '') || 0) - (Date.parse(a.creditedAt ?? '') || 0))
     .slice(0, topNFetchLimit)
 
+  // Банер оферти („Празнични оферти“): whole-period + post-hoc top-N (както VIP/bundle).
+  const offerRowsForPeriod = shopOfferPurchaseStore.getAdminPaymentListByPeriod({ period })
+  const offerTopN = offerRowsForPeriod
+    .slice()
+    .sort((a, b) => (Date.parse(b.creditedAt ?? '') || 0) - (Date.parse(a.creditedAt ?? '') || 0))
+    .slice(0, topNFetchLimit)
+
   // Персонализация: ЕДНА Stripe поръчка (1..4 екстри) = ЕДИН ред с общата
   // платена сума. Безплатните admin предоставяния не са тук (отделна
   // таблица). Оборотът е НЕТЕН: възстановената сума не се отчита като приход.
@@ -26439,7 +26904,7 @@ async function handleAdminPaymentsListRequest(
     .slice(0, topNFetchLimit)
     .map(({ netCents: _netCents, ...row }) => row)
 
-  const combinedRows: AdminPaymentListRow[] = [...coinTopN.rows, ...vipTopN, ...bundleTopN, ...customizationTopN].sort((a, b) => {
+  const combinedRows: AdminPaymentListRow[] = [...coinTopN.rows, ...vipTopN, ...bundleTopN, ...offerTopN, ...customizationTopN].sort((a, b) => {
     const aTime = a.creditedAt ? Date.parse(a.creditedAt) : 0
     const bTime = b.creditedAt ? Date.parse(b.creditedAt) : 0
     if (bTime !== aTime) return bTime - aTime
@@ -26452,13 +26917,16 @@ async function handleAdminPaymentsListRequest(
   // period count от summary заявката вътре в coinPurchaseStore, независимо
   // от LIMIT-а подаден тук; vipRowsForPeriod/bundleRowsForPeriod са пълните
   // period набори за съответния source).
-  const total = coinTopN.total + vipRowsForPeriod.length + bundleRowsForPeriod.length + customizationRowsForPeriod.length
+  const total = coinTopN.total + vipRowsForPeriod.length + bundleRowsForPeriod.length + offerRowsForPeriod.length + customizationRowsForPeriod.length
   const combinedTotalsByCurrency: Record<string, number> = { ...coinTopN.totalsByCurrency }
   for (const vipRow of vipRowsForPeriod) {
     combinedTotalsByCurrency[vipRow.currency] = (combinedTotalsByCurrency[vipRow.currency] ?? 0) + vipRow.priceCents
   }
   for (const bundleRow of bundleRowsForPeriod) {
     combinedTotalsByCurrency[bundleRow.currency] = (combinedTotalsByCurrency[bundleRow.currency] ?? 0) + bundleRow.priceCents
+  }
+  for (const offerRow of offerRowsForPeriod) {
+    combinedTotalsByCurrency[offerRow.currency] = (combinedTotalsByCurrency[offerRow.currency] ?? 0) + offerRow.priceCents
   }
   for (const customizationRow of customizationRowsForPeriod) {
     combinedTotalsByCurrency[customizationRow.currency] = (combinedTotalsByCurrency[customizationRow.currency] ?? 0) + customizationRow.netCents
@@ -26547,6 +27015,7 @@ async function handleAdminPaymentDetailRequest(
     coinPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     vipPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     bundlePurchaseStore.getAdminPaymentDetail(purchaseId) ??
+    shopOfferPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     (customizationDetail !== null ? (({ netCents: _netCents, ...row }) => row)(customizationDetail) : null)
   if (!detail) {
     sendJsonResponse(res, 404, { ok: false, message: 'Плащането не е намерено.' })
@@ -28052,6 +28521,14 @@ async function handleHttpRequest(
   }
 
   if (await handleShopBundleCheckoutRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (await handleShopOfferPurchasesRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (await handleShopOfferCheckoutRequest(req, res, requestUrl.pathname)) {
     return
   }
 
@@ -34842,6 +35319,9 @@ function closeActiveRoomSnapshotStore(): boolean {
   closeStore('coinPackageStore', () => coinPackageStore.close())
   closeStore('coinPurchaseStore', () => coinPurchaseStore.close())
   closeStore('paymentReviewIssueStore', () => paymentReviewIssueStore.close())
+  closeStore('shopOfferPurchaseStore', () => shopOfferPurchaseStore.close())
+  closeStore('shopPromotionService', () => shopPromotionService.dispose())
+  closeStore('shopPromotionStore', () => shopPromotionStore.close())
   closeStore('paidGiftNotificationStore', () => paidGiftNotificationStore.close())
   closeStore('dailyRewardsStore', () => dailyRewardsStore.close())
   closeStore('adCampaignsStore', () => adCampaignsStore.close())

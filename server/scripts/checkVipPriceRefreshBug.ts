@@ -149,6 +149,8 @@ function buildSchema(db: DatabaseSync): void {
       hidden_at TEXT, -- 20261019_001 (остарели pending VIP поръчки)
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
     );
+    ALTER TABLE vip_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE vip_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_purchase_ledger_pending_package
       ON vip_purchase_ledger(profile_id, package_id, status)

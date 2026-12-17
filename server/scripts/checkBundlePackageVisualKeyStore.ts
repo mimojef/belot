@@ -177,6 +177,8 @@ function buildSchema(db: DatabaseSync): void {
       FOREIGN KEY (package_id) REFERENCES shop_bundle_packages(package_id) ON DELETE SET NULL,
       FOREIGN KEY (vip_grant_id) REFERENCES vip_grants(grant_id) ON DELETE SET NULL
     );
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_purchase_ledger_pending_package
       ON bundle_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)

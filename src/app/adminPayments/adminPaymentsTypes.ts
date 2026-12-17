@@ -21,7 +21,7 @@ export function isAdminPaymentPeriod(v: unknown): v is AdminPaymentPeriod {
 // 'profile_customization' — ЕДНА Stripe поръчка за 1..4 персонализации =
 // ЕДИН ред ("Персонализация", без жълтици/VIP дни); редовете ѝ са в
 // customization на детайлите.
-export type AdminPaymentSource = 'coin' | 'vip' | 'bundle' | 'profile_customization'
+export type AdminPaymentSource = 'coin' | 'vip' | 'bundle' | 'profile_customization' | 'offer'
 
 /** Само за source 'profile_customization' — екстрите в поръчката. */
 export type AdminPaymentCustomizationDetail = {
