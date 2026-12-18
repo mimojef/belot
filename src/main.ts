@@ -10,7 +10,11 @@ import {
   CURRENT_BUILD_ID,
 } from './pwa'
 import {
+  clearPendingPwaUpdate,
+  isPwaChunkRecoveryStateSafe,
+  isPwaUpdateStateSafe,
   setPendingPwaUpdate,
+  shouldAttemptPwaApply,
   tryApplyPendingPwaUpdate,
   type PwaUpdateSafetyState,
 } from './pwaUpdateCoordinator'
@@ -136,7 +140,8 @@ import { createNetRecoveryRuntime } from './app/network/reconnect/netRecoveryRun
 import { isEditableTextFocused } from './app/network/reconnect/reloadDirtyProviders'
 import { describeReloadHeld, type ReloadHeldDraft } from './app/network/reconnect/reloadHeldText'
 import { createConnectionSupervisor, type ConnectionSupervisor, type SupervisedContext } from './app/network/reconnect/connectionSupervisor'
-import type { ReloadOutcome } from './app/network/reconnect/reloadGate'
+import { isCurrentUrlReload, type ReloadOutcome } from './app/network/reconnect/reloadGate'
+import { createPwaReloadController, type PwaReloadVia } from './app/network/reconnect/pwaReloadController'
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
@@ -785,14 +790,55 @@ const netRecovery = createNetRecoveryRuntime({
   getTransportClient: () => client,
   cancelPendingReconnect: () => { clearReconnectTimer(); connectionSupervisor?.cancelPendingAttempt() },
   // S2А (ReloadGate P1; без ефект при изключен `reloadPolicy`): отложен reload се изпълнява само ако причината още е актуална.
-  getReasonEpoch: () => reloadReasonEpoch,
-  isReasonCurrent: () => isReloadReasonStillCurrent(),
+  // S2В: причините `pwa_update`/`chunk_failure` нямат нищо общо с прекъсването на лобито — собствена „епоха“ (константа) и собствена актуалност.
+  getReasonEpoch: (via) => (isCurrentUrlReload(via) ? 0 : reloadReasonEpoch),
+  isReasonCurrent: (via) => (isCurrentUrlReload(via) ? pwaReload.isReasonCurrent(via as PwaReloadVia) : isReloadReasonStillCurrent()),
+  isPwaUnsafe: (via) => {
+    const state = getPwaSafetyState()
+    return via === 'chunk_failure' ? !isPwaChunkRecoveryStateSafe(state) : !isPwaUpdateStateSafe(state)
+  },
   saveBeforeReload: () => lobby.flushDrafts(),
   // Друг таб е презаредил в последния момент → тук нищо не се презарежда: свалят се флаговете за „насрочен reload“.
   onReloadAborted: () => { offlineLobbyReloadScheduled = false },
   // Решението е (пак) отложено — и когато това стане в последния момент (друг таб) — потребителят получава изричния избор.
   // (само извън самата заявка — там решението го обработва forceOfflineLobbyReload; тук: преглед/отказ в последния момент.)
-  onReloadPendingChange: (pending) => { if (pending !== null && reloadRequestDepth === 0) onReloadHeldBack() },
+  // S2В: отложен reload заради обновяване/chunk НЕ е прекъсване на връзката — без „Презареди страницата“ и без екран за връзка.
+  onReloadPendingChange: (pending) => { if (pending !== null && !isCurrentUrlReload(pending.via) && reloadRequestDepth === 0) onReloadHeldBack() },
+})
+
+/**
+ * S2В (флаг `pwaSafe`, клас B): заявка към ReloadGate за `pwa_update`/`chunk_failure` (презареждане на ТЕКУЩИЯ адрес). При
+ * положително решение се вдига същият „насрочен reload“, както във forceOfflineLobbyReload (екраните за прекъсване не мигат).
+ * Отложеното/спряното решение не показва нищо — страницата остава непроменена (чистият момент го преглежда наново).
+ */
+function requestPwaGateReload(via: PwaReloadVia): ReloadOutcome {
+  if (offlineLobbyReloadScheduled || isPageUnloading) return 'suppressed'
+  reloadRequestDepth += 1
+  let outcome: ReloadOutcome
+  try {
+    outcome = netRecovery.reloadGate.request(via).outcome
+  } finally {
+    reloadRequestDepth -= 1
+  }
+  if (outcome === 'reload') {
+    offlineLobbyReloadScheduled = true
+    ludoRecoveryRef?.onReloadScheduled()
+    lobbyRecoveryRef?.onReloadScheduled()
+    firstConnectRef?.onReloadScheduled()
+  }
+  return outcome
+}
+
+const pwaReload = createPwaReloadController({
+  isEnabled: () => netRecovery.flags.isEnabled('pwaSafe'),
+  legacyReload: () => window.location.reload(), // флагът изключен → досегашното поведение на vite-plugin-pwa
+  request: requestPwaGateReload,
+  isGateBusy: () => offlineLobbyReloadScheduled || netRecovery.reloadGate.isScheduled() || netRecovery.reloadGate.getPending() !== null,
+  isOnline: () => navigator.onLine !== false,
+  isPageUnloading: () => isPageUnloading,
+  now: () => Date.now(),
+  onUpdateApplied: () => clearPendingPwaUpdate(),
+  log: (event, via) => console.info('[pwa-safe]', event, via ?? ''),
 })
 
 // S2А: доставчици на „dirty“ за ReloadGate P1. Белот и Свара не регистрират нищо (политиката ги пропуска по контекст).
@@ -11090,12 +11136,12 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     // принадлежи на масата и не пипа нейните чакащи действия.
     if (message.type === 'error' && activeRoom.hasActiveRoom() && isOtherGameErrorForBelot(message)) {
       console.warn('[game-server] error from another game ignored at the Belot table:', message.code ?? message.requestType ?? message.message)
-      requestPwaUpdateApplyAttempt()
+      requestPwaUpdateApplyAttempt('message')
       return
     }
 
     if (activeRoom.handleServerMessage(message)) {
-      requestPwaUpdateApplyAttempt()
+      requestPwaUpdateApplyAttempt('message')
       return
     }
 
@@ -11108,7 +11154,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (!activeRoom.hasActiveRoom() && !_isStandaloneDedicatedPath) {
       lobby.handleServerMessage(message)
     }
-    requestPwaUpdateApplyAttempt()
+    requestPwaUpdateApplyAttempt('message')
   },
 })))
 
@@ -11668,9 +11714,20 @@ initializeAnalytics()
 // само записва pending update-а и моли coordinator-а да прецени дали
 // клиентът в момента е в безопасно състояние (виж getPwaSafetyState по-долу
 // и pwaUpdateCoordinator.ts за пълния watchdog/retry lifecycle).
+// S2В (флаг `pwaSafe`): смяната на контролиращия Service Worker (`controlling`) минава през ReloadGate — без флага
+// `onControllerChanged` вика досегашното `window.location.reload()`. Така друг таб, приложил update-а, не презарежда
+// насред игра/чернова/чакалня/глас (D10), а презареждането се отлага до чист момент.
 initPwa((applyFn) => {
   setPendingPwaUpdate(applyFn)
   requestPwaUpdateApplyAttempt()
+}, {
+  onControllerChanged: () => pwaReload.onControllerChanged(),
+})
+
+// S2В: недостъпен JS chunk (стар build след deploy/rollback). Не се вика preventDefault() — собствените обработчици на
+// функциите (напр. „Презареди страницата“ на публичните страници) продължават да получават грешката. Без флага — нищо.
+window.addEventListener('vite:preloadError', () => {
+  pwaReload.onChunkFailure()
 })
 
 function getPwaSafetyState(): PwaUpdateSafetyState {
@@ -11690,10 +11747,19 @@ function getPwaSafetyState(): PwaUpdateSafetyState {
     // обновяване презарежда играч в гласова чакалня при всяко съобщение.
     hasPrivateRoomMembership: lobby.getMyPrivateRoom() !== null,
     hasActiveVoice: voiceController !== null && isInVoice(voiceController.getSnapshot()),
+    // S2В: неизпратена чернова / фокусиран composer — само при включен `pwaSafe` (иначе точно досегашното).
+    hasDirtyInput: netRecovery.flags.isEnabled('pwaSafe') && (lobby.hasUnsentDraft() || isEditableTextFocused(document)),
   }
 }
 
-function requestPwaUpdateApplyAttempt(): void {
+/**
+ * Опит за прилагане на чакащия PWA update. 'event' — значимо събитие (нов update, край на зареждането, връщане в страницата,
+ * възстановена връзка, край на мач). 'message' — произволно WS съобщение: при включен `pwaSafe` координаторът го пропуска,
+ * докато нищо от решаващото безопасността състояние не се е променило (D10: досега ВСЯКО съобщение караше нова преценка).
+ * Без чакащ update — нищо. Без флага — точно досегашното (всеки опит стига до координатора).
+ */
+function requestPwaUpdateApplyAttempt(trigger: 'event' | 'message' = 'event'): void {
+  if (netRecovery.flags.isEnabled('pwaSafe') && !shouldAttemptPwaApply(trigger, getPwaSafetyState(), Date.now())) return
   void tryApplyPendingPwaUpdate(getPwaSafetyState, CURRENT_BUILD_ID)
 }
 
@@ -11709,12 +11775,18 @@ function requestPwaUpdateCheckAndRetryApply(): void {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     requestPwaUpdateCheckAndRetryApply()
+    pwaReload.onSafeMomentHint() // S2В: пропуснато/изместено отложено обновяване се подава наново (само при флаг)
     void attemptPendingChatRefresh()
+  } else if (netRecovery.flags.isEnabled('pwaSafe')) {
+    // S2В: скритата страница е чист момент — чакащият update се прилага, без да се чака следващо съобщение/връщане.
+    requestPwaUpdateApplyAttempt()
+    pwaReload.onSafeMomentHint()
   }
 })
 
 window.addEventListener('pageshow', () => {
   requestPwaUpdateCheckAndRetryApply()
+  pwaReload.onSafeMomentHint()
   void attemptPendingChatRefresh()
 })
 

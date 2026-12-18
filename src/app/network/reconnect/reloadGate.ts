@@ -99,6 +99,17 @@ export const RELOAD_TRIGGER_BY_VIA: Readonly<Record<OfflineReloadVia, ReloadTrig
   sync: 'sync',
   offline_page: 'unknown',
   user_confirmed: 'click',
+  pwa_update: 'unknown',
+  chunk_failure: 'unknown',
+}
+
+/**
+ * S2В: причини, при които страницата се презарежда на ТЕКУЩИЯ адрес (както `location.reload()`), а не към
+ * /lobby?offlineReload=… — потребителят остава там, където е бил (игра, публична страница, стая). Към адреса не се
+ * добавят полета. Не се броят в лоби/Ludo броячите на reload-и (те са KPI на прекъсванията, не на обновяванията).
+ */
+export function isCurrentUrlReload(via: OfflineReloadVia): boolean {
+  return via === 'pwa_update' || via === 'chunk_failure'
 }
 
 export const DEFAULT_RELOAD_FIELDS: ReloadFields = { ctx: 'none', hid: 0, conn: 'x', trg: 'unknown', dirty: 0, tabs: 1 }
@@ -130,6 +141,8 @@ export type ReloadGateDeps = {
   /** Изчиства navigation кеша; null — няма Cache API (навигация без изчакване). */
   clearNavigationCache: () => Promise<unknown> | null
   navigate: (url: string) => void
+  /** S2В: презареждане на текущия адрес за `pwa_update`/`chunk_failure` (`location.reload()`). Липсва → `navigate(buildUrl(...))`. */
+  reloadCurrent?: () => void
   setTimeout: (callback: () => void, delayMs: number) => unknown
   isPageUnloading: () => boolean
   /** Само изброявания/числа; изключение → стойности по подразбиране. */
@@ -140,7 +153,7 @@ export type ReloadGateDeps = {
   /** S2А: скрита ли е страницата (за прегледа на отложено решение). Липсва → не е скрита. */
   isHidden?: () => boolean
   /** S2А: „епоха“ на причината — промяна от заявката до прегледа значи, че състоянието е възстановено по друг път. */
-  getReasonEpoch?: () => number
+  getReasonEpoch?: (via: OfflineReloadVia) => number
   /** S2А: все още ли е актуална причината (напр. още има неразрешено прекъсване). Липсва/изключение → актуална. */
   isReasonCurrent?: (via: OfflineReloadVia, detail: OfflineReloadDetail | undefined) => boolean
   /** S2А: вика се синхронно при положително решение, преди изчистването на кеша (напр. запис на чернови). Изключение се гълта. */
@@ -207,9 +220,9 @@ export function createReloadGate(deps: ReloadGateDeps): ReloadGate {
     }
   }
 
-  function safeEpoch(): number {
+  function safeEpoch(via: OfflineReloadVia): number {
     try {
-      return deps.getReasonEpoch?.() ?? 0
+      return deps.getReasonEpoch?.(via) ?? 0
     } catch {
       return 0
     }
@@ -251,6 +264,10 @@ export function createReloadGate(deps: ReloadGateDeps): ReloadGate {
       } catch {
         // Броенето не пречи на навигацията.
       }
+      if (isCurrentUrlReload(via) && deps.reloadCurrent !== undefined) {
+        deps.reloadCurrent()
+        return
+      }
       deps.navigate(appendReloadFields(deps.buildUrl(deps.now(), via, detail), fields))
     }
 
@@ -280,7 +297,7 @@ export function createReloadGate(deps: ReloadGateDeps): ReloadGate {
         } catch {
           // без значение
         }
-        run(via, detail, 'deferred', { via, detail, epoch: safeEpoch(), since: deps.now(), deferredFor: 'lease' })
+        run(via, detail, 'deferred', { via, detail, epoch: safeEpoch(via), since: deps.now(), deferredFor: 'lease' })
       }
       if (typeof verdict === 'boolean') {
         settle(verdict)
@@ -322,7 +339,7 @@ export function createReloadGate(deps: ReloadGateDeps): ReloadGate {
     }
 
     if (decision.outcome === 'deferred') {
-      setPending({ via, detail, epoch: previous?.epoch ?? safeEpoch(), since: previous?.since ?? deps.now(), deferredFor: decision.defer ?? null })
+      setPending({ via, detail, epoch: previous?.epoch ?? safeEpoch(via), since: previous?.since ?? deps.now(), deferredFor: decision.defer ?? null })
       armRecheck(decision.recheckInMs)
     } else if (pending !== null) {
       setPending(null) // спряно/блокирано — не се опашка
@@ -334,7 +351,7 @@ export function createReloadGate(deps: ReloadGateDeps): ReloadGate {
   function reevaluate(_trigger: 'visibility' | 'timer' | 'manual'): void {
     const current = pending
     if (current === null || scheduled || deps.isPageUnloading()) return
-    let stillCurrent = safeEpoch() === current.epoch
+    let stillCurrent = safeEpoch(current.via) === current.epoch
     if (stillCurrent) {
       try {
         stillCurrent = deps.isReasonCurrent?.(current.via, current.detail) !== false

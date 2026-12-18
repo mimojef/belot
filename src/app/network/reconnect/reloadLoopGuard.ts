@@ -25,6 +25,15 @@ export type LoopGuardStorage = {
 export type ReloadLoopGuardDeps = {
   getStorage: () => LoopGuardStorage | null
   now: () => number
+  /** S2В: отделен брояч (напр. `chunk_failure`); по подразбиране — общият журнал на автоматичните reload-и. */
+  storageKey?: string
+  /** S2В: праг за този брояч; по подразбиране RELOAD_LOOP_MAX. */
+  max?: number
+  /**
+   * S2В: недостъпно/неработещо хранилище → защитата счита прага за достигнат (fail-closed), вместо да мълчи. За reload, който
+   * може да се повтаря безкрайно, без да е бил поискан от потребителя (`chunk_failure`): без запис няма как да се докаже, че не е цикъл.
+   */
+  failClosed?: boolean
 }
 
 export type ReloadLoopGuard = {
@@ -37,6 +46,8 @@ export type ReloadLoopGuard = {
 }
 
 export function createReloadLoopGuard(deps: ReloadLoopGuardDeps): ReloadLoopGuard {
+  const storageKey = deps.storageKey ?? RELOAD_LOOP_STORAGE_KEY
+  const max = deps.max ?? RELOAD_LOOP_MAX
   function storage(): LoopGuardStorage | null {
     try {
       return deps.getStorage()
@@ -45,9 +56,20 @@ export function createReloadLoopGuard(deps: ReloadLoopGuardDeps): ReloadLoopGuar
     }
   }
 
+  function storageReadable(): boolean {
+    try {
+      const target = storage()
+      if (target === null) return false
+      target.getItem(storageKey)
+      return true
+    } catch {
+      return false
+    }
+  }
+
   function read(current: number): number[] {
     try {
-      const raw = storage()?.getItem(RELOAD_LOOP_STORAGE_KEY)
+      const raw = storage()?.getItem(storageKey)
       if (raw === null || raw === undefined) return []
       const parsed: unknown = JSON.parse(raw)
       if (!Array.isArray(parsed)) return []
@@ -60,12 +82,15 @@ export function createReloadLoopGuard(deps: ReloadLoopGuardDeps): ReloadLoopGuar
   }
 
   return {
-    isTripped: () => read(deps.now()).length >= RELOAD_LOOP_MAX,
+    isTripped() {
+      if (deps.failClosed === true && !storageReadable()) return true
+      return read(deps.now()).length >= max
+    },
     record() {
       const current = deps.now()
       try {
         const next = [...read(current), current].slice(-MAX_STORED)
-        storage()?.setItem(RELOAD_LOOP_STORAGE_KEY, JSON.stringify(next))
+        storage()?.setItem(storageKey, JSON.stringify(next))
       } catch {
         // Недостъпно хранилище — защитата деградира (fail-open).
       }

@@ -133,6 +133,9 @@ export type OfflineReloadVia =
   // net-recovery S2А: изричното натискане на „Презареди страницата“ (потребителят сам избира reload).
   // Различно от `retry` (досегашният бутон „Опитай отново“, който презарежда без да пита) — тази причина не е автоматична.
   | 'user_confirmed'
+  // net-recovery S2В (флаг `pwaSafe`): презареждане на ТЕКУЩИЯ адрес (не /lobby?offlineReload=…), защото страницата остава на място.
+  | 'pwa_update' // новият Service Worker пое контрола (`controlling` на vite-plugin-pwa)
+  | 'chunk_failure' // недостъпен JS chunk (`vite:preloadError`) — страницата е на остарял build
 
 /**
  * Етап 0 (диагностика): конкретната причина за неуспешно тихо възстановяване.

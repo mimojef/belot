@@ -12,7 +12,7 @@ import { createHiddenTimeTracker } from './hiddenTimeTracker'
 import { createNetTelemetry, type NetDiagCounter, type NetTelemetry, type TelemetryContext } from './netTelemetry'
 import { createReconnectAdapterRegistry, type ReconnectAdapterRegistry } from './reconnectAdapter'
 import { createTransportControl, type TransportClientLike, type TransportControl } from './transportControl'
-import { createReloadGate, type ReloadConnState, type ReloadContextId, type ReloadGate, type ReloadPendingInfo, type ReloadPolicy } from './reloadGate'
+import { createReloadGate, isCurrentUrlReload, type ReloadConnState, type ReloadContextId, type ReloadGate, type ReloadPendingInfo, type ReloadPolicy } from './reloadGate'
 import { createReloadDirtyRegistry, type ReloadDirtyRegistry } from './reloadDirtyProviders'
 import { createReloadLease, type LeaseLocks, type LeaseStorage } from './reloadLease'
 import { createReloadLoopGuard, type LoopGuardStorage } from './reloadLoopGuard'
@@ -58,9 +58,14 @@ export type NetRecoveryRuntimeDeps = {
   /** Подмяна на политиката (тестове). По подразбиране — P1 политиката на флага `reloadPolicy`. */
   policy?: ReloadPolicy
   /** S2А: „епоха“ на причината за reload — промяна от заявката до прегледа на отложеното решение значи, че е възстановено по друг път. */
-  getReasonEpoch?: () => number
+  getReasonEpoch?: (via: OfflineReloadVia) => number
   /** S2А: все още ли е актуална причината на отложен reload (напр. още има неразрешено прекъсване). */
   isReasonCurrent?: (via: OfflineReloadVia, detail: OfflineReloadDetail | undefined) => boolean
+  /**
+   * S2В: небезопасно ли е състоянието за презареждане на текущата страница по тази причина (`pwa_update`/`chunk_failure`):
+   * търсене, покани, неготово зареждане/връзка и пр. (играта, чернови, мач, чакалня и глас се четат от ctx и доставчиците).
+   */
+  isPwaUnsafe?: (via: OfflineReloadVia) => boolean
   /** S2А: запис на чернови преди reload (при `user_confirmed` и при включен `reloadPolicy`). */
   saveBeforeReload?: () => void
   /** S2А: навигацията е отказана в последния момент (друг таб) — извикващият сваля флаговете си за „насрочен reload“. */
@@ -216,6 +221,24 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
         getLocks: env.locks ?? defaultLocks,
         setTimeout: env.setTimeout,
       }),
+      // S2В: `pwa_update`/`chunk_failure` (флаг `pwaSafe`, клас B). `chunk_failure` има свой журнал: 1 за 10 мин и fail-closed.
+      pwa: {
+        isEnabled: () => flags.isEnabled('pwaSafe'),
+        isUnsafe: (via) => {
+          try {
+            return deps.isPwaUnsafe?.(via) === true
+          } catch {
+            return false
+          }
+        },
+        chunkGuard: createReloadLoopGuard({
+          getStorage: env.sessionStorage ?? defaultSessionStorage,
+          now: env.now,
+          storageKey: 'pika.net.chunk.reload.log',
+          max: 1,
+          failClosed: true,
+        }),
+      },
     })
 
   const reloadGate = createReloadGate({
@@ -223,6 +246,7 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
     buildUrl: deps.buildOfflineReloadUrl,
     clearNavigationCache: env.clearNavigationCache,
     navigate: (url) => env.window.location.replace(url),
+    reloadCurrent: () => env.window.location.reload(),
     setTimeout: env.setTimeout,
     isPageUnloading: deps.isPageUnloading,
     policy,
@@ -236,13 +260,14 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
     }),
     onDecision: ({ via, outcome, fields }) => {
       if (outcome !== 'reload') return
+      if (isCurrentUrlReload(via)) return // обновяването/chunk не е прекъсване на лобито/мача — не влиза в KPI на reload-ите
       countFor(via === 'retry' || via === 'user_confirmed' ? 'reloadUser' : 'reloadAuto', fields.ctx)
     },
     isHidden: () => env.document.visibilityState === 'hidden',
     getReasonEpoch: deps.getReasonEpoch,
     isReasonCurrent: deps.isReasonCurrent,
     beforeReload: (via) => {
-      if (via === 'user_confirmed' || flags.isEnabled('reloadPolicy')) deps.saveBeforeReload?.()
+      if (via === 'user_confirmed' || flags.isEnabled('reloadPolicy') || (isCurrentUrlReload(via) && flags.isEnabled('pwaSafe'))) deps.saveBeforeReload?.()
     },
     onAborted: deps.onReloadAborted,
     onPendingChange: deps.onReloadPendingChange,

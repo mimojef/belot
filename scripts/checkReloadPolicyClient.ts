@@ -621,7 +621,9 @@ await check('[P11] статични: без постоянен таймер, б�
   assert.match(policySource, /\| 'user_confirmed'/)
   // политиката при изключен флаг е първото условие
   const policy = readFileSync(join(root, 'src/app/network/reconnect/reloadPolicy.ts'), 'utf8')
-  assert.ok(policy.indexOf('!deps.isEnabled()') < policy.indexOf('deps.loopGuard') && policy.indexOf('!deps.isEnabled()') < policy.indexOf('deps.lease'), 'флагът се проверява преди всяко докосване на хранилище')
+  // (S2В добави `decidePwa` със собствен флаг `pwaSafe` — редът се проверява в тялото на decide(), без него)
+  const decideBody = policy.slice(policy.indexOf('function decide('), policy.indexOf('return {\n    decide,'))
+  assert.ok(decideBody.indexOf('!deps.isEnabled()') > 0 && decideBody.indexOf('!deps.isEnabled()') < decideBody.indexOf('deps.loopGuard') && decideBody.indexOf('!deps.isEnabled()') < decideBody.indexOf('deps.lease'), 'флагът се проверява преди всяко докосване на хранилище')
   void RELOAD_NAVIGATION_DELAY_MS
 })
 
@@ -770,7 +772,7 @@ await check('[P15] корекции 1–3 статично: лента/екра�
   assert.match(main, /reloadOfferSurface === 'lobby-bar'\) forceOfflineLobbyReload\('user_confirmed'\)/); assert.match(main, /reloadOfferSurface === 'ludo-bar'\) forceOfflineLobbyReload\('user_confirmed'\)/)
   assert.match(main, /renderBar: \(view\) => \{ if \(reloadConfirmOffered && reloadOfferSurface === 'lobby-bar'\) return/)
   assert.match(main, /renderBar: \(view\) => \{ if \(reloadConfirmOffered && reloadOfferSurface === 'ludo-bar'\) return/)
-  assert.match(main, /onReloadPendingChange: \(pending\) => \{ if \(pending !== null && reloadRequestDepth === 0\) onReloadHeldBack\(\) \}/)
+  assert.match(main, /onReloadPendingChange: \(pending\) => \{ if \(pending !== null && !isCurrentUrlReload\(pending\.via\) && reloadRequestDepth === 0\) onReloadHeldBack\(\) \}/)
   const lobbyBar = readFileSync(join(root, 'src/app/network/reconnect/lobbyConnectionBar.ts'), 'utf8'); const ludoBar = readFileSync(join(root, 'src/app/network/reconnect/ludoConnectionBar.ts'), 'utf8')
   for (const source of [lobbyBar, ludoBar]) { assert.match(source, /kind: 'reloadHeld'/); assert.match(source, /describeReloadHeld\(next\.draft\)/) }
   // Белот и Свара: без нови препратки
