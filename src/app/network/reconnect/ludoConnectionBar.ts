@@ -3,6 +3,8 @@
 // Отделен корен в document.body (не в Ludo overlay-я): бордът остава монтиран и виден, а лентата не пречи на
 // натискане върху него (`pointer-events:none` за корена; само бутоните са активни). Без импорти от игри.
 
+import { describeReloadHeld, RELOAD_HELD_TEXT, type ReloadHeldDraft } from './reloadHeldText'
+
 export type LudoBarView =
   | { kind: 'hidden' }
   /** Сокетът е загубен/не е потвърден; бутонът „Опитай отново“ се показва след кратко изчакване. */
@@ -15,6 +17,8 @@ export type LudoBarView =
   | { kind: 'unresolved' }
   /** Заявителят вече не участва в още течащия мач. */
   | { kind: 'left' }
+  /** S2А: политиката спря автоматичния reload (активен мач); само изричният избор „Презареди страницата“ (`user_confirmed`). */
+  | { kind: 'reloadHeld'; draft: ReloadHeldDraft }
 
 export type LudoBarHandlers = {
   onRetry: () => void
@@ -91,7 +95,7 @@ export function createLudoConnectionBar(handlers: LudoBarHandlers, doc: Document
     const el = ensureRoot()
     el.setAttribute('data-ludo-bar-kind', next.kind)
     const text = doc.createElement('span')
-    text.textContent = LUDO_BAR_TEXT[next.kind]
+    text.textContent = next.kind === 'reloadHeld' ? describeReloadHeld(next.draft) : LUDO_BAR_TEXT[next.kind]
     const children: HTMLElement[] = [text]
     if (next.kind === 'lost' || next.kind === 'syncing') {
       if (next.retryVisible) children.push(button(next.retryBusy ? LUDO_BAR_TEXT.retrying : LUDO_BAR_TEXT.retry, 'retry', next.retryBusy, handlers.onRetry))
@@ -101,6 +105,8 @@ export function createLudoConnectionBar(handlers: LudoBarHandlers, doc: Document
       children.push(button(LUDO_BAR_TEXT.exitToList, 'exit', false, handlers.onExitToList))
     } else if (next.kind === 'left') {
       children.push(button(LUDO_BAR_TEXT.exitToList, 'exit', false, handlers.onExitToList))
+    } else if (next.kind === 'reloadHeld') {
+      children.push(button(RELOAD_HELD_TEXT.reload, 'reload', false, handlers.onReload))
     }
     el.replaceChildren(...children)
   }

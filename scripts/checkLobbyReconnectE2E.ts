@@ -12,7 +12,7 @@
  *   [R1] T-LB1/2/7 3 ч отсъствие → тихо възстановяване без reload; чернова, екран и документ запазени; абонаменти по новия сокет; дълбок reconcile (REST)
  *   [R2] T-LB1  реален WS drop (сървърът затваря): кратко прекъсване → базова синхронизация (без REST), абонаменти по новия сокет, чернова запазена
  *   [R3] T-LB5  „Опитай отново“: лента вместо цял екран (и след 15 s), Свързване…, ≥2 неуспеха → „Презареди“; Retry без reload; никога 2 живи сокета
- *   [R3b]       изричният „Презареди страницата“ → точно един reload (via=retry)
+ *   [R3b]       изричният „Презареди страницата“ → точно един reload (via=user_confirmed от S2А)
  *   [R4] T-LB6  `online` събитие → единичен незабавен опит през TransportControl; без reload; един жив сокет (мобилен/светъл вид)
  *   [R5]        преход игра → лоби при прекъсната връзка: „ОК“ на финала офлайн → лентата на лобито; възстановяване без reload; end_ack точно веднъж
  *   [R8] T-LB7  отворен личен чат: след прекъсване разговорът е отворен, черновата е запазена, пропуснатите съобщения идват точно веднъж (и новите по WS), без reload
@@ -288,7 +288,7 @@ try {
     assert.equal(await maxLive(a), 1, 'никога два живи сокета')
   })
 
-  await check('[R3b] изричният „Презареди страницата“ → точно един reload (via=retry)', async () => {
+  await check('[R3b] изричният „Презареди страницата“ → точно един reload (via=user_confirmed)', async () => {
     const a = await mk('d')
     await wait('флагове при d', async () => await hasFlag(a, 'lobbySoftRetry', 100), 15_000)
     drop(a)
@@ -303,7 +303,7 @@ try {
     await a.page.locator('[data-lobby-bar-action="reload"]').click()
     await wait('reload', async () => a.reloads.length >= 1, 15_000)
     assert.equal(a.reloads.length, 1, 'точно един reload (ReloadGate)')
-    assert.equal(viaOf(a.reloads[0]!), 'retry')
+    assert.equal(viaOf(a.reloads[0]!), 'user_confirmed') // S2А: изричното потвърждение не е досегашният автоматичен `retry`
     await a.page.waitForSelector(CHAT_INPUT, { state: 'attached', timeout: 30_000 })
     assert.equal(await count(a, BAR), 0)
   })

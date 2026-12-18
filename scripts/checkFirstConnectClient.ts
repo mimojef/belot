@@ -520,7 +520,7 @@ function source(rel: string): string {
 await check('[M1] T-FC5 статично: Белот резервният път непроменен; решението само при lobby-reconnect преди първото свързване; един boot', () => {
   const main = source('src/main.ts')
   assert.match(main, /firstConnectRef = createFirstConnect\(\{\n {2}flags: cycleOwners\.forOwner\('firstConnect'\),/)
-  assert.match(main, /reconnectNow: \(reason\) => netRecovery\.transport\.reconnectNow\(reason\),\n {2}\/\/[^\n]*\n {2}reload: \(\) => forceOfflineLobbyReload\('retry'\),/)
+  assert.match(main, /reconnectNow: \(reason\) => netRecovery\.transport\.reconnectNow\(reason\),\n {2}\/\/[^\n]*\n {2}reload: \(\) => forceOfflineLobbyReload\('user_confirmed'\),/)
 
   // onClose: решението е СЛЕД лоби soft пътя и ПРЕДИ целия екран; подава closeDecision и hasGameServerConnectedOnce
   const onClose = main.slice(main.indexOf("  onClose: () => {\n    // Гласов чат"), main.indexOf('  onError: () => {'))

@@ -299,6 +299,20 @@ export function createDraftStore(env: DraftStoreEnv) {
     return entry.t
   }
 
+  /**
+   * S2А: РЕАЛНО потвърден запис — текстът се чете обратно от хранилището и трябва да съвпада точно.
+   * false при липса на профил/хранилище, отказан запис (квота, частен режим, над лимита) или различен текст.
+   * Не променя нищо; не пише.
+   */
+  function isPersisted(kind: DraftKind, id: string, text: string): boolean {
+    syncSession()
+    if (profileId === null) return false
+    const target = storage()
+    if (target === null) return false
+    const entry = readEntry(target, storageKeyOf(profileId, kind, id))
+    return entry !== null && entry.t === text
+  }
+
   /** Изчиства черновата изрично (закъснял debounce не я „възкресява“). */
   function clear(kind: DraftKind, id: string): void {
     syncSession()
@@ -335,6 +349,7 @@ export function createDraftStore(env: DraftStoreEnv) {
     setText,
     flush,
     restore,
+    isPersisted,
     clear,
     beginSend,
     completeSend,

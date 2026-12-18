@@ -12,7 +12,11 @@ import { createHiddenTimeTracker } from './hiddenTimeTracker'
 import { createNetTelemetry, type NetDiagCounter, type NetTelemetry, type TelemetryContext } from './netTelemetry'
 import { createReconnectAdapterRegistry, type ReconnectAdapterRegistry } from './reconnectAdapter'
 import { createTransportControl, type TransportClientLike, type TransportControl } from './transportControl'
-import { createReloadGate, type ReloadConnState, type ReloadContextId, type ReloadGate, type ReloadPolicy } from './reloadGate'
+import { createReloadGate, type ReloadConnState, type ReloadContextId, type ReloadGate, type ReloadPendingInfo, type ReloadPolicy } from './reloadGate'
+import { createReloadDirtyRegistry, type ReloadDirtyRegistry } from './reloadDirtyProviders'
+import { createReloadLease, type LeaseLocks, type LeaseStorage } from './reloadLease'
+import { createReloadLoopGuard, type LoopGuardStorage } from './reloadLoopGuard'
+import { createReloadPolicy } from './reloadPolicy'
 import { createTabPresence, type TabPresence } from './tabPresence'
 
 /** Сокет, който е бил отворен поне толкова, преди да се затвори, започва нов епизод на прекъсване. */
@@ -42,8 +46,27 @@ export type NetRecoveryRuntimeDeps = {
     fetchKeepalive?: (url: string, body: string) => void
     createTabPresence?: () => TabPresence
     storage?: () => { getItem: (key: string) => string | null; setItem: (key: string, value: string) => void } | null
+    /** S2А: хранилище на lease между табове (localStorage). */
+    localStorage?: () => LeaseStorage | null
+    /** S2А: хранилище на loop guard (sessionStorage — оцелява при reload на същия таб). */
+    sessionStorage?: () => LoopGuardStorage | null
+    /** S2А: Web Locks за критичната секция на lease; null → без заключване. */
+    locks?: () => LeaseLocks | null
+    /** S2А: идентификатор на страницата за lease (не е идентификатор на потребител). */
+    instanceId?: string
   }
+  /** Подмяна на политиката (тестове). По подразбиране — P1 политиката на флага `reloadPolicy`. */
   policy?: ReloadPolicy
+  /** S2А: „епоха“ на причината за reload — промяна от заявката до прегледа на отложеното решение значи, че е възстановено по друг път. */
+  getReasonEpoch?: () => number
+  /** S2А: все още ли е актуална причината на отложен reload (напр. още има неразрешено прекъсване). */
+  isReasonCurrent?: (via: OfflineReloadVia, detail: OfflineReloadDetail | undefined) => boolean
+  /** S2А: запис на чернови преди reload (при `user_confirmed` и при включен `reloadPolicy`). */
+  saveBeforeReload?: () => void
+  /** S2А: навигацията е отказана в последния момент (друг таб) — извикващият сваля флаговете си за „насрочен reload“. */
+  onReloadAborted?: (via: OfflineReloadVia) => void
+  /** S2А: чакащото отложено решение се появи/изчезна. */
+  onReloadPendingChange?: (pending: ReloadPendingInfo | null) => void
 }
 
 export type NetRecoveryRuntime = {
@@ -53,6 +76,8 @@ export type NetRecoveryRuntime = {
   telemetry: NetTelemetry
   /** Изрично свързване (single-flight). В S1Φ никой съществуващ път не го вика — виж transportControl.ts. */
   transport: TransportControl
+  /** S2А: доставчици на „dirty“ за ReloadGate P1 (регистрират се от main.ts; Белот/Свара не регистрират). */
+  dirtyProviders: ReloadDirtyRegistry
   /** `connected` → авторитетно състояние на флаговете (липсва → всичко изключено). */
   applyConnected: (raw: unknown) => void
   /** `net_flags` → live промяна. */
@@ -70,6 +95,40 @@ export type NetRecoveryRuntime = {
   /** Потребителят натисна „Опитай отново“. */
   onRetryClick: () => void
   getHiddenSeconds: () => number
+}
+
+function defaultLocalStorage(): LeaseStorage | null {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage
+  } catch {
+    return null
+  }
+}
+
+function defaultSessionStorage(): LoopGuardStorage | null {
+  try {
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage
+  } catch {
+    return null
+  }
+}
+
+function defaultLocks(): LeaseLocks | null {
+  try {
+    return typeof navigator !== 'undefined' && typeof navigator.locks?.request === 'function' ? (navigator.locks as unknown as LeaseLocks) : null
+  } catch {
+    return null
+  }
+}
+
+function randomInstanceId(): string {
+  try {
+    const bytes = new Uint8Array(8)
+    crypto.getRandomValues(bytes)
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  } catch {
+    return String(Math.random()).slice(2, 14)
+  }
 }
 
 function toTelemetryContext(context: ReloadContextId): TelemetryContext {
@@ -135,6 +194,24 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
     getStorage: env.storage,
   })
 
+  // S2А: ReloadGate P1. Всичко е пасивно при изключен флаг `reloadPolicy`: политиката връща 'reload' без да докосва
+  // хранилища, доставчиците се четат само при решение и няма нови таймери.
+  const dirtyProviders = createReloadDirtyRegistry()
+  const policy =
+    deps.policy ??
+    createReloadPolicy({
+      isEnabled: () => flags.isEnabled('reloadPolicy'),
+      dirty: dirtyProviders,
+      loopGuard: createReloadLoopGuard({ getStorage: env.sessionStorage ?? defaultSessionStorage, now: env.now }),
+      lease: createReloadLease({
+        getStorage: env.localStorage ?? defaultLocalStorage,
+        now: env.now,
+        instanceId: env.instanceId ?? randomInstanceId(),
+        getLocks: env.locks ?? defaultLocks,
+        setTimeout: env.setTimeout,
+      }),
+    })
+
   const reloadGate = createReloadGate({
     now: env.now,
     buildUrl: deps.buildOfflineReloadUrl,
@@ -142,18 +219,27 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
     navigate: (url) => env.window.location.replace(url),
     setTimeout: env.setTimeout,
     isPageUnloading: deps.isPageUnloading,
-    policy: deps.policy,
+    policy,
     getFields: () => ({
       ctx: safeContext(),
       hid: hidden.getHiddenSeconds(),
       conn: deps.getConnState(),
-      dirty: adapters.isDirty() ? 1 : 0,
+      // С включен `reloadPolicy` полето отразява и новите доставчици; иначе — както досега (само адаптерите).
+      dirty: adapters.isDirty() || (flags.isEnabled('reloadPolicy') && dirtyProviders.isDirty()) ? 1 : 0,
       tabs: tabs.count(),
     }),
     onDecision: ({ via, outcome, fields }) => {
       if (outcome !== 'reload') return
-      countFor(via === 'retry' ? 'reloadUser' : 'reloadAuto', fields.ctx)
+      countFor(via === 'retry' || via === 'user_confirmed' ? 'reloadUser' : 'reloadAuto', fields.ctx)
     },
+    isHidden: () => env.document.visibilityState === 'hidden',
+    getReasonEpoch: deps.getReasonEpoch,
+    isReasonCurrent: deps.isReasonCurrent,
+    beforeReload: (via) => {
+      if (via === 'user_confirmed' || flags.isEnabled('reloadPolicy')) deps.saveBeforeReload?.()
+    },
+    onAborted: deps.onReloadAborted,
+    onPendingChange: deps.onReloadPendingChange,
   })
 
   const transport = createTransportControl({ getClient: deps.getTransportClient, cancelPendingReconnect: deps.cancelPendingReconnect, now: env.now })
@@ -166,7 +252,11 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
   env.document.addEventListener('visibilitychange', () => {
     hidden.onVisibilityChange()
     telemetry.onVisibilityChange()
-    if (env.document.visibilityState === 'hidden') telemetry.flush('hidden')
+    if (env.document.visibilityState === 'hidden') {
+      telemetry.flush('hidden')
+      // S2А: скритата страница е „чист момент“ за отложен reload (преглед по събитие, без таймер).
+      reloadGate.reevaluate('visibility')
+    }
   })
   env.window.addEventListener('pagehide', () => {
     tabs.leave()
@@ -182,6 +272,7 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
     adapters,
     telemetry,
     transport,
+    dirtyProviders,
     applyConnected: (raw) => flags.applyConnected(raw),
     applyLive: (message) => flags.applyLive(message),
     onSocketOpened() {

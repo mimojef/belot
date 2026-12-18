@@ -128,6 +128,19 @@ export type LobbySoftReconnect = {
    * true — прекъсването е отказано; false — нищо не е променено (вкл. legacy прекъсване и active_room).
    */
   abandonIfContextLeft: () => boolean
+  /**
+   * S2А: прекъсването е в състояние „reloading“, но решението за reload е взето СЛЕД успешна синхронизация — сесията е
+   * потвърдена същата (session 'same') и лобито е синхронизирано (единствената причина за reload остава продължителността
+   * над 120 s). Само състоянието „reloading“ НЕ е основание за reload: при такова решение, спряно от политиката, няма
+   * какво да се презарежда. Невярно при reload преди синхронизация (отваряне/connected), неуспешна синхронизация и смяна
+   * на сесията/процеса.
+   */
+  isReloadHeldAfterConfirmedSync: () => boolean
+  /**
+   * S2А: завършва прекъсването като възстановено (onRecovered), без reload — само ако `isReloadHeldAfterConfirmedSync()`.
+   * true — възстановено; false — нищо не е променено.
+   */
+  recoverHeldReload: () => boolean
 }
 
 type Outage = {
@@ -144,6 +157,8 @@ type Outage = {
   pendingRetryDelayMs: number | null
   /** S1В-2: латчнат режим reconcile (само 'lobby'); false → досегашното поведение. */
   reconcile: boolean
+  /** S2А: решението за reload е взето след успешна синхронизация (сесия 'same' + лоби/стая синхронизирани). */
+  reloadSyncConfirmed: boolean
 }
 
 export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySoftReconnect {
@@ -179,9 +194,10 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
     return true
   }
 
-  function reload(via: OfflineReloadVia, reason: SoftReconnectFailureReason, code?: string): void {
+  function reload(via: OfflineReloadVia, reason: SoftReconnectFailureReason, code?: string, syncConfirmed = false): void {
     if (outage === null || outage.phase === 'reloading') return
     outage.phase = 'reloading'
+    outage.reloadSyncConfirmed = syncConfirmed
     generation += 1
     clearTimers()
     const detail: OfflineReloadDetail = { reason, attempt: outage.attempt, outageMs: deps.now() - outage.startedAt }
@@ -239,7 +255,8 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
           scheduleTransientRetry(reason, undefined, outage.attempt)
           return
         }
-        reload(outcome.via, reason)
+        // S2А: stale след успешна синхронизация (сесия 'same' + лоби синхронизирано) е потвърдено възстановяване.
+        reload(outcome.via, reason, undefined, outcome.via === 'stale' && session === 'same' && lobbySynced === true)
         return
       }
       recovered()
@@ -308,7 +325,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
           scheduleTransientRetry(reason, code, attempt)
           return
         }
-        reload(outcome.via, reason, code)
+        reload(outcome.via, reason, code, outcome.via === 'stale' && session === 'same' && synced)
         return
       }
       recovered()
@@ -365,6 +382,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
         outage = {
           startedAt: deps.now(), context, phase: 'down', attempt: 0, retries: 0, pendingRetryDelayMs: null,
           reconcile: context === 'lobby' && deps.isReconcileEnabled?.() === true,
+          reloadSyncConfirmed: false,
         }
         generation += 1
         if (context === 'active_room') {
@@ -447,5 +465,13 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
       return delayMs
     },
     abandonIfContextLeft,
+    isReloadHeldAfterConfirmedSync() {
+      return outage !== null && outage.phase === 'reloading' && outage.reloadSyncConfirmed
+    },
+    recoverHeldReload() {
+      if (outage === null || outage.phase !== 'reloading' || !outage.reloadSyncConfirmed) return false
+      recovered()
+      return true
+    },
   }
 }

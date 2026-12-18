@@ -664,12 +664,13 @@ await check('[C11] T-RG6/T-NF10 стар сървър (без netFlags) → вс
   const win = { addEventListener: (type: string, fn: (event?: unknown) => void) => listeners.set(type, [...(listeners.get(type) ?? []), fn]), location: { replace: () => {} } }
   const doc = { visibilityState: 'visible' as DocumentVisibilityState, addEventListener: (type: string, fn: (event?: unknown) => void) => listeners.set(`doc:${type}`, [...(listeners.get(`doc:${type}`) ?? []), fn]) }
   const beacons: Array<{ url: string; body: string }> = []
+  const navTimers: Array<() => void> = []
   let beaconMode: 'ok' | 'false' | 'throw' = 'ok'
   const runtime = createNetRecoveryRuntime({
     build: 'b1', getContext: () => 'lobby', getConnState: () => 'o', getApiBaseUrl: () => 'http://api.test', isPageUnloading: () => false, getLayout: () => 'm', isStandalone: () => false,
     buildOfflineReloadUrl, getTransportClient: () => createFakeTransportClient().client, cancelPendingReconnect: () => {},
     env: {
-      document: doc, window: win as never, now: () => 1_800_000_000_000, setTimeout: () => 0, clearNavigationCache: () => null,
+      document: doc, window: win as never, now: () => 1_800_000_000_000, setTimeout: (fn) => { navTimers.push(fn); return 0 }, clearNavigationCache: () => null,
       sendBeacon: (url, body) => { if (beaconMode === 'throw') throw new Error('beacon'); beacons.push({ url, body }); return beaconMode === 'ok' },
       fetchKeepalive: (url, body) => { beacons.push({ url: `fetch:${url}`, body }) },
       createTabPresence: () => createTabPresence({ createChannel: () => null }), storage: () => memoryStorage(),
@@ -688,6 +689,7 @@ await check('[C11] T-RG6/T-NF10 стар сървър (без netFlags) → вс
   beaconMode = 'throw'; assert.doesNotThrow(() => { fire('pagehide') }, 'грешка в sendBeacon не стига до приложението')
   // решенията на ReloadGate: броячите са по контекст
   runtime.reloadGate.request('retry')
+  for (const fn of navTimers.splice(0)) fn() // S2А: reload се отчита, когато навигацията реално тръгва (не при заявката)
   assert.equal(runtime.telemetry.getSummary().c.lb_reloadUser, 1)
   runtime.onLobbyOutageBegin(); runtime.onLobbyOutageBegin(); runtime.onLobbyRecovered(); runtime.onRetryClick()
   const summary = runtime.telemetry.getSummary()

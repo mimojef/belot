@@ -4,12 +4,16 @@
 // монтирано (текущият екран, отвореният чат, чернови, позиция на превъртане), а лентата е отделен корен в
 // document.body с `pointer-events:none` (само бутоните са активни). Без импорти от игри.
 
+import { describeReloadHeld, RELOAD_HELD_TEXT, type ReloadHeldDraft } from './reloadHeldText'
+
 export type LobbyBarView =
   | { kind: 'hidden' }
   /** Сокетът е загубен/не е потвърден; „Опитай отново“ се показва след кратко изчакване. */
   | { kind: 'lost'; retryVisible: boolean; retryBusy: boolean; reloadVisible: boolean }
   /** Сокетът е отворен, чака се синхронизацията (абонаменти + състояние). */
   | { kind: 'syncing'; retryVisible: boolean; retryBusy: boolean; reloadVisible: boolean }
+  /** S2А: политиката спря автоматичния reload; само изричният избор „Презареди страницата“ (`user_confirmed`). `draft` — потвърден ли е записът на черновите. */
+  | { kind: 'reloadHeld'; draft: ReloadHeldDraft }
 
 export type LobbyBarHandlers = {
   onRetry: () => void
@@ -91,8 +95,13 @@ export function createLobbyConnectionBar(handlers: LobbyBarHandlers, options: Lo
     const el = ensureRoot(light)
     el.setAttribute('data-lobby-bar-kind', next.kind)
     const text = doc.createElement('span')
-    text.textContent = LOBBY_BAR_TEXT[next.kind]
+    text.textContent = next.kind === 'reloadHeld' ? describeReloadHeld(next.draft) : LOBBY_BAR_TEXT[next.kind]
     const children: HTMLElement[] = [text]
+    if (next.kind === 'reloadHeld') {
+      children.push(button(RELOAD_HELD_TEXT.reload, 'reload', false, light, handlers.onReload))
+      el.replaceChildren(...children)
+      return
+    }
     if (next.retryVisible) children.push(button(next.retryBusy ? LOBBY_BAR_TEXT.retrying : LOBBY_BAR_TEXT.retry, 'retry', next.retryBusy, light, handlers.onRetry))
     if (next.reloadVisible) children.push(button(LOBBY_BAR_TEXT.reload, 'reload', false, light, handlers.onReload))
     el.replaceChildren(...children)

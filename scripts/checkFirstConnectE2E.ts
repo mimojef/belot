@@ -16,7 +16,7 @@
  *   [N1] недостъпен сървър при boot (само WS) → екран, повторни опити, БЕЗ reload (вкл. health OK); връщане → без reload,
  *        един документ, един жив сокет; началното състояние точно веднъж (по една заявка за сесия/настройки)
  *   [N2] недостъпен сървър (WS + HTTP 502): сесията се възстановява без reload (кешът е изчистен от boot, после наново)
- *   [N3] „Опитай отново“ = изричен опит (не reload); след ≥2 неуспешни → „Презареди страницата“ → точно един reload (via=retry)
+ *   [N3] „Опитай отново“ = изричен опит (не reload); след ≥2 неуспешни → „Презареди страницата“ → точно един reload (via=user_confirmed от S2А)
  *   [N4] `online` → единичен опит през TransportControl, без reload
  *   [N5] гост без cookie: boot със спрян сървър → след връщане cookie-то е гарантирано и сокетът е по-нов от него; без reload
  *   [N6] активна игра на Белот: (а) кратко прекъсване → тих resume като досега, без екран на първото свързване;
@@ -298,7 +298,7 @@ try {
     assert.equal(await maxLive(a), 1)
   })
 
-  await check('[N3] „Опитай отново“ = изричен опит (не reload); след ≥2 неуспешни → „Презареди страницата“ → точно един reload (via=retry)', async () => {
+  await check('[N3] „Опитай отново“ = изричен опит (не reload); след ≥2 неуспешни → „Презареди страницата“ → точно един reload (via=user_confirmed от S2А)', async () => {
     const a = await mk('n3')
     await gotoLobby(a)
     await wait('флаг от сървъра', async () => await flagReceived(a, 100), 15_000)
@@ -320,7 +320,7 @@ try {
     await liveSocketReady(a)
     await settle(1500)
     assert.equal(a.reloads.length, 1)
-    assert.equal(viaOf(a.reloads[0]!), 'retry')
+    assert.equal(viaOf(a.reloads[0]!), 'user_confirmed')
   })
 
   await check('[N4] `online` → единичен опит през TransportControl, без reload (досега: reload via=online)', async () => {

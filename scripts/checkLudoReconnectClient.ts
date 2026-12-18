@@ -217,8 +217,8 @@ await check('[P2] T-LC3 статично: от Ludo контекст health/onli
   // onOpen/onClose решенията
   assert.ok(!forbidden.test(blockAfter("openDecision === 'ludo-resync'").body), 'ludo-resync')
   assert.ok(!forbidden.test(blockAfter("closeDecision === 'ludo-reconnect'").body), 'ludo-reconnect')
-  // единственият reload от Ludo контекст е изричният избор „Презареди страницата“ (reload: → 'retry', ReloadGate)
-  assert.match(main, /reload: \(\) => forceOfflineLobbyReload\('retry'\)/)
+  // единственият reload от Ludo контекст е изричният избор „Презареди страницата“ (reload: → 'user_confirmed' от S2А, ReloadGate)
+  assert.match(main, /reload: \(\) => forceOfflineLobbyReload\('user_confirmed'\)/)
   // reclaim: единственото изпращане е изричният клик в контролера; reconnect слоят няма достъп до него
   const reconnectSources = ['ludoReconnect.ts', 'ludoEndResolve.ts', 'ludoConnectionBar.ts'].map((f) => readFileSync(join(root, 'src/app/network/reconnect', f), 'utf8')).join('\n')
   assert.ok(!/reclaim/i.test(reconnectSources.replace(/\/\/.*$/gm, '')), 'reconnect слоят не знае за ludo_reclaim_request (само коментари)')

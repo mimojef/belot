@@ -1843,6 +1843,14 @@ export type LobbyFlowController = {
   hasActiveLudoParticipantMatch: () => boolean
   /** S1В-2: има неизпратена чернова на лоби чата или личен чат (данни в риск за ReloadGate). */
   hasUnsentDraft: () => boolean
+  /** S2А: незабавен запис на чакащите чернови (преди reload); без ефект върху изпращането или интерфейса. */
+  flushDrafts: () => void
+  /**
+   * S2А: записва чакащите чернови и ги чете ОБРАТНО от хранилището. 'none' — няма неизпратен текст; 'saved' — всеки
+   * неизпратен текст е потвърдено в sessionStorage; 'unconfirmed' — поне един не е (квота, частен режим, над лимита,
+   * непотвърдена сесия, ключ, който не се пази). Само това основание позволява твърдение „запазено“.
+   */
+  confirmDraftsSaved: () => 'none' | 'saved' | 'unconfirmed'
   /** S1Б: състояние на монтирания мач на участник (null — няма/зрител). */
   getActiveLudoMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
   /** S1Б: финален прозорец след потвърден от B3/списък край (без пълен приключил снапшот). */
@@ -26727,6 +26735,17 @@ export function createLobbyFlowController(
     hasActiveLudoParticipantMatch: () => _ludoController !== null && _ludoSpectatorMatchId === null,
     hasUnsentDraft: () => state.lobbyChatDraft.trim() !== ''
       || Object.values(state.chatDraftByFriendshipId).some((draft) => draft.trim() !== ''),
+    flushDrafts: () => { _drafts.flush() },
+    confirmDraftsSaved: () => {
+      _drafts.flush()
+      const unsent: Array<{ kind: 'lobby' | 'personal'; id: string; text: string }> = []
+      if (state.lobbyChatDraft.trim() !== '') unsent.push({ kind: 'lobby', id: LOBBY_DRAFT_ID, text: state.lobbyChatDraft })
+      for (const [friendshipId, text] of Object.entries(state.chatDraftByFriendshipId)) {
+        if (text.trim() !== '') unsent.push({ kind: 'personal', id: friendshipId, text })
+      }
+      if (unsent.length === 0) return 'none'
+      return unsent.every((item) => _drafts.isPersisted(item.kind, item.id, item.text)) ? 'saved' : 'unconfirmed'
+    },
     getActiveLudoMatchInfo: () => (_ludoController !== null && _ludoSpectatorMatchId === null ? _ludoController.getMatchInfo() : null),
     presentLudoConfirmedEnd: (winnerProfileId) => {
       if (_ludoController !== null && _ludoSpectatorMatchId === null) _ludoController.presentConfirmedEnd(winnerProfileId)

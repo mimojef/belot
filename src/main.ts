@@ -132,6 +132,9 @@ import { createLobbySoftReconnect, type ConnectedAuthIdentity, type SoftReconnec
 import { isOtherGameErrorForBelot } from './app/network/serverErrorCorrelation'
 import { createConnectionLivenessMonitor, LIVENESS_IDLE_BEFORE_PING_MS, LIVENESS_PONG_TIMEOUT_MS } from './app/network/createConnectionLivenessMonitor'
 import { createNetRecoveryRuntime } from './app/network/reconnect/netRecoveryRuntime'
+import { isEditableTextFocused } from './app/network/reconnect/reloadDirtyProviders'
+import { describeReloadHeld, type ReloadHeldDraft } from './app/network/reconnect/reloadHeldText'
+import type { ReloadOutcome } from './app/network/reconnect/reloadGate'
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
@@ -585,6 +588,19 @@ let notifyHealthMonitorSocketState: () => void = () => {}
 let showConnectionRecoveringUi: () => void = () => {}
 let showConnectionLostFullScreen: () => void = () => {}
 let hideConnectionRecoveryUi: () => void = () => {}
+// net-recovery S2А (ReloadGate P1, флаг `reloadPolicy`): автоматичният reload е отложен/спрян → потребителят има изричен избор.
+/** „Епоха“ на причината за reload: расте при всяко махане на екрана/лентата за прекъсване (връзката е възстановена по друг път). */
+let reloadReasonEpoch = 0
+/** Политиката не позволи автоматичен reload — потребителят има изричен избор „Презареди страницата“ (reload `user_confirmed`). */
+let reloadConfirmOffered = false
+/** Къде е предложен изборът: неблокираща лента (лоби / „Човече“) или блокиращият екран (първоначално зареждане, самостоятелни страници). */
+let reloadOfferSurface: 'overlay' | 'lobby-bar' | 'ludo-bar' | null = null
+/** Потвърден ли е записът на черновете (четене обратно от sessionStorage) — само при 'saved' текстът твърди „запазено“. */
+let reloadOfferDraft: ReloadHeldDraft = 'none'
+/** >0 по време на ReloadGate.request() от forceOfflineLobbyReload — отложеното решение тогава се обработва от самия него, не от onPendingChange. */
+let reloadRequestDepth = 0
+/** Само премахва екрана и пилюлата за прекъсване (без епоха и без оферта) — задава се от initOfflineOverlay. */
+let removeConnectionRecoveryElements: () => void = () => {}
 let currentAuthSession: AuthSession | null = null
 // S1В-1: сесията от локалния кеш е само за бързо показване — черновете на чата се свързват с профил
 // едва след като сървърът потвърди сесията (/api/auth/me или нов вход). Остава true до края на страницата.
@@ -642,24 +658,117 @@ const SESSION_CACHE_KEY = 'pika_session_cache'
 // идентично на досегашното; единствената разлика са добавените полета ctx/hid/conn/trg/dirty/tabs в адреса).
 function forceOfflineLobbyReload(via: OfflineReloadVia, detail?: OfflineReloadDetail): void {
   if (offlineLobbyReloadScheduled || isPageUnloading) return
-  if (netRecovery.reloadGate.request(via, detail).outcome === 'reload') {
+  let outcome: ReloadOutcome
+  reloadRequestDepth += 1
+  try {
+    outcome = netRecovery.reloadGate.request(via, detail).outcome
+  } finally {
+    reloadRequestDepth -= 1
+  }
+  if (outcome === 'reload') {
     offlineLobbyReloadScheduled = true
     ludoRecoveryRef?.onReloadScheduled() // S1Б: цикълът се затваря (endCycle) и при планиран reload
     lobbyRecoveryRef?.onReloadScheduled() // S1В-2: същото за лоби цикъла
     firstConnectRef?.onReloadScheduled() // S1В-3: и за цикъла на първоначалното свързване
+    return
   }
+  if (outcome === 'suppressed' && (netRecovery.reloadGate.isScheduled() || isPageUnloading)) return // single-flight / страницата си отива — не е решение на политиката
+  onReloadHeldBack()
+}
+
+/**
+ * S2А: възстановяването е потвърдено — сесията е същата и синхронизацията на лобито е приключила успешно (единствената
+ * причина за reload е била продължителността >120 s). Само състоянието „reloading“ не е основание за презареждане:
+ * отложеният reload се отменя, прекъсването завършва като възстановено, а REST данните се опресняват (както при
+ * дълбочина „rest“ на reconcile). Отворен WebSocket сам по себе си НЕ е потвърждение.
+ */
+function cancelHeldReloadAfterConfirmedSync(): boolean {
+  if (!lobbySoftReconnect.isReloadHeldAfterConfirmedSync()) return false
+  netRecovery.reloadGate.cancelPending()
+  if (!lobbySoftReconnect.recoverHeldReload()) return false
+  refreshLobbyRestData()
+  return true
+}
+
+/** Къде да се предложи изборът: неблокираща лента, когато интерфейсът вече е достъпен (лоби/чат, мач на „Човече“); иначе — екранът. */
+function chooseReloadOfferSurface(): 'overlay' | 'lobby-bar' | 'ludo-bar' {
+  // Първоначално зареждане (още няма успешно свързване) и самостоятелни страници: няма достъпен интерфейс → блокиращият екран.
+  if (!hasGameServerConnectedOnce || _isStandaloneDedicatedPath) return 'overlay'
+  const context = getNetRecoveryContext()
+  if (context === 'ludo') return 'ludo-bar'
+  if (context === 'lobby') return 'lobby-bar'
+  return 'overlay'
+}
+
+/** Рисува предложението на избраната повърхност (идемпотентно). */
+function renderReloadOffer(): void {
+  if (!reloadConfirmOffered) return
+  if (reloadOfferSurface === 'lobby-bar') lobbyConnectionBar.render({ kind: 'reloadHeld', draft: reloadOfferDraft })
+  else if (reloadOfferSurface === 'ludo-bar') ludoConnectionBar.render({ kind: 'reloadHeld', draft: reloadOfferDraft })
+}
+
+/** Махa лентите със спрян reload, освен тази на `keep`. */
+function hideHeldReloadBars(keep: 'overlay' | 'lobby-bar' | 'ludo-bar' | null): void {
+  if (keep !== 'lobby-bar' && lobbyConnectionBar.getView().kind === 'reloadHeld') lobbyConnectionBar.render({ kind: 'hidden' })
+  if (keep !== 'ludo-bar' && ludoConnectionBar.getView().kind === 'reloadHeld') ludoConnectionBar.render({ kind: 'hidden' })
+}
+
+/** Маха предложението (възстановено по друг път или reload тръгна). */
+function clearReloadOffer(): void {
+  reloadConfirmOffered = false
+  reloadOfferSurface = null
+  reloadOfferDraft = 'none'
+  hideHeldReloadBars(null)
+}
+
+/**
+ * S2А: ReloadGate (флаг `reloadPolicy`) не позволи автоматичния reload — данни в риск (чернова, пишене, мач, чакалня, глас),
+ * вече направен reload от друг таб или достигнат loop guard. Страницата остава; ако сесията е потвърдена и синхронизацията е
+ * приключила успешно, reload-ът се отменя. Иначе потребителят получава изричен избор „Презареди страницата“ (`user_confirmed`):
+ * в неблокираща лента (лоби/чат/мач на „Човече“) или — при първоначално зареждане — на блокиращия екран. Отложеното решение
+ * се преглежда наново, щом страницата се скрие чиста — но само ако причината още е актуална.
+ */
+function onReloadHeldBack(): void {
+  if (cancelHeldReloadAfterConfirmedSync()) return
+  reloadConfirmOffered = true
+  // Твърдението „запазено“ само при потвърден запис (прочетен обратно); иначе — предупреждение или нищо.
+  reloadOfferDraft = lobby.confirmDraftsSaved()
+  reloadOfferSurface = chooseReloadOfferSurface()
+  hideHeldReloadBars(reloadOfferSurface)
+  if (reloadOfferSurface === 'overlay') {
+    showConnectionLostFullScreen() // идемпотентно: ако екранът вече е показан, само се обновява
+    syncFirstConnectOverlayAction()
+    return
+  }
+  // Лентата замества екрана/пилюлата за прекъсване (без да ги „възстановява“: епохата и решението остават).
+  removeConnectionRecoveryElements()
+  renderReloadOffer()
+}
+
+/**
+ * S2А: още ли е актуална причината за отложен reload. Нужно е неразрешено прекъсване (флагът за reload или активното тихо
+ * прекъсване), КОЕТО НЕ Е потвърдено като възстановено: потвърдена сесия + успешна синхронизация отменят reload-а. Само
+ * състоянието „reloading“ или отворен WebSocket не са основание.
+ */
+function isReloadReasonStillCurrent(): boolean {
+  if (offlineLobbyReloadScheduled || isPageUnloading) return false
+  if (lobbySoftReconnect.isReloadHeldAfterConfirmedSync()) return false
+  return shouldReloadLobbyOnReconnect || lobbySoftReconnect.isOutageActive()
+}
+
+/** Контекстът на страницата за net-recovery (лоби/игра). */
+function getNetRecoveryContext(): 'belot' | 'ludo' | 'svara' | 'lobby' {
+  if (activeRoom.hasActiveRoom()) return 'belot'
+  if (lobby.hasActiveLudoMatch()) return 'ludo'
+  if (isSvaraReconnectContext()) return 'svara'
+  return 'lobby'
 }
 
 // net-recovery S1Φ: netFlags хранилище, ReloadGate-core, регистър на адаптерите, TransportControl и
 // кохортна телеметрия. Пасивно: с всички флагове 0 и без ендпоинт не прави нищо допълнително.
 const netRecovery = createNetRecoveryRuntime({
   build: CURRENT_BUILD_ID,
-  getContext: () => {
-    if (activeRoom.hasActiveRoom()) return 'belot'
-    if (lobby.hasActiveLudoMatch()) return 'ludo'
-    if (isSvaraReconnectContext()) return 'svara'
-    return 'lobby'
-  },
+  getContext: getNetRecoveryContext,
   getConnState: () => {
     const state = client.getConnectionInfo().state
     return state === 'open' ? 'o' : state === 'connecting' ? 'c' : 'x'
@@ -671,7 +780,23 @@ const netRecovery = createNetRecoveryRuntime({
   buildOfflineReloadUrl,
   getTransportClient: () => client,
   cancelPendingReconnect: clearReconnectTimer,
+  // S2А (ReloadGate P1; без ефект при изключен `reloadPolicy`): отложен reload се изпълнява само ако причината още е актуална.
+  getReasonEpoch: () => reloadReasonEpoch,
+  isReasonCurrent: () => isReloadReasonStillCurrent(),
+  saveBeforeReload: () => lobby.flushDrafts(),
+  // Друг таб е презаредил в последния момент → тук нищо не се презарежда: свалят се флаговете за „насрочен reload“.
+  onReloadAborted: () => { offlineLobbyReloadScheduled = false },
+  // Решението е (пак) отложено — и когато това стане в последния момент (друг таб) — потребителят получава изричния избор.
+  // (само извън самата заявка — там решението го обработва forceOfflineLobbyReload; тук: преглед/отказ в последния момент.)
+  onReloadPendingChange: (pending) => { if (pending !== null && reloadRequestDepth === 0) onReloadHeldBack() },
 })
+
+// S2А: доставчици на „dirty“ за ReloadGate P1. Белот и Свара не регистрират нищо (политиката ги пропуска по контекст).
+netRecovery.dirtyProviders.register({ id: 'chat_draft', isDirty: () => lobby.hasUnsentDraft() })
+netRecovery.dirtyProviders.register({ id: 'composer_focus', isDirty: () => isEditableTextFocused(document) })
+netRecovery.dirtyProviders.register({ id: 'ludo_match', isDirty: () => lobby.hasActiveLudoMatch() })
+netRecovery.dirtyProviders.register({ id: 'private_room_waiting', isDirty: () => lobby.getMyPrivateRoom() !== null })
+netRecovery.dirtyProviders.register({ id: 'voice_active', isDirty: () => voiceController !== null && isInVoice(voiceController.getSnapshot()) })
 
 // S1В-2: общият латч на клас A флаговете е един и не е броячен — Ludo и лоби цикълът го делят през `cycleOwners`
 // (endCycle() само когато и последният собственик е приключил).
@@ -8822,7 +8947,8 @@ netRecovery.flags.subscribe(() => { try { syncLudoLivenessMonitor() } catch { /*
 
 const ludoConnectionBar = createLudoConnectionBar({
   onRetry: () => { netRecovery.onRetryClick(); ludoRecoveryRef?.retryClick() },
-  onReload: () => { ludoRecoveryRef?.reloadClick() },
+  // S2А: при спрян автоматичен reload лентата има само изричния избор (`user_confirmed`); иначе — досегашният път на адаптера.
+  onReload: () => { if (reloadConfirmOffered && reloadOfferSurface === 'ludo-bar') forceOfflineLobbyReload('user_confirmed'); else ludoRecoveryRef?.reloadClick() },
   onRecheck: () => { ludoRecoveryRef?.recheckClick() },
   onExitToList: () => { ludoRecoveryRef?.exitClick() },
 })
@@ -8851,19 +8977,33 @@ ludoRecoveryRef = createLudoReconnect({
   presentConfirmedEnd: (winnerProfileId) => lobby.presentLudoConfirmedEnd(winnerProfileId),
   exitToGames: () => lobby.exitLudoMatchLocally(),
   reconnectNow: (reason) => netRecovery.transport.reconnectNow(reason),
-  // Изричният избор „Презареди страницата“ — единственият reload от Ludo контекст (минава през ReloadGate).
-  reload: () => forceOfflineLobbyReload('retry'),
+  // Изричният избор „Презареди страницата“ — единственият reload от Ludo контекст (минава през ReloadGate; S2А: `user_confirmed`).
+  reload: () => forceOfflineLobbyReload('user_confirmed'),
   isSocketOpen: () => client.isConnected(),
-  renderBar: (view) => ludoConnectionBar.render(view),
+  // S2А: докато е предложен избор за reload, лентата на адаптера не го презаписва.
+  renderBar: (view) => { if (reloadConfirmOffered && reloadOfferSurface === 'ludo-bar') return; ludoConnectionBar.render(view) },
   onOutageBegin: () => netRecovery.onLudoOutageBegin(),
   onRecovered: () => netRecovery.onLudoRecovered(),
 })
 netRecovery.adapters.register(ludoRecoveryRef.adapter)
 
+/**
+ * REST данните, които WS синхронизацията не покрива (профил/баланс, броячи на мисии/награди/поддръжка, покани за партньор).
+ * Само заявки — без reload. Ползва се от дълбочина „rest“ на reconcile (S1В-2) и при отменен отложен reload (S2А).
+ */
+function refreshLobbyRestData(): void {
+  refreshAuthSessionInBackground()
+  lobby.refreshMissionsCount()
+  lobby.refreshDailyRewardsStatus()
+  lobby.refreshSupportUnread()
+  void lobby.refreshPendingTournamentPartnerInvites().catch(() => { /* опресняването е по възможност */ })
+}
+
 // S1В-2: Lobby ReconnectAdapter + неблокираща лента. С двата флага на 0 (по подразбиране) цикъл не се започва.
 const lobbyConnectionBar = createLobbyConnectionBar({
   onRetry: () => { netRecovery.onRetryClick(); lobbyRecoveryRef?.retryClick() },
-  onReload: () => { lobbyRecoveryRef?.reloadClick() },
+  // S2А: при спрян автоматичен reload лентата има само изричния избор (`user_confirmed`); иначе — досегашният път на адаптера.
+  onReload: () => { if (reloadConfirmOffered && reloadOfferSurface === 'lobby-bar') forceOfflineLobbyReload('user_confirmed'); else lobbyRecoveryRef?.reloadClick() },
 }, { isLight: () => isPhoneLayoutViewport() })
 lobbyRecoveryRef = createLobbyReconnect({
   flags: cycleOwners.forOwner('lobby'),
@@ -8874,18 +9014,12 @@ lobbyRecoveryRef = createLobbyReconnect({
   getLastEvidenceAt: () => client.getLastServerMessageAt(),
   isSocketOpen: () => client.isConnected(),
   reconnectNow: (reason) => netRecovery.transport.reconnectNow(reason),
-  // Изричният избор „Презареди страницата“ (след ≥2 неуспешни опита) — минава през ReloadGate.
-  reload: () => forceOfflineLobbyReload('retry'),
-  renderBar: (view) => lobbyConnectionBar.render(view),
+  // Изричният избор „Презареди страницата“ (след ≥2 неуспешни опита) — минава през ReloadGate (S2А: `user_confirmed`).
+  reload: () => forceOfflineLobbyReload('user_confirmed'),
+  renderBar: (view) => { if (reloadConfirmOffered && reloadOfferSurface === 'lobby-bar') return; lobbyConnectionBar.render(view) },
   hasUnsentDraft: () => lobby.hasUnsentDraft(),
   // Дълбочина „rest“ (отсъствие ≥120 s): REST данните, които WS синхронизацията не покрива. Само заявки — без reload.
-  refreshRest: () => {
-    refreshAuthSessionInBackground()
-    lobby.refreshMissionsCount()
-    lobby.refreshDailyRewardsStatus()
-    lobby.refreshSupportUnread()
-    void lobby.refreshPendingTournamentPartnerInvites().catch(() => { /* опресняването е по възможност */ })
-  },
+  refreshRest: () => refreshLobbyRestData(),
   // Дълбочина „build“ (отсъствие ≥30 мин): само искане за проверка за нова версия (прилагането си остава на PWA координатора).
   checkBuild: () => requestPwaUpdateCheckAndRetryApply(),
 })
@@ -8896,8 +9030,8 @@ netRecovery.adapters.register(lobbyRecoveryRef.adapter)
 firstConnectRef = createFirstConnect({
   flags: cycleOwners.forOwner('firstConnect'),
   reconnectNow: (reason) => netRecovery.transport.reconnectNow(reason),
-  // След ≥2 неуспешни изрични опита бутонът предлага „Презареди страницата“ (минава през ReloadGate).
-  reload: () => forceOfflineLobbyReload('retry'),
+  // След ≥2 неуспешни изрични опита бутонът предлага „Презареди страницата“ (минава през ReloadGate; S2А: `user_confirmed`).
+  reload: () => forceOfflineLobbyReload('user_confirmed'),
   // Връщане от Stripe / чакаща поръчка за персонализация: boot стъпките им зависят от сесията и не се повтарят без reload
   // (адресът вече е изчистен от параметрите) → досегашният защитен път, без промени във финансовата логика.
   isStripeSensitivePage: () => isStripePaymentReturn || getPendingProfileCustomizationCheckout() !== null,
@@ -11626,7 +11760,7 @@ void loadGuestTrialStatus().finally(() => {
         <div style="display:flex;flex-direction:column;align-items:center;gap:14px;width:100%;max-width:320px;">
           <div data-offline-logo-slot="1" style="margin-bottom:10px;"></div>
           <h1 data-offline-title="1" style="font-size:22px;font-weight:800;margin:0;color:#17233C;"></h1>
-          <p style="font-size:15px;font-weight:500;color:#667085;line-height:1.5;margin:0;">${OFFLINE_SCREEN_TEXT}</p>
+          <p data-offline-text="1" style="font-size:15px;font-weight:500;color:#667085;line-height:1.5;margin:0;">${OFFLINE_SCREEN_TEXT}</p>
           <button id="offline-retry-btn" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" style="
             margin-top:10px;width:100%;max-width:260px;height:48px;padding:0 28px;border:0;border-radius:8px;
             color:#FFFFFF;font-family:inherit;font-size:15px;font-weight:800;cursor:pointer;
@@ -11647,7 +11781,7 @@ void loadGuestTrialStatus().finally(() => {
       el.innerHTML = `
         <div style="font-size:64px;line-height:1;opacity:0.6;">📡</div>
         <h1 data-offline-title="1" style="font-size:22px;font-weight:900;margin:0;"></h1>
-        <p style="font-size:15px;font-weight:600;color:rgba(255,255,255,0.54);max-width:300px;line-height:1.5;margin:0;">${OFFLINE_SCREEN_TEXT}</p>
+        <p data-offline-text="1" style="font-size:15px;font-weight:600;color:rgba(255,255,255,0.54);max-width:300px;line-height:1.5;margin:0;">${OFFLINE_SCREEN_TEXT}</p>
         <button id="offline-retry-btn" style="
           margin-top:8px;height:48px;padding:0 28px;border:0;border-radius:10px;
           background:linear-gradient(180deg,#f4c95b 0%,#c98f13 100%);
@@ -11662,12 +11796,24 @@ void loadGuestTrialStatus().finally(() => {
     updateFirstConnectOverlayAction()
   }
 
-  /** S1В-3: след ≥2 неуспешни изрични опита в цикъл на първоначално свързване бутонът предлага презареждане (ReloadGate). */
+  /**
+   * Бутонът на екрана: „Презареди страницата“ при (а) S1В-3 — ≥2 неуспешни изрични опита в цикъл на първоначално свързване или
+   * (б) S2А — политиката не позволи автоматичния reload (данни в риск / друг таб / loop guard). Иначе — „Опитай отново“.
+   */
   function updateFirstConnectOverlayAction(): void {
-    const button = overlayEl?.querySelector<HTMLElement>('#offline-retry-btn')
-    if (!button) return
-    const label = firstConnectRef?.isReloadOffered() === true ? 'Презареди страницата' : 'Опитай отново'
-    if (button.textContent !== label) button.textContent = label
+    if (overlayEl === null) return
+    const offered = firstConnectRef?.isReloadOffered() === true || reloadConfirmOffered
+    const button = overlayEl.querySelector<HTMLElement>('#offline-retry-btn')
+    if (button) {
+      const label = offered ? 'Презареди страницата' : 'Опитай отново'
+      if (button.textContent !== label) button.textContent = label
+    }
+    // S2А: при спрян автоматичен reload — текстът твърди „запазено“ само при потвърден запис (прочетен обратно).
+    const text = overlayEl.querySelector<HTMLElement>('[data-offline-text="1"]')
+    if (text) {
+      const wanted = reloadConfirmOffered ? describeReloadHeld(reloadOfferDraft) : OFFLINE_SCREEN_TEXT
+      if (text.textContent !== wanted) text.textContent = wanted
+    }
   }
   syncFirstConnectOverlayAction = updateFirstConnectOverlayAction
 
@@ -11692,6 +11838,17 @@ void loadGuestTrialStatus().finally(() => {
   function hideOfflineOverlay(): void {
     overlayEl?.remove()
     overlayEl = null
+    // S2А: екранът за прекъсване се маха (връзката е възстановена по друг път) → отложеният reload вече не е актуален.
+    reloadReasonEpoch += 1
+    clearReloadOffer()
+  }
+
+  /** S2А: само визуалното махане на екрана и пилюлата (неблокиращата лента ги замества) — без епоха и без отмяна на предложението. */
+  removeConnectionRecoveryElements = () => {
+    overlayEl?.remove()
+    overlayEl = null
+    bannerEl?.remove()
+    bannerEl = null
   }
 
   hideOfflineConnectionOverlay = hideOfflineOverlay
@@ -11845,6 +12002,12 @@ void loadGuestTrialStatus().finally(() => {
 
   function hardReload(via: OfflineReloadVia): void {
     if (via === 'retry') netRecovery.onRetryClick()
+    // S2А: политиката спря автоматичния reload и бутонът вече е „Презареди страницата“ → кликът е изричното потвърждение
+    // (`user_confirmed`; не е досегашният автоматичен `retry`) — не се спира от dirty, loop guard или lease.
+    if (via === 'retry' && reloadConfirmOffered) {
+      forceOfflineLobbyReload('user_confirmed')
+      return
+    }
     // S1В-3 (firstConnectNoReload): „Опитай отново“ при първоначално свързване е изричен опит (TransportControl), не reload;
     // след ≥2 неуспешни — „Презареди страницата“ през ReloadGate (вътре в модула).
     if (via === 'retry' && firstConnectRef?.isCycleActive() === true) {
