@@ -562,6 +562,9 @@ let showConnectionRecoveringUi: () => void = () => {}
 let showConnectionLostFullScreen: () => void = () => {}
 let hideConnectionRecoveryUi: () => void = () => {}
 let currentAuthSession: AuthSession | null = null
+// S1В-1: сесията от локалния кеш е само за бързо показване — черновете на чата се свързват с профил
+// едва след като сървърът потвърди сесията (/api/auth/me или нов вход). Остава true до края на страницата.
+let isAuthSessionServerConfirmed = false
 // Гласов чат (Етап 3) — един controller за цялото приложение. Създава се
 // преди WS клиента (виж createAppVoiceController); до тогава куките са no-op.
 let voiceController: VoiceController | null = null
@@ -1016,6 +1019,7 @@ async function loadAuthSession(): Promise<void> {
     })
     const data = await readAuthResponse(response)
     currentAuthSession = data.ok ? data.session ?? null : null
+    isAuthSessionServerConfirmed = true
     if (currentAuthSession !== null) {
       saveSessionCache(currentAuthSession)
     } else {
@@ -1052,6 +1056,7 @@ async function loadAuthSession(): Promise<void> {
  */
 async function applyNewAuthSession(session: AuthSession, isNewRegistration: boolean): Promise<void> {
   currentAuthSession = session
+  isAuthSessionServerConfirmed = true
   saveSessionCache(currentAuthSession)
   // Маркерът е module-level state, не е обвързан с конкретен профил — нова
   // сесия не трябва да наследи "pending" от преди (напр. предишен профил в
@@ -7668,6 +7673,7 @@ lobby = createLobbyFlowController({
     client.unsubscribeTopicsDirectory()
   },
   getAuthSession: () => currentAuthSession,
+  isAuthSessionConfirmed: () => isAuthSessionServerConfirmed,
   getIsInGame: () => activeRoom.hasActiveRoom(),
   getIsCoinRewardOverlayActive: () => isStripeCoinRewardOverlayActive,
   onShowInGameProfileAccessBlockPopup: (profileId, code) => activeRoom.showProfileAccessBlockPopup(profileId, code),

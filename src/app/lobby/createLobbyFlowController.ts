@@ -29,6 +29,13 @@ import { setPublicInfoPageLoadListener } from './publicInfoPagesLazy'
 import { LUDO_GAME_SCREEN_Z_INDEX } from '../games/ludo/ludoLayerHierarchy'
 import { createLudoBackGuard } from '../games/ludo/ludoBackGuard'
 import {
+  LOBBY_DRAFT_ID,
+  attachDraftLifecycle,
+  createBrowserDraftEnv,
+  createDraftStore,
+  type DraftSendTicket,
+} from '../drafts/draftStore'
+import {
   MATCHMAKING_COUNTDOWN_PENDING_TEXT,
   formatMatchmakingCountdown,
   renderMatchmakingRoomScreen,
@@ -517,6 +524,11 @@ export type CreateLobbyFlowControllerOptions = {
   onGuestTrialLoginClick?: () => void
   tryUnlockDocumentAudio?: () => void
   getAuthSession?: () => LobbyAuthSession | null
+  /**
+   * S1В-1: `false` докато сесията е само от локалния кеш и още не е потвърдена от сървъра —
+   * черновите не се четат/пишат за неудостоверен профил (A§9.3). По подразбиране (липсва) — потвърдена.
+   */
+  isAuthSessionConfirmed?: () => boolean
   getSignupBonusYellowCoins?: () => number
   getProfileNameChangePrice?: () => number
   getOnlinePlayersCount?: () => number
@@ -3838,6 +3850,13 @@ export function createLobbyFlowController(
   options: CreateLobbyFlowControllerOptions,
 ): LobbyFlowController {
   const state = createInitialState()
+  // S1В-1: чернови на личния и лоби чата (sessionStorage; профилът е от потвърдената сесия).
+  const _drafts = createDraftStore(createBrowserDraftEnv(() => {
+    if (options.isAuthSessionConfirmed?.() === false) return null
+    return options.getAuthSession?.()?.profile?.profileId ?? null
+  }))
+  let _lobbyDraftHydratedGeneration = -1
+  let _lobbyChatSendTicket: { requestId: string; ticket: DraftSendTicket | null } | null = null
   // Глобалните известия за частната маса (syncPrivateRoomNoticeHost) — тук,
   // преди първия render(), за да няма TDZ при ранен render по време на init.
   let privateRoomNoticeHostEl: HTMLElement | null = null
@@ -3873,6 +3892,8 @@ export function createLobbyFlowController(
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushActiveTopicThreadSeen()
     })
+    // S1В-1: принудителен запис на чакащите чернови при pagehide / скриване на страницата.
+    attachDraftLifecycle(_drafts, window, document)
   }
   state.privateRoomInGameNotificationsEnabled = options.initialPrivateRoomInGameNotificationsEnabled ?? true
   state.privateRoomCreatedSoundEnabled = options.initialPrivateRoomCreatedSoundEnabled ?? true
@@ -7943,7 +7964,9 @@ export function createLobbyFlowController(
         // Нарочно без render(): чист локален state update, докато потребителят пише.
         // Браузърът пази фокуса/каретата в живия <input> без нужда от re-render;
         // state само служи като "чернова backup", ползван при следващ фонов re-render.
+        syncDraftSession()
         state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: draft }
+        if (friendshipId !== PENDING_VIP_DM_UPLOAD_KEY) _drafts.setText('personal', friendshipId, draft)
       },
       onChatImageSelect: (friendshipId, file) => {
         selectChatImage(friendshipId, file)
@@ -19003,6 +19026,7 @@ export function createLobbyFlowController(
     // преди да стигне дотук, за да не презапише по-нов разговор с остаряла заявка.
     state.activeChatRequestGeneration += 1
     state.activeChatFriendshipId = friendshipId
+    restorePersonalDraft(friendshipId)
     if (state.currentScreen === 'topics' && state.topicsMode === 'personal') {
       state.topicsPersonalView = 'conversation'
     }
@@ -19683,6 +19707,9 @@ export function createLobbyFlowController(
       return
     }
 
+    // S1В-1: версията на черновата към момента на изпращането (изчиства се САМО тя при успех).
+    syncDraftSession()
+    const draftTicket = _drafts.beginSend('personal', friendshipId)
     const previousInput = options.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       `[data-lobby-chat-form="${selectorEscape(friendshipId)}"] [data-lobby-chat-message-input="1"]`,
     )
@@ -19735,7 +19762,13 @@ export function createLobbyFlowController(
 
     // Изчистваме черновата и избраната снимка едва тук — след потвърден
     // успех от сървъра.
-    state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    // S1В-1: изпратената версия се маха; по-нов текст, написан междувременно, ОСТАВА;
+    // смяна на профил по време на изпращането („stale“) → нито полето, нито хранилището се пипат.
+    syncDraftSession()
+    const draftOutcome = draftTicket === null ? 'cleared' : _drafts.completeSend(draftTicket, 'ok')
+    if (draftOutcome === 'cleared') {
+      state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    }
     clearChatPendingImage(friendshipId)
     // Разговор е изтрит, докато заявката е била в движение — историята в
     // отговора може да е отпреди изтриването; взимаме свежото състояние.
@@ -21529,8 +21562,64 @@ export function createLobbyFlowController(
     sync.done(true)
   }
 
+  // ── S1В-1: чернови на личния и лоби чата (sessionStorage) ─────────────────────────────
+  function restorePersonalDraftNow(friendshipId: string): void {
+    if (friendshipId === PENDING_VIP_DM_UPLOAD_KEY) return
+    if ((state.chatDraftByFriendshipId[friendshipId] ?? '') !== '') return
+    // Само разговор на ТЕКУЩИЯ профил (списъкът е зареден от сървъра за тази сесия).
+    if (!state.chatConversations.some((conversation) => conversation.friendshipId === friendshipId)) return
+    const restored = _drafts.restore('personal', friendshipId)
+    if (restored !== null) state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: restored }
+  }
+
+  function restorePersonalDraft(friendshipId: string): void {
+    syncDraftSession()
+    restorePersonalDraftNow(friendshipId)
+  }
+
+  /**
+   * Сверява профила на сесията (вика се при всеки render и преди работа с чернови). При смяна/изход
+   * черновите в паметта се изчистват, чакащото изпращане на лоби чата се анулира (закъснял отговор не
+   * пипа новия профил). При нов профил лениво се възстановява лоби черновата и отвореният разговор.
+   */
+  function syncDraftSession(): void {
+    const change = _drafts.syncSession()
+    if (change.changed && change.previousProfileId !== null) {
+      state.chatDraftByFriendshipId = {}
+      state.lobbyChatDraft = ''
+      state.lobbyChatSending = false
+      state.lobbyChatPendingRequestId = null
+      _lobbyChatSendTicket = null
+      clearLiveDraftInputs()
+    }
+    if (change.profileId !== null && _lobbyDraftHydratedGeneration !== _drafts.generation) {
+      _lobbyDraftHydratedGeneration = _drafts.generation
+      if (state.lobbyChatDraft === '') {
+        const restored = _drafts.restore('lobby', LOBBY_DRAFT_ID)
+        if (restored !== null) state.lobbyChatDraft = restored
+      }
+      if (state.activeChatFriendshipId !== null) restorePersonalDraftNow(state.activeChatFriendshipId)
+    }
+  }
+
+  /**
+   * Живите полета може да са същите DOM елементи и след смяна на профил (рендерът не ги заменя, когато
+   * HTML-ът е идентичен) — написаното от стария профил не бива да остане видимо/да влезе в чернова на новия.
+   */
+  function clearLiveDraftInputs(): void {
+    options.root
+      .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-lobby-livechat-input="1"], [data-lobby-chat-message-input="1"]')
+      .forEach((element) => {
+        if (element.value === '') return
+        element.value = ''
+        if (element instanceof HTMLTextAreaElement) element.style.height = ''
+      })
+  }
+
   function updateLobbyChatDraft(value: string): void {
+    syncDraftSession()
     state.lobbyChatDraft = value
+    _drafts.setText('lobby', LOBBY_DRAFT_ID, value)
   }
 
   function setLobbyChatFullscreen(value: boolean): void {
@@ -21559,6 +21648,10 @@ export function createLobbyFlowController(
     }
 
     const requestId = `lc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    // S1В-1: версията на черновата към момента на изпращането; успехът (lobby_chat_message със същия
+    // requestId) изчиства само нея, а не по-нов текст, написан междувременно.
+    syncDraftSession()
+    _lobbyChatSendTicket = { requestId, ticket: _drafts.beginSend('lobby', LOBBY_DRAFT_ID) }
     state.lobbyChatSending = true
     state.lobbyChatErrorText = null
     state.lobbyChatPendingRequestId = requestId
@@ -21602,6 +21695,7 @@ export function createLobbyFlowController(
   })
 
   function render(): void {
+    syncDraftSession()
     options.onBeforeRender?.()
     // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
     // рендер (напускането на страницата на Свара минава оттук).
@@ -22909,6 +23003,8 @@ export function createLobbyFlowController(
   }
 
   function resetToLobby(): void {
+    // S1В-1: logout/login минават оттук — черновите на предишния профил се изчистват/анулират първи.
+    syncDraftSession()
     switchToLobby()
     // resetToLobby() се вика и на logout, и на login/register success (виж
     // main.ts) — единствената обща точка за двете. Изчиства stale gift
@@ -24303,6 +24399,8 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_message') {
+      // S1В-1: смяна/изход на профил анулира чакащото изпращане → закъснял отговор не пипа новия профил.
+      syncDraftSession()
       const alreadyHave = state.lobbyChatMessages.some((m) => m.messageId === message.messageId)
       if (!alreadyHave) {
         state.lobbyChatMessages = [
@@ -24323,7 +24421,11 @@ export function createLobbyFlowController(
       }
 
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
-        state.lobbyChatDraft = ''
+        const sendTicket = _lobbyChatSendTicket?.requestId === message.requestId ? _lobbyChatSendTicket.ticket : null
+        _lobbyChatSendTicket = null
+        const draftOutcome = sendTicket === null ? 'cleared' : _drafts.completeSend(sendTicket, 'ok')
+        // „newer“: потребителят е написал нов текст по време на изпращането → остава; „stale“: друг профил → не се пипа.
+        if (draftOutcome === 'cleared') state.lobbyChatDraft = ''
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
         state.lobbyChatErrorText = null
@@ -24340,7 +24442,12 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_error') {
+      syncDraftSession()
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
+        if (_lobbyChatSendTicket?.requestId === message.requestId) {
+          if (_lobbyChatSendTicket.ticket !== null) _drafts.completeSend(_lobbyChatSendTicket.ticket, 'failed') // черновата остава
+          _lobbyChatSendTicket = null
+        }
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
       }

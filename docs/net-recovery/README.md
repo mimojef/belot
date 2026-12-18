@@ -1,7 +1,7 @@
 # Net-recovery — надеждно възстановяване на връзката
 
-Версия 1.2 · 18.12.2026 · Етап 0 (документация) + S1А-1 (сървърна диагностика) + S1А-2 (Ludo Back guard)
-Branch `v2-clean-architecture` · базов commit `e67c0e56`; S1А-1 = `8f79d5d9`; S1А-2 = commit `fix(ludo): guard system back against unintended forfeit`
+Версия 1.3 · 18.12.2026 · Етап 0 (документация) + S1А-1 (сървърна диагностика) + S1А-2 (Ludo Back guard) + S1В-1 (чернови в чата)
+Branch `v2-clean-architecture` · базов commit `e67c0e56`; S1А-1 = `8f79d5d9`; S1А-2 = commit `fix(ludo): guard system back against unintended forfeit`; S1В-1 = commit `feat(chat): persist profile-scoped chat drafts`
 
 Програма за поправка на ненужните презареждания, загубата на активна игра на „Не се сърди човече“
 и загубата на неизпратен текст при прекъсване на връзката. Документите са **единственият източник
@@ -44,6 +44,7 @@ Nginx · `feature/domino` · `feature/shop-promotions`. Не се въвежда
 | Е0 — документация | **одобрена 18.12.2026** |
 | S1А-1 — Ludo диагностика | **завършен и одобрен (18.12.2026)**, push-нат, без deploy; 35/0 + свързани проверки и `tsc` без грешки; остаряла проверка `checkLudoAuthoritativeRuntime` (мач без `matchId`) — заварена, не е пипана (PLAN §2, S1А-1) |
 | S1А-2 — Ludo Back guard (D1) | **завършен и одобрен (18.12.2026)**, push-нат, **без deploy**; без флаг; `checkLudoBackGuard` 18/0, `checkLudoBackGuardReal` 17/0 (B1–B17), `tsc` и `vite build` без грешки; девет заварени провала на чист `8f79d5d9` (PLAN §2, S1А-2). **Преди production deploy на G1 са задължителни ръчни проверки на реален Android и iOS** (PLAN §3.5, T-BG13) — не са изпълнени |
+| S1В-1 — Чернови в чата | **завършен и одобрен (18.12.2026)**, push-нат, **без deploy**; без флаг, не чете `netFlags`; `checkDraftStore` 14/0 (U1–U14), `checkChatDraftPersistence` 15/0 (E1–E15), свързани чат проверки зелени, `tsc` и `vite build` без грешки; заварено: `checkAllChatTypingStability` (идентично на чист HEAD `0995111b`). Ограничения и непуснати проверки — PLAN §2, S1В-1 |
 | Всички останали | не са започнати |
 
 **Задължително за следващите етапи:** S1Б носи проверка **T-LC11** (изпуснат `end_ack` при soft reconnect без reload и възстановяване на вече приключил мач; дефект **D14**, INCIDENT §5) — не е поправен в S1А-2.

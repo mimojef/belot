@@ -77,9 +77,33 @@
 - **Известни наблюдения (не са поправяни):** Back в чакаща маса напуска масата без потвърждение (`leave_ludo_room`, непроменено); при затворен WS потвърждението може да остане на „Напускане...“ до reconnect/reload (`send()` изпуска кадъра); след мач навигацията на лобито добавя заварени записи в историята (общата дължина е както преди S1А-2); аналитика — всеки Back дава едно `back_forward`, а `replaceState` след мача не се брои като `spa`; **D14** (виж INCIDENT §5) — за S1Б (T-LC11).
 
 ### S1В-1 — Чернови (независима функционалност; без флаг)
+- **Статус:** **завършен и одобрен (18.12.2026)**; commit `feat(chat): persist profile-scoped chat drafts`; push-нат в `origin/v2-clean-architecture`; **без deploy**. Без флаг; не чете `netFlags`. Сървърът, чат протоколът и базата не са променяни.
 - **Обхват:** `src/app/drafts/draftStore.ts` + свързване на личен и лоби чат (A§9.3). **Не зависи от `netFlags`**; работи независимо от всички reconnect механизми.
+- **Реализация:**
+  - `draftStore.ts` (нов, **без импорти**; среда се инжектира: `getProfileId`, `getStorage`, `now`, `timers`) — `createDraftStore`, `attachDraftLifecycle`, `createBrowserDraftEnv`. Ключ `pika.draft.v1:{enc(profileId)}:{personal|lobby}:{enc(id)}`, стойност само `{t, at}`; лоби чатът ползва константно `id = 'lobby'`.
+  - **Лимити:** TTL 24 ч (изтекъл или от бъдещето >60 с запис се изтрива при четене); ≤4096 B сериализирана стойност (над лимита не се пише и старият запис се маха); ≤20 записа на профил (изхвърля се най-старият по `at`); при квота — изхвърля още и повтаря веднъж, иначе ключът се маха тихо; празен/само интервали текст маха ключа веднага. Всеки достъп до `sessionStorage` е в `try/catch`.
+  - **Запис:** debounce 400 ms; принудителен flush при `pagehide` и `visibilitychange → hidden`. Възстановяването не пише и **никога не изпраща**.
+  - **Версии и поколения:** `version` на слот расте при всяка редакция, `generation` — при смяна на профил. `beginSend` дава билет; `completeSend(билет, 'ok'|'failed')` връща `cleared` (изчиства само изпратената версия), `newer` (по-нов текст остава), `kept` (неуспех) или `stale` (друг профил/поколение — игнорира се изцяло).
+  - **Профил:** `syncSession()` сравнява текущия профил при всяко извикване; при смяна/изход отменя таймерите, изчиства слотовете, трие записите на предишния профил и **на всички други профили**. Профилът се чете **само от сървърно потвърдена сесия** (`isAuthSessionServerConfirmed` в `main.ts`, опция `isAuthSessionConfirmed` на лоби контролера); кеширана, непотвърдена сесия не чете и не пише чернови.
+  - **Свързване (`createLobbyFlowController.ts`, +111/−2; `main.ts`, +6):** личен чат — възстановяване при `openChatConversation`, запис при `onChatDraftChange`, билет в `sendChatMessage`; лоби чат — `updateLobbyChatDraft`, билет по `requestId` в `submitLobbyChatMessage`, завършване в `lobby_chat_message`/`lobby_chat_error`. `render()` и `resetToLobby()` (общата точка на изход/вход) викат `syncDraftSession()`; при смяна на профил живите полета се нулират изрично (DOM елементът не се подменя, когато HTML-ът е същият). `PENDING_VIP_DM` ключът не се пази.
+  - Файлове: `src/app/drafts/draftStore.ts` (нов), `createLobbyFlowController.ts`, `main.ts`; проверки `scripts/checkDraftStore.ts`, `scripts/checkChatDraftPersistence.ts`, `scripts/fixtures/chatDraftPersistenceHarness.{ts,html}`.
 - **Приемане:** reload възстановява черновата на същия разговор за същия профил; друг профил не вижда нищо; успешно изпращане я изчиства; **закъснял callback не изтрива по-нова чернова**; смяна/изход на профил по време на изпращане не пише и не трие в чужд профил; квота/частен режим → без грешка и без промяна на сегашното поведение.
-- **Тестове:** T-DR1…T-DR12.
+- **Тестове:** T-DR1…T-DR12 — T-DR3…T-DR12 в `checkDraftStore` (U1–U14; T-DR12 е статична проверка, че модулът няма импорти и флагове), T-DR1, T-DR2 и T-DR4…T-DR11 и в браузър (`checkChatDraftPersistence`, E1–E15). T-RC10 е покрит от U/E (закъснели callback-и на личен и лоби чат).
+- **Окончателни резултати (18.12.2026):**
+  - `tsc` клиент — без грешки; `vite build` — успешен. Сървърът не е променян → сървърен `tsc` не е пускан.
+  - `checkDraftStore` (unit, U1–U14) — **14/0**.
+  - `checkChatDraftPersistence` (реалният лоби контролер + реален `sessionStorage` + Chromium; E1–E15: reload с неизпратен текст, превключване на разговори, смяна на профил, logout с чакащ debounce, закъснели callback-и, успешно/неуспешно изпращане, нов текст по време на изпращане, няколко таба, TTL и лимит 20, недостъпен/пълен/повреден `sessionStorage`, непотвърдена сесия, само `{t, at}`, мобилен layout, без JS грешки) — **15/0**.
+  - Свързани чат проверки: `checkChatDraftPreserved` 22/0, `checkChatSendRefocus` 11/0, `checkMultilineChatComposers` 45/0.
+  - `checkAllChatTypingStability` — **заварен провал**: 3 × FAIL за лоби чата (полето е `readonly` за роля извън екипа) и `TypeError 'filter'`; **идентично на чист `0995111b`** (изолирано копие на HEAD преди S1В-1). Личният чат в същата проверка минава. Не е пипан.
+  - Широкият пакет от §3.3 (Ludo/reconnect) **не е пускан** за S1В-1: сървърът и reconnect кодът не са променяни; `createLobbyFlowController.ts` и `main.ts` са общи файлове → пакетът (вкл. остатъка от S1А-2) се пуска наново преди deploy на G1.
+- **Ограничения и наблюдения (не са поправяни):**
+  - **Лоби чатът** е записваем само за роли admin / pika_team / marketing → неговата чернова е релевантна само за тях; за останалите полето е `readonly`.
+  - **Лимитът 4 KB** е недостижим през личния чат (`maxlength` 1000) — покрит е само с unit тест.
+  - **Профил `null` (не е потвърден)** при зареждане **не** чисти чужди записи — остава само TTL 24 ч; чистенето става при първия потвърден профил.
+  - **Reload по време на изпращане:** черновата остава в хранилището; ако отговорът е бил изгубен, потребителят може да изпрати ръчно повторно (автоматично повторно изпращане няма — A§9.3, REST `POST` няма idempotency ключ).
+  - **Дублиране на таб:** браузърът копира `sessionStorage` → новият таб започва със същите чернови. `sessionStorage` е по таб; затварянето на таба ги губи (по замисъл).
+  - **Заварено, не е част от S1В-1:** `chatUploadingFriendshipIds` и сливането на късни лични съобщения между профили не са пипани.
+  - **Не е изпълнено:** реални Android/iOS (писане в личен чат → заспиване/смяна на приложение → връщане; §3.5), Firefox/WebKit, E2E срещу истински сървър. Не са нови задължителни условия за G1, но попадат в смоука на Е3 (`писане в личен чат при прекъсване`).
 
 ### S1Φ — Основи (B2 + F2, без промяна на поведението)
 - **Обхват:** **`netFlags`** (сървър + клиент, A§10; въвежда се тук); `ReloadGate-core` (P0, A§3); `client.abortConnecting()`; `TransportControl` (A§4); телеметрия клиент + `POST /api/net-diag/summary`; `ReconnectAdapter` интерфейс и регистър (A§6); полета в reload URL.
@@ -264,7 +288,7 @@
 `checkLudoDiagnosticsLog`, `checkLudoAtomicFinish`, `checkLudoFinancialGuards`, `checkLudoProgressionIntegration`.
 Плюс `tsc` на клиента и сървъра и `vite build` преди всеки commit.
 
-**Заварени провали (девет; потвърдени на чист `8f79d5d9`, виж §2 S1А-2):** `checkLudoMatchNotFoundLifecycle`, `checkLudoNotYourTurnLifecycle`, `checkLudoForfeitPawnVisibility`,
+**Заварени провали (девет; потвърдени на чист `8f79d5d9`, виж §2 S1А-2; извън Ludo/reconnect пакета — `checkAllChatTypingStability`, потвърден на чист `0995111b`, виж §2 S1В-1):** `checkLudoMatchNotFoundLifecycle`, `checkLudoNotYourTurnLifecycle`, `checkLudoForfeitPawnVisibility`,
 `checkLudoEndGameNavigation`, `checkLudoHiddenCatchUp`, `checkLudoEndGameNavigationReal`, `checkLudoWaitingRoomLeaveRemount`, `checkSvaraFinishedExitReal`, `checkLudoSpectatorFrontend` `[S9]`.
 Те **не** са регресия на програмата и не се поправят в нея; при сравнение с този пакет за регресия се счита само провал **извън** списъка. Част от проверките, изисквани по-горе
 (`checkLudoMatchNotFoundLifecycle`, `checkLudoHiddenCatchUp`, `checkLudoEndGameNavigation*`), са в този списък — докато не бъдат поправени отделно, не могат да служат като доказателство за зелено; съответните сценарии се покриват от новите проверки на етапа.
