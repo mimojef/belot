@@ -50,6 +50,20 @@ export const NET_BUCKET_COUNT = 100
 /** Най-дългият живот на латч на клас A: след него цикълът се счита за приключил (без таймер — по време). */
 export const NET_FLAGS_MAX_CYCLE_MS = 10 * 60_000
 
+// S1В-3: „последно известно“ състояние на флагове, нужни ПРЕДИ първото `connected` на страницата.
+// Сървърът праща флаговете само в `connected`; страница, чието първо свързване пропада, никога не получава такова
+// съобщение — без запомнено състояние `firstConnectNoReload` би бил завинаги изключен точно в случая, за който е.
+// Затова от последното авторитетно състояние се пази само името на тези флагове (с процента им) и се ползва само
+// докато страницата още няма авторитетно състояние. Срок — извън него (или при липса/повреда) → изключено (fail-closed).
+// Първото `connected`/`net_flags` го замества веднага и завинаги за тази страница: запомненото НИКОГА не отменя
+// авторитетно получено състояние (в т.ч. нулевите флагове) — и при неуспешен запис на нулата старият запис се премахва.
+// Срокът е кратък (30 мин): запомненото е само мост за страница, заредена скоро след последно успешно свързване.
+export const NET_FLAGS_LAST_KNOWN_KEY = 'pika.net.flags.last'
+export const NET_FLAGS_LAST_KNOWN_TTL_MS = 30 * 60_000
+/** Непроменена стойност се подновява най-много толкова често (по-малко от срока — иначе стабилен флаг би изтичал между записите). */
+export const NET_FLAGS_LAST_KNOWN_REFRESH_MS = 5 * 60_000
+export const NET_FLAGS_PRE_CONNECT: readonly NetFlagName[] = ['firstConnectNoReload']
+
 export type NetFlagsSnapshot = {
   rev: number
   /** Процент cohort (0..100) само за познатите флагове със стойност > 0. */
@@ -61,6 +75,8 @@ export type NetFlagsChange = { rev: number; changed: NetFlagName[] }
 export type NetFlagsStorage = {
   getItem: (key: string) => string | null
   setItem: (key: string, value: string) => void
+  /** По избор: аварийно премахване на запомненото състояние, когато нулата не може да се запише. */
+  removeItem?: (key: string) => void
 }
 
 export type NetFlagsStoreDeps = {
@@ -156,8 +172,62 @@ export function createNetFlagsStore(deps: NetFlagsStoreDeps = {}): NetFlagsStore
   const random = deps.random ?? defaultRandom
   const now = deps.now ?? Date.now
 
-  let snapshot: NetFlagsSnapshot = { rev: 0, flags: {} }
   let bucket: number | null = null
+  let lastKnownJson: string | null = null
+  let lastKnownWrittenAt = 0
+
+  /** Само флаговете от `NET_FLAGS_PRE_CONNECT`, само в срок и само валидни; всичко друго → празно (fail-closed). */
+  function readLastKnown(): Partial<Record<NetFlagName, number>> {
+    const storage = getStorage()
+    if (storage === null) return {}
+    try {
+      const raw = storage.getItem(NET_FLAGS_LAST_KNOWN_KEY)
+      if (raw === null) return {}
+      const parsed: unknown = JSON.parse(raw)
+      if (!isRecord(parsed) || typeof parsed.at !== 'number' || !Number.isFinite(parsed.at)) return {}
+      const age = now() - parsed.at
+      if (age < 0 || age > NET_FLAGS_LAST_KNOWN_TTL_MS) return {}
+      if (!isRecord(parsed.flags)) return {}
+      const flags: Partial<Record<NetFlagName, number>> = {}
+      for (const name of NET_FLAGS_PRE_CONNECT) {
+        const percent = parsed.flags[name]
+        if (typeof percent === 'number' && Number.isInteger(percent) && percent > 0 && percent <= 100) flags[name] = percent
+      }
+      lastKnownJson = JSON.stringify(flags)
+      lastKnownWrittenAt = parsed.at
+      return flags
+    } catch {
+      return {}
+    }
+  }
+
+  /** Записва последното авторитетно състояние (само запомнените флагове); при непроменена стойност — не по-често от обновяването. */
+  function persistLastKnown(next: NetFlagsSnapshot): void {
+    const storage = getStorage()
+    if (storage === null) return
+    const flags: Partial<Record<NetFlagName, number>> = {}
+    for (const name of NET_FLAGS_PRE_CONNECT) {
+      const percent = next.flags[name]
+      if (typeof percent === 'number' && percent > 0) flags[name] = percent
+    }
+    const json = JSON.stringify(flags)
+    const current = now()
+    if (json === lastKnownJson && current - lastKnownWrittenAt < NET_FLAGS_LAST_KNOWN_REFRESH_MS) return
+    try {
+      storage.setItem(NET_FLAGS_LAST_KNOWN_KEY, JSON.stringify({ at: current, flags }))
+      lastKnownJson = json
+      lastKnownWrittenAt = current
+    } catch {
+      // Записът пропадна (квота/частен режим). Ако новото авторитетно състояние е „няма включени“, старият запис с по-висок
+      // процент не бива да оцелее — опитва се премахване; иначе е без значение (без запис няма запомнено състояние).
+      if (json === '{}') {
+        try { storage.removeItem?.(NET_FLAGS_LAST_KNOWN_KEY) } catch { /* няма какво повече */ }
+      }
+    }
+  }
+
+  // До първото авторитетно състояние (rev 0) важи само запомненото; всеки валиден `connected`/`net_flags` го замества.
+  let snapshot: NetFlagsSnapshot = { rev: 0, flags: readLastKnown() }
   let cycleActive = false
   let latched: Partial<Record<NetFlagName, boolean>> | null = null
   let latchedAt = 0
@@ -228,6 +298,7 @@ export function createNetFlagsStore(deps: NetFlagsStoreDeps = {}): NetFlagsStore
     }
     const revChanged = next.rev !== snapshot.rev
     snapshot = next
+    persistLastKnown(next)
     if (!revChanged && changed.length === 0) return
     for (const listener of [...listeners]) {
       try { listener({ rev: next.rev, changed }) } catch { /* слушателят не нарушава хранилището */ }

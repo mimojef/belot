@@ -137,6 +137,7 @@ import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionB
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
 import { createLobbyConnectionBar } from './app/network/reconnect/lobbyConnectionBar'
 import { createCycleOwners } from './app/network/reconnect/cycleOwners'
+import { createFirstConnect, type FirstConnect } from './app/network/reconnect/firstConnect'
 import { createViewportResizeHandler, isPhoneLayoutViewport } from './ui/layout/viewportStage'
 import { MOBILE_LIGHT_PAGE_BACKGROUND } from './ui/layout/mobileLightPageBackground'
 import { MOBILE_LIGHT_FONT_FAMILY, getMobileLightUiContext } from './ui/layout/mobileLightUi'
@@ -539,6 +540,8 @@ let isZombieBidReconnectInFlight = false
 let ludoRecoveryRef: LudoReconnect | null = null
 /** S1В-2: Lobby ReconnectAdapter (цикъл само при ефективен lobbyReconcile/lobbySoftRetry). */
 let lobbyRecoveryRef: LobbyReconnect | null = null
+/** S1В-3: първоначално свързване без reload (цикъл само при ефективен firstConnectNoReload). */
+let firstConnectRef: FirstConnect | null = null
 let ludoInputLocked = false
 // Phase 3B.2 (D2): сетва се от onClose САМО при активна Belot spectator
 // сесия; консумира се в onOpen — spectator-ът re-watch-ва същата маса
@@ -568,6 +571,16 @@ let hideOfflineConnectionOverlay: () => void = () => {}
 // Тихо възстановяване в лоби контекст (виж createLobbySoftReconnect и
 // initOfflineOverlay) — UI куките се задават от initOfflineOverlay.
 let hasGameServerConnectedOnce = false
+/**
+ * S1В-3: момент на последния успешен /api/guest/trial-status (сървърът поставя HttpOnly cookie `belot_guest_id`, а WS
+ * handshake го чете само при връзка). Сокет, започнат преди този момент, може да е без гост-идентичност.
+ */
+let guestCookieEnsuredAt: number | null = null
+/** S1В-3: началното състояние още не е довършено след възстановено първоначално свързване (чака `connected`). */
+let firstConnectInitPending = false
+let firstConnectInitRunning = false
+/** S1В-3: куката за бутона на offline екрана („Опитай отново“ ↔ „Презареди страницата“); задава се от initOfflineOverlay. */
+let syncFirstConnectOverlayAction: () => void = () => {}
 let notifyHealthMonitorSocketState: () => void = () => {}
 let showConnectionRecoveringUi: () => void = () => {}
 let showConnectionLostFullScreen: () => void = () => {}
@@ -633,6 +646,7 @@ function forceOfflineLobbyReload(via: OfflineReloadVia, detail?: OfflineReloadDe
     offlineLobbyReloadScheduled = true
     ludoRecoveryRef?.onReloadScheduled() // S1Б: цикълът се затваря (endCycle) и при планиран reload
     lobbyRecoveryRef?.onReloadScheduled() // S1В-2: същото за лоби цикъла
+    firstConnectRef?.onReloadScheduled() // S1В-3: и за цикъла на първоначалното свързване
   }
 }
 
@@ -1779,6 +1793,7 @@ async function loadGuestTrialStatus(): Promise<
       }
     }
 
+    guestCookieEnsuredAt = Date.now()
     return {
       ok: true,
       gamesUsed: data.gamesUsed ?? 0,
@@ -8876,6 +8891,77 @@ lobbyRecoveryRef = createLobbyReconnect({
 })
 netRecovery.adapters.register(lobbyRecoveryRef.adapter)
 
+// S1В-3: първоначално свързване без ненужен reload. С флага на 0 (по подразбиране) цикъл не се започва и досегашният
+// път (блокиращ екран + reload при успех) е непроменен. Резервният път на Белот не минава оттук.
+firstConnectRef = createFirstConnect({
+  flags: cycleOwners.forOwner('firstConnect'),
+  reconnectNow: (reason) => netRecovery.transport.reconnectNow(reason),
+  // След ≥2 неуспешни изрични опита бутонът предлага „Презареди страницата“ (минава през ReloadGate).
+  reload: () => forceOfflineLobbyReload('retry'),
+  // Връщане от Stripe / чакаща поръчка за персонализация: boot стъпките им зависят от сесията и не се повтарят без reload
+  // (адресът вече е изчистен от параметрите) → досегашният защитен път, без промени във финансовата логика.
+  isStripeSensitivePage: () => isStripePaymentReturn || getPendingProfileCustomizationCheckout() !== null,
+  onRecovered: onFirstConnectRecovered,
+  onStateChanged: () => syncFirstConnectOverlayAction(),
+})
+
+/** S1В-3: първоначалното свързване е възстановено без reload — екранът се маха, началното състояние чака `connected`. */
+function onFirstConnectRecovered(info: { disturbed: boolean }): void {
+  // В латчнат цикъл флагът за reload никога не се вдига; защитно изчистване, за да не стигне до решението при отваряне.
+  shouldReloadLobbyOnReconnect = false
+  // Без неуспешно затваряне и без екран за недостъпност нищо не е пропаднало (напр. само `online` по време на нормално свързване).
+  if (!info.disturbed) return
+  hideConnectionRecoveryUi()
+  firstConnectInitPending = true
+}
+
+/**
+ * S1В-3: сигнал за недостъпност ПРЕДИ първото затваряне на сокета (блокиращ екран заради офлайн/`/health`, `online`) също
+ * започва цикъла — иначе `/health` OK в този прозорец презарежда (`via=health`) още преди сокетът да е затворил. Решението е
+ * същото като при затваряне (само lobby контекст преди първото свързване; без Stripe/самостоятелни страници; флагът решава).
+ */
+function engageFirstConnect(reason: 'offline_screen' | 'online'): boolean {
+  if (firstConnectRef === null) return false
+  if (hasGameServerConnectedOnce) return firstConnectRef.isCycleActive()
+  return firstConnectRef.engage({
+    closeDecision: decideSocketCloseAction({
+      isBelotSpectatorSessionActive: isBelotSpectatorSessionActive(),
+      hasActiveSvaraMatch: isSvaraReconnectContext(),
+      hasActiveRoom: activeRoom.hasActiveRoom(),
+      isZombieBidReconnectInFlight,
+      hasActiveLudoMatch: isLudoRecoveryContext(),
+    }),
+    hasConnectedOnce: hasGameServerConnectedOnce,
+    isStandaloneDedicatedPath: _isStandaloneDedicatedPath,
+    reason,
+  })
+}
+
+/**
+ * S1В-3: довършва началното състояние на страница, чието първо свързване е пропаднало (и затова boot заявките може да са
+ * пропаднали тихо — настройки, сесия, гост cookie). Вика се най-много веднъж (по `connected`); без повторен boot и без втори сокет:
+ * само HTTP заявки и, ако е нужно за гост, ЕДНО тихо ново свързване (cookie-то е ново спрямо handshake-а).
+ */
+async function completeFirstConnectInit(connectedAsGuest: boolean, socketStartedAt: number | null, epoch: number): Promise<void> {
+  if (firstConnectInitRunning) return
+  firstConnectInitRunning = true
+  try {
+    void loadPublicSettings()
+    // Сесията се взема наново (при boot отговор 5xx/мрежова грешка изчиства кеша и показва гост); loadAuthSession е идемпотентна.
+    await loadAuthSession()
+    if (!connectedAsGuest) return
+    if (guestCookieEnsuredAt !== null && socketStartedAt !== null && guestCookieEnsuredAt <= socketStartedAt) return
+    const status = await loadGuestTrialStatus()
+    if (!status.ok || isPageUnloading) return
+    // Само ако това още е същата връзка и страницата не е в игра: иначе закъснял отговор не пипа нищо.
+    if (netRecovery.transport.epoch() !== epoch || !client.isConnected()) return
+    if (activeRoom.hasActiveRoom() || isLudoRecoveryContext() || isSvaraReconnectContext()) return
+    refreshGameServerConnectionForAuth()
+  } finally {
+    firstConnectInitRunning = false
+  }
+}
+
 /** S1В-2: потребителят е в лоби контекст (не в игра/зрител) — общо за лоби адаптера и reconcile прекъсването. */
 function isLobbyContextNow(): boolean {
   return !activeRoom.hasActiveRoom() && !lobby.hasActiveLudoMatch() && !isSvaraReconnectContext() && !isBelotSpectatorSessionActive()
@@ -9637,6 +9723,8 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     netRecovery.onSocketOpened()
     ludoRecoveryRef?.onSocketOpened()
     lobbyRecoveryRef?.onSocketOpened()
+    // S1В-3: първоначалното свързване е възстановено без reload (екранът се маха; началното състояние — по `connected`).
+    firstConnectRef?.onSocketOpened()
     ludoOwnedCloseSinceOpen = false
     clearReconnectTimer()
     // Етап 3: при незавършено тихо възстановяване на активна стая паузата
@@ -9920,6 +10008,14 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       return
     }
 
+    // S1В-3: САМО `lobby-reconnect` преди първото успешно свързване и само при ефективен firstConnectNoReload — без reload
+    // (новата страница няма какво да освежава). Белот `active-room-reconnect` и всичко останало — непроменено по-долу.
+    const firstConnectNoReload = firstConnectRef?.handleFailedClose({
+      closeDecision,
+      hasConnectedOnce: hasGameServerConnectedOnce,
+      isStandaloneDedicatedPath: _isStandaloneDedicatedPath,
+    }) === true
+
     showOfflineConnectionOverlay()
     notifyHealthMonitorSocketState()
 
@@ -9931,7 +10027,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       return
     }
 
-    shouldReloadLobbyOnReconnect = true
+    if (!firstConnectNoReload) shouldReloadLobbyOnReconnect = true
     if (!_isStandaloneDedicatedPath) {
       lobby.setConnected(false)
       scheduleServerReconnect()
@@ -10027,6 +10123,12 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (message.type === 'connected') {
       // net-recovery S1Φ: авторитетно състояние на флаговете за тази връзка (липсва → всичко изключено).
       netRecovery.applyConnected(message.netFlags)
+      // S1В-3: начално състояние на страница, чието първо свързване е пропаднало и е възстановено без reload (най-много веднъж).
+      if (firstConnectInitPending) {
+        firstConnectInitPending = false
+        const connectedIdentity = readConnectedAuthIdentity(message)
+        void completeFirstConnectInit(connectedIdentity !== undefined && connectedIdentity.authRef === null, client.getConnectionInfo().startedAt, netRecovery.transport.epoch())
+      }
       // S1Б: връзката е проверена (connected.profileId = очаквания профил) — основа на B3/списъка (A§8.1) и потвърждението на синхронизацията.
       ludoRecoveryRef?.onConnected({
         clientId: typeof message.clientId === 'string' ? message.clientId : null,
@@ -11557,7 +11659,17 @@ void loadGuestTrialStatus().finally(() => {
     document.body.appendChild(el)
     overlayEl = el
     updateOfflineOverlayText()
+    updateFirstConnectOverlayAction()
   }
+
+  /** S1В-3: след ≥2 неуспешни изрични опита в цикъл на първоначално свързване бутонът предлага презареждане (ReloadGate). */
+  function updateFirstConnectOverlayAction(): void {
+    const button = overlayEl?.querySelector<HTMLElement>('#offline-retry-btn')
+    if (!button) return
+    const label = firstConnectRef?.isReloadOffered() === true ? 'Презареди страницата' : 'Опитай отново'
+    if (button.textContent !== label) button.textContent = label
+  }
+  syncFirstConnectOverlayAction = updateFirstConnectOverlayAction
 
   // Досегашният път (активна игра, Svara, зрители, самостоятелни страници).
   function showOfflineOverlay(): void {
@@ -11566,7 +11678,10 @@ void loadGuestTrialStatus().finally(() => {
     if (isSvaraReconnectContext() && !lobby.hasPendingSvaraReconnect()) lobby.beginSvaraReconnect()
     // Phase 3B.2 (D2): активна Belot spectator сесия НЕ насрочва forced
     // lobby reload — възстановява се чрез socket reconnect + re-watch.
-    if (shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext())) {
+    // S1В-3: в латчнат цикъл на първоначално свързване reload флагът не се вдига (екранът остава, възстановяването е без reload);
+    // цикълът започва още тук, ако екранът излиза ПРЕДИ първото затваряне (офлайн при boot, /health още преди сокета).
+    const firstConnectNoReload = engageFirstConnect('offline_screen')
+    if (shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext()) && !firstConnectNoReload) {
       shouldReloadLobbyOnReconnect = true
     }
     renderOfflineOverlayElement()
@@ -11647,6 +11762,13 @@ void loadGuestTrialStatus().finally(() => {
         if (!client.isConnected()) scheduleServerReconnect()
         return
       }
+      // S1В-3: първоначално свързване (латчнат цикъл) — мрежата е достъпна, но reload не е нужен (нова страница няма какво да
+      // освежава): само свързване (насрочено с backoff); екранът се маха при отваряне на сокета.
+      if (firstConnectRef?.isCycleActive() === true) {
+        // Преди първия опит за свързване (епоха 0) boot сам ще свърже; иначе — насрочено свързване (backoff с jitter).
+        if (!client.isConnected() && client.getConnectionInfo().epoch > 0) scheduleServerReconnect()
+        return
+      }
       // Тихото възстановяване управлява собствения си UI.
       if (overlayEl === null || lobbySoftReconnect.isOutageActive()) return
       if (shouldReloadLobbyOnReconnect) {
@@ -11723,6 +11845,12 @@ void loadGuestTrialStatus().finally(() => {
 
   function hardReload(via: OfflineReloadVia): void {
     if (via === 'retry') netRecovery.onRetryClick()
+    // S1В-3 (firstConnectNoReload): „Опитай отново“ при първоначално свързване е изричен опит (TransportControl), не reload;
+    // след ≥2 неуспешни — „Презареди страницата“ през ReloadGate (вътре в модула).
+    if (via === 'retry' && firstConnectRef?.isCycleActive() === true) {
+      firstConnectRef.retryClick()
+      return
+    }
     // S1В-2 (lobbySoftRetry): „Опитай отново“ в лоби цикъл е изрично свързване, не reload.
     if (via === 'retry' && lobbyRecoveryRef?.isBarMode() === true) {
       lobbyRecoveryRef.retryClick()
@@ -11773,6 +11901,14 @@ void loadGuestTrialStatus().finally(() => {
       // OPEN сокет → проверка за жива връзка (само при `ludoLiveness`).
       if (client.isConnected()) ludoLivenessMonitor.check()
       else netRecovery.transport.reconnectNow('online')
+      return
+    }
+    // S1В-3: първоначално свързване (латчнат цикъл или още непрочетен сигнал преди първото затваряне) — без reload;
+    // единичен опит през TransportControl (отменя висящ CONNECTING).
+    if (engageFirstConnect('online')) {
+      updateOfflineOverlayText()
+      // Преди първия опит за свързване (епоха 0) boot сам ще свърже — след гост cookie (не се изпреварва от `online`).
+      if (client.getConnectionInfo().epoch > 0) firstConnectRef?.onBrowserOnline()
       return
     }
     const outageContext = lobbySoftReconnect.getOutageContext()
