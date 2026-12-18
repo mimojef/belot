@@ -4171,6 +4171,11 @@ export type GameServerClient = {
   getConnectionInfo: () => { state: 'connecting' | 'open' | 'closing' | 'closed'; epoch: number; startedAt: number | null }
   /** Милисекунди от последното съобщение (или open) на текущия OPEN socket; null без такъв. */
   getMsSinceLastServerMessage: () => number | null
+  /**
+   * S1В-2: Date.now() на последното съобщение (или open) по текущия или последния socket — остава известно и след затваряне
+   * (за дълбочината на синхронизацията по отсъствие). null — още не е получавано нищо.
+   */
+  getLastServerMessageAt: () => number | null
   isConnected: () => boolean
   /** Неизпратени байтове в текущия socket (само за диагностика). */
   getBufferedAmount: () => number
@@ -4535,6 +4540,10 @@ export function createGameServerClient(
       return null
     }
     return Math.max(0, Date.now() - lastServerMessageAt)
+  }
+
+  function getLastServerMessageAt(): number | null {
+    return lastServerMessageAt > 0 ? lastServerMessageAt : null
   }
 
   function isConnected(): boolean {
@@ -4969,6 +4978,7 @@ export function createGameServerClient(
     abortConnecting,
     getConnectionInfo,
     getMsSinceLastServerMessage,
+    getLastServerMessageAt,
     isConnected,
     getBufferedAmount: () => socket?.bufferedAmount ?? 0,
     sendVoicePresence: (message: VoicePresenceClientMessage): boolean => {

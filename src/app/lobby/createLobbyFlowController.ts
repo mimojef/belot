@@ -1841,6 +1841,8 @@ export type LobbyFlowController = {
   hasActiveLudoMatch: () => boolean
   /** S1Б: мач на „Човече“ с участник (не зрител) — основание за Ludo reconnect контекста. */
   hasActiveLudoParticipantMatch: () => boolean
+  /** S1В-2: има неизпратена чернова на лоби чата или личен чат (данни в риск за ReloadGate). */
+  hasUnsentDraft: () => boolean
   /** S1Б: състояние на монтирания мач на участник (null — няма/зрител). */
   getActiveLudoMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
   /** S1Б: финален прозорец след потвърден от B3/списък край (без пълен приключил снапшот). */
@@ -26723,6 +26725,8 @@ export function createLobbyFlowController(
     }),
     hasActiveLudoMatch: () => _ludoController !== null,
     hasActiveLudoParticipantMatch: () => _ludoController !== null && _ludoSpectatorMatchId === null,
+    hasUnsentDraft: () => state.lobbyChatDraft.trim() !== ''
+      || Object.values(state.chatDraftByFriendshipId).some((draft) => draft.trim() !== ''),
     getActiveLudoMatchInfo: () => (_ludoController !== null && _ludoSpectatorMatchId === null ? _ludoController.getMatchInfo() : null),
     presentLudoConfirmedEnd: (winnerProfileId) => {
       if (_ludoController !== null && _ludoSpectatorMatchId === null) _ludoController.presentConfirmedEnd(winnerProfileId)

@@ -270,8 +270,10 @@ export function decideSoftReconnectAfterConnected(input: {
   now: number
   knownServerInstanceId: string | null
   serverInstanceId: string | null | undefined
+  /** S1В-2 (lobbyReconcile, само лоби): дългото прекъсване не е основание за reload — вместо това reconcile. Default false. */
+  skipStale?: boolean
 }): SoftReconnectAfterConnected {
-  if (input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
+  if (input.skipStale !== true && input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
   if (
     typeof input.serverInstanceId !== 'string' || input.serverInstanceId.length === 0
     || input.knownServerInstanceId === null || input.serverInstanceId !== input.knownServerInstanceId
@@ -295,11 +297,29 @@ export function decideSoftReconnectOutcome(input: {
   now: number
   session: 'same' | 'changed' | 'error'
   lobbySynced: boolean
+  /** S1В-2 (lobbyReconcile, само лоби): без reload при продължително прекъсване. Default false. */
+  skipStale?: boolean
 }): { kind: 'recovered' } | { kind: 'reload'; via: Extract<OfflineReloadVia, 'session' | 'sync' | 'stale'> } {
   if (input.session === 'changed') return { kind: 'reload', via: 'session' }
   if (input.session === 'error' || !input.lobbySynced) return { kind: 'reload', via: 'sync' }
-  if (input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
+  if (input.skipStale !== true && input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
   return { kind: 'recovered' }
+}
+
+// ─── S1В-2: reconcile вместо stale (ARCHITECTURE A§9.1) ──────────────────────
+//
+// Дълбочина на синхронизацията според отсъствието (изминало време от последното доказателство за свежи данни:
+// мълчанието на стария сокет + продължителността на прекъсването). Начални стойности по A§9.1 („~2–5 мин“, „~30 мин“).
+/** Над толкова отсъствие към основната синхронизация се добавят REST данни (профил/баланс, броячи, отворен личен чат). */
+export const LOBBY_RECONCILE_REST_AFTER_MS = 120_000
+/** Над толкова отсъствие се проверява и за нов build (registration.update(), само искане — без reload). */
+export const LOBBY_RECONCILE_BUILD_CHECK_AFTER_MS = 30 * 60_000
+
+export type LobbyReconcileDepth = 'basic' | 'rest' | 'build'
+
+export function decideLobbyReconcileDepth(absenceMs: number): LobbyReconcileDepth {
+  if (!Number.isFinite(absenceMs) || absenceMs < LOBBY_RECONCILE_REST_AFTER_MS) return 'basic'
+  return absenceMs >= LOBBY_RECONCILE_BUILD_CHECK_AFTER_MS ? 'build' : 'rest'
 }
 
 /**

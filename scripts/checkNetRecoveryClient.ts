@@ -609,7 +609,9 @@ await check('[C10] T-RG4/T-TC7/T-NF5 статични: съществуваща�
   // T-RG4: политиката за Белот/Свара не е пипана. S1Б (T-LV: „без промяна на самия монитор“) добавя САМО параметър
   // `hasActiveLudoMatch` (default false) в socketReconnectPolicy.ts — поведението по подразбиране се доказва от
   // checkSocketReconnectPolicy.ts и checkLudoReconnectClient.ts [T-LC9]; тук файлът не се сравнява с git.
-  for (const path of ['src/app/network/createLobbySoftReconnect.ts', 'src/app/network/createConnectionLivenessMonitor.ts']) {
+  // S1В-2 умишлено разширява createLobbySoftReconnect.ts (само по избор: `isReconcileEnabled`, default false) —
+  // непроменено поведение без зависимостта се доказва от checkLobbySoftReconnect.ts и checkLobbyReconnectClient.ts [T-LB9].
+  for (const path of ['src/app/network/createConnectionLivenessMonitor.ts']) {
     assert.equal(execFileSync('git', ['diff', '--stat', '--', path], { cwd: root, encoding: 'utf8' }).trim(), '', `${path} е непроменен`)
   }
   // T-TC7: новите методи на клиента/TransportControl се ползват само от самия клиент, TransportControl и runtime-а
@@ -620,8 +622,9 @@ await check('[C10] T-RG4/T-TC7/T-NF5 статични: съществуваща�
   const main = readFileSync(join(root, 'src/main.ts'), 'utf8')
   // S1Б е първият потребител на TransportControl: само Ludo пътищата (online + изричният опит „Опитай отново“), никога Белот/Свара.
   assert.ok(!/\babortConnecting\b/.test(main), 'main.ts не вика abortConnecting директно')
-  assert.equal((main.match(/netRecovery\.transport\.reconnectNow\(/g) ?? []).length, 2, 'reconnectNow: само Ludo online и Ludo „Опитай отново“ (S1Б)')
-  assert.equal((main.match(/netRecovery\.transport\b/g) ?? []).length, 4, 'netRecovery.transport: reconnectNow ×2 и epoch() ×2 за Ludo handshake/loss (S1Б)')
+  // S1В-2: към двата Ludo пътя се добавят лоби адаптерът („Опитай отново“, през зависимостта) и лоби online (само при цикъл).
+  assert.equal((main.match(/netRecovery\.transport\.reconnectNow\(/g) ?? []).length, 4, 'reconnectNow: Ludo online/retry (S1Б) + лоби retry/online (S1В-2)')
+  assert.equal((main.match(/netRecovery\.transport\b/g) ?? []).length, 8, 'netRecovery.transport: reconnectNow ×4 и epoch() ×4 (Ludo handshake/loss S1Б; лоби загуба/преход S1В-2)')
   // forceOfflineLobbyReload е само през ReloadGate
   assert.ok(!/window\.location\.replace\(buildOfflineReloadUrl/.test(main), 'няма директна навигация към offlineReload')
   assert.match(main, /netRecovery\.reloadGate\.request\(via, detail\)/)
@@ -632,7 +635,7 @@ await check('[C10] T-RG4/T-TC7/T-NF5 статични: съществуваща�
     assert.ok(!/\bsetInterval\b/.test(source), `${path}: без интервали (T-NF5/T-SV)`)
     const imports = [...source.matchAll(/^import[^'"]*['"]([^'"]+)['"]/gm)].map((m) => m[1]!)
     // S1Б: модулите в reconnect/ (вкл. ludo* адаптера) могат да се импортират помежду си ('./…'), но не и игри/лоби/активна стая.
-    for (const spec of imports) assert.ok(spec.startsWith('./') ? !/games|activeRoom|lobby|svara|belot|drafts/i.test(spec) : !/games|activeRoom|lobby|svara|ludo|belot|drafts/i.test(spec), `${path}: недопустим импорт ${spec}`)
+    for (const spec of imports) assert.ok(spec.startsWith('./') ? !/games|activeRoom|lobby\/|svara|belot|drafts/i.test(spec) : !/games|activeRoom|lobby|svara|ludo|belot|drafts/i.test(spec), `${path}: недопустим импорт ${spec}`)
   }
   assert.ok(!/^import/m.test(readFileSync(join(root, 'src/app/network/netFlags.ts'), 'utf8')), 'netFlags.ts няма импорти')
   const drafts = readFileSync(join(root, 'src/app/drafts/draftStore.ts'), 'utf8')

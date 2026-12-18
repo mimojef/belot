@@ -676,7 +676,8 @@ await check('[V8] T-LV8 статично: monitor start/stop с мача; без
   for (const f of ['ludoReconnect.ts', 'ludoEndResolve.ts', 'ludoConnectionBar.ts']) {
     assert.ok(!/\bsetInterval\b/.test(readFileSync(join(root, 'src/app/network/reconnect', f), 'utf8')), `${f}: без setInterval`)
   }
-  for (const path of ['src/app/network/createConnectionLivenessMonitor.ts', 'src/app/network/createLobbySoftReconnect.ts']) {
+  // createLobbySoftReconnect.ts е разширен в S1В-2 (само по избор; default = досегашното) — вж. checkLobbyReconnectClient.ts.
+  for (const path of ['src/app/network/createConnectionLivenessMonitor.ts']) {
     assert.equal(execFileSync('git', ['diff', '--stat', '--', path], { cwd: root, encoding: 'utf8' }).trim(), '', `${path} е непроменен`)
   }
 })
