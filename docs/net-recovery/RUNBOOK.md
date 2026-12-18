@@ -81,8 +81,10 @@ tail -n 600000 "$PM2OUT" | grep '^\[ludo-link\]' | grep -v '"suppressed"' | sed 
 # Пропуснати редове поради лимита на обема (ако има): grep '^\[ludo-\(leave\|finish\|link\)\].*"suppressed"'
 
 # 3.2 Агрегиране на телеметрията (след B2): групиране по build × layout × флагове; нормализация по видими часове на контекста
+# Обобщаващите редове при лимита на обема ({"at":…,"suppressed":N,"windowMs":…}) нямат build/vis/c и се пропускат (иначе дават ред с build=null).
 tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] ' | sed 's/^\[net-diag\] //' | jq -s '
-  group_by([.build, .layout, ((.f // [])|sort|join(","))])
+  map(select(.suppressed == null and .build != null))
+  | group_by([.build, .layout, ((.f // [])|sort|join(","))])
   | map({ build: .[0].build, layout: .[0].layout, flags: ((.[0].f // [])|sort|join(",")), pages: length,
           visH_lb: ((map(.vis.lb // 0)|add)/3600), visH_lu: ((map(.vis.lu // 0)|add)/3600),
           lb_reloadAuto: (map(.c.lb_reloadAuto // 0)|add), lb_softOk: (map(.c.lb_softOk // 0)|add),
@@ -92,6 +94,7 @@ tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] ' | sed 's/^\[net-diag\] //' | j
   | map(. + { lb_reloadAuto_per100h: (if .visH_lb>0 then (.lb_reloadAuto/.visH_lb*100) else null end),
               lu_reloadAuto_per100h: (if .visH_lu>0 then (.lu_reloadAuto/.visH_lu*100) else null end) })'
 # Сравнението е между редовете с еднакъв build и различен `flags` (А/Б вътре в един build). Ред с твърде малко видими часове не се тълкува.
+# Пропуснати редове поради лимита (ако има): tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] .*"suppressed"'
 
 # 3.3 Флагове: журнал на промените
 tail -n 600000 "$PM2OUT" | grep '^\[net-flags\] '
@@ -118,6 +121,7 @@ touch "$DIAG/net-diag.off"        # отново включване: rm "$DIAG/n
 
 Правила: стойности `0..100` (процент cohort); един поведенчески флаг на стъпка; след всяка промяна — проверка на `[net-flags]` реда и на защитните метрики
 (PLAN §7). Клиент с полуотворен сокет получава промяната при следващо `connected`. Повреден файл → всичко 0 (fail-closed) и ред `[net-flags]` с `invalid`.
+Ако `fs.watch` е недостъпен или е спрял да доставя събития, промяната се засича при следваща нова връзка (най-много веднъж на 30 s); при нужда от незабавно действие — рестарт на услугата (`connected` е авторитетно).
 
 **Журнал на активациите** (попълва се от оператора; сървърът също пише `[net-flags]`):
 

@@ -131,6 +131,7 @@ import {
 import { createLobbySoftReconnect, type ConnectedAuthIdentity, type SoftReconnectSessionCheck, type SoftReconnectSyncFailure } from './app/network/createLobbySoftReconnect'
 import { isOtherGameErrorForBelot } from './app/network/serverErrorCorrelation'
 import { createConnectionLivenessMonitor, LIVENESS_IDLE_BEFORE_PING_MS, LIVENESS_PONG_TIMEOUT_MS } from './app/network/createConnectionLivenessMonitor'
+import { createNetRecoveryRuntime } from './app/network/reconnect/netRecoveryRuntime'
 import { createViewportResizeHandler, isPhoneLayoutViewport } from './ui/layout/viewportStage'
 import { MOBILE_LIGHT_PAGE_BACKGROUND } from './ui/layout/mobileLightPageBackground'
 import { MOBILE_LIGHT_FONT_FAMILY, getMobileLightUiContext } from './ui/layout/mobileLightUi'
@@ -614,22 +615,35 @@ const SESSION_CACHE_KEY = 'pika_session_cache'
 
 // via — причината от фиксиран списък (OfflineReloadVia), без лични данни;
 // вижда се в nginx лога като ...&via=<причина>.
+// net-recovery S1Φ: решението и навигацията минават през ReloadGate-core (фаза P0 — поведението е
+// идентично на досегашното; единствената разлика са добавените полета ctx/hid/conn/trg/dirty/tabs в адреса).
 function forceOfflineLobbyReload(via: OfflineReloadVia, detail?: OfflineReloadDetail): void {
   if (offlineLobbyReloadScheduled || isPageUnloading) return
-  offlineLobbyReloadScheduled = true
-
-  const navigateToFreshLobby = (): void => {
-    window.setTimeout(() => {
-      window.location.replace(buildOfflineReloadUrl(Date.now(), via, detail))
-    }, 300)
-  }
-
-  if ('caches' in window) {
-    caches.delete('navigation-cache').finally(navigateToFreshLobby)
-  } else {
-    navigateToFreshLobby()
-  }
+  if (netRecovery.reloadGate.request(via, detail).outcome === 'reload') offlineLobbyReloadScheduled = true
 }
+
+// net-recovery S1Φ: netFlags хранилище, ReloadGate-core, регистър на адаптерите, TransportControl и
+// кохортна телеметрия. Пасивно: с всички флагове 0 и без ендпоинт не прави нищо допълнително.
+const netRecovery = createNetRecoveryRuntime({
+  build: CURRENT_BUILD_ID,
+  getContext: () => {
+    if (activeRoom.hasActiveRoom()) return 'belot'
+    if (lobby.hasActiveLudoMatch()) return 'ludo'
+    if (isSvaraReconnectContext()) return 'svara'
+    return 'lobby'
+  },
+  getConnState: () => {
+    const state = client.getConnectionInfo().state
+    return state === 'open' ? 'o' : state === 'connecting' ? 'c' : 'x'
+  },
+  getApiBaseUrl,
+  isPageUnloading: () => isPageUnloading,
+  getLayout: () => (isPhoneLayoutViewport() ? 'm' : 'd'),
+  isStandalone: isRunningAsStandalone,
+  buildOfflineReloadUrl,
+  getTransportClient: () => client,
+  cancelPendingReconnect: clearReconnectTimer,
+})
 
 function saveSessionCache(session: AuthSession): void {
   try {
@@ -9314,6 +9328,7 @@ const lobbySoftReconnect = createLobbySoftReconnect({
   // Етап 2: WS идентичността трябва да съвпада и с профила, с който играем.
   getExpectedProfileId: () => currentAuthSession?.profile.profileId ?? null,
   onRecovered: (context, info) => {
+    if (context === 'lobby') netRecovery.onLobbyRecovered()
     if (context === 'active_room') {
       activeRoomSoftReconnectTarget = null
       activeRoomSoftReconnectSync = null
@@ -9443,6 +9458,7 @@ setBelotHandTapListener((outcome) => belotLagDiagnostics.onHandTapOutcome(outcom
 
 client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(observeBelotLagClientOptions(belotLagDiagnostics, {
   onOpen: () => {
+    netRecovery.onSocketOpened()
     clearReconnectTimer()
     // Етап 3: при незавършено тихо възстановяване на активна стая паузата
     // продължава да расте; нулира се при успешно възстановяване (onRecovered).
@@ -9601,6 +9617,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (isSessionDisplaced || isPageUnloading || isModerationForcedExitPending || isSelfDeletionExitPending) {
       return
     }
+    netRecovery.onSocketClosed()
 
     if (isRefreshingAuthConnection) {
       isRefreshingAuthConnection = false
@@ -9686,6 +9703,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     // (createLobbySoftReconnect). Иначе — досегашният безопасен reload.
     if (closeDecision === 'lobby-reconnect' && isLobbySoftReconnectEligible()) {
       lobby.setConnected(false)
+      netRecovery.onLobbyOutageBegin()
       lobbySoftReconnect.beginOutage()
       notifyHealthMonitorSocketState()
       scheduleServerReconnect()
@@ -9773,7 +9791,15 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       return
     }
 
+    // net-recovery S1Φ: live промяна на флаговете (само при реална промяна на сървъра).
+    if (message.type === 'net_flags') {
+      netRecovery.applyLive(message)
+      return
+    }
+
     if (message.type === 'connected') {
+      // net-recovery S1Φ: авторитетно състояние на флаговете за тази връзка (липсва → всичко изключено).
+      netRecovery.applyConnected(message.netFlags)
       // Етап 2: идентификаторът на тази връзка — reconnectOf при следващото прекъсване.
       if (typeof message.clientId === 'string' && message.clientId.length > 0) lastConnectedClientId = message.clientId
       // Етап 4: proof на всяка връзка, отворена по време на тихото
@@ -11448,6 +11474,7 @@ void loadGuestTrialStatus().finally(() => {
   }
 
   function hardReload(via: OfflineReloadVia): void {
+    if (via === 'retry') netRecovery.onRetryClick()
     if (isSvaraReconnectContext()) {
       if (!lobby.hasPendingSvaraReconnect()) lobby.beginSvaraReconnect()
       shouldReloadLobbyOnReconnect = false

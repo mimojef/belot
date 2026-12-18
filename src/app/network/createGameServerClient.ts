@@ -1937,6 +1937,23 @@ export type ConnectedMessage = {
    * клиентът запазва стария абонамент за пълния списък.
    */
   svaraWaitingTablesCount?: true
+  /**
+   * net-recovery S1Φ (A§10.2): състоянието на netFlags при тази връзка. Липсва, когато няма нищо
+   * включено (или при стар сървър) — клиентът го чете като „всичко изключено“.
+   */
+  netFlags?: NetFlagsPayload
+}
+
+export type NetFlagsPayload = {
+  rev: number
+  flags: Record<string, number>
+}
+
+/** net-recovery S1Φ: live промяна на netFlags (само при реална промяна на ефективните флагове). */
+export type NetFlagsMessage = {
+  type: 'net_flags'
+  rev: number
+  flags: Record<string, number>
 }
 
 export type PongMessage = {
@@ -3854,6 +3871,7 @@ export type TopicThreadSeenUpdatedMessage = {
 export type ServerMessage =
   | VoiceServerMessage
   | ConnectedMessage
+  | NetFlagsMessage
   | PongMessage
   | ErrorMessage
   | GuestTrialErrorMessage
@@ -4128,6 +4146,18 @@ export type GameServerClient = {
    * Връща false, ако няма текущ socket.
    */
   abandonUnresponsiveSocket: (reason: string) => boolean
+  /**
+   * net-recovery S1Φ (адитивен; Белот и Свара не го викат): прекратява текущия socket САМО ако е
+   * CONNECTING (висящо свързване). При OPEN/CLOSING/липсващ socket — no-op (false). Затваря през
+   * обичайния път (close 1000): ако нов connect() е стартиран преди 'close' събитието, то се
+   * игнорира от защитата за собственост (socket !== thisSocket); иначе onClose се вика веднъж.
+   */
+  abortConnecting: (reason?: string) => boolean
+  /**
+   * net-recovery S1Φ: само за четене — състояние на текущия socket, епоха (нараства при всеки нов
+   * socket) и кога е започнало свързването (Date.now()); null без socket.
+   */
+  getConnectionInfo: () => { state: 'connecting' | 'open' | 'closing' | 'closed'; epoch: number; startedAt: number | null }
   /** Милисекунди от последното съобщение (или open) на текущия OPEN socket; null без такъв. */
   getMsSinceLastServerMessage: () => number | null
   isConnected: () => boolean
@@ -4293,6 +4323,9 @@ export function createGameServerClient(
   // Последен признак на живот (open или съобщение) на ТЕКУЩИЯ socket — за
   // liveness проверката (createConnectionLivenessMonitor).
   let lastServerMessageAt = 0
+  // net-recovery S1Φ: епоха на сокетите (нараства при всеки нов socket) и началото на текущото свързване.
+  let socketEpoch = 0
+  let socketStartedAt: number | null = null
 
   function send(message: ClientMessage): void {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
@@ -4327,6 +4360,8 @@ export function createGameServerClient(
     // връзка, ако B вече е поела тази роля.
     const thisSocket = new WebSocket(url)
     socket = thisSocket
+    socketEpoch += 1
+    socketStartedAt = Date.now()
 
     thisSocket.addEventListener('open', () => {
       if (socket !== thisSocket) return
@@ -4445,6 +4480,34 @@ export function createGameServerClient(
     }
     options.onClose?.()
     return true
+  }
+
+  function abortConnecting(reason?: string): boolean {
+    const pending = socket
+    if (pending === null || pending.readyState !== WebSocket.CONNECTING) {
+      return false
+    }
+    // Същият затварящ път като disconnect(): close 1000 (+ ограничена диагностична причина).
+    try {
+      if (reason !== undefined) {
+        pending.close(1000, boundCloseReasonBytes(reason))
+      } else {
+        pending.close(1000)
+      }
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  function getConnectionInfo(): { state: 'connecting' | 'open' | 'closing' | 'closed'; epoch: number; startedAt: number | null } {
+    if (socket === null) return { state: 'closed', epoch: socketEpoch, startedAt: null }
+    const readyState = socket.readyState
+    const state = readyState === WebSocket.CONNECTING ? 'connecting'
+      : readyState === WebSocket.OPEN ? 'open'
+        : readyState === WebSocket.CLOSING ? 'closing'
+          : 'closed'
+    return { state, epoch: socketEpoch, startedAt: socketStartedAt }
   }
 
   function getMsSinceLastServerMessage(): number | null {
@@ -4882,6 +4945,8 @@ export function createGameServerClient(
     connect,
     disconnect,
     abandonUnresponsiveSocket,
+    abortConnecting,
+    getConnectionInfo,
     getMsSinceLastServerMessage,
     isConnected,
     getBufferedAmount: () => socket?.bufferedAmount ?? 0,

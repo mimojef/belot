@@ -999,6 +999,23 @@ export type ConnectedMessage = {
    * сървър → клиентът запазва стария абонамент за пълния списък.
    */
   svaraWaitingTablesCount?: true
+  /**
+   * net-recovery S1Φ (A§10.2): текущото състояние на netFlags (rev + флаговете със стойност > 0).
+   * Пропуска се, когато няма нищо включено (rev 0) — липсата значи „всичко изключено“. Стар клиент го игнорира.
+   */
+  netFlags?: NetFlagsPayload
+}
+
+export type NetFlagsPayload = {
+  rev: number
+  flags: Record<string, number>
+}
+
+/** net-recovery S1Φ: live broadcast при реална промяна на ефективните флагове. Стар клиент го игнорира. */
+export type NetFlagsMessage = {
+  type: 'net_flags'
+  rev: number
+  flags: Record<string, number>
 }
 
 export type PongMessage = {
@@ -2221,6 +2238,7 @@ export type ServerMessage =
   | SvaraLobbyServerMessage
   | VoiceServerMessage
   | ConnectedMessage
+  | NetFlagsMessage
   | PongMessage
   | ErrorMessage
   | GuestTrialErrorMessage

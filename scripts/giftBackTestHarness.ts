@@ -138,6 +138,8 @@ export type GiftBackHarness = {
   sendGiftViaApi: (from: TestProfile, to: TestProfile) => Promise<string>
   openPage: (profile: TestProfile, viewport: { width: number; height: number }, path: string, readySelector: string) => Promise<OpenedPage>
   serverOutput: () => string
+  /** Коренът на ИЗОЛИРАНОТО копие на сървъра (за файлове като database/diagnostics/net-flags.json). */
+  serverDir: string
   /** Рестарт на backend процеса (нов процес, същият порт и същата база). */
   restartServer: () => Promise<void>
   close: () => Promise<void>
@@ -325,6 +327,7 @@ export async function startGiftBackHarness(options: GiftBackHarnessOptions = {})
     sendGiftViaApi,
     openPage,
     serverOutput: () => server.output(),
+    serverDir: isolated.serverDir,
     async restartServer() {
       const exited = new Promise<void>((done) => server.child.once('exit', () => done()))
       server.child.kill()

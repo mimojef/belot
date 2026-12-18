@@ -32,6 +32,8 @@ import {
   readLudoPlayerLinkState,
 } from './diagnostics/ludoLifecycleDiagnostics.js'
 import { BELOT_LAG_API_BASE_PATH, createBelotLagHttpHandler, createBelotLagSwitch, getBelotLagDiagnosticsOffFile } from './diagnostics/belotLagDiagnostics.js'
+import { createNetFlagsService, getNetFlagsDirectory, type NetFlagsState } from './diagnostics/netFlags.js'
+import { NET_DIAG_API_BASE_PATH, createNetDiagHttpHandler, createNetDiagSwitch, getNetDiagClientKey, getNetDiagOffFile } from './diagnostics/netDiagSummary.js'
 import {
   createRateLimitedLogWriter,
   formatResumeRoomLogLine,
@@ -27734,6 +27736,34 @@ const handleBelotLagRequest = createBelotLagHttpHandler({
   write: (line) => console.log(line),
 })
 
+// net-recovery S1Φ — netFlags (контролирана активация на новите reconnect механизми,
+// A§10) и телеметрия на тихите възстановявания (A§11.3). Без база; всички флагове по
+// подразбиране са 0. Файл: database/diagnostics/net-flags.json (виж diagnostics/netFlags.ts).
+function broadcastNetFlags(state: NetFlagsState): void {
+  const message = { type: 'net_flags' as const, rev: state.rev, flags: state.flags }
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.status !== 'connected') continue
+    safeSendToConnection(conn.id, message)
+  }
+}
+const netFlagsDirectory = getNetFlagsDirectory()
+const netFlags = createNetFlagsService({
+  dir: netFlagsDirectory,
+  write: (line) => console.log(line),
+  onChange: broadcastNetFlags,
+})
+const handleNetDiagRequest = createNetDiagHttpHandler({
+  isEnabled: createNetDiagSwitch({
+    offFile: getNetDiagOffFile(netFlagsDirectory),
+    getTelemetryPercent: () => netFlags.getFlag('telemetry'),
+  }),
+  isAllowedOrigin: (req) => isAllowedVisitorRequestOrigin(req),
+  readJsonBody: (req, maxBytes) => readJsonRequestBody(req, maxBytes),
+  // Телеметрията не вярва на първия запис на X-Forwarded-For (подаден от клиента) — виж getNetDiagClientKey.
+  getClientKey: (req) => getNetDiagClientKey(req),
+  write: (line) => console.log(line),
+})
+
 async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -27762,6 +27792,10 @@ async function handleHttpRequest(
   activityCounters.incrementHttpCategory(classifyHttpRequestPath(requestUrl.pathname))
 
   if (requestUrl.pathname.startsWith(BELOT_LAG_API_BASE_PATH) && await handleBelotLagRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (requestUrl.pathname.startsWith(NET_DIAG_API_BASE_PATH) && await handleNetDiagRequest(req, res, requestUrl.pathname)) {
     return
   }
 
@@ -28623,6 +28657,7 @@ function handleWsConnectionAuthenticated(
     authenticated: connection.sessionId !== null,
   }))
 
+  const connectedNetFlags = netFlags.getState()
   sendJsonMessage(socket, {
     type: 'connected',
     clientId: connection.id,
@@ -28637,7 +28672,12 @@ function handleWsConnectionAuthenticated(
     lagDiagnostics: isBelotLagDiagnosticsEnabled(),
     // Етап 6Б6Б: абонамент само за брояча на чакащите маси в „Свара“.
     svaraWaitingTablesCount: true,
+    // net-recovery S1Φ: състоянието на netFlags; липсва, когато няма нищо включено (rev 0) —
+    // клиентът го чете като „всичко изключено“ (A§10.2).
+    ...(connectedNetFlags.rev > 0 ? { netFlags: { rev: connectedNetFlags.rev, flags: connectedNetFlags.flags } } : {}),
   })
+  // Само ако наблюдението на директорията не е налично: лениво препрочитане (≤1 на 30 s, без таймер).
+  netFlags.noteConnected()
 
   // Фаза 10 — bootstrap flush на всяко ново connection (login/reconnect/
   // restart), УМИШЛЕНО извън profileId!==null guard-а по-долу: Белот
@@ -34835,6 +34875,7 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
     let exitCode = 0
     isServerShuttingDown = true
     svaraLobby.shutdown()
+    netFlags.stop()
 
     try {
       wsServer.close((error) => {
@@ -34987,6 +35028,12 @@ try {
   if (prunedBelotVisualUploads > 0) console.log(`[belot-visual] pruned ${prunedBelotVisualUploads} unreferenced upload(s)`)
 } catch (error) {
   console.error('[belot-visual] startup prune failed:', error)
+}
+// net-recovery S1Φ: първото четене на netFlags — преди първата връзка (грешка/липса = всичко 0).
+try {
+  await netFlags.start()
+} catch (error) {
+  console.error('[net-flags] start failed:', error instanceof Error ? error.message : String(error))
 }
 startupTimeline.measure('httpServer.listen', () => httpServer.listen(PORT, HOST, () => {
   console.log(`[http] Belot V2 server is running at http://${HOST}:${PORT}`)
