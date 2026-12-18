@@ -7853,7 +7853,7 @@ lobby = createLobbyFlowController({
   // взаимно изключени (cross-game guard), а отговорът „не е намерена“ стигаше
   // до масата. Извън Белот маса (refresh, reconnect в лобито/Ludo) — без промяна.
   shouldProbeLudoGameStateOnConnect: () => !(activeRoom.hasActiveRoom() && !activeRoom.isSpectatorView()),
-  onLudoMatchLeave: (matchId) => { client.leaveLudoMatch(matchId) },
+  onLudoMatchLeave: (matchId, source) => { client.leaveLudoMatch(matchId, source) },
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — createLobbyFlowController.ts::onGameEndAcknowledged вика това
   // ЕДИНСТВЕНО след реално приключен И acknowledged Ludo match (никога за

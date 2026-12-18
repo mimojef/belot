@@ -1118,7 +1118,7 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
-  | { type: 'leave_ludo_match'; matchId: string }
+  | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
   | { type: 'ludo_roll_request'; matchId: string; expectedRevision: number }
   | { type: 'ludo_move_request'; matchId: string; expectedRevision: number; slot: LudoPieceSlot }
   | { type: 'ludo_reclaim_request'; matchId: string; expectedRevision: number }
@@ -2734,6 +2734,13 @@ export type LudoMatchSpectatorsMessage = {
   matchId: string
   spectators: LudoMatchSpectatorSnapshot[]
 }
+/**
+ * Откъде идва потвърденото напускане на Ludo мач (S1А-2, само диагностика — сървърът
+ * го записва в [ludo-leave], но не влияе на leave()): `back_confirm` — системен Back,
+ * потвърден в диалога; `exit_confirm` — бутон „Изход“, потвърден в диалога;
+ * `end_ack` — „ОК“ след приключил мач.
+ */
+export type LudoLeaveSource = 'back_confirm' | 'exit_confirm' | 'end_ack'
 export type LudoMatchLeftMessage = { type: 'ludo_match_left'; matchId: string }
 // Realtime social reaction — transient presentation only, никога не се
 // персистира в LudoGameStateSnapshot/state (виж task-а §9 "restart/
@@ -4163,7 +4170,7 @@ export type GameServerClient = {
   kickFromLudoRoom: (profileId: string) => void
   startLudoRoom: () => void
   requestLudoGameState: () => void
-  leaveLudoMatch: (matchId: string) => void
+  leaveLudoMatch: (matchId: string, source?: LudoLeaveSource) => void
   requestLudoRoll: (matchId: string, expectedRevision: number) => void
   requestLudoMove: (matchId: string, expectedRevision: number, slot: LudoPieceSlot) => void
   requestLudoReclaim: (matchId: string, expectedRevision: number) => void
@@ -4655,7 +4662,11 @@ export function createGameServerClient(
   function kickFromLudoRoom(profileId: string): void { send({ type: 'kick_from_ludo_room', profileId }) }
   function startLudoRoom(): void { send({ type: 'start_ludo_room' }) }
   function requestLudoGameState(): void { send({ type: 'ludo_game_state_request' }) }
-  function leaveLudoMatch(matchId: string): void { send({ type: 'leave_ludo_match', matchId }) }
+  // `source` е само диагностичен (сървърът го логва, но не влияе на leave()); без него
+  // кадърът е същият като преди (стар backend също го игнорира).
+  function leaveLudoMatch(matchId: string, source?: LudoLeaveSource): void {
+    send(source === undefined ? { type: 'leave_ludo_match', matchId } : { type: 'leave_ludo_match', matchId, source })
+  }
   function requestLudoRoll(matchId: string, expectedRevision: number): void { send({ type: 'ludo_roll_request', matchId, expectedRevision }) }
   function requestLudoMove(matchId: string, expectedRevision: number, slot: LudoPieceSlot): void { send({ type: 'ludo_move_request', matchId, expectedRevision, slot }) }
   function requestLudoReclaim(matchId: string, expectedRevision: number): void { send({ type: 'ludo_reclaim_request', matchId, expectedRevision }) }

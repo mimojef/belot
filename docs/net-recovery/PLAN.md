@@ -46,9 +46,35 @@
 - **Тестове:** T-LD1…T-LD8 (разширява `checkLudoDiagnosticsLog`/`checkLudoExplicitForfeit` по стил).
 
 ### S1А-2 — Ludo Back guard (постоянна поправка на D1; без флаг)
+- **Статус:** **завършен и одобрен (18.12.2026)**; commit `fix(ludo): guard system back against unintended forfeit`; push-нат в `origin/v2-clean-architecture`; **без deploy**. Сървърът не е променян (приема `source` от S1А-1). **Ръчните проверки на реален Android и iOS не са изпълнени и са задължителни преди production deploy на G1** (§3.5, T-BG13).
 - **Обхват:** history guard + потвърждение при popstate (по модела на `ensureSvaraBackGuard`); клиентът праща `source`. **Не чете `netFlags` и локален override** — не може да бъде изключен от reconnect флаговете.
+- **Реализация:** нов `src/app/games/ludo/ludoBackGuard.ts` (без импорти) — един запис в историята със същия адрес и маркер `ludoMatchGuard` в `history.state`; popstate го изразходва → `restoreAfterBack()` връща един запис (нетно 0); след мача записът е целеви (`replaceState`); reload не добавя втори (маркерът оцелява). `createLudoFlowController.handleSystemBack()`: **играч** → потвърждение (`back_confirm`), **зрител** → непроменен директен изход (без guard), **приключен мач** → показва финалния прозорец (`presentGameEndOnce`, еднократно), без потвърждение и без `leave_ludo_match`. Тип `LudoLeaveSource` (`back_confirm`/`exit_confirm`/`end_ack`) → `leaveLudoMatch(matchId, source?)`; кадърът без `source` е байт-идентичен със стария. `onGameEndAcknowledged` е идемпотентен (двойно „ОК“ → един `end_ack`). Редът на popstate е непроменен: image viewer → тема → Ludo мач → Ludo лоби → Свара → router. Файлове: `ludoBackGuard.ts` (нов), `createLudoFlowController.ts`, `createLobbyFlowController.ts`, `createGameServerClient.ts`, `main.ts` (1 ред); проверки `scripts/checkLudoBackGuard.ts`, `scripts/checkLudoBackGuardReal.ts` (`LUDO_BG_ONLY=B17` пуска избрани проверки).
 - **Приемане:** Back/жест/хардуерен бутон (браузър и PWA) **никога** не праща `leave_ludo_match` без потвърждение; „Отказ“ запазва играта и вдига guard-а наново; потвърждение води до същия forfeit като сега; зрителят е непроменен; редът на popstate (image viewer, теми) е непроменен; reload не увеличава историята.
-- **Тестове:** T-BG1…T-BG9.
+- **Тестове:** T-BG1…T-BG9 (приемане), T-BG10…T-BG12 (допълнителни, §3.1), T-BG13 (реално устройство, §3.5).
+- **Окончателни резултати (18.12.2026):**
+  - `tsc` клиент и сървър — без грешки; `vite build` — успешен.
+  - `checkLudoBackGuard` (U1–U9 + S1–S9; вкл. T-BG5, T-BG7, T-BG9) — **18/0**.
+  - `checkLudoBackGuardReal` (изолиран backend + продукционен `dist` + Chromium; B1–B17) — **17/0**.
+  - Свързани, след последната корекция: `checkLudoGameEndCampaignCredit` 22/0; `checkLudoGameOverlaySingleMount` 5/0; `checkLudoSpectatorFrontend` 23/1 (единственият провал `[S9]` е заварен, виж по-долу).
+  - Регресии, пуснати **преди** последната корекция на `handleSystemBack` (приключен мач) — всички зелени: `checkSocketReconnectPolicy` 9/0, `checkLobbySoftReconnect` 10/0, `checkLobbyReconnectSync` 10/0, `checkActiveRoomSoftReconnect` 9/0, `checkConnectionLivenessMonitor` 8/0, `checkBidSubmitRecovery` 32/0, `checkPwaAutoUpdate` 36/0, `checkSvaraStage0ExitReal` 3/0; сървърни Ludo: `checkLudoExplicitForfeit`, `checkLudoDiagnosticsLog` 25/0, `checkLudoAtomicFinish` 13/0, `checkLudoFinancialGuards` 25/0, `checkLudoServerRestartRecovery`, `checkLudoProgressionIntegration`, `checkLudoProfileRefreshAfterMatchEnd`. **След** корекцията широкият пакет не е повтарян (сървърът не е променян; променен е един метод на клиента) — преди deploy на G1 §3.3 се пуска наново.
+- **Допълнителни проверки B14–B17** (по искане на прегледа преди одобрението; в `checkLudoBackGuardReal`):
+  - **B14 — прозорец при асинхронно монтиране:** Ludo chunk-ът е задържан; Back преди монтирането **не** праща `leave_ludo_match` и не дава служебна победа на опонента; след монтирането guard-ът се вдига и Back иска потвърждение. Причина: до монтирането няма контролер, а `leave_ludo_match` излиза само от потвърждението и от „ОК“ на финалния прозорец; в прозореца Back минава през router-а (най-много `leave_ludo_room`, което сървърът игнорира за стартирана/задържана стая).
+  - **B15 — пропуснат guard (симулация на Chrome history intervention), същият документ:** `history.go(-2)` към по-стар запис → потвърждение, без leave, guard вдигнат наново.
+  - **B16 — пропуснат guard, излизане от страницата:** междудокументно излизане → без доброволно напускане (`beforeunload` само затваря сокета), опонентът не печели служебно, при връщане мачът се възстановява.
+  - **B17 — `end_ack`:** „ОК“ при затворена връзка → кадърът е изпуснат; след reload защитата срещу двойно изпращане **не** блокира повторния опит (нова страница, празно множество) → точно един `end_ack`. Откри, че възстановен вече приключен мач няма финален прозорец и Back е бил безполезен → **корекция в `handleSystemBack`** (приключен мач → показва финалния прозорец; „ОК“ е изричното потвърждение). Остатъкът е **D14**, не е поправен тук.
+- **Граници на проверката:** CDP `goBack` и `history.go()` **заобикалят** Chrome history intervention (прескачане на записи, добавени без потребителско действие); реалният Back на браузъра не може да се автоматизира локално. Firefox/WebKit не са пускани — всичко е в Chromium. Затова T-BG11 е симулация, а **реалният Back е задължителна ръчна проверка (T-BG13)**.
+- **Заварени регресионни провала (девет; потвърдени на чист `8f79d5d9` в изолирано копие — същата причина; не са пипани, не са част от програмата):**
+  1. `checkLudoMatchNotFoundLifecycle` — липсващи котви в `server/src/index.ts`;
+  2. `checkLudoNotYourTurnLifecycle` — същото;
+  3. `checkLudoForfeitPawnVisibility` — същото;
+  4. `checkLudoEndGameNavigation` — таймаут на harness-а;
+  5. `checkLudoHiddenCatchUp` — таймаут на harness-а;
+  6. `checkLudoEndGameNavigationReal` — регистрацията пада;
+  7. `checkLudoWaitingRoomLeaveRemount` — регистрацията пада;
+  8. `checkSvaraFinishedExitReal` — таймаут;
+  9. `checkLudoSpectatorFrontend` `[S9]` — шаблонът липсва и в `8f79d5d9`.
+  (`[S7]` на `checkLudoSpectatorFrontend` стана червен от първия вариант на S1А-2 и е оправен в кода — литералът на бутона „Изход“ е запазен.) Това е референтният списък: при следващите етапи **провал извън него е регресия**; провал в него не е, докато не бъде отделно поправен.
+- **Известни наблюдения (не са поправяни):** Back в чакаща маса напуска масата без потвърждение (`leave_ludo_room`, непроменено); при затворен WS потвърждението може да остане на „Напускане...“ до reconnect/reload (`send()` изпуска кадъра); след мач навигацията на лобито добавя заварени записи в историята (общата дължина е както преди S1А-2); аналитика — всеки Back дава едно `back_forward`, а `replaceState` след мача не се брои като `spa`; **D14** (виж INCIDENT §5) — за S1Б (T-LC11).
 
 ### S1В-1 — Чернови (независима функционалност; без флаг)
 - **Обхват:** `src/app/drafts/draftStore.ts` + свързване на личен и лоби чат (A§9.3). **Не зависи от `netFlags`**; работи независимо от всички reconnect механизми.
@@ -65,7 +91,8 @@
 - **Приемане:** при прекъсване на WS в Ludo мач няма reload; бордът не мига и остава монтиран; снапшотът е авторитетен, ревизията не отива назад;
   `ludo_match_not_found` **никога** не показва „приключила“ без `ended` (B3 или списък); `unresolved` е ясно различим; B3 е read-only, с права по ростера, еднакъв `unknown`, rate limit,
   без изтичане; никакъв `ludo_reclaim_request` не се праща автоматично; ≥2 неуспешни опита → втори бутон „Презареди“; правилата за bot takeover са непроменени.
-- **Тестове:** T-LC1…T-LC10, T-LV1…T-LV9, T-ER1…T-ER12.
+- **Задължителна проверка (от S1А-2; D14, не е поправен там):** **T-LC11** — (а) изпуснат `end_ack` (кадърът не е изпратен, защото сокетът не е `OPEN`) → **soft reconnect без reload** → поведението е определено и тествано: клиентът не остава с мач, който сървърът още държи като приключил, нито го заглушава безусловно чрез `_acknowledgedLudoMatchIds`; (б) **възстановяване на вече приключил мач** (reload и reconnect, в рамките на 10 s retention) → играчът вижда финалния прозорец/„ОК“ и има изход (S1А-2 покрива само пътя през Back); (в) след изтичане на retention (`ludo_match_not_found`) не се твърди „приключила“ без `ended` (A§8). Проверката е условие за приемане на S1Б — не може да се пропусне.
+- **Тестове:** T-LC1…T-LC11, T-LV1…T-LV9, T-ER1…T-ER12.
 
 ### S1В-2 — Лоби reconcile и Retry (флагове `lobbyReconcile`, `lobbySoftRetry`)
 - **Приемане:** `stale` от лоби контекст не презарежда; `reconcile` с дълбочина по видимо отсъствие (A§9.1); черновата и отвореният чат са запазени; Retry = `reconnectNow`, без reload; блокиращият екран → лента; Белот `active_room` непроменен.
@@ -107,6 +134,10 @@
 | T-BG7 | Reload в мач → маркерът в `history.state` пази guard-а, историята не расте | E |
 | T-BG8 | Зрител: „Назад“ непроменен | E |
 | T-BG9 | Back guard е постоянен: не чете `netFlags`/override (grep + unit); без guard в зрител и извън мач | U |
+| T-BG10 | (B14) Back в прозореца на асинхронно монтиране (Ludo chunk задържан) → без `leave_ludo_match`, без служебна победа; след монтирането guard-ът работи | E |
+| T-BG11 | (B15, B16) Пропуснат guard — **симулация** на Chrome history intervention: `history.go(-2)` в същия документ → потвърждение, без leave; междудокументно излизане → без доброволно напускане, мачът се възстановява. Не замества реалния Back (T-BG13) | E |
+| T-BG12 | (B17) Приключен мач, възстановен след reload: Back показва финалния прозорец без leave; „ОК“ → точно един `end_ack`; изпуснат `end_ack` при затворена връзка → след reload повторният опит работи (защитата срещу двойно изпращане не го блокира) | E |
+| T-BG13 | **Реален** Back/жест/хардуерен бутон на Android (Chrome, PWA) и iOS (Safari, PWA) — §3.5; **задължителна преди production deploy на G1; не е изпълнена** | D |
 | T-DR1 | Напиши → reload → черновата е възстановена (лично и лоби) | E |
 | T-DR2 | Профил A → изход → профил B: A не се вижда; ключове на A изтрити | E |
 | T-DR3 | Две еднакви `friendshipId` при различни профили → разделени по профил | U |
@@ -173,6 +204,7 @@
 | T-LC8 | Втори бутон „Презареди“ само след ≥2 неуспешни опита; минава през ReloadGate (`user_confirmed`) | E |
 | T-LC9 | Флаг 0 → сегашното поведение (golden) | U |
 | T-LC10 | Лобито синхронизира неблокиращо; провал на лоби sync не води до reload при активен Ludo | U |
+| T-LC11 | **Задължителна за S1Б (D14).** (а) Изпуснат `end_ack` при затворен сокет → soft reconnect **без reload** → определено поведение, без залепнал приключен мач; (б) възстановяване на вече приключил мач (reload и reconnect, ≤10 s) → финален прозорец/изход, не само през Back; (в) след retention → `unresolved`/`ended` по A§8, без фалшиво „приключила“ | E/I |
 | T-LV1 | RTT 1/3 s с jitter: **няма фалшиво откриване** (нито изоставяне на сокет) | U |
 | T-LV2 | Забавен pong 6–10 s: по замисъл изоставяне → възстановяване без reload, без двоен сокет, resync монотонен | U/E |
 | T-LV3 | Пакетна загуба 1–3 s, после възобновяване → без изоставяне, ако съобщение пристигне преди срока | U |
@@ -232,6 +264,11 @@
 `checkLudoDiagnosticsLog`, `checkLudoAtomicFinish`, `checkLudoFinancialGuards`, `checkLudoProgressionIntegration`.
 Плюс `tsc` на клиента и сървъра и `vite build` преди всеки commit.
 
+**Заварени провали (девет; потвърдени на чист `8f79d5d9`, виж §2 S1А-2):** `checkLudoMatchNotFoundLifecycle`, `checkLudoNotYourTurnLifecycle`, `checkLudoForfeitPawnVisibility`,
+`checkLudoEndGameNavigation`, `checkLudoHiddenCatchUp`, `checkLudoEndGameNavigationReal`, `checkLudoWaitingRoomLeaveRemount`, `checkSvaraFinishedExitReal`, `checkLudoSpectatorFrontend` `[S9]`.
+Те **не** са регресия на програмата и не се поправят в нея; при сравнение с този пакет за регресия се счита само провал **извън** списъка. Част от проверките, изисквани по-горе
+(`checkLudoMatchNotFoundLifecycle`, `checkLudoHiddenCatchUp`, `checkLudoEndGameNavigation*`), са в този списък — докато не бъдат поправени отделно, не могат да служат като доказателство за зелено; съответните сценарии се покриват от новите проверки на етапа.
+
 ### 3.4 Golden за Белот/Свара
 Таблици на всички комбинации на `decideSocketCloseAction`, `decideSocketOpenAction`, `shouldOfflineRecoveryForceLobbyReload`,
 `decideSoftReconnectAfterConnected`, `decideSoftReconnectOutcome`, снети **преди** промяната и сравнявани след всеки подетап.
@@ -241,11 +278,18 @@
 Back/жест по време на Ludo мач; писане в личен чат при прекъсване; връщане от друго приложение; рестарт на backend (стейджинг/локален).
 Записва се наблюдаваното (`hid`, `conn`, видимо време) — това също валидира H1–H5.
 
+**Задължителни проверки на S1А-2 (T-BG13) — по един реален Android и един реален iOS, ПРЕДИ production deploy на G1 (не са изпълнени):**
+- **Android:** Chrome (браузър) **и** инсталирано PWA; **хардуерен/системен бутон Назад и жест Назад**; **iOS:** Safari **и** PWA; **swipe-back от ръба**.
+- Във всеки: Back в активен мач → потвърждение и **няма** `leave_ludo_match` (сървърен лог `[ludo-leave]`); „Отказ“ → играта продължава; следващото Back пак пита; потвърждение → forfeit, точно един `[ludo-leave] src=back_confirm`; бързо/многократно Back → един диалог; Back при отворено потвърждение от „Изход“; Back с отворен image viewer/тема → консумира се първо от тях.
+- **Chrome history intervention (реален Back, не CDP):** мач, който се отваря **без докосване на страницата** (студен старт/възобновяване на PWA, reload) — браузърът може да прескочи guard записа. Записва се дали Back стига до `popstate` или излиза от приложението/страницата. **Приемане:** при никакъв резултат няма `leave_ludo_match` без потвърждение; излизането от страницата е обичайно изключване (бот takeover по сегашните правила).
+- Back веднага след старта на мача (прозорецът на асинхронно монтиране) и след заключване/отключване на екрана; Back при приключил мач (показва финалния прозорец; „ОК“ → `src=end_ack`).
+- Записва се: `history.length` преди/след, дали guard записът е прескочен, поведението при Back от първия запис на таба.
+
 ## 4. Deploy зависимости (FE/BE) и ред
 
 | Група | Ред | Защо |
 |---|---|---|
-| G1 | **B1** → проверка → **F1** | F1 праща `source`; стар backend го игнорира, но логовете се появяват едва с B1 |
+| G1 | **B1** → проверка → **F1** | F1 праща `source`; стар backend го игнорира, но логовете се появяват едва с B1. **Предпоставка за F1: ръчните проверки на Android/iOS (§3.5, T-BG13) са изпълнени и записани**, и пакетът от §3.3 е пуснат наново след последната корекция на S1А-2 |
 | G2 | **B2** → проверка → **F2** | F2 праща телеметрия/B3 заявки; при липса те са no-op/fallback |
 | G3 | **F3** | само frontend |
 | G4 | **F4** | само frontend |

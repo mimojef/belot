@@ -27,6 +27,7 @@ import type { GiftLimitErrorPayload, PikaTeamDailyGiftLimitErrorPayload, Marketi
 import { applyRouteSeo } from '../seo/applyRouteSeo'
 import { setPublicInfoPageLoadListener } from './publicInfoPagesLazy'
 import { LUDO_GAME_SCREEN_Z_INDEX } from '../games/ludo/ludoLayerHierarchy'
+import { createLudoBackGuard } from '../games/ludo/ludoBackGuard'
 import {
   MATCHMAKING_COUNTDOWN_PENDING_TEXT,
   formatMatchmakingCountdown,
@@ -186,6 +187,7 @@ import type {
   AdCampaignManagementDto,
   AdCampaignDispatchClientDto,
   ActiveLudoGiftSnapshot,
+  LudoLeaveSource,
   SvaraPublicTable,
   SvaraMatchSnapshotMessage,
   SvaraMatchTimingMessage,
@@ -1068,7 +1070,8 @@ export type CreateLobbyFlowControllerOptions = {
   // Етап 1: дали при 'connected' да се прати сляпата проба за активен Ludo
   // мач (по подразбиране — да). main.ts я спира, докато профилът е на Белот маса.
   shouldProbeLudoGameStateOnConnect?: () => boolean
-  onLudoMatchLeave?: (matchId: string) => void
+  // `source` (S1А-2) е само диагностичен; виж createGameServerClient::LudoLeaveSource.
+  onLudoMatchLeave?: (matchId: string, source?: LudoLeaveSource) => void
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — извиква се ЕДИНСТВЕНО при onGameEndAcknowledged() (реално
   // приключен И acknowledged Ludo match — виж call site-а по-долу), НИКОГА
@@ -3884,6 +3887,10 @@ export function createLobbyFlowController(
   // openGiftItemModal/closeGiftItemModal коментара.
   let _giftItemCatalogRequestToken = 0
 
+  // S1А-2 (D1): history guard за мач на играч (постоянна поправка, без флаг) —
+  // виж games/ludo/ludoBackGuard.ts и popstate слушателя най-долу.
+  const _ludoBackGuard = createLudoBackGuard()
+
   let _ludoController: {
     destroy: () => void
     applyAuthoritativeSnapshot: (snapshot: import('../network/createGameServerClient').LudoGameStateSnapshot, prizeAmount: number | null) => void
@@ -3892,6 +3899,8 @@ export function createLobbyFlowController(
     applySpectatorViewers: (matchId: string, viewers: Array<{ profileId: string; displayName: string }>) => void
     notifyGameplayActionRejected: () => void
     requestExit: () => void
+    // Системно „Назад“: играч → потвърждение (true = guard-ът се възстановява); зрител → директен изход (false).
+    handleSystemBack: () => boolean
     applyGiftSent: (message: {
       matchId: string
       transactionId: string
@@ -4790,15 +4799,19 @@ export function createLobbyFlowController(
         initialActiveGifts,
         onOpenProfile: (profileId, displayNameHint) => { void openProtectedProfileById(profileId, displayNameHint, 'other') },
       },
-      onExit: (matchId) => {
-        if (matchId) options.onLudoMatchLeave?.(matchId)
+      // `source` е само диагностичен (S1А-2): стига до `[ludo-leave] src` на сървъра.
+      onExit: (matchId, source) => {
+        if (matchId) options.onLudoMatchLeave?.(matchId, source)
         else closeLudoGameOverlay()
       },
       onGameEndAcknowledged: (matchId) => {
+        // Идемпотентно (S1А-2: „точно веднъж“) — повторно потвърждение на същия мач не праща втори кадър.
+        if (_acknowledgedLudoMatchIds.has(matchId)) return
         _acknowledgedLudoMatchIds.add(matchId)
-        options.onLudoMatchLeave?.(matchId)
+        options.onLudoMatchLeave?.(matchId, 'end_ack')
         closeLudoGameOverlay()
-        if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+        // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+        _ludoBackGuard.navigateAfterMatch('/games')
         options.onLudoRoomsOpen?.()
         // Виж ensureLudoLobbyControllerAndRefreshGames doc коментара —
         // гарантира, че "Играещи"/"Приключили" отразяват DB веднага при
@@ -4820,6 +4833,9 @@ export function createLobbyFlowController(
         maybeShowNextCampaignRewardCongratulations()
       },
     })
+    // S1А-2: мач на играч (не зрител) → предпазен запис в историята, за да е първото
+    // системно „Назад“ винаги popstate в документа (потвърждение вместо тихо напускане).
+    _ludoBackGuard.ensure()
     options.onActiveGameViewChanged?.()
     pruneRecentLudoPhraseReactions()
     for (const entry of _recentLudoPhraseReactions) {
@@ -23373,7 +23389,8 @@ export function createLobbyFlowController(
     }
     if (message.type === 'ludo_match_left') {
       closeLudoGameOverlay()
-      if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+      // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+      _ludoBackGuard.navigateAfterMatch('/games')
       // Explicit "Изход"/forfeit по време на мач — same lifecycle gap като
       // natural finish (виж onGameEndAcknowledged/ensureLudoLobbyControllerAndRefreshGames
       // doc коментара), затова same guaranteed fresh refresh при връщане.
@@ -26108,7 +26125,11 @@ export function createLobbyFlowController(
     if (handleWindowPopstate()) return
     if (handleTopicThreadPopstate()) return
     if (_ludoController) {
-      _ludoController.requestExit()
+      // S1А-2 (D1): играч → само потвърждението за напускане (НИКОГА leave_ludo_match
+      // без потвърждение); предпазният запис е изразходван → връща се на същия адрес
+      // (историята не расте). Вече отворено потвърждение не се дублира (виж
+      // openExitConfirmPopup). Зрител: непроменено — директен изход, без guard.
+      if (_ludoController.handleSystemBack()) _ludoBackGuard.restoreAfterBack()
       return
     }
     if (_ludoLobbyController) {

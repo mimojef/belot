@@ -94,13 +94,17 @@ import {
   type LudoOrchestratorState,
 } from './orchestrator'
 import type { LudoColor, LudoPiece, LudoPieceId, LudoPlayer } from './ludoTypes'
-import type { LudoGameStateSnapshot, ActiveLudoGiftSnapshot, CampaignMatchCreditSnapshot } from '../../network/createGameServerClient'
+import type { LudoGameStateSnapshot, ActiveLudoGiftSnapshot, CampaignMatchCreditSnapshot, LudoLeaveSource } from '../../network/createGameServerClient'
 
 const IMPACT_ANIMATION_MS = 450
 
 export interface LudoFlowControllerOptions {
   root: HTMLElement
-  onExit: (matchId?: string) => void
+  /**
+   * `source` (S1А-2) е само диагностичен и е зададен само при потвърдено напускане
+   * на мач от играч (`exit_confirm` / `back_confirm`); при зрител и dev harness е undefined.
+   */
+  onExit: (matchId?: string, source?: Extract<LudoLeaveSource, 'back_confirm' | 'exit_confirm'>) => void
   onGameEndAcknowledged?: (matchId: string) => void
   /** Етап 7: след всяко пълно прерисуване (гласовият бутон се вгражда наново в долната лента). */
   onRendered?: () => void
@@ -717,6 +721,9 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
   let isGameEndPopupOpen = false
   let isExitConfirmOpen = false
   let isExitLeavePending = false
+  // S1А-2: кой път е отворил потвърждението за напускане — стига до `[ludo-leave] src`
+  // при потвърждение. Системно „Назад“ → back_confirm; бутон „Изход“ → exit_confirm.
+  let exitConfirmSource: Extract<LudoLeaveSource, 'back_confirm' | 'exit_confirm'> = 'exit_confirm'
   let isSettingsPopupOpen = false
   // Viewer-indicator ("наднича във вашата игра") — participant-only (виж
   // isSpectator gate-а в currentScreenState() по-долу); popover state е
@@ -1226,14 +1233,41 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
       })
       const submit = modalLayerRoot.querySelector<HTMLButtonElement>('[data-ludo-exit-confirm-submit="1"]')
       if (submit) submit.textContent = 'Напускане...'
-      requestExit()
+      requestExit(exitConfirmSource)
     })
   }
 
-  function openExitConfirmPopup(): void {
+  // Вече отворено потвърждение (или напускане в ход / приключила игра) → без второ
+  // отваряне и без смяна на `exitConfirmSource` на отвореното.
+  function openExitConfirmPopup(source: Extract<LudoLeaveSource, 'back_confirm' | 'exit_confirm'> = 'exit_confirm'): void {
     if (isExitConfirmOpen || isExitLeavePending || engineState.status === 'finished') return
+    exitConfirmSource = source
     isExitConfirmOpen = true
     mountExitConfirmPopup()
+  }
+
+  /**
+   * S1А-2 (D1): системното „Назад“ (popstate) по време на мач. НИКОГА не праща
+   * leave_ludo_match директно — за играч само отваря същото потвърждение като бутон „Изход“
+   * (src=back_confirm при потвърждение). Връща true, когато историята трябва да
+   * се предпази наново (играч); при зрител поведението е непроменено (директен изход,
+   * без потвърждение, без guard) и връща false.
+   */
+  function handleSystemBack(): boolean {
+    if (isSpectator) {
+      requestExit()
+      return false
+    }
+    // Приключен мач: потвърждение за напускане няма. Ако финалният прозорец още не е показан
+    // (мачът е възстановен вече приключен — reload/reconnect), Back го показва: „ОК“ е изричното
+    // потвърждение (end_ack). Преди S1А-2 Back напускаше директно, затова без това играчът няма изход.
+    // presentGameEndOnce е еднократно — при вече показан/затворен прозорец е no-op.
+    if (engineState.status === 'finished') {
+      presentGameEndOnce(false)
+      return true
+    }
+    openExitConfirmPopup('back_confirm')
+    return true
   }
 
   function mountGameEndPopup(): void {
@@ -1700,8 +1734,8 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     window.addEventListener('resize', handleResize)
   }
 
-  function requestExit(): void {
-    options.onExit(authoritativeSnapshot?.matchId)
+  function requestExit(source?: Extract<LudoLeaveSource, 'back_confirm' | 'exit_confirm'>): void {
+    options.onExit(authoritativeSnapshot?.matchId, source)
   }
 
   let resizeTimer: ReturnType<typeof setTimeout> | null = null
@@ -2654,6 +2688,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     applySpectatorViewers,
     notifyGameplayActionRejected,
     requestExit,
+    handleSystemBack,
     applyGiftSent,
     applyGiftSendResult,
     applyActiveGiftsFromSnapshot,
