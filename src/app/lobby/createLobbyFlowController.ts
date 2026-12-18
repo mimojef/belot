@@ -1083,7 +1083,14 @@ export type CreateLobbyFlowControllerOptions = {
   // мач (по подразбиране — да). main.ts я спира, докато профилът е на Белот маса.
   shouldProbeLudoGameStateOnConnect?: () => boolean
   // `source` (S1А-2) е само диагностичен; виж createGameServerClient::LudoLeaveSource.
-  onLudoMatchLeave?: (matchId: string, source?: LudoLeaveSource) => void
+  // Резултатът (net-recovery S1Б): false — кадърът е изпуснат (сокетът не е OPEN); void/true — изпратен или без информация.
+  onLudoMatchLeave?: (matchId: string, source?: LudoLeaveSource) => void | boolean
+  // S1Б (net-recovery): входът на мача е заключен до потвърдена синхронизация (main.ts; липсва → не е).
+  isLudoInputLocked?: () => boolean
+  // S1Б, флаг `ludoCtx`: изгубен `end_ack` (сокетът не е бил OPEN) се изпраща наново при следващото `connected` (D14а).
+  shouldRetryDroppedLudoEndAck?: () => boolean
+  // S1Б, флаг `ludoEndResolve`: мач, монтиран вече приключен, показва финалния прозорец (D14б).
+  shouldPresentFinishedLudoOnMount?: () => boolean
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — извиква се ЕДИНСТВЕНО при onGameEndAcknowledged() (реално
   // приключен И acknowledged Ludo match — виж call site-а по-долу), НИКОГА
@@ -1832,6 +1839,14 @@ export type LobbyFlowController = {
    * _ludoController обявлението).
    */
   hasActiveLudoMatch: () => boolean
+  /** S1Б: мач на „Човече“ с участник (не зрител) — основание за Ludo reconnect контекста. */
+  hasActiveLudoParticipantMatch: () => boolean
+  /** S1Б: състояние на монтирания мач на участник (null — няма/зрител). */
+  getActiveLudoMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+  /** S1Б: финален прозорец след потвърден от B3/списък край (без пълен приключил снапшот). */
+  presentLudoConfirmedEnd: (winnerProfileId: string | null) => void
+  /** S1Б: ЛОКАЛНО затваряне на мача и връщане към списъка — БЕЗ leave_ludo_match (никога не губи мач). */
+  exitLudoMatchLocally: () => void
   /** „Свара“: собствен започнал мач или наблюдение на започнал мач (известията за маси по време на игра). */
   hasActiveSvaraGameView: () => boolean
   /**
@@ -3915,6 +3930,8 @@ export function createLobbyFlowController(
   let _ludoController: {
     destroy: () => void
     applyAuthoritativeSnapshot: (snapshot: import('../network/createGameServerClient').LudoGameStateSnapshot, prizeAmount: number | null) => void
+    getMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+    presentConfirmedEnd: (winnerProfileId: string | null) => void
     applyEmojiReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', emojiId: string) => void
     applyPhraseReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', phraseId: string, receivedAt?: number) => void
     applySpectatorViewers: (matchId: string, viewers: Array<{ profileId: string; displayName: string }>) => void
@@ -3944,6 +3961,10 @@ export function createLobbyFlowController(
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
   } | null = null
   const _acknowledgedLudoMatchIds = new Set<string>()
+  // S1Б (D14а, флаг `ludoCtx`): matchId на потвърдени (OK) приключили мачове, чийто `end_ack` кадър е изпуснат (сокетът не е
+  // бил OPEN). Изпраща се наново при всяко следващо `connected`, докато не дойде `ludo_match_left` (който го изчиства).
+  // Ограничено (≤8); без таймер.
+  const _undeliveredLudoEndAckMatchIds = new Set<string>()
   // Spectator mode ("Гледай", Ludo Spectator Mode Phase 2) — единственият
   // source of truth за "кой match се опитвам/съм да гледам в момента".
   // null = никакъв активен spectator intent. Служи ДВОЙНО: (1) race/staleness
@@ -4812,6 +4833,8 @@ export function createLobbyFlowController(
         onGiftRecipientProfileLoad: options.onProfileByIdLoad,
         onGiftRecipientBlocked: (profileId, code) => { showGiftRecipientBlockedPopup(profileId, code) },
         isConnected: () => state.isConnected,
+        isInputLocked: () => options.isLudoInputLocked?.() === true,
+        presentFinishedOnMount: options.shouldPresentFinishedLudoOnMount?.() === true,
         getWalletBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         onGiftBalanceUpdate: (newBalance) => {
           const authSession = options.getAuthSession?.() ?? null
@@ -4829,7 +4852,12 @@ export function createLobbyFlowController(
         // Идемпотентно (S1А-2: „точно веднъж“) — повторно потвърждение на същия мач не праща втори кадър.
         if (_acknowledgedLudoMatchIds.has(matchId)) return
         _acknowledgedLudoMatchIds.add(matchId)
-        options.onLudoMatchLeave?.(matchId, 'end_ack')
+        const endAckSent = options.onLudoMatchLeave?.(matchId, 'end_ack')
+        // D14а: изпуснатият кадър (затворен сокет) не се губи — сървърът държи приключилия мач до 10 s и освобождава
+        // профила при `leave`; повторно изпращане при следващото `connected` (идемпотентно на сървъра).
+        if (endAckSent === false && options.shouldRetryDroppedLudoEndAck?.() === true && _undeliveredLudoEndAckMatchIds.size < 8) {
+          _undeliveredLudoEndAckMatchIds.add(matchId)
+        }
         closeLudoGameOverlay()
         // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
         _ludoBackGuard.navigateAfterMatch('/games')
@@ -23080,6 +23108,8 @@ export function createLobbyFlowController(
       // Етап 1: не и докато профилът играе Белот (виж main.ts) — там Ludo
       // мач е невъзможен, а отговорът „не е намерена“ е чужд за масата.
       if (options.shouldProbeLudoGameStateOnConnect?.() ?? true) options.onLudoGameStateOpen?.()
+      // D14а: изпуснатите `end_ack` — по новата връзка; записът се маха едва при отговора `ludo_match_left` (идемпотентно на сървъра).
+      for (const undeliveredMatchId of _undeliveredLudoEndAckMatchIds) options.onLudoMatchLeave?.(undeliveredMatchId, 'end_ack')
       // Spectator reconnect (Ludo Spectator Mode Phase 2, виж task-а т.7) —
       // ако spectator overlay-ят все още е активен (watch intent survives
       // WS drop), преизпрати explicit watch_ludo_match за СЪЩИЯ matchId.
@@ -23484,6 +23514,8 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'ludo_match_left') {
+      // Отговор на наново изпратен `end_ack`: играчът вече е затворил мача и може да е другаде — без затваряне/навигация.
+      if (_undeliveredLudoEndAckMatchIds.delete(message.matchId)) return true
       closeLudoGameOverlay()
       // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
       _ludoBackGuard.navigateAfterMatch('/games')
@@ -26690,6 +26722,18 @@ export function createLobbyFlowController(
           && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))),
     }),
     hasActiveLudoMatch: () => _ludoController !== null,
+    hasActiveLudoParticipantMatch: () => _ludoController !== null && _ludoSpectatorMatchId === null,
+    getActiveLudoMatchInfo: () => (_ludoController !== null && _ludoSpectatorMatchId === null ? _ludoController.getMatchInfo() : null),
+    presentLudoConfirmedEnd: (winnerProfileId) => {
+      if (_ludoController !== null && _ludoSpectatorMatchId === null) _ludoController.presentConfirmedEnd(winnerProfileId)
+    },
+    exitLudoMatchLocally: () => {
+      if (_ludoController === null || _ludoSpectatorMatchId !== null) return
+      closeLudoGameOverlay()
+      _ludoBackGuard.navigateAfterMatch('/games')
+      options.onLudoRoomsOpen?.()
+      ensureLudoLobbyControllerAndRefreshGames()
+    },
     hasActiveSvaraGameView: () => state.currentScreen === 'svara' && (
       (_svaraLobbyController?.isInActiveMatch() ?? false)
       || (_svaraLobbyController?.isSpectating() ?? false)

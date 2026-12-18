@@ -63,6 +63,10 @@ export type NetRecoveryRuntime = {
   onLobbyOutageBegin: () => void
   /** Тихото възстановяване в лоби контекст приключи успешно. */
   onLobbyRecovered: () => void
+  /** S1Б: започва възстановяване в мач на „Човече“ (броячи lu_outage). */
+  onLudoOutageBegin: () => void
+  /** S1Б: възстановяването в мач на „Човече“ приключи успешно (lu_softOk + време за възстановяване). */
+  onLudoRecovered: () => void
   /** Потребителят натисна „Опитай отново“. */
   onRetryClick: () => void
   getHiddenSeconds: () => number
@@ -157,6 +161,7 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
   let lastOpenedAt: number | null = null
   let episodeStartedAt: number | null = null
   let outageStartedAt: number | null = null
+  let ludoOutageStartedAt: number | null = null
 
   env.document.addEventListener('visibilitychange', () => {
     hidden.onVisibilityChange()
@@ -199,6 +204,16 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
       if (outageStartedAt !== null) telemetry.recordRecoveryMs(env.now() - outageStartedAt)
       outageStartedAt = null
       countFor('softOk', 'lobby')
+    },
+    onLudoOutageBegin() {
+      // Вика се само при начало на цикъл (ludoReconnect) — всеки цикъл е отделно прекъсване.
+      ludoOutageStartedAt = env.now()
+      countFor('outage', 'ludo')
+    },
+    onLudoRecovered() {
+      if (ludoOutageStartedAt !== null) telemetry.recordRecoveryMs(env.now() - ludoOutageStartedAt)
+      ludoOutageStartedAt = null
+      countFor('softOk', 'ludo')
     },
     onRetryClick() {
       countFor('retryClick', safeContext())

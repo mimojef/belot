@@ -348,6 +348,9 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
+  // B3 (net-recovery S1Б; A§8.2) — САМО четене: авторитетно състояние на мач по matchId за участник в него.
+  // Не е reconnect/leave и няма странични ефекти; отговор: LudoMatchStatusMessage.
+  | { type: 'ludo_match_status_request'; matchId: string }
   // source (net-recovery 1А-1) — САМО диагностика какъв поток е довел до напускането; сървърът го логва и
   // никога не го ползва за решение. Липсва при стар клиент (парсерът не добавя ключа).
   | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
@@ -1707,6 +1710,15 @@ export type LudoMatchSpectatorsMessage = {
   spectators: LudoMatchSpectatorSnapshot[]
 }
 export type LudoMatchLeftMessage = { type: 'ludo_match_left'; matchId: string }
+// B3 (net-recovery S1Б; A§8.2). `unknown` е ЕДИНСТВЕНИЯТ отговор за липсващ мач, липса на профил, не-участник,
+// превишен лимит и грешка в БД (без оракул за изброяване). winnerProfileId/finishedAt — само при `ended`.
+export type LudoMatchStatusMessage = {
+  type: 'ludo_match_status'
+  matchId: string
+  state: 'active' | 'left' | 'ended' | 'pending' | 'unknown'
+  winnerProfileId?: string | null
+  finishedAt?: number | null
+}
 // Realtime social reaction — transient presentation only, НИКОГА не се
 // персистира в LudoGameState/snapshot (виж ludoMatchRuntime.ts handler-а —
 // broadcast-ва се директно, не минава през reduceLudoGame/commit). color е
@@ -2289,6 +2301,7 @@ export type ServerMessage =
   | BelotSpectateEndedMessage
   | BelotRoomSpectatorsMessage
   | LudoMatchLeftMessage
+  | LudoMatchStatusMessage
   | LudoEmojiReactionMessage
   | LudoPhraseReactionMessage
   | LudoGiftSentMessage

@@ -213,12 +213,13 @@ check('[S5] source: Back → back_confirm, бутон „Изход“ → exit_
   assert.match(ludoSrc, /requestExit\(exitConfirmSource\)/)
   assert.match(lobbySrc, /onLudoMatchLeave\?\.\(matchId, 'end_ack'\)/)
   assert.match(lobbySrc, /onExit: \(matchId, source\) => \{\s*if \(matchId\) options\.onLudoMatchLeave\?\.\(matchId, source\)/)
-  assert.match(mainSrc, /onLudoMatchLeave: \(matchId, source\) => \{ client\.leaveLudoMatch\(matchId, source\) \}/)
+  // S1Б: връща boolean (кадърът е изпратен), за да може изпуснат end_ack да се запомни; единственият кадър остава leaveLudoMatch
+  assert.match(mainSrc, /onLudoMatchLeave: \(matchId, source\) => client\.leaveLudoMatch\(matchId, source\)/)
 })
 
 check('[S6] leave_ludo_match се праща само през onLudoMatchLeave (потвърдено напускане + end_ack)', () => {
   const sites = [...stripComments(lobbySrc).matchAll(/onLudoMatchLeave\?\./g)]
-  assert.equal(sites.length, 2, 'точно два call site-а в лобито (потвърдено напускане, end_ack)')
+  assert.equal(sites.length, 3, 'точно три call site-а в лобито (потвърдено напускане, end_ack, повторно изпращане на изпуснат end_ack по нова връзка — S1Б D14а)')
   assert.equal((stripComments(mainSrc).match(/leaveLudoMatch\(/g) ?? []).length, 1)
 })
 
@@ -228,7 +229,7 @@ check('[S7] зрител: handleSystemBack не отваря потвържде�
 })
 
 check('[S8] клиентският кадър без source е идентичен със старата форма; със source — само допълнително поле', () => {
-  assert.match(clientSrc, /send\(source === undefined \? \{ type: 'leave_ludo_match', matchId \} : \{ type: 'leave_ludo_match', matchId, source \}\)/)
+  assert.match(clientSrc, /trySend\(source === undefined \? \{ type: 'leave_ludo_match', matchId \} : \{ type: 'leave_ludo_match', matchId, source \}\)/)
   assert.match(clientSrc, /export type LudoLeaveSource = 'back_confirm' \| 'exit_confirm' \| 'end_ack'/)
 })
 

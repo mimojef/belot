@@ -148,6 +148,17 @@ export interface LudoFlowControllerOptions {
     onGiftRecipientProfileLoad?: GiftRecipientProfileLoader
     onGiftRecipientBlocked?: (profileId: string, code: ProfileAccessBlockCode) => void
     isConnected?: () => boolean
+    /**
+     * Net-recovery S1Б: докато връзката не е потвърдено синхронизирана (или състоянието на мача се проверява), игровите
+     * действия — хвърляне, ход, „Върни се“ и потвърждение на излизане — не се изпращат. Липсва/false → без промяна.
+     * Бордът, таймерите и анимациите не се влияят (само натисканията са блокирани).
+     */
+    isInputLocked?: () => boolean
+    /**
+     * Net-recovery S1Б (D14, флаг `ludoEndResolve`): монтиране вече приключен мач → показва финалния прозорец (иначе единственият
+     * изход е системното „Назад“). Липсва/false → досегашното поведение.
+     */
+    presentFinishedOnMount?: boolean
     getWalletBalance?: () => number | null
     // Server-authoritative нов баланс СЛЕД успешен gift send (mirror на
     // Belot's handleTableGiftSendResult, което пише directno в authSession.
@@ -718,6 +729,8 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
   let isEmojiPickerOpen = false
   let isPhrasePickerOpen = false
   let hasPresentedGameEnd = false
+  /** Net-recovery S1Б: край, потвърден от B3/списъка без познат победител → неутрален прозорец „Играта приключи.“. */
+  let endedWithoutKnownWinner = false
   let isGameEndPopupOpen = false
   let isExitConfirmOpen = false
   let isExitLeavePending = false
@@ -1227,6 +1240,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     })
     modalLayerRoot.querySelector('[data-ludo-exit-confirm-submit="1"]')?.addEventListener('click', () => {
       if (isExitLeavePending) return
+      if (options.authoritative?.isInputLocked?.() === true) return // S1Б: кадърът би се изпуснал по затворен сокет
       isExitLeavePending = true
       modalLayerRoot.querySelectorAll<HTMLButtonElement>('[data-ludo-exit-confirm-cancel="1"], [data-ludo-exit-confirm-submit="1"]').forEach((button) => {
         button.disabled = true
@@ -1281,7 +1295,9 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     container.innerHTML = renderLudoGameEndPopup(
       !isSpectator && engineState.winnerColor === localColor,
       latestPrizeAmount,
-      isSpectator ? (engineState.winnerColor !== null ? players[engineState.winnerColor]?.name ?? null : null) : undefined,
+      isSpectator
+        ? (engineState.winnerColor !== null ? players[engineState.winnerColor]?.name ?? null : null)
+        : (endedWithoutKnownWinner ? null : undefined),
       matchEndedCampaignCredit,
     )
     const backdrop = container.firstElementChild
@@ -1393,7 +1409,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
   }
 
   function presentGameEndOnce(playSound = false): void {
-    if (hasPresentedGameEnd || engineState.status !== 'finished' || engineState.winnerColor === null) return
+    if (hasPresentedGameEnd || engineState.status !== 'finished' || (engineState.winnerColor === null && !endedWithoutKnownWinner)) return
     hasPresentedGameEnd = true
     if (playSound) playLudoEndGameSound()
     isGameEndPopupOpen = true
@@ -1572,6 +1588,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
     }
     modalLayerRoot.querySelector('[data-ludo-bot-takeover-dismiss="1"]')?.addEventListener('click', () => {
       if (options.authoritative && authoritativeSnapshot) {
+        if (options.authoritative.isInputLocked?.() === true) return // S1Б: никога автоматично/по затворен сокет; само изричен клик при синхронизация
         const button = modalLayerRoot.querySelector<HTMLButtonElement>('[data-ludo-bot-takeover-dismiss="1"]')
         if (button?.disabled) return
         if (button) {
@@ -1691,6 +1708,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
       // task-а) — проверен ПЪРВО, синхронно, независимо от DOM timing (виж
       // декларацията му по-горе за пълния rationale).
       if (options.authoritative && authoritativeSnapshot) {
+        if (options.authoritative.isInputLocked?.() === true) return // S1Б: входът е заключен до потвърдена синхронизация
         if (isRollAlreadyInitiated) return
         // Optimistic: скрий зара+стрелките ВЕДНАГА, покажи аватара, преди
         // мрежовият request изобщо да е тръгнал — не чакай server response/
@@ -1723,6 +1741,7 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
         const pieceId = el.getAttribute('data-ludo-piece') as LudoPieceId | null
         if (!pieceId) return
         if (options.authoritative && authoritativeSnapshot) {
+          if (options.authoritative.isInputLocked?.() === true) return // S1Б
           const slot = ludoUiPieceIdToSlot(pieceId)
           options.authoritative.onMoveRequest(authoritativeSnapshot.matchId, authoritativeRevision, slot)
         } else {
@@ -2679,9 +2698,37 @@ export function createLudoFlowController(options: LudoFlowControllerOptions) {
   if (options.authoritative) applyActiveGiftsFromSnapshot(options.authoritative.initialActiveGifts ?? [])
   document.addEventListener('visibilitychange', handleVisibilityChange)
   render()
+  // Net-recovery S1Б (D14, флаг `ludoEndResolve`): мач, възстановен вече приключен (reload/reconnect ≤ retention) → финален прозорец.
+  if (options.authoritative?.presentFinishedOnMount === true && !isSpectator && options.authoritative.initialSnapshot.state.status === 'finished') {
+    presentGameEndOnce(false)
+  }
+
+  /** Net-recovery S1Б: състоянието на мача за участник (за reconnect слоя); зрител/разрушен → null. */
+  function getMatchInfo(): { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null {
+    if (!options.authoritative || isSpectator || isDestroyed || !authoritativeSnapshot) return null
+    return { matchId: authoritativeSnapshot.matchId, status: engineState.status, revision: authoritativeRevision }
+  }
+
+  /**
+   * Net-recovery S1Б (A§8.1): сървърът потвърди КРАЯ (B3 `ended` / списък `finished`), но пълен приключил снапшот вече няма
+   * (runtime-ът го е изчистил). Показва финалния прозорец; победителят е известен само ако е в списъка играчи, иначе —
+   * неутрален прозорец. Вика се САМО след `ended_confirmed`; никога от `ludo_match_not_found` сам по себе си.
+   */
+  function presentConfirmedEnd(winnerProfileId: string | null): void {
+    if (!options.authoritative || isSpectator || isDestroyed || hasPresentedGameEnd) return
+    const winnerColor = winnerProfileId === null
+      ? null
+      : authoritativeSnapshot?.players.find((player) => player.profileId === winnerProfileId)?.color ?? null
+    invalidateAuthoritativePresentations()
+    endedWithoutKnownWinner = winnerColor === null
+    engineState = { ...engineState, status: 'finished', winnerColor }
+    presentGameEndOnce(false)
+  }
 
   return {
     destroy,
+    getMatchInfo,
+    presentConfirmedEnd,
     applyAuthoritativeSnapshot,
     applyEmojiReaction,
     applyPhraseReaction,

@@ -27,22 +27,35 @@ export type SocketCloseDecision =
   | 'active-room-reconnect'
   /** Lobby: established reload-on-reconnect. */
   | 'lobby-reconnect'
+  /**
+   * Net-recovery S1Б: участник в мач на „Човече“ при ефективен флаг `ludoCtx` — НИКОГА reload: бордът остава
+   * монтиран, входът е заключен, неблокираща лента; възстановяване по нов `connected` + авторитетно състояние.
+   */
+  | 'ludo-reconnect'
 
 export function decideSocketCloseAction(input: {
   isBelotSpectatorSessionActive: boolean
   hasActiveRoom: boolean
   hasActiveSvaraMatch?: boolean
   isZombieBidReconnectInFlight?: boolean
+  /** S1Б: само при ефективен `ludoCtx` и участник в мач; липсва/false → досегашното поведение. */
+  hasActiveLudoMatch?: boolean
 }): SocketCloseDecision {
   if (input.isBelotSpectatorSessionActive) return 'belot-spectator-reconnect'
   if (input.hasActiveRoom && input.isZombieBidReconnectInFlight === true) return 'active-room-silent-reconnect'
   if (input.hasActiveRoom) return 'active-room-reconnect'
+  if (input.hasActiveLudoMatch === true) return 'ludo-reconnect'
   if (input.hasActiveSvaraMatch) return 'svara-reconnect'
   return 'lobby-reconnect'
 }
 
 export type SocketOpenDecision =
   | 'svara-resync'
+  /**
+   * Net-recovery S1Б: Ludo мач при ефективен `ludoCtx` — без reload (дори shouldReloadLobbyOnReconnect да е вдигнат);
+   * състоянието се потвърждава от `connected` + `ludo_game_state`, входът остава заключен до тогава.
+   */
+  | 'ludo-resync'
   /** Explicit bid-recovery reconnect: тих resume_room в същата стая (непроменено). */
   | 'zombie-bid-resume'
   /** Spectator: re-watch на същата маса (watch_belot_room), НИКОГА resume_room/reload. */
@@ -62,11 +75,14 @@ export function decideSocketOpenAction(input: {
   shouldReloadLobbyOnReconnect: boolean
   hasActiveRoom: boolean
   hasActiveSvaraMatch?: boolean
+  /** S1Б: само при ефективен `ludoCtx` и участник в мач; липсва/false → досегашното поведение. */
+  hasActiveLudoMatch?: boolean
 }): SocketOpenDecision {
   if (input.isZombieBidReconnectInFlight && input.hasActiveRoom) return 'zombie-bid-resume'
   if (input.isBelotSpectatorReconnectInFlight) {
     return input.spectatingBelotRoomId !== null ? 'belot-spectator-rewatch' : 'belot-spectator-session-lost'
   }
+  if (input.hasActiveLudoMatch === true && !input.hasActiveRoom) return 'ludo-resync'
   if (input.hasActiveSvaraMatch && !input.hasActiveRoom) return 'svara-resync'
   if (input.shouldReloadLobbyOnReconnect) return 'forced-lobby-reload'
   if (input.hasActiveRoom) return 'active-room-resume'
@@ -81,8 +97,8 @@ export function decideSocketOpenAction(input: {
  * timing; нейният retry възстановява WS. Останалите retry пътища остават
  * user-driven hard reload.
  */
-export function shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive: boolean, hasActiveSvaraMatch = false): boolean {
-  return !isBelotSpectatorSessionActive && !hasActiveSvaraMatch
+export function shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive: boolean, hasActiveSvaraMatch = false, hasActiveLudoMatch = false): boolean {
+  return !isBelotSpectatorSessionActive && !hasActiveSvaraMatch && !hasActiveLudoMatch
 }
 
 // ─── Тихо възстановяване в лобито/чакалнята (без презареждане) ─────────────

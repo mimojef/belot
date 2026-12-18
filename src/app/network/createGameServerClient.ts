@@ -1118,6 +1118,7 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
+  | { type: 'ludo_match_status_request'; matchId: string }
   | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
   | { type: 'ludo_roll_request'; matchId: string; expectedRevision: number }
   | { type: 'ludo_move_request'; matchId: string; expectedRevision: number; slot: LudoPieceSlot }
@@ -2759,6 +2760,15 @@ export type LudoMatchSpectatorsMessage = {
  */
 export type LudoLeaveSource = 'back_confirm' | 'exit_confirm' | 'end_ack'
 export type LudoMatchLeftMessage = { type: 'ludo_match_left'; matchId: string }
+// B3 (net-recovery S1Б; A§8.2) — авторитетно състояние на мач по matchId; `unknown` е единственият отговор за
+// липсващ мач / не-участник / без профил / лимит / грешка. winnerProfileId/finishedAt — само при `ended`.
+export type LudoMatchStatusMessage = {
+  type: 'ludo_match_status'
+  matchId: string
+  state: 'active' | 'left' | 'ended' | 'pending' | 'unknown'
+  winnerProfileId?: string | null
+  finishedAt?: number | null
+}
 // Realtime social reaction — transient presentation only, никога не се
 // персистира в LudoGameStateSnapshot/state (виж task-а §9 "restart/
 // reconnect: не replay-вай стари emoji animations"). color е sender-ът,
@@ -3940,6 +3950,7 @@ export type ServerMessage =
   | LudoSpectatorEndedMessage
   | LudoMatchSpectatorsMessage
   | LudoMatchLeftMessage
+  | LudoMatchStatusMessage
   | LudoEmojiReactionMessage
   | LudoPhraseReactionMessage
   | LudoGiftSentMessage
@@ -4200,7 +4211,10 @@ export type GameServerClient = {
   kickFromLudoRoom: (profileId: string) => void
   startLudoRoom: () => void
   requestLudoGameState: () => void
-  leaveLudoMatch: (matchId: string, source?: LudoLeaveSource) => void
+  /** true — кадърът е изпратен (сокетът е OPEN); false — изпуснат (net-recovery S1Б: end_ack при затворен сокет). */
+  leaveLudoMatch: (matchId: string, source?: LudoLeaveSource) => boolean
+  /** B3 (net-recovery S1Б; A§8.2): само четене. true — изпратено; false — сокетът не е OPEN. */
+  requestLudoMatchStatus: (matchId: string) => boolean
   requestLudoRoll: (matchId: string, expectedRevision: number) => void
   requestLudoMove: (matchId: string, expectedRevision: number, slot: LudoPieceSlot) => void
   requestLudoReclaim: (matchId: string, expectedRevision: number) => void
@@ -4328,12 +4342,18 @@ export function createGameServerClient(
   let socketStartedAt: number | null = null
 
   function send(message: ClientMessage): void {
+    trySend(message)
+  }
+
+  /** Като send(), но съобщава дали кадърът е изпратен (net-recovery S1Б). */
+  function trySend(message: ClientMessage): boolean {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       console.warn('[game-server] socket is not open')
-      return
+      return false
     }
 
     socket.send(JSON.stringify(message))
+    return true
   }
 
   function connect(): void {
@@ -4727,9 +4747,10 @@ export function createGameServerClient(
   function requestLudoGameState(): void { send({ type: 'ludo_game_state_request' }) }
   // `source` е само диагностичен (сървърът го логва, но не влияе на leave()); без него
   // кадърът е същият като преди (стар backend също го игнорира).
-  function leaveLudoMatch(matchId: string, source?: LudoLeaveSource): void {
-    send(source === undefined ? { type: 'leave_ludo_match', matchId } : { type: 'leave_ludo_match', matchId, source })
+  function leaveLudoMatch(matchId: string, source?: LudoLeaveSource): boolean {
+    return trySend(source === undefined ? { type: 'leave_ludo_match', matchId } : { type: 'leave_ludo_match', matchId, source })
   }
+  function requestLudoMatchStatus(matchId: string): boolean { return trySend({ type: 'ludo_match_status_request', matchId }) }
   function requestLudoRoll(matchId: string, expectedRevision: number): void { send({ type: 'ludo_roll_request', matchId, expectedRevision }) }
   function requestLudoMove(matchId: string, expectedRevision: number, slot: LudoPieceSlot): void { send({ type: 'ludo_move_request', matchId, expectedRevision, slot }) }
   function requestLudoReclaim(matchId: string, expectedRevision: number): void { send({ type: 'ludo_reclaim_request', matchId, expectedRevision }) }
@@ -4986,6 +5007,7 @@ export function createGameServerClient(
     startLudoRoom,
     requestLudoGameState,
     leaveLudoMatch,
+    requestLudoMatchStatus,
     requestLudoRoll,
     requestLudoMove,
     requestLudoReclaim,

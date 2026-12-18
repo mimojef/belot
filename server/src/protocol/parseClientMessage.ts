@@ -563,6 +563,10 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     if (parsed.type === 'start_ludo_room') return { type: 'start_ludo_room' }
 
     if (parsed.type === 'ludo_game_state_request') return { type: 'ludo_game_state_request' }
+    if (parsed.type === 'ludo_match_status_request') {
+      const matchId = normalizeRequiredText(parsed.matchId)
+      return matchId === null || matchId.length > 128 ? null : { type: 'ludo_match_status_request', matchId }
+    }
     if (parsed.type === 'leave_ludo_match') {
       const matchId = normalizeRequiredText(parsed.matchId)
       if (matchId === null) return null

@@ -22,6 +22,7 @@ import { classifyStoredRoomRow, mergeConfirmedRoomCandidate, type RoomVerifyOutc
 import { createBelotSettlementScanner } from './game/belotSettlementScan.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
+import { createLudoMatchStatusRateLimiter, resolveLudoMatchStatus, type LudoMatchStatusRecordView, type LudoMatchStatusState } from './game/ludoMatchStatus.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
 import {
   classifyLudoLeaveResult,
@@ -1195,6 +1196,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'kick_from_ludo_room':
     case 'start_ludo_room':
     case 'ludo_game_state_request':
+    case 'ludo_match_status_request': // B3 (S1Б): само четене
     case 'leave_ludo_match':
     case 'ludo_roll_request':
     case 'ludo_move_request':
@@ -7512,6 +7514,9 @@ function sendLudoRoomUpdate(room: LudoRoom): void {
 // pattern-а. Individual game — един players масив, без team A/B.
 
 const LUDO_FINISHED_VISIBILITY_HOURS = 2
+
+// B3 (net-recovery S1Б; A§8.2): лимит по връзка за ludo_match_status_request (3 burst, 6/мин).
+const ludoMatchStatusLimiter = createLudoMatchStatusRateLimiter()
 
 function buildLudoRoomMatchOccupant(player: {
   profileId: string
@@ -31488,6 +31493,53 @@ function handleWsConnectionAuthenticated(
         return
       }
 
+      // B3 (net-recovery S1Б; A§8.2) — САМО четене: един map lookup в runtime-а + най-много една заявка по първичен
+      // ключ в ludo_room_matches. Не вика reconnect()/disconnect()/leave(), не пипа profileToMatch, таймери, ledger,
+      // статистика. Еднакъв `unknown` за липсващ мач / липса на профил / не-участник / лимит / грешка в БД.
+      if (message.type === 'ludo_match_status_request') {
+        const statusReply = (state: LudoMatchStatusState, extra: { winnerProfileId?: string | null; finishedAt?: number | null } = {}): void => {
+          safeSendToConnection(connection.id, { type: 'ludo_match_status', matchId: message.matchId, state, ...extra })
+        }
+        try {
+          if (!ludoMatchStatusLimiter.tryTake(connection.id)) {
+            statusReply('unknown')
+            return
+          }
+          const profileId = getConnectionById(serverState, connection.id)?.profileId ?? null
+          if (profileId === null) {
+            statusReply('unknown')
+            return
+          }
+          let record: LudoMatchStatusRecordView | null | 'error'
+          try {
+            const stored = ludoRoomMatchStore.getMatch(message.matchId)
+            const finishedAtMs = stored?.finishedAt != null ? Date.parse(dbDateToUtc(stored.finishedAt)) : null
+            record = stored === null ? null : {
+              status: stored.status,
+              players: stored.players.map((player) => ({ profileId: player.profileId, color: player.color })),
+              winnerProfileId: stored.winnerProfileId,
+              finishedAtMs: finishedAtMs !== null && Number.isFinite(finishedAtMs) ? finishedAtMs : null,
+            }
+          } catch {
+            record = 'error'
+          }
+          const liveMatch = ludoMatchRuntime.getMatch(message.matchId)
+          const result = resolveLudoMatchStatus({
+            profileId,
+            runtime: liveMatch === undefined ? null : {
+              status: liveMatch.state.status,
+              leftColors: liveMatch.state.leftColors,
+              winnerColor: liveMatch.state.winnerColor,
+            },
+            record,
+          })
+          statusReply(result.state, result.state === 'ended' ? { winnerProfileId: result.winnerProfileId ?? null, finishedAt: result.finishedAt ?? null } : {})
+        } catch {
+          statusReply('unknown')
+        }
+        return
+      }
+
       if (message.type === 'leave_ludo_match') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) {
@@ -33728,6 +33780,7 @@ function handleWsConnectionAuthenticated(
     adCampaignManagementSubscriberConnectionIds.delete(connection.id)
     topicsDirectorySubscriberConnectionIds.delete(connection.id)
     tournamentMatchesViewerRegistry.unsubscribe(connection.id)
+    ludoMatchStatusLimiter.forget(connection.id)
 
     const disconnectedTopicId = topicMessageSubscriberTopicIdByConnectionId.get(connection.id)
     if (disconnectedTopicId !== undefined) {

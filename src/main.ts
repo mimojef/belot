@@ -132,6 +132,8 @@ import { createLobbySoftReconnect, type ConnectedAuthIdentity, type SoftReconnec
 import { isOtherGameErrorForBelot } from './app/network/serverErrorCorrelation'
 import { createConnectionLivenessMonitor, LIVENESS_IDLE_BEFORE_PING_MS, LIVENESS_PONG_TIMEOUT_MS } from './app/network/createConnectionLivenessMonitor'
 import { createNetRecoveryRuntime } from './app/network/reconnect/netRecoveryRuntime'
+import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
+import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createViewportResizeHandler, isPhoneLayoutViewport } from './ui/layout/viewportStage'
 import { MOBILE_LIGHT_PAGE_BACKGROUND } from './ui/layout/mobileLightPageBackground'
 import { MOBILE_LIGHT_FONT_FAMILY, getMobileLightUiContext } from './ui/layout/mobileLightUi'
@@ -530,6 +532,9 @@ let pwaIsReconnectingActiveRoom = false
 // callback) — shouldReloadLobbyOnReconnect/forceOfflineLobbyReload остават
 // непокътнати за lobby и всеки друг reconnect сценарий.
 let isZombieBidReconnectInFlight = false
+// net-recovery S1Б: Ludo reconnect контекстът (създава се след lobby/client — виж по-долу) и заключването на входа на мача.
+let ludoRecoveryRef: LudoReconnect | null = null
+let ludoInputLocked = false
 // Phase 3B.2 (D2): сетва се от onClose САМО при активна Belot spectator
 // сесия; консумира се в onOpen — spectator-ът re-watch-ва същата маса
 // вместо forced lobby reload (виж socketReconnectPolicy.ts).
@@ -619,7 +624,10 @@ const SESSION_CACHE_KEY = 'pika_session_cache'
 // идентично на досегашното; единствената разлика са добавените полета ctx/hid/conn/trg/dirty/tabs в адреса).
 function forceOfflineLobbyReload(via: OfflineReloadVia, detail?: OfflineReloadDetail): void {
   if (offlineLobbyReloadScheduled || isPageUnloading) return
-  if (netRecovery.reloadGate.request(via, detail).outcome === 'reload') offlineLobbyReloadScheduled = true
+  if (netRecovery.reloadGate.request(via, detail).outcome === 'reload') {
+    offlineLobbyReloadScheduled = true
+    ludoRecoveryRef?.onReloadScheduled() // S1Б: цикълът се затваря (endCycle) и при планиран reload
+  }
 }
 
 // net-recovery S1Φ: netFlags хранилище, ReloadGate-core, регистър на адаптерите, TransportControl и
@@ -7873,7 +7881,11 @@ lobby = createLobbyFlowController({
   // взаимно изключени (cross-game guard), а отговорът „не е намерена“ стигаше
   // до масата. Извън Белот маса (refresh, reconnect в лобито/Ludo) — без промяна.
   shouldProbeLudoGameStateOnConnect: () => !(activeRoom.hasActiveRoom() && !activeRoom.isSpectatorView()),
-  onLudoMatchLeave: (matchId, source) => { client.leaveLudoMatch(matchId, source) },
+  // S1Б: връща дали кадърът е изпратен (изпуснатият end_ack се праща наново при следващото connected — флаг ludoCtx).
+  onLudoMatchLeave: (matchId, source) => client.leaveLudoMatch(matchId, source),
+  isLudoInputLocked: () => ludoInputLocked,
+  shouldRetryDroppedLudoEndAck: () => netRecovery.flags.isEnabled('ludoCtx'),
+  shouldPresentFinishedLudoOnMount: () => netRecovery.flags.isEnabled('ludoEndResolve'),
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — createLobbyFlowController.ts::onGameEndAcknowledged вика това
   // ЕДИНСТВЕНО след реално приключен И acknowledged Ludo match (никога за
@@ -7937,6 +7949,8 @@ lobby = createLobbyFlowController({
   // следва отварянето/затварянето ѝ веднага, без да чака следващо съобщение.
   onActiveGameViewChanged: () => {
     try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ }
+    // S1Б: мачът се монтира/разрушава → liveness монитор (start/stop с мача) и затваряне на цикъла при край.
+    try { ludoRecoveryRef?.onGameViewChanged(); syncLudoLivenessMonitor() } catch { /* възстановяването никога не спира играта */ }
   },
   onTournamentMatchesSubscribe: (tournamentId, token) => { client.subscribeTournamentMatches(tournamentId, token) },
   onTournamentMatchesUnsubscribe: (tournamentId) => { client.unsubscribeTournamentMatches(tournamentId) },
@@ -8751,12 +8765,81 @@ const svaraLivenessMonitor = createConnectionLivenessMonitor({
   onUnresponsive: () => { abandonSvaraSocket('svara_liveness_timeout') },
 })
 svaraLivenessMonitor.start()
+
+// ─── net-recovery S1Б: Ludo reconnect (флагове ludoCtx / ludoLiveness / ludoEndResolve) ───
+// Мъртъв (полуотворен) socket в мач на „Човече“ → изоставя се → пътят `ludo-reconnect` (без reload). Само при участник в
+// мач, ефективен `ludoCtx` (liveness без него би довела до reload — затова зависи и от двата флага).
+function abandonLudoSocket(reason: string): boolean {
+  if (!isLudoRecoveryContext() || !client.isConnected()) return false
+  console.warn('[game-server] unresponsive Ludo socket, reconnecting:', reason)
+  return client.abandonUnresponsiveSocket(reason)
+}
+const ludoLivenessMonitor = createConnectionLivenessMonitor({
+  isEnabled: () => isLudoRecoveryContext() && netRecovery.flags.isEnabled('ludoLiveness'),
+  getMsSinceLastServerMessage: () => client.getMsSinceLastServerMessage(),
+  sendPing: () => client.ping(),
+  onUnresponsive: () => { abandonLudoSocket('ludo_liveness') },
+})
+// Мониторът върви САМО докато трае мачът (start при монтиране, stop при разрушаване) — няма постоянен интервал.
+let ludoLivenessRunning = false
+function syncLudoLivenessMonitor(): void {
+  const shouldRun = lobby.hasActiveLudoParticipantMatch() && netRecovery.flags.isEnabled('ludoCtx') && netRecovery.flags.isEnabled('ludoLiveness')
+  if (shouldRun && !ludoLivenessRunning) {
+    ludoLivenessRunning = true
+    ludoLivenessMonitor.start()
+  } else if (!shouldRun && ludoLivenessRunning) {
+    ludoLivenessRunning = false
+    ludoLivenessMonitor.stop()
+  }
+}
+netRecovery.flags.subscribe(() => { try { syncLudoLivenessMonitor() } catch { /* без ефект върху играта */ } })
+
+const ludoConnectionBar = createLudoConnectionBar({
+  onRetry: () => { netRecovery.onRetryClick(); ludoRecoveryRef?.retryClick() },
+  onReload: () => { ludoRecoveryRef?.reloadClick() },
+  onRecheck: () => { ludoRecoveryRef?.recheckClick() },
+  onExitToList: () => { ludoRecoveryRef?.exitClick() },
+})
+ludoRecoveryRef = createLudoReconnect({
+  flags: netRecovery.flags,
+  now: () => Date.now(),
+  setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
+  clearTimeout: (id) => window.clearTimeout(id as number),
+  getMatch: () => lobby.getActiveLudoMatchInfo(),
+  getExpectedProfileId: () => currentAuthSession?.profile.profileId ?? null,
+  setInputLocked: (locked) => {
+    ludoInputLocked = locked
+    document.querySelector('[data-ludo-overlay-root="1"]')?.toggleAttribute('data-ludo-input-locked', locked)
+  },
+  requestResync: () => {
+    if (!client.isConnected()) return false
+    client.requestLudoGameState()
+    return true
+  },
+  requestStatus: (matchId) => client.requestLudoMatchStatus(matchId),
+  requestGamesList: () => {
+    if (!client.isConnected()) return false
+    client.requestLudoGamesList()
+    return true
+  },
+  presentConfirmedEnd: (winnerProfileId) => lobby.presentLudoConfirmedEnd(winnerProfileId),
+  exitToGames: () => lobby.exitLudoMatchLocally(),
+  reconnectNow: (reason) => netRecovery.transport.reconnectNow(reason),
+  // Изричният избор „Презареди страницата“ — единственият reload от Ludo контекст (минава през ReloadGate).
+  reload: () => forceOfflineLobbyReload('retry'),
+  isSocketOpen: () => client.isConnected(),
+  renderBar: (view) => ludoConnectionBar.render(view),
+  onOutageBegin: () => netRecovery.onLudoOutageBegin(),
+  onRecovered: () => netRecovery.onLudoRecovered(),
+})
+netRecovery.adapters.register(ludoRecoveryRef.adapter)
 // След заспиване/фон на мобилен браузър полуотворена връзка е най-вероятна —
 // проверка веднага при връщане, без да чакаме следващия (throttled) tick.
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     activeRoomLivenessMonitor.check()
     svaraLivenessMonitor.check()
+    ludoLivenessMonitor.check()
   }
 })
 
@@ -8775,6 +8858,14 @@ function requestActiveRoomResume(): boolean {
 // докато view-ът още чака първия snapshot) ИЛИ отворен spectator view.
 function isBelotSpectatorSessionActive(): boolean {
   return lobby.getSpectatingBelotRoomId() !== null || activeRoom.isSpectatorView()
+}
+
+/**
+ * net-recovery S1Б: участник в мач на „Човече“ при ефективен флаг `ludoCtx` (латчнат през цикъла на възстановяване).
+ * Без флага — false и всичко остава на досегашния път.
+ */
+function isLudoRecoveryContext(): boolean {
+  return ludoRecoveryRef?.isContextActive() === true
 }
 
 function isSvaraReconnectContext(): boolean {
@@ -9263,6 +9354,7 @@ function isLobbySoftReconnectEligible(): boolean {
     && !shouldReloadLobbyOnReconnect
     && !activeRoom.hasActiveRoom()
     && !isSvaraReconnectContext()
+    && !isLudoRecoveryContext() // S1Б: участник в мач при `ludoCtx` — собственият Ludo път (никога лоби reload)
     && !isBelotSpectatorSessionActive()
 }
 
@@ -9459,6 +9551,7 @@ setBelotHandTapListener((outcome) => belotLagDiagnostics.onHandTapOutcome(outcom
 client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(observeBelotLagClientOptions(belotLagDiagnostics, {
   onOpen: () => {
     netRecovery.onSocketOpened()
+    ludoRecoveryRef?.onSocketOpened()
     clearReconnectTimer()
     // Етап 3: при незавършено тихо възстановяване на активна стая паузата
     // продължава да расте; нулира се при успешно възстановяване (onRecovered).
@@ -9529,6 +9622,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       hasActiveSvaraMatch: isSvaraReconnectContext(),
       shouldReloadLobbyOnReconnect,
       hasActiveRoom: activeRoom.hasActiveRoom(),
+      hasActiveLudoMatch: isLudoRecoveryContext(),
     })
 
     if (openDecision === 'svara-resync') {
@@ -9569,6 +9663,11 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       shouldReloadLobbyOnReconnect = false
       hideOfflineConnectionOverlay()
       activeRoom.exitSpectatorView()
+    } else if (openDecision === 'ludo-resync') {
+      // S1Б: никога reload от Ludo контекст. Входът остава заключен до `connected` + авторитетно `ludo_game_state`
+      // (потвърждава се в onMessage → ludoRecovery.onStateConfirmed); продължава общата лоби синхронизация по-долу.
+      shouldReloadLobbyOnReconnect = false
+      hideOfflineConnectionOverlay()
     } else if (openDecision === 'forced-lobby-reload') {
       forceOfflineLobbyReload('ws')
       return
@@ -9663,6 +9762,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       hasActiveSvaraMatch: isSvaraReconnectContext(),
       hasActiveRoom: activeRoom.hasActiveRoom(),
       isZombieBidReconnectInFlight,
+      hasActiveLudoMatch: isLudoRecoveryContext(),
     })
 
     if (closeDecision === 'active-room-silent-reconnect') {
@@ -9672,6 +9772,17 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       // вижда in-room съобщението, ръката е отключена (setConnectionState).
       pwaIsReconnectingActiveRoom = true
       activeRoom.setConnectionState(false, SERVER_RESUME_WAIT_MESSAGE)
+      scheduleServerReconnect()
+      return
+    }
+
+    if (closeDecision === 'ludo-reconnect' && ludoRecoveryRef?.handleLost({ at: Date.now(), epoch: netRecovery.transport.epoch(), cause: 'close' }) === true) {
+      // S1Б (флаг ludoCtx): бордът остава монтиран, входът е заключен, неблокираща лента; НИКОГА reload и НИКОГА
+      // автоматичен ludo_reclaim_request. Свързването продължава с общия backoff; „Опитай отново“ = reconnectNow('user_retry').
+      shouldReloadLobbyOnReconnect = false
+      pwaIsReconnectingActiveRoom = true
+      lobby.setConnected(false)
+      notifyHealthMonitorSocketState()
       scheduleServerReconnect()
       return
     }
@@ -9797,9 +9908,33 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       return
     }
 
+    // net-recovery S1Б: B3 отговорът е само за reconnect слоя (лобито не го познава).
+    if (message.type === 'ludo_match_status') {
+      ludoRecoveryRef?.onStatus(message)
+      return
+    }
+    // Само наблюдение (съобщението продължава към лобито): потвърждение на синхронизацията, списък за резервния път,
+    // `ludo_match_not_found`. Отложено (microtask) — лобито/контролерът вече са приложили съобщението.
+    if (message.type === 'ludo_game_state') {
+      const confirmedMatchId = message.snapshot.matchId
+      const confirmedRevision = message.snapshot.revision
+      queueMicrotask(() => ludoRecoveryRef?.onStateConfirmed(confirmedMatchId, confirmedRevision))
+    } else if (message.type === 'ludo_games_list') {
+      ludoRecoveryRef?.onGamesList(message.finished.map((entry) => entry.matchId))
+    } else if (message.type === 'error' && message.code === 'ludo_match_not_found') {
+      queueMicrotask(() => ludoRecoveryRef?.onNotFound())
+    }
+
     if (message.type === 'connected') {
       // net-recovery S1Φ: авторитетно състояние на флаговете за тази връзка (липсва → всичко изключено).
       netRecovery.applyConnected(message.netFlags)
+      // S1Б: връзката е проверена (connected.profileId = очаквания профил) — основа на B3/списъка (A§8.1) и потвърждението на синхронизацията.
+      ludoRecoveryRef?.onConnected({
+        clientId: typeof message.clientId === 'string' ? message.clientId : null,
+        serverInstanceId: typeof message.serverInstanceId === 'string' ? message.serverInstanceId : null,
+        profileId: typeof message.profileId === 'string' ? message.profileId : null,
+        epoch: netRecovery.transport.epoch(),
+      })
       // Етап 2: идентификаторът на тази връзка — reconnectOf при следващото прекъсване.
       if (typeof message.clientId === 'string' && message.clientId.length > 0) lastConnectedClientId = message.clientId
       // Етап 4: proof на всяка връзка, отворена по време на тихото
@@ -11327,6 +11462,8 @@ void loadGuestTrialStatus().finally(() => {
 
   // Досегашният път (активна игра, Svara, зрители, самостоятелни страници).
   function showOfflineOverlay(): void {
+    // S1Б: в мач на „Човече“ при `ludoCtx` никога не се показва блокиращ екран / не се вдига reload (лентата е неблокираща).
+    if (isLudoRecoveryContext()) return
     if (isSvaraReconnectContext() && !lobby.hasPendingSvaraReconnect()) lobby.beginSvaraReconnect()
     // Phase 3B.2 (D2): активна Belot spectator сесия НЕ насрочва forced
     // lobby reload — възстановява се чрез socket reconnect + re-watch.
@@ -11406,6 +11543,11 @@ void loadGuestTrialStatus().finally(() => {
   function handleHealthResult(ok: boolean): void {
     if (ok) {
       consecutiveNetworkFailures = 0
+      if (isLudoRecoveryContext()) {
+        // S1Б: мрежата е достъпна — никакъв reload; ако сокетът е затворен, свързването е насрочено (backoff с jitter).
+        if (!client.isConnected()) scheduleServerReconnect()
+        return
+      }
       // Тихото възстановяване управлява собствения си UI.
       if (overlayEl === null || lobbySoftReconnect.isOutageActive()) return
       if (shouldReloadLobbyOnReconnect) {
@@ -11427,6 +11569,13 @@ void loadGuestTrialStatus().finally(() => {
 
     consecutiveNetworkFailures += 1
     if (consecutiveNetworkFailures < 2) return
+    if (isLudoRecoveryContext()) {
+      // S1Б: без блокиращ екран/reload. Скорошно съобщение по WS доказва жива връзка; дълго мълчание → изоставяне (мъртъв сокет).
+      if (client.isConnected() && (client.getMsSinceLastServerMessage() ?? 0) >= LIVENESS_IDLE_BEFORE_PING_MS + LIVENESS_PONG_TIMEOUT_MS) {
+        abandonLudoSocket('health_unreachable')
+      }
+      return
+    }
     if (isLobbySoftReconnectEligible() || lobbySoftReconnect.isOutageActive() || getActiveRoomSoftReconnectCandidate() !== null) {
       // Сървърът не отговаря, а WS изглежда отворен (полуотворена връзка) ->
       // изоставя се и минава по тихия път (лента; цял екран след 15 s).
@@ -11491,6 +11640,11 @@ void loadGuestTrialStatus().finally(() => {
   // 'offline': в лоби контекст — тихият път (лента; цял екран след 15 s);
   // иначе досегашният цял екран.
   function handleBrowserOffline(): void {
+    if (isLudoRecoveryContext()) {
+      // S1Б: при 'offline' сокетът най-често е мъртъв, но остава OPEN → изоставя се сега (пътят `ludo-reconnect`).
+      if (client.isConnected()) abandonLudoSocket('browser_offline')
+      return
+    }
     if (lobbySoftReconnect.isOutageActive()) {
       updateOfflineOverlayText()
       return
@@ -11510,6 +11664,13 @@ void loadGuestTrialStatus().finally(() => {
   // контекстът с тихо възстановяване — нов опит веднага, без reload; за
   // останалите екрани explicit "Опитай отново" остава hard reload.
   function handleBrowserOnline(): void {
+    if (isLudoRecoveryContext()) {
+      // S1Б: смяна на мрежа — без reload. Затворен/висящ сокет → single-flight свързване (отменя и висящ CONNECTING);
+      // OPEN сокет → проверка за жива връзка (само при `ludoLiveness`).
+      if (client.isConnected()) ludoLivenessMonitor.check()
+      else netRecovery.transport.reconnectNow('online')
+      return
+    }
     const outageContext = lobbySoftReconnect.getOutageContext()
     if (outageContext !== null) {
       updateOfflineOverlayText()
