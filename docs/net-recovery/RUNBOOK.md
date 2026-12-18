@@ -90,7 +90,7 @@ tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] ' | sed 's/^\[net-diag\] //' | j
           lb_reloadAuto: (map(.c.lb_reloadAuto // 0)|add), lb_softOk: (map(.c.lb_softOk // 0)|add),
           lb_retryClick: (map(.c.lb_retryClick // 0)|add), lb_retryOk: (map(.c.lb_retryOk // 0)|add),
           lu_reloadAuto: (map(.c.lu_reloadAuto // 0)|add), lu_softOk: (map(.c.lu_softOk // 0)|add),
-          unresolved: (map(.c.unresolved // 0)|add), watchdog: (map(.c.watchdog // 0)|add), wakeSuspect: (map(.c.wakeSuspect // 0)|add) })
+          unresolved: (map(.c.unresolved // 0)|add), watchdog: (map(.c.watchdog // 0)|add), wakeSuspect: (map(.c.wakeSuspect // 0)|add), liveAbandon: (map(.c.liveAbandon // 0)|add) })
   | map(. + { lb_reloadAuto_per100h: (if .visH_lb>0 then (.lb_reloadAuto/.visH_lb*100) else null end),
               lu_reloadAuto_per100h: (if .visH_lu>0 then (.lu_reloadAuto/.visH_lu*100) else null end) })'
 # Сравнението е между редовете с еднакъв build и различен `flags` (А/Б вътре в един build). Ред с твърде малко видими часове не се тълкува.
@@ -118,6 +118,8 @@ printf '{"v":1,"flags":{}}\n' > "$DIAG/net-flags.json.tmp" && mv "$DIAG/net-flag
 # Изключване на телеметрията (независимо от флагове)
 touch "$DIAG/net-diag.off"        # отново включване: rm "$DIAG/net-diag.off"
 ```
+
+**S2Б (`supervisor` A, `wakeAct` A, `wakeObserve` B):** препоръчан ред на активиране (по един флаг на стъпка, по критерии — PLAN §6): `wakeObserve` (само брои `wakeSuspect` — без действие) → `supervisor` (собственик на цикъла за лоби/Ludo; следи `watchdog`, скоростта на `/ws` свързванията и `lb_outage`/`lu_outage` срещу `lb_softOk`) → `wakeAct` (действа; следи `liveAbandon` — трябва да е малка част от `wakeSuspect`). Клас A флаговете се латчват в началото на прекъсването — аварийното изключване важи от следващото; `wakeObserve` се изключва веднага. `supervisor` важи и за първоначално свързване само заедно с `firstConnectNoReload`. Критерий за спиране: ръст на `/ws` свързванията на клиент-час >1,5× спрямо рамото без флаг или `liveAbandon` без съответен ръст на реални прекъсвания.
 
 **`reloadPolicy` (S2А, клас B):** важи веднага (без латч по цикъл). Аварийно изключване → при следващо решение/преглед е досегашното поведение; вече отложен автоматичен reload се изпълнява при следващия чист момент (скрита страница), ако причината е още актуална. Изричните reload-и носят `via=user_confirmed` (не `retry`); в агрегатите по `via` (§2.2) `retry` вече е само досегашният бутон „Опитай отново“. Лог/метрика за спрени reload-и няма (само адресите на реалните reload-и в nginx и броячите `reloadAuto/reloadUser`).
 

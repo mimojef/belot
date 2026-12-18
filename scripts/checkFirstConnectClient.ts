@@ -573,7 +573,7 @@ await check('[M1] T-FC5 статично: Белот резервният път
   assert.equal((main.match(/void loadGuestTrialStatus\(\)\.finally\(\(\) => \{/g) ?? []).length, 1)
   assert.equal((main.match(/void loadAuthSession\(\)\.then\(\(\) => \{/g) ?? []).length, 1)
   const bootFinally = main.slice(main.indexOf('void loadGuestTrialStatus().finally(() => {'))
-  assert.match(bootFinally.slice(0, 260), /pwaBootstrapGuestStatusLoaded = true\n {2}requestPwaUpdateApplyAttempt\(\)\n {2}client\.connect\(\)\n\}\)/)
+  assert.match(bootFinally.slice(0, 420), /pwaBootstrapGuestStatusLoaded = true\n {2}requestPwaUpdateApplyAttempt\(\)\n {2}client\.connect\(\)\n {2}connectionSupervisor\?\.noteBootConnectStarted\(\)[^\n]*\n\}\)/)
   const firstConnectCode = main.slice(main.indexOf('function onFirstConnectRecovered(): void {'), main.indexOf('async function completeFirstConnectInit('))
   assert.ok(!/client\.connect\(|new WebSocket|navigateInitialPath|loadGuestTrialStatus\(\)\.finally/.test(firstConnectCode))
   // Началното състояние: само по `connected`, само ако е чакащо; едно извикване (+ дефиницията)

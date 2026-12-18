@@ -624,8 +624,8 @@ await check('[C10] T-RG4/T-TC7/T-NF5 статични: съществуваща�
   assert.ok(!/\babortConnecting\b/.test(main), 'main.ts не вика abortConnecting директно')
   // S1В-2: към двата Ludo пътя се добавят лоби адаптерът („Опитай отново“, през зависимостта) и лоби online (само при цикъл).
   // S1В-3: първоначалното свързване ползва TransportControl през зависимостта на модула (user_retry/online) — още един reconnectNow.
-  assert.equal((main.match(/netRecovery\.transport\.reconnectNow\(/g) ?? []).length, 5, 'reconnectNow: Ludo online/retry (S1Б) + лоби retry/online (S1В-2) + първоначално свързване (S1В-3)')
-  assert.equal((main.match(/netRecovery\.transport\b/g) ?? []).length, 11, 'netRecovery.transport: reconnectNow ×5 и epoch() ×6 (Ludo handshake/loss S1Б; лоби загуба/преход S1В-2; начално състояние S1В-3 ×2)')
+  assert.equal((main.match(/netRecovery\.transport\.reconnectNow\(/g) ?? []).length, 6, 'reconnectNow: Ludo online/retry (S1Б) + лоби retry/online (S1В-2) + първоначално свързване (S1В-3) + собственият график на supervisor-а (S2Б)')
+  assert.equal((main.match(/netRecovery\.transport\b/g) ?? []).length, 13, 'netRecovery.transport: reconnectNow ×5 и epoch() ×6 (Ludo handshake/loss S1Б; лоби загуба/преход S1В-2; начално състояние S1В-3 ×2) + supervisor S2Б (reconnectNow, onAttemptStarted)')
   // forceOfflineLobbyReload е само през ReloadGate
   assert.ok(!/window\.location\.replace\(buildOfflineReloadUrl/.test(main), 'няма директна навигация към offlineReload')
   assert.match(main, /netRecovery\.reloadGate\.request\(via, detail\)/)

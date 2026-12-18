@@ -62,7 +62,9 @@ export const NET_FLAGS_LAST_KNOWN_KEY = 'pika.net.flags.last'
 export const NET_FLAGS_LAST_KNOWN_TTL_MS = 30 * 60_000
 /** Непроменена стойност се подновява най-много толкова често (по-малко от срока — иначе стабилен флаг би изтичал между записите). */
 export const NET_FLAGS_LAST_KNOWN_REFRESH_MS = 5 * 60_000
-export const NET_FLAGS_PRE_CONNECT: readonly NetFlagName[] = ['firstConnectNoReload']
+// S2Б: + `supervisor` — watchdog за висящо първоначално свързване (CONNECTING без `close`) трябва да знае флага ПРЕДИ първото
+// `connected`; действа само заедно с `firstConnectNoReload` (без него висящото свързване се оставя както досега).
+export const NET_FLAGS_PRE_CONNECT: readonly NetFlagName[] = ['firstConnectNoReload', 'supervisor']
 
 export type NetFlagsSnapshot = {
   rev: number

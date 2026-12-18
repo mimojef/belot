@@ -88,6 +88,12 @@ export type NetRecoveryRuntime = {
   onLobbyOutageBegin: () => void
   /** Тихото възстановяване в лоби контекст приключи успешно. */
   onLobbyRecovered: () => void
+  /**
+   * S2Б: лоби прекъсването е ИЗОСТАВЕНО, защото контекстът напусна лобито (игра/зрител е поела). Затваря се в телеметрията
+   * като „изоставено“ — не е възстановено (без `lb_softOk`, без запис във времето за възстановяване), а следващото лоби
+   * прекъсване започва ново (`lb_outage`, отчита се от своето начало), вместо да се брои като продължение на изоставеното.
+   */
+  onLobbyOutageAbandoned: () => void
   /** S1Б: започва възстановяване в мач на „Човече“ (броячи lu_outage). */
   onLudoOutageBegin: () => void
   /** S1Б: възстановяването в мач на „Човече“ приключи успешно (lu_softOk + време за възстановяване). */
@@ -295,6 +301,9 @@ export function createNetRecoveryRuntime(deps: NetRecoveryRuntimeDeps): NetRecov
       if (outageStartedAt !== null) telemetry.recordRecoveryMs(env.now() - outageStartedAt)
       outageStartedAt = null
       countFor('softOk', 'lobby')
+    },
+    onLobbyOutageAbandoned() {
+      outageStartedAt = null // без recordRecoveryMs и без softOk: изоставеното не е възстановено
     },
     onLudoOutageBegin() {
       // Вика се само при начало на цикъл (ludoReconnect) — всеки цикъл е отделно прекъсване.
