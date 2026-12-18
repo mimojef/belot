@@ -1,3 +1,4 @@
+import { normalizeLudoLeaveSource } from '../diagnostics/ludoLifecycleDiagnostics.js'
 import { parseVoicePresenceMessage } from '../voice/voiceChatProtocol.js'
 import { GAME_TABLE_ID_MAX_LENGTH, isGameTableGameId } from '../tables/gameTableRegistry.js'
 import { TABLE_INVITE_MAX_TARGETS } from '../tables/tableInviteService.js'
@@ -564,7 +565,12 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     if (parsed.type === 'ludo_game_state_request') return { type: 'ludo_game_state_request' }
     if (parsed.type === 'leave_ludo_match') {
       const matchId = normalizeRequiredText(parsed.matchId)
-      return matchId === null ? null : { type: 'leave_ludo_match', matchId }
+      if (matchId === null) return null
+      // Диагностичен източник (net-recovery 1А-1): ключът се добавя само ако клиентът го е пратил;
+      // стар клиент → точно предишният резултат. Непозната стойност → 'invalid' (никога не се отхвърля съобщението).
+      return parsed.source === undefined
+        ? { type: 'leave_ludo_match', matchId }
+        : { type: 'leave_ludo_match', matchId, source: normalizeLudoLeaveSource(parsed.source) }
     }
 
     if (parsed.type === 'ludo_roll_request') {

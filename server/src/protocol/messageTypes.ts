@@ -22,6 +22,7 @@ import type { NameHighlightRole } from '../core/nameHighlightRole.js'
 import type { VoiceSpeakPreview } from '../voice/voiceChatProtocol.js'
 import type { ProfileCustomizationDisplay } from '../profileCustomization/profileCustomizationStore.js'
 import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/voiceChatProtocol.js'
+import type { LudoLeaveSource } from '../diagnostics/ludoLifecycleDiagnostics.js'
 import type { LudoEngineEvent } from '../game/ludoEngine/ludoEngineEvents.js'
 import type { LudoColor, LudoGameState, LudoPieceSlot } from '../game/ludoEngine/ludoEngineTypes.js'
 import type { TableWaitMinutes } from '../tables/tableWaitTimeout.js'
@@ -347,7 +348,9 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
-  | { type: 'leave_ludo_match'; matchId: string }
+  // source (net-recovery 1А-1) — САМО диагностика какъв поток е довел до напускането; сървърът го логва и
+  // никога не го ползва за решение. Липсва при стар клиент (парсерът не добавя ключа).
+  | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
   | { type: 'ludo_roll_request'; matchId: string; expectedRevision: number }
   | { type: 'ludo_move_request'; matchId: string; expectedRevision: number; slot: LudoPieceSlot }
   | { type: 'ludo_reclaim_request'; matchId: string; expectedRevision: number }

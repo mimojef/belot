@@ -298,14 +298,21 @@ Retry, resync и reconnect **никога** не изпращат `ludo_reclaim_
 
 ## A§11 Диагностика и телеметрия
 
-### A§11.1 Ludo сървърни логове (S1А-1; без промяна на правила, без DB)
-Всички през rate-limited писача (`createRateLimitedLogWriter`, ≤60 реда/мин).
+### A§11.1 Ludo сървърни логове (S1А-1 — реализирано; без промяна на правила, без DB)
+Модул `server/src/diagnostics/ludoLifecycleDiagnostics.ts`; всички през rate-limited писача (`createRateLimitedLogWriter`), по един бюджет на таг:
+`[ludo-leave]` ≤60/мин, `[ludo-finish]` ≤60/мин, `[ludo-link]` ≤120/мин (пикове при масово прекъсване). Пропуснатите се отчитат с един ред
+`{at, suppressed, windowMs}` при следващия запис след прозореца (RUNBOOK §3.1 ги филтрира).
 
 | Ред | Полета |
 |---|---|
 | `[ludo-leave]` | `at`, `matchId`, `profileId`, `src`, `matchStatus`, `result` |
 | `[ludo-finish]` | `at`, `matchId`, `reason`, `winnerColor`, `botControlledWinner`, `leftCount` |
-| `[ludo-link]` | `at`, `evt`, `matchId`, `connId` |
+| `[ludo-link]` | `at`, `evt`, `matchId`, `profileId`, `connId`; по събитие още `color`, `bot`, `origin`, `prevConnId`, `collapsed` |
+
+**Ограничения на обема (допълнително към прозореца):** `[ludo-link]` има cooldown 2 s по ключ (`evt`+мач+профил+цвят) — повторенията се сгъват и се
+отчитат в `collapsed` на следващия ред за ключа; картата за cooldown е ≤256 ключа, картата за дедупликация на `[ludo-finish]` (един ред на мач) — ≤2000 мача,
+и двете без таймери (изчистване при достъп); `ludo_game_state_request` от същата връзка не се логва (идемпотентна заявка).
+Диагностиката никога не хвърля към игровия поток; не пише в БД/файлове.
 
 - **`src` (само диагностичен, не авторитетен; никога не влияе на `leave()`):** `back_confirm` (системен Back след потвърждение),
   `exit_confirm` (бутон „Изход“ след потвърждение), `end_ack` (потвърждение след приключил мач), `unknown_legacy` (липсва полето — стар клиент),
@@ -316,8 +323,14 @@ Retry, resync и reconnect **никога** не изпращат `ludo_reclaim_
   (reducer `ludoEngineReducer.ts:286`); `natural_win` — терминалният преход е естествен край (`ludoEngineReducer.ts:184`, без такова събитие);
   `recovered_unknown` — финален snapshot, прочетен при boot recovery без терминалните събития.
   Мач, в който някой е напуснал по-рано, но е завършил естествено, е `natural_win` (`leftCount` > 0 само като контекст).
-- `[ludo-link]`: `evt ∈ reconnect | takeover | ignored_stale`. `takeover` се извежда от събитието `bot_takeover_started` в snapshot-а
-  (авторитетно), `reconnect` — от `ludo_game_state_request`; логиката на runtime не се пипа.
+- `[ludo-link]`: `evt ∈ disconnect | reconnect | takeover | reclaim | ignored_stale` (разширено спрямо първоначалния проект: изрични `disconnect` и `reclaim`).
+  Състоянието се снема само за четене ПРЕДИ действието на runtime-а; логиката на runtime не се пипа.
+  - `disconnect` — затваряне на **текущата** връзка на играча в течащ мач (`bot` = цветът вече е под бот); `ignored_stale` — затваряне на **друга** връзка на
+    същия профил (runtime-ът няма да направи нищо). Решението огледално следва условията на `ludoMatchRuntime.disconnect()`.
+  - `reconnect` — `ludo_game_state_request`, при който връзката на играча в мача **се сменя** (`prevConnId` — предишната, `null` след рестарт на сървъра).
+  - `takeover` / `reclaim` — от събитията `bot_takeover_started` / `human_control_resumed` в публикувания snapshot (авторитетно). `origin` на `takeover`:
+    `deadline` (в прехода има `piece_moved` на бота — произвежда се само от `runSystemTurn`) или `disconnect` (преход само със събития за контрол — произвежда се
+    само от `applyControlIntents` след прекъсване). `reclaim` се вижда само при изрично искане; автоматично връщане на контрол няма.
 
 ### A§11.2 Reload URL
 Полетата от A§3 — 100% от reload-ите, без нов трафик.

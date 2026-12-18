@@ -23,6 +23,14 @@ import { createBelotSettlementScanner } from './game/belotSettlementScan.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
+import {
+  classifyLudoLeaveResult,
+  createLudoLifecycleDiagnostics,
+  decideLudoDisconnectLink,
+  decideLudoReconnectLink,
+  readLudoLeavePreState,
+  readLudoPlayerLinkState,
+} from './diagnostics/ludoLifecycleDiagnostics.js'
 import { BELOT_LAG_API_BASE_PATH, createBelotLagHttpHandler, createBelotLagSwitch, getBelotLagDiagnosticsOffFile } from './diagnostics/belotLagDiagnostics.js'
 import {
   createRateLimitedLogWriter,
@@ -8190,8 +8198,15 @@ function resolveLudoDurableFinishedAt(matchId: string): string | null {
   }
 }
 
+// Net-recovery 1А-1: структурирана диагностика на Ludo lifecycle ([ludo-leave],
+// [ludo-finish], [ludo-link]) — само наблюдение, без DB, с ограничен обем.
+const ludoLifecycleDiagnostics = createLudoLifecycleDiagnostics({ write: (line) => console.log(line) })
+
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
+    // Net-recovery 1А-1: край на мач (причина по терминалния преход) и поемане
+    // на контрол от бот — преди уреждането, за да се запише и при по-късна грешка.
+    ludoLifecycleDiagnostics.recordSnapshot(snapshot)
     // Етап 9Д.3Г: финалът тук е ВЕЧЕ трайно записан заедно с изплащането или
     // задържането (атомарното приключване). Довършват се прогрес, кампания,
     // история и почистване — всяка стъпка идемпотентна; незавършеното се
@@ -8544,6 +8559,8 @@ for (const persisted of restoredLudoMatches) {
   // (изплащане по мач, прогрес, кампания, история, почистване). Задържаният
   // случай не се изплаща; доказателствата остават.
   if (persisted.state.status === 'finished') {
+    // Net-recovery 1А-1: терминалните събития не са налични при boot recovery → recovered_unknown.
+    ludoLifecycleDiagnostics.recordRecoveredFinish(persisted)
     restoredLudoCompletionStates[completeLudoFinishedMatch(persisted, null).state] += 1
   }
 }
@@ -31395,8 +31412,11 @@ function handleWsConnectionAuthenticated(
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) return
         logLudoDiagnosticEvent('ludo_state_request_received', { profileId: latestConnection.profileId })
+        // Net-recovery 1А-1: връзката на играча ПРЕДИ reconnect() (само четене) — за [ludo-link] reconnect.
+        const linkBeforeReconnect = readLudoPlayerLinkState(ludoMatchRuntime, latestConnection.profileId)
         const snapshot = ludoMatchRuntime.reconnect(latestConnection.profileId, connection.id)
         if (snapshot) {
+          ludoLifecycleDiagnostics.link(decideLudoReconnectLink(linkBeforeReconnect, connection.id, latestConnection.profileId))
           safeSendToConnection(connection.id, {
             type: 'ludo_game_state',
             snapshot: toLudoGameProtocolSnapshot(snapshot),
@@ -31434,7 +31454,17 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Net-recovery 1А-1: състоянието ПРЕДИ leave() (само четене, сървърно) + диагностичният
+        // source от клиента. source никога не влияе на leave() — подава се само на логера.
+        const leavePreState = readLudoLeavePreState(ludoMatchRuntime.getMatch(message.matchId), latestConnection.profileId)
         const result = ludoMatchRuntime.leave(message.matchId, latestConnection.profileId)
+        ludoLifecycleDiagnostics.leave({
+          matchId: message.matchId,
+          profileId: latestConnection.profileId,
+          source: message.source ?? 'unknown_legacy',
+          pre: leavePreState,
+          result: classifyLudoLeaveResult(result, leavePreState),
+        })
         if (!result.ok) {
           if (result.code === 'ludo_match_not_found') {
             safeSendToConnection(connection.id, { type: 'ludo_match_left', matchId: message.matchId })
@@ -33691,7 +33721,12 @@ function handleWsConnectionAuthenticated(
       removeConnectionFromMatchmaking(connection.id)
       privateRoomsStore.removeConnection(connection.id)
       ludoRoomsStore.removeConnection(connection.id)
-      if (connection.profileId) ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+      if (connection.profileId) {
+        // Net-recovery 1А-1: състоянието ПРЕДИ disconnect() (само четене) → [ludo-link] disconnect/ignored_stale.
+        const linkBeforeDisconnect = readLudoPlayerLinkState(ludoMatchRuntime, connection.profileId)
+        ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+        ludoLifecycleDiagnostics.link(decideLudoDisconnectLink(linkBeforeDisconnect, connection.id, connection.profileId))
+      }
 
       // Финален close: участникът в стаята -> disconnected + O(1) премахване
       // на записа от serverState.connections на място (виж

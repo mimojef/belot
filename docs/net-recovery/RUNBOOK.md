@@ -75,9 +75,10 @@ SQ "SELECT match_id,status,stake,player_count,started_at,finished_at,
 
 ```bash
 # 3.1 Ludo диагностика (след B1): източници на напускане, причини за край
-tail -n 600000 "$PM2OUT" | grep '^\[ludo-leave\]' | sed -E 's/.*"src":"([a-z_]+)".*"result":"([a-z_]+)".*/\1 \2/' | sort | uniq -c
-tail -n 600000 "$PM2OUT" | grep '^\[ludo-finish\]' | sed -E 's/.*"reason":"([a-z_]+)".*/\1/' | sort | uniq -c
-tail -n 600000 "$PM2OUT" | grep '^\[ludo-link\]' | sed -E 's/.*"evt":"([a-z_]+)".*/\1/' | sort | uniq -c
+tail -n 600000 "$PM2OUT" | grep '^\[ludo-leave\]' | grep -v '"suppressed"' | sed -E 's/.*"src":"([a-z_]+)".*"matchStatus":"([a-z_]+)","result":"([a-z_]+)".*/\1 \2 \3/' | sort | uniq -c
+tail -n 600000 "$PM2OUT" | grep '^\[ludo-finish\]' | grep -v '"suppressed"' | sed -E 's/.*"reason":"([a-z_]+)".*/\1/' | sort | uniq -c
+tail -n 600000 "$PM2OUT" | grep '^\[ludo-link\]' | grep -v '"suppressed"' | sed -E 's/.*"evt":"([a-z_]+)".*/\1/' | sort | uniq -c
+# Пропуснати редове поради лимита на обема (ако има): grep '^\[ludo-\(leave\|finish\|link\)\].*"suppressed"'
 
 # 3.2 Агрегиране на телеметрията (след B2): групиране по build × layout × флагове; нормализация по видими часове на контекста
 tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] ' | sed 's/^\[net-diag\] //' | jq -s '

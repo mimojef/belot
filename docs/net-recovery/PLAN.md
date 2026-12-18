@@ -37,7 +37,11 @@
 - **Обхват:** `docs/net-recovery/*`. **Приемане:** прегледан и одобрен план; baseline записан (INCIDENT §8). Без код.
 
 ### S1А-1 — Ludo диагностика (B1)
+- **Статус:** **завършен и одобрен (18.12.2026)**; commit `feat(ludo): add bounded lifecycle diagnostics`; без deploy. Клиентът още не праща `source` (ще го прави S1А-2/F1) → до тогава `src=unknown_legacy`.
+- **Резултати от проверките (18.12.2026):** `check:ludo-lifecycle-diagnostics` **35/0** (в-процес + реален изолиран сървър през WebSocket); свързани: `checkLudoDiagnosticsLog` 25/0, `checkLudoExplicitForfeit` 25/0, `checkLudoServerRestartRecovery` 31/0, `checkLudoFinancialGuards` 25/0; `tsc` — сървър, скриптове и клиент без грешки. Не са пускани несвързани проверки.
+- **Бележка за остаряла проверка:** `server/scripts/checkLudoAuthoritativeRuntime.ts` вика `createMatch(room(n))` без `matchId`, а подписът е `createMatch(room, matchId, precomputed?)` → заварен провал, документиран и в `docs/sqlite-reliability/stage-9d3-ludo.md`. **Не е пускана и не е пипана в S1А-1**; не е част от тази програма. Новата проверка подава явен `matchId` и не зависи от нея.
 - **Обхват:** `[ludo-leave]`, `[ludo-finish]`, `[ludo-link]` (A§11.1); парсерът приема по желание `source`; без промяна в `ludoMatchRuntime`, правила, финанси, статистика. Без DB записи и миграции.
+- **Реализация:** `server/src/diagnostics/ludoLifecycleDiagnostics.ts` (чисти функции + писач), малки куки в `server/src/index.ts` (leave, state request, ws close, onSnapshot, boot recovery), `source?` в `protocol/messageTypes.ts` и `parseClientMessage.ts`; проверка `server/scripts/checkLudoLifecycleDiagnostics.ts` (`npm run check:ludo-lifecycle-diagnostics`).
 - **Приемане:** редовете са коректни и rate-limited; **причината за край следва терминалния преход**, не `leftColors` (T-LD2/3); `src` е само диагностичен и не влияе на `leave()` (T-LD4); стар клиент → `unknown_legacy`; нямат лични данни.
 - **Тестове:** T-LD1…T-LD8 (разширява `checkLudoDiagnosticsLog`/`checkLudoExplicitForfeit` по стил).
 

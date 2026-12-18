@@ -108,6 +108,7 @@
     "check:ludo-economy": "tsx scripts/checkLudoEconomy.ts --server-root=.",
     "check:ludo-server-restart-recovery": "tsx scripts/checkLudoServerRestartRecovery.ts --server-root=.",
     "check:ludo-explicit-forfeit": "tsx scripts/checkLudoExplicitForfeit.ts --server-root=.",
+    "check:ludo-lifecycle-diagnostics": "tsx scripts/checkLudoLifecycleDiagnostics.ts --server-root=.",
     "check:private-room-reconnect-race-guard": "tsx scripts/checkPrivateRoomReconnectRaceGuard.ts --server-root=.",
     "check:private-room-reconnect-client-resync": "tsx scripts/checkPrivateRoomReconnectClientResync.ts",
     "check:voluntary-leave-chat-gate": "tsx scripts/checkVoluntaryLeaveChatGate.ts --server-root=.",
