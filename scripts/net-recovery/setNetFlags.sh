@@ -11,7 +11,7 @@
 set -euo pipefail
 DIAG="${DIAG:-/var/www/belot-v2/server/database/diagnostics}"
 FILE="$DIAG/net-flags.json"
-KNOWN="telemetry ludoCtx ludoLiveness ludoEndResolve lobbyReconcile lobbySoftRetry firstConnectNoReload reloadPolicy supervisor wakeObserve wakeAct pwaSafe"
+KNOWN="telemetry ludoCtx ludoLiveness ludoEndResolve svaraCtx lobbyReconcile lobbySoftRetry firstConnectNoReload reloadPolicy supervisor wakeObserve wakeAct pwaSafe"
 command -v node >/dev/null || { echo "node не е намерен"; exit 1; }
 [ -d "$DIAG" ] || { echo "Липсва директорията $DIAG"; exit 1; }
 

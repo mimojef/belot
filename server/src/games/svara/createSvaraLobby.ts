@@ -83,6 +83,25 @@ export const SVARA_PROGRESSION_RETRY_MS = 60_000
 /** При старт на сървъра: колко назад се търсят приключили мачове с недовършен запис на прогреса. */
 export const SVARA_PROGRESSION_RECOVERY_HOURS = 24
 
+/**
+ * Диагностика на връзката на участник в мач (виж `[svara-link]` в index.ts). Само наблюдение: записът се прави СЛЕД вече
+ * взетото решение и грешка в приемника никога не стига до мача. Без имена, e-mail, IP, карти и токени.
+ *  - reconnect: нова връзка на профил със започнал/приключил мач — доставен ли е snapshot и, ако не, защо. Записва се само
+ *    СЛЕД като мачът е определен по вече извършената проверка (без допълнително четене от базата и без обхождане на масите);
+ *    връзки без мач и чакащи маси не дават редове.
+ *  - disconnect: връзка с изглед на започнал/приключил мач е затворена (сама по себе си не е напускане — R4).
+ */
+export type SvaraLinkEvent = {
+  evt: 'reconnect' | 'disconnect'
+  connectionId: string
+  profileId: string | null
+  matchId: string | null
+  result?: 'snapshot_sent' | 'not_delivered'
+  reason?: 'no_match' | 'expired' | 'exited'
+  phase?: string
+  revision?: number
+}
+
 export function createSvaraLobby(deps: {
   /** purpose 'recovery' — бариерата при рестарт (виж initializeRecovery). */
   hasOtherGameCommitment: (profileId: string, purpose?: 'admission' | 'recovery') => boolean
@@ -94,6 +113,8 @@ export function createSvaraLobby(deps: {
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
   /** Етап 7Б: диагностика на траен технически отказ на системно действие/бот (ред `[svara-stuck]`; с ограничение на честотата). */
   onStuck?: (event: SvaraStuckEvent) => void
+  /** Диагностика на връзката на участник (ред `[svara-link]`): само наблюдение — никога не влияе на мача. */
+  onLink?: (event: SvaraLinkEvent) => void
   onAdmission?: (profileId: string) => void
   /**
    * Ролята на профил по profileId (без сесия) — при старт на мач се проверява
@@ -1248,24 +1269,51 @@ export function createSvaraLobby(deps: {
     },
     reconnect(connectionId: string) {
       const transport = connections.get(connectionId)
+      const link = (matchId: string | null, result: 'snapshot_sent' | 'not_delivered', reason?: SvaraLinkEvent['reason']) => {
+        if (!deps.onLink) return
+        try {
+          const table = matchId && runtime.hasMatch(matchId) ? runtime.getPublicTable(matchId) : null
+          if (table?.phase === 'lobby') return // чакаща маса — не е мач
+          deps.onLink({
+            evt: 'reconnect', connectionId, profileId: transport?.profileId ?? null, matchId, result,
+            ...(reason ? { reason } : {}), ...(table ? { phase: table.phase } : {}),
+          })
+        } catch { /* диагностиката никога не стига до мача */ }
+      }
       if (!transport || stopped || recoveryState !== 'ready') return
       const session = transport.getSession()
       const access = evaluateSvaraAccess(session)
       if (session?.profile.profileId !== transport.profileId || !transport.profileId) return
       if (!access.allowed && !(access.reason === 'forbidden_role' && isContinuingParticipant(transport.profileId))) return
       const table = findCommitment(transport.profileId) ?? finishedView(transport.profileId)
-      if (!table || !runtime.hasMatch(table.matchId)) return
+      if (!table || !runtime.hasMatch(table.matchId)) { if (table?.matchId) link(table.matchId, 'not_delivered', 'no_match'); return }
       // Етап 3Б: изтекла чакаща маса се закрива преди възстановяването на изгледа.
-      try { if (expireWaitingIfDue(table.matchId)) return } catch (cause) { deps.onError?.(cause) }
+      try { if (expireWaitingIfDue(table.matchId)) { link(table.matchId, 'not_delivered', 'expired'); return } } catch (cause) { deps.onError?.(cause) }
       progress(table.matchId)
       if (runtime.getPublicTable(table.matchId).players.some((p) => p.playerId === transport.profileId && p.status !== 'exited')) {
         snapshot(transport, table.matchId, transport.profileId)
         deliverSpectatorViewers(transport, table.matchId)
         deliverActiveGifts(transport, table.matchId)
+        link(table.matchId, 'snapshot_sent')
+      } else {
+        link(table.matchId, 'not_delivered', 'exited')
       }
     },
     // Disconnect is NOT leave/exit: no runtime command and no membership change.
-    disconnect(connectionId: string) { connections.delete(connectionId); subscribers.delete(connectionId); waitingCountSubscribers.delete(connectionId); stopSpectating(connectionId) },
+    disconnect(connectionId: string) {
+      // Диагностика (само наблюдение): само връзка, която е имала изглед на маса — O(1), без обхождане на масите.
+      if (deps.onLink) {
+        try {
+          const transport = connections.get(connectionId)
+          const matchId = transport ? currentViews.get(transport) ?? null : null
+          if (transport && matchId) {
+            const table = runtime.hasMatch(matchId) ? runtime.getPublicTable(matchId) : null
+            if (table?.phase === 'lobby') { /* чакаща маса — не е мач */ } else deps.onLink({ evt: 'disconnect', connectionId, profileId: transport.profileId ?? null, matchId, ...(table ? { phase: table.phase } : {}) })
+          }
+        } catch { /* диагностиката никога не стига до мача */ }
+      }
+      connections.delete(connectionId); subscribers.delete(connectionId); waitingCountSubscribers.delete(connectionId); stopSpectating(connectionId)
+    },
     /**
      * Етап 6Б6Б — възстановен достъп (публичният достъп или ролята): актуалното
      * състояние към вече абонираните връзки според режима им (пълен списък или

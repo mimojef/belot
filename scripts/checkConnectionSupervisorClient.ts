@@ -144,6 +144,9 @@ type HarnessOptions = {
   random?: () => number
   boot?: boolean
   clearNoop?: boolean
+  /** Собствен автомат за проверка на живота на контекста (Свара) и предаване при освобождаване със затворен сокет. */
+  delegate?: (ctx: SupervisedContext) => boolean
+  onReleasedWhileClosed?: () => void
 }
 function createHarness(options: HarnessOptions = {}) {
   const clock = createClock()
@@ -173,6 +176,8 @@ function createHarness(options: HarnessOptions = {}) {
     isHidden: () => state.hidden,
     isPageUnloading: () => state.unloading,
     count: (name) => { counters[name] += 1 },
+    ...(options.delegate ? { delegateLivenessCheck: options.delegate } : {}),
+    ...(options.onReleasedWhileClosed ? { onReleasedWhileClosed: options.onReleasedWhileClosed } : {}),
   })
   supervisorRef = supervisor
   // „main.ts“ onClose: supervisor-ът поема, ако е собственик; иначе — legacy график.
@@ -644,7 +649,9 @@ await check('[S15] статично: един собственик в main.ts; �
   for (const hook of ['connectionSupervisor?.onSocketOpened()', 'connectionSupervisor?.onSocketClosed()', 'connectionSupervisor?.onConnected()', 'connectionSupervisor?.noteBootConnectStarted()', 'connectionSupervisor.install()']) assert.ok(main.includes(hook), hook)
   // контекстът: Белот/Свара/зрител/самостоятелни/Ludo без ludoCtx → null
   const ctx = main.slice(main.indexOf('function getSupervisedContext()'), main.indexOf('connectionSupervisor = createConnectionSupervisor'))
-  assert.match(ctx, /_isStandaloneDedicatedPath\) return null/); assert.match(ctx, /activeRoom\.hasActiveRoom\(\) \|\| isSvaraReconnectContext\(\) \|\| isBelotSpectatorSessionActive\(\)\) return null/)
+  assert.match(ctx, /_isStandaloneDedicatedPath\) return null/); assert.match(ctx, /activeRoom\.hasActiveRoom\(\) \|\| isBelotSpectatorSessionActive\(\)\) return null/)
+  // Свара: контекст само при ефективен `svaraCtx`, иначе legacy (null)
+  assert.match(ctx, /if \(isSvaraReconnectContext\(\)\) return netRecovery\.flags\.isEnabled\('svaraCtx'\) \? 'svara' : null/)
   assert.match(ctx, /lobby\.hasActiveLudoMatch\(\)\) return isLudoRecoveryContext\(\) \? 'ludo' : null/); assert.match(ctx, /firstConnectRef\?\.isCycleActive\(\) === true \? 'boot' : null/); assert.match(ctx, /isLobbySoftReconnectEligible\(\) \? 'lobby' : null/)
   // online: при собственик няма директно свързване
   const online = main.slice(main.indexOf('function handleBrowserOnline()'), main.indexOf('if (!navigator.onLine) showOfflineOverlay()'))
@@ -670,6 +677,93 @@ await check('[S15] статично: един собственик в main.ts; �
   const flags = readFileSync(join(root, 'src/app/network/netFlags.ts'), 'utf8')
   assert.match(flags, /NET_FLAGS_PRE_CONNECT: readonly NetFlagName\[\] = \['firstConnectNoReload', 'supervisor'\]/)
   assert.match(flags, /supervisor: 'A'/); assert.match(flags, /wakeObserve: 'B'/); assert.match(flags, /wakeAct: 'A'/)
+})
+
+// ─── [S18] Свара (флаг svaraCtx) ────────────────────────────────────────────────
+await check('[S18] Свара: watchdog 9 s на висящо свързване; паузата между опитите ≤ 5 s (както досега); потвърдена връзка нулира стъпките; online без втори собственик; напускане на контекста → без пипане на сокета', () => {
+  const h = createHarness({ ctx: 'svara' })
+  h.connect(); h.client.close()
+  assert.equal(h.supervisor.getState().owner, true); assert.equal(h.supervisor.getState().ctx, 'svara'); assert.equal(h.legacy.scheduled, 0, 'няма legacy график')
+  // висящо свързване → abort на 9 s (веднъж), после график
+  runUntilAttempt(h); assert.equal(h.client.state(), 'connecting')
+  h.clock.advance(8_900); assert.equal(h.client.calls.abort, 0); h.clock.advance(200); assert.equal(h.client.calls.abort, 1); assert.equal(h.counters.watchdog, 1)
+  h.client.close()
+  // последователни неуспехи: паузите растат, но никога над 5 s (таванът на досегашния път)
+  const waits: number[] = []
+  for (let index = 0; index < 8; index++) { waits.push(runUntilAttempt(h)); h.client.close() }
+  assert.ok(Math.max(...waits) <= 5_100, 'таван 5 s: ' + JSON.stringify(waits))
+  assert.ok(Math.max(...waits) >= 3_000, 'паузите растат: ' + JSON.stringify(waits))
+  // мигаща, но НЕвъзстановена връзка (open + connected, без потвърден мач) → стъпките НЕ се нулират
+  const flaps: number[] = []
+  for (let index = 0; index < 4; index++) { runUntilAttempt(h); h.connect(); h.client.close(); flaps.push(runUntilAttempt(h)); h.client.close() }
+  assert.ok(flaps[flaps.length - 1]! >= 3_000, 'мигаща връзка без възстановяване продължава да расте: ' + JSON.stringify(flaps))
+  // потвърдено възстановяване на мача нулира стъпките → следващото прекъсване започва от ~1 s
+  runUntilAttempt(h); h.connect(); h.supervisor.noteRecovered(); h.client.close()
+  const afterSuccess = runUntilAttempt(h)
+  assert.ok(afterSuccess <= 1_300, 'след потвърдено възстановяване първата пауза е ~1 s: ' + afterSuccess)
+  // един собственик: online при чакащ график не създава втори график
+  h.client.close(); h.state.online = false; h.supervisor.noteOffline(); h.state.online = true
+  assert.equal(h.supervisor.noteOnline(), true); assert.equal(h.supervisor.getState().timers.retry, true, 'един график')
+  const attemptsBefore = h.client.calls.connect; h.clock.advance(4_000) // online е изричен опит: TransportControl го ограничава на ≥2 s от предишния
+  assert.equal(h.client.calls.connect - attemptsBefore, 1, 'точно един опит')
+  // напускане на контекста (напр. Белот поема) → собствеността се освобождава, без abort на сокета
+  h.state.ctx = null; h.supervisor.noteServerMessage(); h.flushDeferred()
+  const aborts = h.client.calls.abort; h.clock.advance(60_000)
+  assert.equal(h.client.calls.abort, aborts, 'не пипа сокета след напускане на контекста'); assert.equal(h.supervisor.getState().owner, false)
+})
+
+await check('[S18б] Свара без ефективен svaraCtx (контекст null) → изцяло legacy; лобито не е засегнато от тавана и нулирането', () => {
+  const off = createHarness({ ctx: null }); off.client.open(); off.client.close()
+  assert.equal(off.legacy.scheduled, 1); assert.equal(off.flags.counts.begin, 0); assert.equal(off.clock.pending(), 0)
+  // лоби: стъпките продължават да растат до 15 s и НЕ се нулират от потвърдена връзка (мигаща връзка расте)
+  const lobby = createHarness({ ctx: 'lobby' })
+  lobby.connect(); lobby.client.close()
+  const waits: number[] = []
+  for (let index = 0; index < 6; index++) { waits.push(runUntilAttempt(lobby)); lobby.client.close() }
+  assert.ok(Math.max(...waits) > 5_100, 'лобито запазва таван 15 s: ' + JSON.stringify(waits))
+  runUntilAttempt(lobby); lobby.connect(); lobby.client.close()
+  assert.ok(runUntilAttempt(lobby) > 5_100, 'лобито: потвърдена връзка не нулира стъпките')
+})
+
+await check('[S19] Свара: проверката на живота е ЕДНА — при събуждане supervisor-ът я прехвърля на svaraLivenessMonitor (без свой ping/проба/таймер); лобито продължава със своя проба', () => {
+  let delegated = 0
+  const h = createHarness({ ctx: 'svara', delegate: (ctx) => { if (ctx !== 'svara') return false; delegated += 1; return true } })
+  h.connect(); h.client.setSilentSince(5_000)
+  h.supervisor.noteVisibilityChange(); h.supervisor.noteFocus(); h.supervisor.notePageShow(false); h.supervisor.noteResume() // един прозорец → една проверка
+  h.clock.advance(400)
+  assert.equal(delegated, 1, 'една прехвърлена проверка (сливане на сигналите)')
+  assert.equal(h.client.calls.ping, 0, 'supervisor-ът не праща свой ping'); assert.equal(h.supervisor.getState().timers.probe, false, 'без своя проба/срок')
+  h.clock.advance(60_000); assert.equal(h.client.calls.abandon, 0, 'supervisor-ът не изоставя сокета на Свара'); assert.equal(h.client.calls.ping, 0)
+  assert.equal(h.counters.wakeSuspect, 1)
+  // лоби: същият делегат връща false → собствената проба на supervisor-а
+  const lobby = createHarness({ ctx: 'lobby', delegate: (ctx) => ctx === 'svara' })
+  lobby.connect(); lobby.client.setSilentSince(5_000); lobby.supervisor.noteVisibilityChange(); lobby.clock.advance(400)
+  assert.equal(lobby.client.calls.ping, 1, 'лобито: собствен ping'); assert.equal(lobby.supervisor.getState().timers.probe, true)
+})
+
+await check('[S20] Свара: напускане на контекста освобождава всичко чакащо (график, watchdog, събуждане, стабилност); при чакащ опит и затворен сокет — предава се на legacy график, без нов опит от supervisor-а', () => {
+  for (const phase of ['retry', 'watchdog', 'wake', 'stable'] as const) {
+    let handedOver = 0
+    const h = createHarness({ ctx: 'svara', onReleasedWhileClosed: () => { handedOver += 1 } })
+    h.connect(); h.client.close()
+    if (phase === 'watchdog') runUntilAttempt(h)
+    if (phase === 'stable') { runUntilAttempt(h); h.connect() }
+    if (phase === 'wake') { runUntilAttempt(h); h.connect(); h.client.setSilentSince(5_000); h.supervisor.noteFocus() }
+    assert.equal(h.supervisor.getState().owner, true, phase)
+    const connectsBefore = h.client.calls.connect, aborts = h.client.calls.abort, pings = h.client.calls.ping
+    h.state.ctx = null; h.supervisor.noteServerMessage(); h.flushDeferred()
+    h.clock.advance(120_000)
+    const st = h.supervisor.getState()
+    assert.equal(st.owner, false, phase + ': собственост'); assert.deepEqual(Object.values(st.timers).filter(Boolean), [], phase + ': останали таймери'); assert.equal(h.clock.pending(), 0, phase + ': таймери в часовника')
+    assert.equal(h.client.calls.connect, connectsBefore, phase + ': supervisor-ът не свързва след напускане'); assert.equal(h.client.calls.abort, aborts, phase + ': без abort'); assert.equal(h.client.calls.ping, pings, phase + ': без ping')
+    // предаване само когато опитът е чакал при затворен сокет
+    assert.equal(handedOver, phase === 'retry' ? 1 : 0, phase + ': предаване на legacy')
+  }
+  // чакащ график, който изтича точно след напускането на контекста → предаване (не „забравена“ връзка)
+  let handed = 0
+  const h2 = createHarness({ ctx: 'svara', onReleasedWhileClosed: () => { handed += 1 } })
+  h2.connect(); h2.client.close(); h2.state.ctx = null; h2.clock.advance(60_000)
+  assert.equal(handed, 1); assert.equal(h2.client.calls.connect, 1, 'supervisor-ът не свързва сам'); assert.equal(h2.clock.pending(), 0)
 })
 
 console.log(`\n${passed} passed, ${failed} failed`)

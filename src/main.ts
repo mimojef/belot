@@ -853,12 +853,16 @@ netRecovery.dirtyProviders.register({ id: 'voice_active', isDirty: () => voiceCo
 const cycleOwners = createCycleOwners(netRecovery.flags)
 
 /**
- * S2Б: контекстът, който supervisor-ът може да води СЕГА. Белот (активна стая/зрител), Свара, самостоятелни страници и
- * мач на „Човече“ без `ludoCtx` остават на legacy пътя (null). Първоначалното свързване — само при активен цикъл на S1В-3.
+ * S2Б: контекстът, който supervisor-ът може да води СЕГА. Белот (активна стая/зрител), самостоятелни страници, Свара без
+ * `svaraCtx` и мач на „Човече“ без `ludoCtx` остават на legacy пътя (null). Първоначалното свързване — само при активен цикъл на S1В-3.
+ * Свара (флаг `svaraCtx`, заедно със `supervisor`): участник в мач — висящо свързване се прекъсва от watchdog-а (9 s), опитите са
+ * един график с backoff, събуждането проверява живота на сокета. Всичко останало на Свара (потвърждаване на мача по новата връзка,
+ * резултат, бот, „Върни се“) е непроменено.
  */
 function getSupervisedContext(): SupervisedContext | null {
   if (_isStandaloneDedicatedPath) return null
-  if (activeRoom.hasActiveRoom() || isSvaraReconnectContext() || isBelotSpectatorSessionActive()) return null
+  if (activeRoom.hasActiveRoom() || isBelotSpectatorSessionActive()) return null
+  if (isSvaraReconnectContext()) return netRecovery.flags.isEnabled('svaraCtx') ? 'svara' : null
   if (lobby.hasActiveLudoMatch()) return isLudoRecoveryContext() ? 'ludo' : null
   if (!hasGameServerConnectedOnce) return firstConnectRef?.isCycleActive() === true ? 'boot' : null
   return isLobbySoftReconnectEligible() ? 'lobby' : null
@@ -881,6 +885,10 @@ connectionSupervisor = createConnectionSupervisor({
   isHidden: () => document.visibilityState === 'hidden',
   isPageUnloading: () => isPageUnloading,
   count: (name) => netRecovery.telemetry.count(name),
+  // Свара има собствен автомат за проверка на живота (`svaraLivenessMonitor`): при събуждане supervisor-ът го вика вместо да праща втори ping.
+  delegateLivenessCheck: (ctx) => { if (ctx !== 'svara') return false; svaraLivenessMonitor.check(); return true },
+  // Контекстът е напуснат при чакащ опит и затворен сокет → досегашният (legacy) график поема, иначе никой не би свързал.
+  onReleasedWhileClosed: () => { if (!client.isConnected() && client.getConnectionInfo().state === 'closed') scheduleServerReconnect() },
 })
 connectionSupervisor.install()
 
@@ -8146,6 +8154,7 @@ lobby = createLobbyFlowController({
   // Започнал мач на „Свара“ отваря екрана си сам — освен над активна Белот маса/зрител.
   canAutoOpenSvaraMatch: () => !activeRoom.hasActiveRoom() && !isBelotSpectatorSessionActive(),
   onSvaraReconnectResolved: () => {
+    connectionSupervisor?.noteRecovered() // S2Б (svaraCtx): стъпките на графика се нулират само при потвърдено възстановяване на мача
     shouldReloadLobbyOnReconnect = false
     pwaIsReconnectingActiveRoom = false
     hideOfflineConnectionOverlay()
@@ -8996,9 +9005,14 @@ activeRoomLivenessMonitor.start()
 // екранът „Връзката със сървъра е прекъсната“ чака отговор по мъртвия socket.
 // Изоставя се само OPEN socket на контекст на Свара → повторно извикване (вкл.
 // едновременно от offline/health/liveness) е без ефект, без цикли.
+// Причината за последното изоставяне — за диагностиката `[svara-recovery]` (close събитието, което следва, е резултат от нея).
+const SVARA_RESYNC_DIAG_MS = 20_000
+let lastSvaraAbandonReason: string | null = null
 function abandonSvaraSocket(reason: string): boolean {
   if (!isSvaraReconnectContext() || !client.isConnected()) return false
   console.warn('[game-server] unresponsive Svara socket, reconnecting:', reason)
+  lastSvaraAbandonReason = reason
+  lobby.noteSvaraRecovery('outage_begin', { cause: 'abandon', reason })
   return client.abandonUnresponsiveSocket(reason)
 }
 const svaraLivenessMonitor = createConnectionLivenessMonitor({
@@ -10035,6 +10049,11 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     })
 
     if (openDecision === 'svara-resync') {
+      lobby.noteSvaraRecovery('socket_open')
+      // Потвърждаването на мача не бива да остава безследно висящо: ако след срока още чака — причината се записва (само диагностика).
+      window.setTimeout(() => {
+        if (client.isConnected() && lobby.hasPendingSvaraReconnect()) lobby.noteSvaraRecovery('unresolved', { stage: 'pending_after_open', afterMs: SVARA_RESYNC_DIAG_MS })
+      }, SVARA_RESYNC_DIAG_MS)
       shouldReloadLobbyOnReconnect = false
       // The connected handler requests membership; snapshot + timing finish
       // recovery. Opening a transport alone does not authorize the old view.
@@ -10205,6 +10224,9 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     }
 
     if (closeDecision === 'svara-reconnect') {
+      // Диагностика: изоставеният от клиента socket вече е записан с причината си; тук — реалното затваряне (напр. 1006).
+      if (lastSvaraAbandonReason === null) lobby.noteSvaraRecovery('outage_begin', { cause: 'close' })
+      lastSvaraAbandonReason = null
       lobby.beginSvaraReconnect()
       shouldReloadLobbyOnReconnect = false
       pwaIsReconnectingActiveRoom = true
@@ -12242,8 +12264,9 @@ void loadGuestTrialStatus().finally(() => {
         // OPEN не доказва жива връзка (виж handleHealthResult).
         svaraLivenessMonitor.check()
         lobby.requestSvaraTablesList()
-      } else {
+      } else if (!supervised) {
         // Мрежата е обратно — свързване веднага (насрочените опити са без ефект след това).
+        // S2Б (`svaraCtx`): при собственик supervisor опитът е негов (online → разпръснат опит, отменя и висящ CONNECTING).
         clearReconnectTimer()
         client.connect()
       }

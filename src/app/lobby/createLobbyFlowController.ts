@@ -210,6 +210,7 @@ import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
+import { createSvaraRecoveryDiagnostics, createSvaraRecoveryMarker, decideRecoveredFinishedOpen, type SvaraRecoveryEvent } from '../games/svara/svaraRecovery'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
 import { createDefaultTableCreateDraft } from '../tables/tableCreateForm'
@@ -1819,6 +1820,8 @@ export type LobbyFlowController = {
   }
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
+  /** Диагностика `[svara-recovery]` на прекъсването/възстановяването (main.ts: причина за прекъсване, нов socket). */
+  noteSvaraRecovery: (event: SvaraRecoveryEvent, detail?: Record<string, string | number | boolean | null>) => void
   /** Пълният списък на „Свара“ (през режима на абонамента — Етап 6Б6Б). */
   requestSvaraTablesList: () => void
   hasSvaraTableView: () => boolean
@@ -4287,7 +4290,19 @@ export function createLobbyFlowController(
   // Reconnect/reload: сървърът праща snapshot на участника при свързване
   // (svaraLobby.reconnect), а svara_tables_list — при абонамента на връзката.
   const _svaraAutoOpenedMatches = new Set<string>()
+  // Възстановяване на КОНКРЕТНИЯ мач: маркер „този браузър е виждал мача като започнат“ (виж svaraRecovery.ts) и диагностика.
+  const _svaraRecoveryMarker = createSvaraRecoveryMarker()
+  const _svaraRecoveryDiag = createSvaraRecoveryDiagnostics()
+  let _svaraReconnectStartedAt: number | null = null
+  let _svaraReconnectAttempts = 0
+  function localProfileIdForSvaraRecovery(): string | null {
+    return options.getAuthSession?.()?.profile.profileId ?? null
+  }
   function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
+    if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
+      const profileId = localProfileIdForSvaraRecovery()
+      if (profileId !== null) _svaraRecoveryMarker.remember(matchId, profileId)
+    }
     if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) return
     if (_svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId)) return
     if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); return }
@@ -4305,14 +4320,46 @@ export function createLobbyFlowController(
     if (!_navigationReady) { _loadPath = '/games/svara'; return }
     showSvaraPage()
   }
+  /**
+   * Мачът приключи, докато връзката беше прекъсната, а новата връзка (презареждане, възстановен таб/PWA) идва другаде
+   * освен на екрана „Свара“: сървърът праща snapshot на приключилия мач на участника (до изричното му затваряне или
+   * 10 мин), но досега клиентът го пропускаше и играчът оставаше в лобито без резултат. Отваря се САМО ако този браузър
+   * е виждал същия мач като започнат (маркер за същия профил) — обикновен вход, чужд/стар мач и изрично затворен
+   * резултат (сървърът вече не го праща; маркерът е изтрит) никога не отварят резултат.
+   */
+  function autoOpenRecoveredFinishedSvaraMatch(matchId: string, phase: string): void {
+    if (phase !== 'finished') return
+    const profileId = localProfileIdForSvaraRecovery()
+    if (profileId === null) return
+    const ownTableId = _svaraLobbyController?.getMyTableId() ?? null
+    const decision = decideRecoveredFinishedOpen({
+      marked: _svaraRecoveryMarker.matches(matchId, profileId),
+      dismissedOrHandled: _svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId),
+      onSvaraScreen: state.currentScreen === 'svara',
+      // Стар резултат не прекъсва друга игра или друг мач/маса на Свара (известен от контролера или от последния snapshot).
+      otherActivity: _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
+        || (ownTableId !== null && ownTableId !== matchId)
+        || (_svaraLastSnapshot !== null && _svaraLastSnapshot.matchId !== matchId && _svaraLastSnapshot.phase !== 'finished'),
+    })
+    if (decision === 'skip') return
+    if (decision === 'handled') { _svaraAutoOpenedMatches.add(matchId); return }
+    _svaraAutoOpenedMatches.add(matchId)
+    _svaraRecoveryDiag.record('result_opened', { via: 'marker' })
+    if (!_navigationReady) { _loadPath = '/games/svara'; return }
+    showSvaraPage()
+  }
   function beginSvaraReconnect(): boolean {
     if (state.currentScreen !== 'svara') return false
     const matchId = _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
     if (!matchId || _svaraDismissedMatches.has(matchId)) return false
     _svaraReconnect = { matchId, listed: false, snapshotRevision: null }
+    if (_svaraReconnectStartedAt === null) { _svaraReconnectStartedAt = Date.now(); _svaraReconnectAttempts = 0 }
+    _svaraReconnectAttempts += 1
+    _svaraRecoveryDiag.record('resync_begin', { attempt: _svaraReconnectAttempts })
     return true
   }
   function clearSvaraView(): void {
+    _svaraRecoveryMarker.clear()
     _svaraLastSnapshotRevision = null
     _svaraLastSnapshot = null
     _svaraLastTiming = null
@@ -4464,6 +4511,14 @@ export function createLobbyFlowController(
     if (phase === 'in-progress' || phase === 'finished') options.onSvaraWalletRefresh?.()
   }
   function finishSvaraReconnect(): void {
+    if (_svaraReconnect !== null) {
+      _svaraRecoveryDiag.record('resolved', {
+        outageMs: _svaraReconnectStartedAt === null ? null : Math.max(0, Date.now() - _svaraReconnectStartedAt),
+        attempts: _svaraReconnectAttempts,
+      })
+    }
+    _svaraReconnectStartedAt = null
+    _svaraReconnectAttempts = 0
     _svaraReconnect = null
     syncSvaraTablesSubscription()
     // Балансът от сървъра след всяко възстановяване (вкл. мач, започнал или
@@ -23278,7 +23333,11 @@ export function createLobbyFlowController(
       const currentId = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (currentId && currentId !== message.matchId) return true
       _svaraDismissedMatches.add(message.matchId)
-      if (_svaraReconnect?.matchId === message.matchId) finishSvaraReconnect()
+      _svaraRecoveryMarker.clear(message.matchId)
+      if (_svaraReconnect?.matchId === message.matchId) {
+        _svaraRecoveryDiag.record('dismissed', { code: 'table_left' })
+        finishSvaraReconnect()
+      }
       _svaraLastSnapshotRevision = null
       // Изчистваме и кеша (не само revision tracker-а) — иначе бъдещ mount
       // (друга маса) би reply-нал snapshot/timing данни от ВЕЧЕ напуснатата
@@ -23327,6 +23386,7 @@ export function createLobbyFlowController(
       if (message.requestId && _svaraLobbyController?.failPendingGift(message.requestId, message.message)) return true
       if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
+        _svaraRecoveryDiag.record('dismissed', { code: message.code })
         clearSvaraView()
         finishSvaraReconnect()
         if (['unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
@@ -23441,6 +23501,7 @@ export function createLobbyFlowController(
     if (message.type === 'svara_match_snapshot') {
       // Сървърът праща snapshot само на участник в собствения му мач.
       autoOpenStartedSvaraMatch(message.matchId, message.phase, message.you.status, null)
+      autoOpenRecoveredFinishedSvaraMatch(message.matchId, message.phase)
       const expected = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (_svaraDismissedMatches.has(message.matchId) || (expected && expected !== message.matchId)) return true
       // Equal revisions still confirm a fresh connection, without replaying UI.
@@ -26704,6 +26765,7 @@ export function createLobbyFlowController(
     handleServerMessage,
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
+    noteSvaraRecovery: (event, detail) => _svaraRecoveryDiag.record(event, detail),
     requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),

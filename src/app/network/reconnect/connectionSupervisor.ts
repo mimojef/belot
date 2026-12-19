@@ -1,8 +1,8 @@
 // ConnectionSupervisor (net-recovery S2Б; ARCHITECTURE A§4, A§5; флагове `supervisor`, `wakeObserve`, `wakeAct`).
 //
-// Собственик на цикъла за свързване САМО за лоби и Ludo (и за първоначалното свързване на лобито, когато е латчнат
-// `firstConnectNoReload`). Белот, Свара, зрители и самостоятелните страници остават на legacy пътя
-// (`scheduleServerReconnect`). Всичко е ЗАД ФЛАГ: при `supervisor` = 0 модулът е изцяло неактивен — няма епизод,
+// Собственик на цикъла за свързване за лоби и Ludo (и за първоначалното свързване на лобито, когато е латчнат
+// `firstConnectNoReload`) и — при ефективен флаг `svaraCtx` — за участник в мач на Свара. Белот, зрители и самостоятелните
+// страници остават на legacy пътя (`scheduleServerReconnect`). Всичко е ЗАД ФЛАГ: при `supervisor` = 0 модулът е изцяло неактивен — няма епизод,
 // латч, таймер или решение.
 //
 //  • Собственикът се латчва веднъж при началото на прекъсването (`supervisor` е клас A) и важи до края му — никога
@@ -28,13 +28,18 @@
 import type { CycleFlags } from './cycleOwners'
 import type { ReconnectNowResult, ReconnectReason } from './transportControl'
 
-export type SupervisedContext = 'lobby' | 'ludo' | 'boot'
+export type SupervisedContext = 'lobby' | 'ludo' | 'boot' | 'svara'
 export type SupervisorCounter = 'watchdog' | 'wakeSuspect' | 'liveAbandon'
 export type WakeSource = 'visible' | 'pageshow' | 'online' | 'focus' | 'resume' | 'network_change' | 'lateness'
 export type TimerSource = 'retry' | 'health' | 'sync'
 
 export const SUPERVISOR_BACKOFF_STEPS_MS = [1_000, 2_000, 4_000, 8_000, 15_000] as const
 export const SUPERVISOR_JITTER_RATIO = 0.25
+/**
+ * Свара (флаг `svaraCtx`): таван на паузата между опитите — същият като на досегашния път (`SERVER_RECONNECT_MAX_DELAY_MS`, 5 s):
+ * играч в мач със срок за ход (15/20/30 s) не бива да чака по-дълго от преди. Watchdog-ът, събуждането и графикът остават.
+ */
+export const SUPERVISOR_SVARA_MAX_BACKOFF_MS = 5_000
 export const SUPERVISOR_STABLE_MS = 30_000
 export const SUPERVISOR_WATCHDOG_STEPS_MS = [9_000, 13_000, 18_000, 25_000] as const
 export const SUPERVISOR_WAKE_COALESCE_MS = 250
@@ -87,6 +92,16 @@ export type ConnectionSupervisorDeps = {
   isHidden: () => boolean
   isPageUnloading: () => boolean
   count: (name: SupervisorCounter) => void
+  /**
+   * Контекст със СОБСТВЕН автомат за проверка на живота (Свара: `svaraLivenessMonitor`): при подозрение след събуждане
+   * supervisor-ът не праща свой ping, а го прехвърля (true = прехвърлено) — един автомат, без двойни ping/срокове/изоставяне.
+   */
+  delegateLivenessCheck?: (ctx: SupervisedContext) => boolean
+  /**
+   * Собствеността е освободена (контекстът е напуснат), докато опитът за свързване е чакал, а сокетът е затворен: ако не се
+   * направи нищо, никой не би свързал отново. Приемникът връща пътя на досегашния график (legacy).
+   */
+  onReleasedWhileClosed?: () => void
 }
 
 type Episode = {
@@ -119,6 +134,8 @@ export type ConnectionSupervisor = {
   onSocketOpened: () => void
   /** `connected` — от тук тече срокът на стабилност. */
   onConnected: () => void
+  /** Свара: мачът е потвърден от сървъра след възстановяване — нулира стъпките на графика (само за контекст `svara`). */
+  noteRecovered: () => void
   onSocketClosed: () => void
   /** Контекстът е напуснат (игра/зрител) — прекъсването се връща на legacy пътя. */
   standDown: () => void
@@ -235,15 +252,18 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
    * коалесирана проверка, ескалация). Вика се щом контекстът напусне лобито/Ludo (Белот, Свара, зрител) — сокетът вече е
    * на играта и supervisor-ът не бива да го пипа (нито abort, нито изоставяне, нито нов опит).
    */
-  function release(): void {
+  function release(attemptWasPending = false): void {
+    const pending = attemptWasPending || retry !== null || (episode !== null && episode.waiting !== null)
     clearRetry(); clearWatchdog(); clearStable(); clearProbe(); clearWake(); clearEscalationTimer()
     escalationRequest = null
     if (episode !== null) endEpisode()
+    // Отменен чакащ опит при затворен сокет → предава се на досегашния график (иначе връзката остава без собственик).
+    if (pending && !unloading() && info().state === 'closed') safe(() => { deps.onReleasedWhileClosed?.() }, undefined)
   }
 
-  function standDown(): void {
+  function standDown(attemptWasPending = false): void {
     if (episode === null && probe === null && wake === null) return
-    release()
+    release(attemptWasPending)
   }
 
   /** Контекстът напуснат ли е — ако да, освобождава всичко. true — освободено (със сокета не се прави нищо). */
@@ -278,7 +298,7 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
 
   function runAttempt(reason: ReconnectReason): void {
     if (episode === null || unloading()) return
-    if (context() === null) { standDown(); return }
+    if (context() === null) { standDown(true); return }
     const current = info()
     if (current.state === 'open') return // вече е свързан — стабилността се оценява при `connected`
     // Опит още тече: собственият график не го прекъсва (бавна, но работеща връзка) — решава watchdog-ът. Само събития
@@ -365,6 +385,8 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
     if (silence < SUPERVISOR_WAKE_MIN_SILENCE_MS) return // скорошно доказателство за живот
     deps.count('wakeSuspect')
     if (!deps.flags.isEnabled('wakeAct')) return // wakeObserve: само брояч
+    const ctx = context()
+    if (ctx !== null && safe(() => deps.delegateLivenessCheck?.(ctx) === true, false)) return // собственият автомат на контекста (Свара)
     startProbe('wake')
   }
 
@@ -498,7 +520,9 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
       const current = info()
       if (current.state === 'open' || current.state === 'connecting') return true // опитът тече — watchdog/стабилността решават
       if (retry !== null) return true // единствен график
-      const delay = delayOverrideMs ?? backoffDelayMs(episode.attempt, random)
+      const delay = delayOverrideMs ?? (episode.ctx === 'svara'
+        ? Math.min(backoffDelayMs(episode.attempt, random), SUPERVISOR_SVARA_MAX_BACKOFF_MS)
+        : backoffDelayMs(episode.attempt, random))
       episode.attempt += 1
       if (!online()) { episode.waiting = 'online'; return true }
       if (hidden()) { episode.waiting = 'visible'; return true }
@@ -531,6 +555,12 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
         if (current.state === 'open' && current.epoch === epoch) endEpisode()
       }, SUPERVISOR_STABLE_MS)
       stable = handle
+    },
+
+    noteRecovered() {
+      // Свара: стъпките се нулират САМО при потвърдено възстановяване на мача (сървърът потвърди участника, snapshot + срок) —
+      // не при отворен socket или `connected`: мигаща, но невъзстановена връзка продължава да расте (до тавана 5 s).
+      if (episode !== null && episode.ctx === 'svara') episode.attempt = 0
     },
 
     onSocketClosed() {

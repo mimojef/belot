@@ -320,7 +320,7 @@ Retry, resync и reconnect **никога** не изпращат `ludo_reclaim_
 
 | Клас | Флагове | Правило |
 |---|---|---|
-| **A — латчван по цикъл** | `ludoCtx`, `ludoLiveness`, `ludoEndResolve`, `lobbyReconcile`, `lobbySoftRetry`, `firstConnectNoReload`, `supervisor`, `wakeAct` | Стойността се чете и **фиксира** при `beginOutage`/начало на цикъла и важи до неговия край (`recovered`/`ended`). Промяна по време на цикъл → `pending`, прилага се при следващия цикъл. |
+| **A — латчван по цикъл** | `ludoCtx`, `ludoLiveness`, `ludoEndResolve`, `svaraCtx`, `lobbyReconcile`, `lobbySoftRetry`, `firstConnectNoReload`, `supervisor`, `wakeAct` | Стойността се чете и **фиксира** при `beginOutage`/начало на цикъла и важи до неговия край (`recovered`/`ended`). Промяна по време на цикъл → `pending`, прилага се при следващия цикъл. |
 | **B — моментални** | `telemetry`, `reloadPolicy`, `wakeObserve`, `pwaSafe` | Консултират се при всяко независимо атомарно решение; промяната важи веднага. |
 
 **Общ латч (S1В-2):** латчът на `netFlags` е един и **не е броячен** (`beginCycle` е идемпотентен, `endCycle` затваря независимо от броя участници). Затова адаптерите, чиито цикли могат да се застъпват (Ludo, лоби), ползват `reconnect/cycleOwners.ts`: `forOwner(id)` дава на всеки собственик свой `beginCycle`/`endCycle` (идемпотентни за собственика), а общият `endCycle()` се вика само когато и последният собственик е приключил. Нов адаптер с клас A флагове се включва в същия механизъм.
@@ -339,7 +339,7 @@ Retry, resync и reconnect **никога** не изпращат `ludo_reclaim_
 не по фиксирано време. **Само новите поведенчески reconnect механизми са зад флагове; Back guard (1А-2) и чернови (1В-1) нямат флаг** (PLAN §1).
 Флагове: `telemetry` (1Φ), `ludoCtx`, `ludoLiveness`,
 `ludoEndResolve` (1Б), `lobbyReconcile`, `lobbySoftRetry`, `firstConnectNoReload` (1В), `reloadPolicy` (2А),
-`supervisor`, `wakeObserve`, `wakeAct` (2Б), `pwaSafe` (2В). Процентът дава и А/Б сравнение вътре в един build (A§11.3).
+`supervisor`, `wakeObserve`, `wakeAct` (2Б), `svaraCtx` (след инцидента в Свара 18–19.12.2026: включва участник в мач на Свара в контекстите на supervisor-а; изисква `supervisor`; виж docs/svara-recovery-incident.md), `pwaSafe` (2В). Процентът дава и А/Б сравнение вътре в един build (A§11.3).
 
 ## A§11 Диагностика и телеметрия
 

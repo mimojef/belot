@@ -31,6 +31,7 @@ export const NET_FLAG_CATALOG = {
   ludoCtx: 'A',
   ludoLiveness: 'A',
   ludoEndResolve: 'A',
+  svaraCtx: 'A',
   lobbyReconcile: 'A',
   lobbySoftRetry: 'A',
   firstConnectNoReload: 'A',

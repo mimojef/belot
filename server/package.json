@@ -200,6 +200,7 @@
     "check:ludo-start-guards-real": "tsx scripts/checkLudoStartGuardsReal.ts",
     "check:ludo-fail-closed-runtime": "tsx scripts/checkLudoFailClosedRuntime.ts",
     "check:ludo-deadline-rearm": "tsx scripts/checkLudoDeadlineRearm.ts",
+    "check:svara-link-diagnostics": "tsx scripts/checkSvaraLinkDiagnostics.ts",
     "check:ludo-fail-closed-real": "tsx scripts/checkLudoFailClosedReal.ts",
     "check:ludo-atomic-finish": "tsx scripts/checkLudoAtomicFinish.ts",
     "check:ludo-settlement-real": "tsx scripts/checkLudoSettlementReal.ts",

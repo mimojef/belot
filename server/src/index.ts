@@ -6171,6 +6171,14 @@ let matchmakingState: MatchmakingState = createInitialMatchmakingState()
 let matchmakingCapacityRetryAt = 0
 
 const socketRegistry = new Map<ConnectionId, WebSocket>()
+// Диагностика на връзката на участник в мач на Свара (само наблюдение): най-много 60 реда в минута, с един обобщаващ ред за
+// пропуснатите. Без имена, e-mail, IP, карти и токени — само опаки идентификатори (както `[ludo-link]`).
+const writeSvaraLinkLine = createRateLimitedLogWriter({
+  tag: '[svara-link]',
+  maxPerWindow: 60,
+  windowMs: 60_000,
+  write: (line) => console.log(line),
+})
 const svaraService = await createPersistentSvaraLobby({
   databaseFilePath: databaseBootstrap.databaseFilePath,
   // Етап 4Б: „Интервал за увеличаване на антето“ (Админ → Настройки), само за нови маси.
@@ -6264,6 +6272,7 @@ const svaraService = await createPersistentSvaraLobby({
   onError: (error) => console.error('[svara-lobby] request failed', error),
   // Етап 7Б: траен технически отказ на бот/системно действие — един ред на серия, с ограничение на честотата (без карти).
   onStuck: (event) => console.error(formatSvaraStuckLine(event, Date.now())),
+  onLink: (event) => writeSvaraLinkLine(`[svara-link] ${JSON.stringify({ at: new Date().toISOString(), ...event })}`),
   onSystemRetryRecovered: ({ matchId, failures, durationMs }) => console.warn(`[svara-lobby] system command recovered after ${failures} failed write(s) in ${durationMs} ms match=${matchId}`),
   onAdmission: (profileId) => endBelotSpectatingForProfile(profileId, 'game_commitment'),
   clock: createSvaraRealClock((label, durationMs) => mainThreadTimings.record('timer', label, durationMs)),

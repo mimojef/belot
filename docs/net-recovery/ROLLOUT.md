@@ -27,7 +27,7 @@
 ### Регресионен пакет (PLAN §3.3) — какво се пуска преди всяка група
 
 - `tsc` на клиента и сървъра, `vite build`.
-- Белот/Свара/лоби: `checkSocketReconnectPolicy`, `checkLobbySoftReconnect`, `checkLobbyReconnectSync`, `checkLobbySoftReconnectE2E`, `checkActiveRoomSoftReconnect`, `checkActiveRoomSoftReconnectE2E`, `checkActiveRoomWsIdentityResume`, `checkReconnectBackoffStage3`, `checkReconnectAttemptProofs` (от `server/`), `checkSilentResumeAttemptProofsE2E`, `checkConnectionLivenessMonitor`, `checkGameplayDeadSocketRecovery`, `checkBidSubmitRecovery`, `checkBootstrapRecovery`, `checkPwaAutoUpdate`, `checkSvaraReconnectRecoveryReal`, `checkPrivateRoomReconnect*`.
+- Белот/Свара/лоби: `checkSocketReconnectPolicy`, `checkLobbySoftReconnect`, `checkLobbyReconnectSync`, `checkLobbySoftReconnectE2E`, `checkActiveRoomSoftReconnect`, `checkActiveRoomSoftReconnectE2E`, `checkActiveRoomWsIdentityResume`, `checkReconnectBackoffStage3`, `checkReconnectAttemptProofs` (от `server/`), `checkSilentResumeAttemptProofsE2E`, `checkConnectionLivenessMonitor`, `checkGameplayDeadSocketRecovery`, `checkBidSubmitRecovery`, `checkBootstrapRecovery`, `checkPwaAutoUpdate`, `checkSvaraReconnectRecoveryReal` (и с `E2E_NET_FLAGS='{"supervisor":100,"svaraCtx":100,"wakeObserve":100,"wakeAct":100}'`), `checkSvaraRecoveryGapsReal` (и с `--flags`), `checkSvaraRecoveryMarker`, `checkSvaraLinkDiagnostics` (от `server/`), `checkPrivateRoomReconnect*`.
 - Ludo (от `server/` с `--server-root=.` за `checkLudoExplicitForfeit`, `checkLudoServerRestartRecovery`): `checkLudoAtomicFinish`, `checkLudoFinancialGuards`, `checkLudoProgressionIntegration`, `checkLudoDiagnosticsLog`, `checkLudoGameOverlaySingleMount`.
 - Net-recovery: `checkNetRecoveryClient`, `checkReloadPolicyClient`, `checkFirstConnectClient`, `checkConnectionSupervisorClient`, `checkPwaAutoUpdate` и E2E: `checkNetRecoveryE2E`, `checkLudoReconnectE2E`, `checkLobbyReconnectE2E`, `checkFirstConnectE2E`, `checkConnectionSupervisorE2E`, `checkReloadPolicyE2E`, `checkReloadPolicyRaceE2E`, `checkPwaSafeE2E`, `checkPwaSafeAppE2E`, **`checkNetRecoveryIntegrationE2E`** (комбинации на флаговете).
 
@@ -45,6 +45,7 @@
 | 5 | `wakeObserve` | B | Само брои (`wakeSuspect`) — без действие | `wakeSuspect` на клиент-час |
 | 6 | `supervisor` | A | `/ws` свързвания на клиент-час **≤1,5×** рамото без флаг; без нови `[ws-close]` класове | свързвания, `watchdog`, `lb_outage`/`lu_outage` срещу `softOk` |
 | 7 | `wakeAct` | A | `liveAbandon` е малка част от `wakeSuspect` | `liveAbandon` |
+| 7б | `svaraCtx` (изисква `supervisor`; за пълния ефект и `wakeAct`) | A | `[svara-link]`/`[svara-recovery]` без нови класове; `/ws` свързвания на клиент-час ≤1,5× рамото без флаг; няма жалби за закъснял „Върни се“/бот | `[svara-link]` (`reconnect` без `snapshot_sent`), `[ws-close]` на Свара, `watchdog` |
 | 8 | `reloadPolicy` | B | Спрените reload-и не растат `reloadUser` | `reloadUser`, репорти за „блокирана страница“ |
 | 9 | `pwaSafe` | B | Не се оставят потребители на стар build за дни (сегментиране по `build`) | дял по `build`; повтарящи се зареждания на една страница |
 
@@ -129,6 +130,7 @@ bash scripts/net-recovery/setNetFlags.sh --show                    # {"v":1,"fla
 | 7 | `wakeObserve` | само брои |
 | 8 | `supervisor` | следи скоростта на `/ws` свързванията |
 | 9 | `wakeAct` | |
+| 9б | `svaraCtx` | **след** `supervisor`; Свара: висящо свързване се прекъсва от watchdog-а (9 s), един график (≤5 s), събуждането проверява сокета — docs/svara-recovery-incident.md |
 | 10 | `reloadPolicy` | |
 | 11 | `pwaSafe` | **последен; преди него — проверка на PWA обновяване на реално Android устройство (DEVICE-CHECKLIST §4, първите точки)** |
 
