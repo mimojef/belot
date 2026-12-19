@@ -454,11 +454,26 @@ export function createLudoMatchRuntime(options: Options) {
     match.deadlineToken = null
     if (match.state.status === 'finished' || match.deadlineAt === null) return
     const phase = match.state.turnPhase
-    match.deadlineToken = {
+    const token: DeadlineToken = {
       at: match.deadlineAt, color: match.state.activeColor, turnPhase: phase, turnVersion: match.state.turnVersion,
       botDelay: match.botControlledColors.has(match.state.activeColor) && (phase === 'waiting_for_roll' || phase === 'awaiting_move_selection'),
     }
-    match.deadlineTimer = timers.set(() => {
+    match.deadlineToken = token
+    scheduleDeadlineTimer(match, token)
+    match.runDueDeadline = () => { runSystemTurn(match) }
+  }
+
+  /**
+   * Един таймер за ТОЧНО този срок (token) за остатъка до `token.at` (абсолютният срок не се променя).
+   * Остарял таймер — вече подменен таймер или сменен срок (друг token) — не прави нищо и НЕ пипа текущия
+   * (`match.deadlineTimer` се нулира само от таймера, който още е текущият). Таймерът на Node понякога се
+   * задейства 1 ms ПРЕДИ `now()` да достигне срока: тогава `runSystemTurn` насрочва същия срок наново
+   * за остатъка (виж там), вместо да го изпусне.
+   */
+  function scheduleDeadlineTimer(match: Match, token: DeadlineToken): void {
+    let handle: unknown = null
+    handle = timers.set(() => {
+      if (match.deadlineTimer !== handle || match.deadlineToken !== token) return
       match.deadlineTimer = null
       const timerStartedAt = performance.now()
       try {
@@ -466,8 +481,8 @@ export function createLudoMatchRuntime(options: Options) {
       } finally {
         safeInvokeTimingHook(options.onTimerTiming, 'ludoDeadline', performance.now() - timerStartedAt)
       }
-    }, Math.max(0, match.deadlineAt - now()))
-    match.runDueDeadline = () => { runSystemTurn(match) }
+    }, Math.max(0, token.at - now()))
+    match.deadlineTimer = handle
   }
 
   function scheduleFinishedCleanup(match: Match): void {
@@ -626,11 +641,19 @@ export function createLudoMatchRuntime(options: Options) {
       scheduleRetry(match)
       return false
     }
-    if (!tokenIsCurrent(match) || now() < match.deadlineToken!.at) {
+    if (!tokenIsCurrent(match)) {
       match.systemDue = false
       return true
     }
     const token = match.deadlineToken!
+    if (now() < token.at) {
+      // Таймерът се е задействал преди срокът да е настъпил (1 ms рано е достатъчно): срокът е ВАЛИДЕН и не е изтекъл —
+      // не се изпуска (иначе мачът остава без таймер), а се насрочва наново същият срок за остатъка. Без втори таймер.
+      match.systemDue = false
+      if (match.deadlineTimer !== null) timers.clear(match.deadlineTimer)
+      scheduleDeadlineTimer(match, token)
+      return true
+    }
     let candidate: Candidate | null = null
     if (match.state.turnPhase === 'waiting_for_roll') candidate = rollCandidate(match)
     else if (match.state.turnPhase === 'awaiting_move_selection') {
