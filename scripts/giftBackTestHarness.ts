@@ -5,6 +5,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createHmac, randomUUID } from 'node:crypto'
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -88,6 +89,11 @@ async function createIsolatedServerRoot(patches: ServerSourcePatch[] = []) {
 type RunningServer = { child: ChildProcessWithoutNullStreams; output(): string }
 function startServer(serverDir: string, port: number, extraEnv: Record<string, string> = {}): RunningServer {
   const chunks: string[] = []
+  // Е3: E2E_NET_FLAGS='{"ludoCtx":100,...}' — флаговете се включват в изолираното копие преди старта (виж svaraRealIntegrationHarness.writeE2eNetFlags)
+  if (process.env.E2E_NET_FLAGS) {
+    mkdirSync(join(serverDir, 'database', 'diagnostics'), { recursive: true })
+    writeFileSync(join(serverDir, 'database', 'diagnostics', 'net-flags.json'), JSON.stringify({ v: 1, flags: JSON.parse(process.env.E2E_NET_FLAGS) }), 'utf8')
+  }
   const child = spawn(process.execPath, [join('node_modules', 'tsx', 'dist', 'cli.mjs'), join('src', 'index.ts')], {
     cwd: serverDir, env: { ...process.env, ...extraEnv, PORT: String(port), EMAIL_VERIFICATION_CODE_SECRET: EMAIL_VERIFICATION_SECRET }, stdio: ['ignore', 'pipe', 'pipe'],
   })

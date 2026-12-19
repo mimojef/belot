@@ -98,8 +98,18 @@ export function verifyHarnessIdentity(value: unknown, nonce: string, pid: number
   assert.equal(identity.parentPid, process.pid, 'Wrong parent PID')
 }
 
+/** Е3: `E2E_NET_FLAGS='{"ludoCtx":100,...}'` записва net-flags.json в изолираното копие ПРЕДИ старта — цели проверки (Белот/Свара/лоби) се пускат с включени флагове без промяна в самите тях. */
+export async function writeE2eNetFlags(serverDir: string): Promise<void> {
+  const raw = process.env.E2E_NET_FLAGS
+  if (raw === undefined || raw === '') return
+  const dir = join(serverDir, 'database', 'diagnostics')
+  await mkdir(dir, { recursive: true })
+  await writeFile(join(dir, 'net-flags.json'), JSON.stringify({ v: 1, flags: JSON.parse(raw) }), 'utf8')
+}
+
 export async function startIsolatedSvaraBackend(isolated: Awaited<ReturnType<typeof createIsolatedSvaraRoot>>, options: { featureFlag?: string | null; deckControl?: boolean; extraEnv?: Record<string, string> } = {}) {
   const nonce = randomUUID()
+  await writeE2eNetFlags(isolated.serverDir)
   if (options.deckControl) {
     // Existing restart fixture, installed ONLY in this owned private copy.
     // Use its deterministic RNG; retain the production real clock/lifecycle.

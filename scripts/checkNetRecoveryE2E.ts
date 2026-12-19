@@ -368,7 +368,11 @@ try {
     assert(Object.keys(line).sort().join() === 'at,build,c,f,h,layout,standalone,v,vis', `ключове: ${Object.keys(line).join()}`)
     // същото съдържание, подадено наново към сървърния whitelist (с клиентските типове), е валидно
     assert(parseNetDiagSummary({ ...line, at: Math.floor(Date.now() / 1000) }) !== null, `сървърният whitelist: ${JSON.stringify(line)}`)
-    assert(Array.isArray(line.f) && (line.f as string[]).includes('telemetry') && (line.f as string[]).includes('ludoCtx'), `флагове в cohort: ${JSON.stringify(line.f)}`)
+    // Е3: `ludoCtx` е на 30% (F4) — страницата е в cohort-а му само при bucket < 30 (bucket е случайно число на страница). Преди Е3 проверката
+    // изискваше `ludoCtx` безусловно и падаше в ~70% от пусканията; сега очакването следва истинския bucket на страницата.
+    const bucket = Number(await pageA!.page.evaluate("localStorage.getItem('pika.net.bucket')"))
+    const ludoPercent = lastNetFlags(pageA!)!.flags.ludoCtx ?? 0
+    assert(Array.isArray(line.f) && (line.f as string[]).includes('telemetry') && (line.f as string[]).includes('ludoCtx') === bucket < ludoPercent, `флагове в cohort (bucket ${bucket}, ludoCtx ${ludoPercent}%): ${JSON.stringify(line.f)}`)
     assert(typeof line.build === 'string' && ['m', 'd'].includes(line.layout as string), 'build/layout')
     const raw = JSON.stringify(line)
     assert(!/profile|email|cookie|token|127\.0\.0\.1|mozilla|http/i.test(raw.replace(String(profileA.displayName), '')), `лични данни в реда: ${raw}`)

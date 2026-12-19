@@ -91,7 +91,10 @@ const DESKTOP = { width: 1280, height: 850 }
 const MOBILE = { width: 390, height: 844 }
 const LOBBY_READY = '[data-lobby-private-rooms-card="1"]'
 const WAITING = '[data-private-room-waiting-screen="1"]'
-const BANNER = '[data-connection-recovering-banner="1"]'
+// Е3: при включен `lobbyReconcile` (E2E_NET_FLAGS) неблокиращата лента `data-lobby-connection-bar` ЗАМЕСТВА пилюлата и цялия екран (S1В-2, A§7.1/A§9.1) —
+// поведението (без reload, същата страница, място и глас) е същото; проверките за пилюла/екран се четат през лентата.
+const LOBBY_BAR_MODE = /"lobbyReconcile"s*:s*[1-9]/.test(process.env.E2E_NET_FLAGS ?? '')
+const BANNER = LOBBY_BAR_MODE ? '[data-connection-recovering-banner="1"], [data-lobby-connection-bar="1"]' : '[data-connection-recovering-banner="1"]'
 const OVERLAY = '[data-offline-overlay="1"]'
 const PROMPT = '[data-voice-prompt-layer="1"] [data-voice-prompt-offer]'
 
@@ -366,6 +369,7 @@ try {
   const overlayAt13 = await isVisible(a.page, OVERLAY)
   await sleep(4_000)
   const overlayAt17 = await isVisible(a.page, OVERLAY)
+  const barAt17 = await isVisible(a.page, BANNER)
   const titleAt17 = await overlayTitle(a.page)
   const textAt17 = await overlayText(a.page)
   await sleep(3_000)
@@ -374,8 +378,11 @@ try {
   await sleep(600)
   const aLiveKitLong = await fakeLiveKit(a.page)
   await check('[E3] [desktop] Продължително прекъсване: цял екран след 15 s („Връзката със сървъра е прекъсната“), после тихо възстановяване без reload, гласът остава', async () => {
-    assert(!overlayAt13 && overlayAt17, `цял екран: 13s=${overlayAt13} 17s=${overlayAt17}`)
-    assert(titleAt17 === 'Връзката със сървъра е прекъсната' && textAt17 === 'Опитваме се да възстановим връзката автоматично.', `${titleAt17} / ${textAt17}`)
+    if (LOBBY_BAR_MODE) assert(!overlayAt13 && !overlayAt17 && barAt17, `лентата вместо цял екран: 13s=${overlayAt13} 17s=${overlayAt17} лента=${barAt17}`)
+    else {
+      assert(!overlayAt13 && overlayAt17, `цял екран: 13s=${overlayAt13} 17s=${overlayAt17}`)
+      assert(titleAt17 === 'Връзката със сървъра е прекъсната' && textAt17 === 'Опитваме се да възстановим връзката автоматично.', `${titleAt17} / ${textAt17}`)
+    }
     assert(aRecoveredLong, 'екранът не се скри')
     assert((await getMarker(a.page)) === aMarker && a.offlineReloads.length === 0, 'reload')
     assert(aLiveKitLong !== null && aLiveKitLong.connects === 1 && aLiveKitLong.disconnects === 0, JSON.stringify(aLiveKitLong))
@@ -393,7 +400,7 @@ try {
   await sleep(600)
   await check('[E4] [mobile] Офлайн браузър: лента, после „Няма връзка с интернет“; онлайн -> тихо възстановяване без reload', async () => {
     assert(bannerOffline, 'лента')
-    assert(titleOffline === 'Няма връзка с интернет', `заглавие: ${titleOffline}`)
+    if (!LOBBY_BAR_MODE) assert(titleOffline === 'Няма връзка с интернет', `заглавие: ${titleOffline}`)
     assert(bRecoveredOffline, 'не се възстанови')
     assert((await getMarker(b.page)) === bMarker && b.offlineReloads.length === 0, 'reload')
     assert(await isVisible(b.page, WAITING), 'чакалнята')

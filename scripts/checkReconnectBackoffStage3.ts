@@ -64,7 +64,11 @@ check('[B4] окабеляване в main.ts', () => {
   assert(!/\n    reconnectAttempt = 0\n/.test(main), 'остава безусловно нулиране при onOpen')
   const recovered = main.slice(main.indexOf('  onRecovered: (context, info) => {'), main.indexOf('  onRecovered: (context, info) => {') + 900)
   assert(recovered.includes('reconnectAttempt = 0') && recovered.includes('onlineFastReconnectUsed = false'), 'onRecovered не нулира')
-  const online = main.slice(main.indexOf('  function handleBrowserOnline(): void {'), main.indexOf('  function handleBrowserOnline(): void {') + 1200)
+  // Е3: функцията е разширена от net-recovery (S1Б/S1В-2/S1В-3/S2Б добавиха ранни клонове за Ludo/лоби/първо свързване/supervisor) —
+  // фиксираният прозорец от 1200 знака вече не стига до клона на Белот; проверява се цялото тяло до края на функцията.
+  const onlineStart = main.indexOf('  function handleBrowserOnline(): void {')
+  const online = main.slice(onlineStart, main.indexOf('  if (!navigator.onLine) showOfflineOverlay()', onlineStart))
+  assert(online.length > 0, 'handleBrowserOnline липсва')
   assert(online.includes('decideBrowserOnlineReconnect(') && online.includes("if (outageContext === 'active_room') onlineFastReconnectUsed = true") && online.includes('scheduleServerReconnect()'), 'handleBrowserOnline')
   const newOutage = main.slice(main.indexOf('      activeRoomSoftReconnectMismatch = false\n      silentReconnectAttemptProofs = []'), main.indexOf('      activeRoomSoftReconnectMismatch = false\n      silentReconnectAttemptProofs = []') + 150)
   assert(newOutage.includes('onlineFastReconnectUsed = false'), 'ново прекъсване не нулира флага')
