@@ -1,0 +1,10 @@
+някакъв друг ред от журнала
+[net-diag] {"v":1,"at":1,"build":"aaaa1111","layout":"m","standalone":0,"vis":{"lb":3600,"lu":1800,"ot":0},"f":[],"c":{"lb_outage":2,"lb_softOk":1,"lb_reloadAuto":1},"h":[0,1,0,0,0,0]}
+[net-diag] {"v":1,"at":2,"build":"aaaa1111","layout":"m","standalone":0,"vis":{"lb":1800,"lu":0,"ot":10},"f":[],"c":{"lb_reloadAuto":1,"lb_retryClick":2,"lb_retryOk":1},"h":[0,0,0,0,0,0]}
+[net-diag] {"v":1,"at":3,"build":"aaaa1111","layout":"m","standalone":0,"vis":{"lb":7200,"lu":3600,"ot":0},"f":["telemetry","ludoCtx"],"c":{"lb_softOk":5,"lu_softOk":3,"watchdog":1},"h":[0,0,0,0,0,0]}
+[net-diag] {"v":1,"at":4,"build":"aaaa1111","layout":"m","standalone":1,"vis":{"lb":0,"lu":3600,"ot":0},"f":["ludoCtx","telemetry"],"c":{"lu_reloadAuto":1,"wakeSuspect":2,"liveAbandon":1,"unresolved":1},"h":[0,0,0,0,0,0]}
+[net-diag] {"v":1,"at":5,"build":"bbbb2222","layout":"d","standalone":0,"vis":{"lb":0,"lu":0,"ot":100},"f":[],"c":{},"h":[0,0,0,0,0,0]}
+[net-diag] {"at":6,"suppressed":3,"windowMs":60000}
+[net-diag] {"v":1,"at":7,"layout":"m","vis":{"lb":10,"lu":0,"ot":0},"f":[],"c":{}}
+[net-diag] {това не е json
+[net-diag] [1,2,3]

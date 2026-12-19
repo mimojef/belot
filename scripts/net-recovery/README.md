@@ -1,4 +1,4 @@
-# ops/net-recovery — помощни средства за предпоставките на G1/G2
+# scripts/net-recovery — помощни средства за предпоставките на G1/G2
 
 Само **четене** спрямо production: нищо тук не изисква `git pull`, build или рестарт на production сървъра, не променя Nginx и не пипа `database/`.
 Контекст: `docs/net-recovery/PLAN.md` §4 (предпоставки), `docs/net-recovery/ROLLOUT.md`, `docs/net-recovery/DEVICE-CHECKLIST.md`.
@@ -6,7 +6,10 @@
 | Файл | За какво |
 |---|---|
 | `netFlagsProbe/probe.mjs`, `netFlagsProbe/pack-probe.sh` | G2, предпоставка 2 — проба на `fs.watch`/inotify върху истинския модул `netFlags` във временна директория |
-| `netdiag_aggregate.py`, `synthetic-netdiag.log` | G2, предпоставка 3 — Python 3 агрегатор (еквивалент на jq заявката от RUNBOOK §3.2; на VPS няма `jq`) |
+| `netdiag_aggregate.py`, `synthetic-netdiag.txt` | G2, предпоставка 3 — Python 3 агрегатор (еквивалент на jq заявката от RUNBOOK §3.2; на VPS няма `jq`) |
+| `setNetFlags.sh` | активация: ЕДИН флаг наведнъж, атомична замяна на `net-flags.json`, валидиране; `--show`, `--off` (аварийно) — ROLLOUT §6.4 |
+
+**Защо са в `scripts/`, а не в `ops/`:** Smart Deploy (`scripts/deploy-production.sh`) класифицира всеки променен път по allow-list; непознат път под `ops/` е `unclassified` и **спира** deploy-а. `scripts/**` е `non-runtime` (не се build-ва и не рестартира нищо).
 
 Променливи на VPS (RUNBOOK §1): `APP=/var/www/belot-v2`, `DIAG=$APP/server/database/diagnostics`, `PM2OUT=<pm2 out лог>`.
 
@@ -27,7 +30,7 @@
 ```bash
 cd <repo>                                         # commit-ът, който ще се деплойва
 (cd server && npx tsc -p tsconfig.json)           # САМО ако server/dist е по-стар от server/src — локален build
-bash ops/net-recovery/netFlagsProbe/pack-probe.sh # → /tmp/nf-probe.tgz и sha256 сума
+bash scripts/net-recovery/netFlagsProbe/pack-probe.sh # → /tmp/nf-probe.tgz и sha256 сума
 scp /tmp/nf-probe.tgz <потребител>@<vps>:/tmp/
 ```
 
@@ -73,12 +76,12 @@ rm -rf /tmp/nf-probe-run /tmp/nf-probe.tgz
 ### Синтетична проверка (сега; нищо от production не се чете)
 ```bash
 # а) самопроверка без файлове — скриптът се подава през stdin на ssh:
-ssh <потребител>@<vps> 'python3 - --selftest' < ops/net-recovery/netdiag_aggregate.py        # очаквано: "selftest: OK (3 групи, 5 страници; …)"
+ssh <потребител>@<vps> 'python3 - --selftest' < scripts/net-recovery/netdiag_aggregate.py        # очаквано: "selftest: OK (3 групи, 5 страници; …)"
 
 # б) пълният път с файл (stdin → JSON) върху синтетичния журнал:
-scp ops/net-recovery/netdiag_aggregate.py ops/net-recovery/synthetic-netdiag.log <потребител>@<vps>:/tmp/
-ssh <потребител>@<vps> 'python3 --version; python3 /tmp/netdiag_aggregate.py --check < /tmp/synthetic-netdiag.log; echo "код: $?"'
-ssh <потребител>@<vps> 'rm -f /tmp/netdiag_aggregate.py /tmp/synthetic-netdiag.log'
+scp scripts/net-recovery/netdiag_aggregate.py scripts/net-recovery/synthetic-netdiag.txt <потребител>@<vps>:/tmp/
+ssh <потребител>@<vps> 'python3 --version; python3 /tmp/netdiag_aggregate.py --check < /tmp/synthetic-netdiag.txt; echo "код: $?"'
+ssh <потребител>@<vps> 'rm -f /tmp/netdiag_aggregate.py /tmp/synthetic-netdiag.txt'
 ```
 Очакван резултат на б): в stderr `[check] редове общо=10 [net-diag]=9 с build=5 обобщаващи(suppressed)=1 без build=1 повредени=2 групи=3 страници=5` и `[check] OK`; в stdout JSON с **3 групи**:
 1. `aaaa1111 / m / ""` — `pages 2`, `visH_lb 1.5`, `visH_lu 0.5`, `lb_reloadAuto 2`, `lb_reloadAuto_per100h ≈ 133.33`;
