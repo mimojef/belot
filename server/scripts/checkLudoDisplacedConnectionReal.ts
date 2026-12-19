@@ -20,6 +20,13 @@
  *  [E2] изричното напускане от актуалната връзка работи
  *  [E3] закъсняло затваряне на старата връзка не пренасочва мача и не го дава на бот; вързването
  *       остава към актуалната (затварянето ѝ пак води до бот)
+ *  Командите на чакалнята (преди старт):
+ *  [F1] изместената връзка не стартира мач и не предизвиква удържане на залози
+ *  [F2] не напуска стаята           [F3] не изгонва играч
+ *  [F4] не сяда и не създава стая (join/create)
+ *  [F5] заявка за списъка от изместена връзка не връща членството към старата връзка
+ *  [F6] актуалната връзка: вързване през списъка + старт (удържане точно веднъж)
+ *  [F7] актуалната връзка: напускане и изгонване работят
  */
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
@@ -252,6 +259,119 @@ try {
     await sleep(2500)
     const finalSnap = await stateOf(m.other)
     assert(finalSnap.botControlledColors.includes(m.pColor), `closing the current connection did not hand over: ${JSON.stringify(finalSnap.botControlledColors)}`)
+  })
+
+  // ─── Командите на чакалнята (стая преди старт) ───────────────────────────────
+  const debitRows = (profileId: string) => db((d) => d.prepare("SELECT match_id FROM ludo_match_economy_ledger WHERE profile_id = ? AND entry_type = 'ludo_stake_debit'").all(profileId).length)
+  async function waitingRoom() {
+    const hUser = await register(), gUser = await register()
+    const h = await connect(hUser), g = await connect(gUser)
+    const h0 = h.frames.length
+    send(h, { type: 'create_ludo_room', stake: STAKE, playerCount: 2, manualStart: true })
+    const created = await until('room', () => frameSince(h, h0, (f) => f.type === 'ludo_room_updated'))
+    const roomId = created.room.id as string
+    const g0 = g.frames.length
+    send(g, { type: 'join_ludo_room', ludoRoomId: roomId })
+    await until('joined', () => frameSince(g, g0, (f) => f.type === 'ludo_room_updated' && f.room?.players?.length === 2))
+    return { h, g, hUser, gUser, roomId }
+  }
+  // Състав на стаята, гледан през актуалната връзка (списъкът е само за четене).
+  async function roomMembers(viewer: Client, roomId: string): Promise<string[] | null> {
+    const from = viewer.frames.length
+    send(viewer, { type: 'request_ludo_rooms_list' })
+    const list = await until('rooms list', () => frameSince(viewer, from, (f) => f.type === 'ludo_rooms_list'))
+    const room = list.rooms.find((r: any) => r.id === roomId)
+    return room ? room.players.map((p: any) => p.profileId as string) : null
+  }
+
+  await check('[F1] displaced connection cannot start the match (no match, no stake debit)', async () => {
+    const r = await waitingRoom()
+    const h2 = await displace(r.h, r.hUser, (c) => send(c, { type: 'start_ludo_room' }))
+    await sleep(2000)
+    const all = [...r.h.frames, ...r.g.frames, ...h2.frames]
+    assert(!all.some((f) => f.type === 'ludo_game_started'), 'a match was started by a displaced connection')
+    assert.equal(debitRows(r.hUser.profileId) + debitRows(r.gUser.profileId), 0, 'stakes were debited')
+  })
+
+  await check('[F2] displaced connection cannot leave the room', async () => {
+    const r = await waitingRoom()
+    const g2 = await displace(r.g, r.gUser, (c) => send(c, { type: 'leave_ludo_room' }))
+    await sleep(1000)
+    assert(!r.g.frames.some((f) => f.type === 'ludo_room_left'), 'displaced connection got a leave confirmation')
+    const members = await roomMembers(g2, r.roomId)
+    assert(members?.includes(r.gUser.profileId), `the guest was removed from the room: ${JSON.stringify(members)}`)
+  })
+
+  await check('[F3] displaced connection cannot kick a player', async () => {
+    const r = await waitingRoom()
+    const h2 = await displace(r.h, r.hUser, (c) => send(c, { type: 'kick_from_ludo_room', profileId: r.gUser.profileId }))
+    await sleep(1000)
+    assert(!r.g.frames.some((f) => f.type === 'ludo_room_kicked'), 'the guest was kicked by a displaced connection')
+    const members = await roomMembers(h2, r.roomId)
+    assert(members?.includes(r.gUser.profileId), `the guest was removed from the room: ${JSON.stringify(members)}`)
+  })
+
+  await check('[F4] displaced create/join do not seat the profile (create_ludo_room, join_ludo_room)', async () => {
+    const lonely = await register(), host = await register()
+    const hostClient = await connect(host)
+    const h0 = hostClient.frames.length
+    send(hostClient, { type: 'create_ludo_room', stake: STAKE, playerCount: 2, manualStart: true })
+    const created = await until('room', () => frameSince(hostClient, h0, (f) => f.type === 'ludo_room_updated'))
+    const l1 = await connect(lonely)
+    const l2 = await displace(l1, lonely, (c) => {
+      send(c, { type: 'join_ludo_room', ludoRoomId: created.room.id })
+      send(c, { type: 'create_ludo_room', stake: STAKE, playerCount: 2, manualStart: true })
+    })
+    await sleep(1000)
+    const members = await roomMembers(hostClient, created.room.id)
+    assert(!members?.includes(lonely.profileId), 'the displaced connection seated the profile in the room')
+    const from = hostClient.frames.length
+    send(hostClient, { type: 'request_ludo_rooms_list' })
+    const list = await until('rooms list', () => frameSince(hostClient, from, (f) => f.type === 'ludo_rooms_list'))
+    assert(!list.rooms.some((room: any) => room.players.some((p: any) => p.profileId === lonely.profileId)), 'the displaced connection created a room')
+    void l2
+  })
+
+  await check('[F5] a displaced rooms-list request does not move the membership back to the stale connection', async () => {
+    const r = await waitingRoom()
+    // Старата връзка не чете сокета си: съобщението ѝ идва, след като новата вече е вързана.
+    const rawSocket = (r.h.ws as any)._socket
+    rawSocket.pause()
+    r.h.ws.on('message', (raw) => { if (JSON.parse(raw.toString()).type === 'session_displaced') send(r.h, { type: 'request_ludo_rooms_list' }) })
+    const h2 = await connect(r.hUser)
+    await roomMembers(h2, r.roomId) // новата връзка поема членството
+    rawSocket.resume()
+    await until('old closed late', () => r.h.closed)
+    await sleep(500)
+    const from = h2.frames.length
+    send(h2, { type: 'start_ludo_room' })
+    await until('started', () => frameSince(h2, from, (f) => f.type === 'ludo_game_started'))
+  })
+
+  await check('[F6] live connection keeps the normal room functionality: rebinding, start (debited once)', async () => {
+    const r = await waitingRoom()
+    const h2 = await displace(r.h, r.hUser, () => {})
+    await roomMembers(h2, r.roomId) // списъкът вързва членството към новата връзка
+    const h0 = h2.frames.length, g0 = r.g.frames.length
+    send(h2, { type: 'start_ludo_room' })
+    await until('started host', () => frameSince(h2, h0, (f) => f.type === 'ludo_game_started'))
+    await until('started guest', () => frameSince(r.g, g0, (f) => f.type === 'ludo_game_started'))
+    assert(debitRows(r.hUser.profileId) === 1 && debitRows(r.gUser.profileId) === 1, 'stakes were not debited exactly once')
+  })
+
+  await check('[F7] live connection can leave the room and kick a player', async () => {
+    const r = await waitingRoom()
+    // kick от хоста
+    const g0 = r.g.frames.length
+    send(r.h, { type: 'kick_from_ludo_room', profileId: r.gUser.profileId })
+    await until('kicked', () => frameSince(r.g, g0, (f) => f.type === 'ludo_room_kicked'))
+    // напускане от госта в друга стая
+    const r2 = await waitingRoom()
+    const from = r2.g.frames.length
+    send(r2.g, { type: 'leave_ludo_room' })
+    await until('left', () => frameSince(r2.g, from, (f) => f.type === 'ludo_room_left'))
+    const members = await roomMembers(r2.h, r2.roomId)
+    assert(members && !members.includes(r2.gUser.profileId), `the guest is still in the room: ${JSON.stringify(members)}`)
   })
 
   assert(exitCode === 'running' && child!.pid === pid, 'server restarted')

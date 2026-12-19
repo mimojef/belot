@@ -31309,7 +31309,8 @@ function handleWsConnectionAuthenticated(
 
       if (message.type === 'request_ludo_rooms_list') {
         const latestConnection = getConnectionById(serverState, connection.id)
-        if (latestConnection?.profileId) {
+        // Изместена връзка не пренасочва членството в стаята към себе си (списъкът е само за четене).
+        if (latestConnection?.profileId && latestConnection.status === 'connected') {
           const room = ludoRoomsStore.reconnectMember(connection.id, latestConnection.profileId)
           if (room) safeSendToConnection(connection.id, ludoRoomUpdatedMessageFor(room, latestConnection.profileId))
         }
@@ -31326,6 +31327,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (status 'disconnected') не създава стая (виж ludo_game_state_request).
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31402,6 +31405,8 @@ function handleWsConnectionAuthenticated(
         // Огледално на create_ludo_room по-горе — преди тази поправка тук
         // липсваше и active-room, и cross-game проверка (виж audit бележките
         // в тикета за cross-game commitment guard-а).
+        // Изместена връзка (status 'disconnected') не сяда в стая.
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31436,6 +31441,8 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'leave_ludo_room') {
+        // Изместена връзка не напуска стаята (членството е на актуалната връзка след reconnectMember).
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const room = ludoRoomsStore.getRoomByConnectionId(connection.id)
         // Етап 9Д.3Б: стартът е с неясен резултат (възможно удържан вход) —
         // участниците не могат да напуснат, докато не се провери базата.
@@ -31450,12 +31457,15 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'kick_from_ludo_room') {
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.kickMember(connection.id, message.profileId)
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         return
       }
 
       if (message.type === 'start_ludo_room') {
+        // Изместена връзка не стартира мач и не предизвиква удържане на залози.
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.startRoom(connection.id)
         if (!result.ok) {
           safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
