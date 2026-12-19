@@ -68,6 +68,13 @@ export function resumeHumanControlForRoom(
     return { ok: false, message: 'Human player was not found for this seat.' }
   }
 
+  // Мястото вече се управлява от човек (повторна команда, двоен клик): нищо за връщане —
+  // не удължаваме хода и не създаваме ново състояние (извикващият разпознава същата стая и
+  // не прави запис/snapshot).
+  if (!player.controlledByBot) {
+    return { ok: true, room }
+  }
+
   const stateWithHumanControl: ServerAuthoritativeGameState = {
     ...state,
     players: {

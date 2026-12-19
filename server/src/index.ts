@@ -29592,6 +29592,9 @@ function handleWsConnectionAuthenticated(
           return
         }
 
+        // Мястото не е било под бот: същата стая → без удължаване на хода, запис и излишен snapshot.
+        if (result.room === room) return
+
         // Етап 9Д.4Б: строг commit — контролът се връща едва след трайния запис.
         commitDirectRoomAction({
           candidate: result.room,
@@ -31465,6 +31468,9 @@ function handleWsConnectionAuthenticated(
       if (message.type === 'ludo_game_state_request') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) return
+        // Изместена връзка (displaceProfileConnections → status 'disconnected'): `ws` предава
+        // входящи съобщения и докато затварянето тече — тя не бива да пренасочва мача към себе си.
+        if (latestConnection.status !== 'connected') return
         logLudoDiagnosticEvent('ludo_state_request_received', { profileId: latestConnection.profileId })
         // Net-recovery 1А-1: връзката на играча ПРЕДИ reconnect() (само четене) — за [ludo-link] reconnect.
         const linkBeforeReconnect = readLudoPlayerLinkState(ludoMatchRuntime, latestConnection.profileId)
@@ -31555,6 +31561,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не може да подаде изричен изход (отказ от мача).
+        if (latestConnection.status !== 'connected') return
         // Net-recovery 1А-1: състоянието ПРЕДИ leave() (само четене, сървърно) + диагностичният
         // source от клиента. source никога не влияе на leave() — подава се само на логера.
         const leavePreState = readLudoLeavePreState(ludoMatchRuntime.getMatch(message.matchId), latestConnection.profileId)
@@ -31584,6 +31592,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не изпълнява игрови действия.
+        if (latestConnection.status !== 'connected') return
         // Diagnostic "received" + before-state snapshot — само за roll/move
         // (виж task spec §2, reclaim не е поискан). getMatch() е read-only,
         // не мутира нищо (виж ludoMatchRuntime.ts) — четем ПРЕДИ action-а,
@@ -33824,10 +33834,21 @@ function handleWsConnectionAuthenticated(
       privateRoomsStore.removeConnection(connection.id)
       ludoRoomsStore.removeConnection(connection.id)
       if (connection.profileId) {
-        // Net-recovery 1А-1: състоянието ПРЕДИ disconnect() (само четене) → [ludo-link] disconnect/ignored_stale.
-        const linkBeforeDisconnect = readLudoPlayerLinkState(ludoMatchRuntime, connection.profileId)
-        ludoMatchRuntime.disconnect(connection.profileId, connection.id)
-        ludoLifecycleDiagnostics.link(decideLudoDisconnectLink(linkBeforeDisconnect, connection.id, connection.profileId))
+        // Изместена връзка (status 'disconnected' от displaceProfileConnections), чийто профил вече
+        // има жива нова връзка: мястото принадлежи на новата — затварянето на старата не го дава на бот.
+        // Проверката за друга връзка тече само за вече-изместени връзки (без O(n) обхождане при масово затваряне).
+        const supersededByLiveConnectionId = preDisconnectConnection?.status === 'disconnected'
+          ? Object.values(serverState.connections).find((candidate) =>
+              candidate.id !== connection.id && candidate.profileId === connection.profileId && candidate.status === 'connected')?.id ?? null
+          : null
+        if (supersededByLiveConnectionId !== null) {
+          ludoMatchRuntime.reconnect(connection.profileId, supersededByLiveConnectionId)
+        } else {
+          // Net-recovery 1А-1: състоянието ПРЕДИ disconnect() (само четене) → [ludo-link] disconnect/ignored_stale.
+          const linkBeforeDisconnect = readLudoPlayerLinkState(ludoMatchRuntime, connection.profileId)
+          ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+          ludoLifecycleDiagnostics.link(decideLudoDisconnectLink(linkBeforeDisconnect, connection.id, connection.profileId))
+        }
       }
 
       // Финален close: участникът в стаята -> disconnected + O(1) премахване
