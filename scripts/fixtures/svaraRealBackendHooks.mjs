@@ -15,7 +15,11 @@ const shutdown = () => {
 }
 send('identity')
 const listen = Server.prototype.listen
+// Е3 (само тестова инфраструктура; приложният код не се пипа): SVARA_HARNESS_LOOPBACK=1 → backend-ът слуша на 127.0.0.1 вместо на 0.0.0.0.
+// Подава се от `startIsolatedSvaraBackend({ loopbackOnly: true })` (напр. сървърът за реални устройства през публичен tunnel).
+const loopbackOnly = process.env.SVARA_HARNESS_LOOPBACK === '1'
 Server.prototype.listen = function (...args) {
+  if (loopbackOnly && args[1] === '0.0.0.0') args[1] = '127.0.0.1'
   this.once('listening', () => send('listening', { address: this.address() }))
   return Reflect.apply(listen, this, args)
 }

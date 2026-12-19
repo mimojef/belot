@@ -81,6 +81,7 @@ tail -n 600000 "$PM2OUT" | grep '^\[ludo-link\]' | grep -v '"suppressed"' | sed 
 # Пропуснати редове поради лимита на обема (ако има): grep '^\[ludo-\(leave\|finish\|link\)\].*"suppressed"'
 
 # 3.2 Агрегиране на телеметрията (след B2): групиране по build × layout × флагове; нормализация по видими часове на контекста
+# На VPS НЯМА jq: еквивалент на Python 3 (само стандартна библиотека), същите групи и полета: tail -n 2000000 "$PM2OUT" | python3 ops/net-recovery/netdiag_aggregate.py --check   (виж ops/net-recovery/README.md §3)
 # Обобщаващите редове при лимита на обема ({"at":…,"suppressed":N,"windowMs":…}) нямат build/vis/c и се пропускат (иначе дават ред с build=null).
 tail -n 2000000 "$PM2OUT" | grep '^\[net-diag\] ' | sed 's/^\[net-diag\] //' | jq -s '
   map(select(.suppressed == null and .build != null))

@@ -17,6 +17,7 @@ Branch `v2-clean-architecture` · базов commit `e67c0e56`; S1А-1 = `8f79d5
 | [RUNBOOK.md](RUNBOOK.md) | Read-only VPS команди за baseline и KPI, процедура за активиране и изключване на флагове | анализ |
 | [ROLLOUT.md](ROLLOUT.md) | **Е3:** окончателна последователност — deploy по групи (предпоставки, ред, проверки, rollback), активация на флаговете по стъпки и критерии, мониторинг, rollback матрица | дизайн, анализ |
 | [DEVICE-CHECKLIST.md](DEVICE-CHECKLIST.md) | **Е3:** кратък практически чеклист за ръчните проверки на реални Android и iOS (браузър и PWA standalone) | автоматизирани проверки |
+| [../../ops/net-recovery/README.md](../../ops/net-recovery/README.md) | **Е3:** read-only средства за предпоставките на G2 — inotify проба на VPS (в `/tmp`), Python 3 агрегатор на `[net-diag]` (на VPS няма `jq`), синтетични данни; Nginx резултат | — |
 
 Връзките между документите са по идентификатори: `D*` (дефект), `H*` (хипотеза), `A§*` (раздел от
 ARCHITECTURE), `S*` (етап), `T*` (тест), `G*` (deploy група).

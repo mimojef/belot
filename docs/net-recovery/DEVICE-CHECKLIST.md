@@ -10,6 +10,28 @@
 | **I-B** | iOS — Safari (обикновен таб) |
 | **I-P** | iOS — PWA от началния екран (standalone) |
 
+## 00. Локален изолиран сървър за устройства (без production deploy) — ред: **Android първо**
+
+**Какво е:** `scripts/devicePreviewServer.ts` пуска на ТАЗИ машина (1) нов backend от копие на кода на подадения build с празна SQLite база и **само allowlist среда** (без Stripe/SMTP/LiveKit/други секрети; плащания не могат да минат), (2) клиента на същия build (G1: билднат **без `.env`** — без analytics идентификатори; страницата се обръща само към собствения си адрес), (3) gateway на `127.0.0.1` с **таен токен** (backend-ът също е само на `127.0.0.1`), (4) 2 тестови акаунта (ново генерирани при всяко пускане, роля `pika_team`, играчески баланс). Регистрацията е затворена (`403`). На живо се печатат `[ludo-leave]`, `[ws-close]` (доказателството за T-BG13).
+
+**Build за G1** = commit **`1ae1c2b2`** (S1В-1 — последният подетап на G1: B1 логове + Back guard + чернови; `netFlags` още няма). Подготвен е в worktree `D:/tmp/wt-g1-device` (backend: `tsc -p server/tsconfig.json`, клиент: `tsc` + `VITE_FEATURE_LUDO=true vite build`, без `.env`). Ако трябва наново:
+```bash
+git worktree add --detach /d/tmp/wt-g1-device 1ae1c2b2
+# връзки към node_modules (само за билда; PowerShell: New-Item -ItemType Junction) — корен и server/
+cd /d/tmp/wt-g1-device && node node_modules/typescript/bin/tsc -p server/tsconfig.json && node node_modules/typescript/bin/tsc --noEmit && VITE_FEATURE_LUDO=true node node_modules/vite/bin/vite.js build
+```
+
+**Пускане (един път на сесия):**
+1. Веднъж: `winget install --id Cloudflare.cloudflared` (безплатен quick tunnel, без акаунт).
+2. Прозорец 1 (от репото): `node server/node_modules/tsx/dist/cli.mjs scripts/devicePreviewServer.ts --root=D:/tmp/wt-g1-device --ttl-min=90` → печата **порт**, **токен** и двата акаунта.
+3. Прозорец 2: `cloudflared tunnel --url http://127.0.0.1:<порт>` → печата `https://<случайно>.trycloudflare.com`.
+4. Телефон (Android, Chrome): отвори `https://<случайно>.trycloudflare.com/?k=<токен>` (първото отваряне слага бисквитка и чисти токена от адреса) → влез с акаунт A. Втори играч: десктоп браузър на **същия адрес с `?k=`** → акаунт B. Мач на „Човече“ между двамата → DEVICE-CHECKLIST §1 (A-B); после „Добави към началния екран“ (PWA) и повторно (A-P).
+5. **Спиране:** Ctrl+C в двата прозореца (сървърът сам спира след `--ttl-min` минути и чисти изолираната среда); от телефона премахни инсталираното PWA и изчисти данните на сайта. Нов токен — при всяко ново пускане.
+
+**Сигурност:** адресът на tunnel-а е публичен, но без токена/бисквитката **всичко връща `404`** (а над 30 неуспешни опита/мин от един клиент — `429`); токенът е само в адреса, който ти отваряш — не го споделяй и не го пускай в чатове. Акаунтите са тестови; нищо от production не се използва. И backend процесът, и gateway-ят слушат **само на `127.0.0.1`** (в тестовата инфраструктура: `loopbackOnly`; приложният код не е променян) — от локалната мрежа нищо не се стига; публичният вход е само tunnel → gateway с токена.
+**Не** отваряй сървъра локално през `http://127.0.0.1`/`http://localhost` — клиентът там търси API на порт 3001; за проба на тази машина ползвай `http://device.localhost:<порт>/?k=<токен>` (Chrome/Edge).
+**iOS:** същото, но само през tunnel (HTTPS е нужен за PWA/Service Worker); без Mac няма Web Inspector — доказателството е на екрана и в `[ludo-leave]`.
+
 ## 0. Подготовка (10 минути)
 
 - [ ] **Build за проверка:** staging/production-подобна среда (HTTPS; Service Worker не работи без него), с **два реални build-а** (стар `OLD` и нов `NEW`) — нужни са за раздели 4 и 5. Backend с `net-flags.json`, достъпен за промяна (RUNBOOK §4).

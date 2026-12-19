@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { cp, mkdir, mkdtemp, readFile, realpath, rm, stat as statFile, symlink, unlink, writeFile } from 'node:fs/promises'
-import { createServer as createHttpServer, request as httpRequest } from 'node:http'
+import { createServer as createHttpServer, request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createNetServer, type Socket } from 'node:net'
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -60,7 +60,10 @@ export async function createIsolatedSvaraRoot(projectRoot: string) {
     await symlink(join(projectRoot, 'server/node_modules'), links[0]!, process.platform === 'win32' ? 'junction' : 'dir')
     await symlink(join(projectRoot, 'node_modules'), links[1]!, process.platform === 'win32' ? 'junction' : 'dir')
     const hookPath = join(root, 'backend-hooks.mjs')
-    await cp(join(projectRoot, 'scripts/fixtures/svaraRealBackendHooks.mjs'), hookPath)
+    // Е3: hook-ът е тестова инфраструктура на ТЕКУЩОТО репо (а не на `projectRoot` — той може да е стар worktree, напр. build на G1 за устройства);
+    // ако текущото репо го няма (нестандартен cwd) — резервно от `projectRoot`.
+    const currentHook = join(process.cwd(), 'scripts/fixtures/svaraRealBackendHooks.mjs')
+    await cp(await statFile(currentHook).then(() => currentHook, () => join(projectRoot, 'scripts/fixtures/svaraRealBackendHooks.mjs')), hookPath)
     const runnerPath = join(root, 'backend-runner.mjs')
     // A normal entry module avoids propagating a --import preload into the
     // production worker_threads, which have their own unchanged bootstrap.
@@ -107,7 +110,7 @@ export async function writeE2eNetFlags(serverDir: string): Promise<void> {
   await writeFile(join(dir, 'net-flags.json'), JSON.stringify({ v: 1, flags: JSON.parse(raw) }), 'utf8')
 }
 
-export async function startIsolatedSvaraBackend(isolated: Awaited<ReturnType<typeof createIsolatedSvaraRoot>>, options: { featureFlag?: string | null; deckControl?: boolean; extraEnv?: Record<string, string> } = {}) {
+export async function startIsolatedSvaraBackend(isolated: Awaited<ReturnType<typeof createIsolatedSvaraRoot>>, options: { featureFlag?: string | null; deckControl?: boolean; extraEnv?: Record<string, string>; loopbackOnly?: boolean } = {}) {
   const nonce = randomUUID()
   await writeE2eNetFlags(isolated.serverDir)
   if (options.deckControl) {
@@ -126,6 +129,8 @@ export async function startIsolatedSvaraBackend(isolated: Awaited<ReturnType<typ
   else if (options.featureFlag !== undefined) env.SVARA_TEST_ENABLED = options.featureFlag
   // ВРЕМЕННО — ползва се от checkSvaraTestBotsReal.ts (SVARA_TEST_BOTS_ENABLED).
   if (options.extraEnv) Object.assign(env, options.extraEnv)
+  // Е3: само по заявка (сървърът за реални устройства) — backend-ът слуша на 127.0.0.1; всички съществуващи проверки остават на 0.0.0.0.
+  if (options.loopbackOnly === true) env.SVARA_HARNESS_LOOPBACK = '1'
   const child: ChildProcess = spawn(process.execPath, [isolated.runnerPath], {
     cwd: isolated.serverDir, env, windowsHide: true,
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -143,7 +148,7 @@ export async function startIsolatedSvaraBackend(isolated: Awaited<ReturnType<typ
       if (reply.reply) replies.set(reply.reply, reply)
       if (message.event === 'identity') identitySeen = true
       if (message.event === 'listening') {
-        assert(identitySeen && message.address?.address === '0.0.0.0' && message.address.port > 0)
+        assert(identitySeen && message.address?.address === (options.loopbackOnly === true ? '127.0.0.1' : '0.0.0.0') && message.address.port > 0)
         listenerPort = message.address.port
       }
     } catch (error) { fault = error }
@@ -207,10 +212,13 @@ const MIME: Record<string, string> = {
 
 /** Loopback-only same-origin gateway. HTTP bodies, cookies, Origin and real WS
  * upgrades go unchanged to the owned backend. No frame injection or routing to 3001. */
-export async function startSvaraGateway(distDir: string, backendPort: number | (() => number | null)) {
+/** `guard` (Е3, достъп през публичен tunnel): вика се ПЪРВО за всяка HTTP заявка (`res` ≠ null — при отказ пише отговора сам) и за всеки WS upgrade
+ * (`res` = null); false → заявката е обработена/отказана. Без `guard` — непроменено поведение на всички съществуващи проверки. */
+export async function startSvaraGateway(distDir: string, backendPort: number | (() => number | null), options: { guard?: (req: IncomingMessage, res: ServerResponse | null) => boolean } = {}) {
   const targetPort = () => typeof backendPort === 'number' ? backendPort : backendPort()
   const sockets = new Set<Socket>()
   const server = createHttpServer(async (req, res) => {
+    if (options.guard && !options.guard(req, res)) return
     if (req.url?.startsWith('/api/') || req.url?.startsWith('/uploads/') || req.url === '/health') {
       const port = targetPort()
       if (port === null) { res.writeHead(503); res.end(); return }
@@ -234,6 +242,7 @@ export async function startSvaraGateway(distDir: string, backendPort: number | (
   })
   server.on('connection', (socket) => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)) })
   server.on('upgrade', (req, client, head) => {
+    if (options.guard && !options.guard(req, null)) { client.destroy(); return }
     if (req.url !== '/ws') { client.destroy(); return }
     const port = targetPort()
     if (port === null) { client.end('HTTP/1.1 503 Unavailable\r\nConnection: close\r\n\r\n'); return }

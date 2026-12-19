@@ -17,7 +17,7 @@
 | # | Група | Съдържание | Предпоставки (не са изпълнени) | Ред и проверки | Rollback |
 |---|---|---|---|---|---|
 | 1 | **G1** | **B1** (`[ludo-*]` логове) + **F1** (Back guard, чернови) | **T-BG13:** Back guard на реален Android и iOS, вкл. PWA (DEVICE-CHECKLIST §1) | B1 → проверка на `[ludo-*]` реда → F1. След F1: смоук, Back в мач на тестов профил | **Само frontend `--rollback`** (няма флаг): затова най-строго приемане |
-| 2 | **G2** | **B2** (`netFlags` сървър, телеметричен ендпоинт, B3) + **F2** (`netFlags` клиент, ReloadGate-core, TransportControl, телеметрия, адаптери, Ludo контекст) | PLAN §4: (1) реалната Nginx конфигурация за `X-Forwarded-For`; (2) Linux `fs.watch`/inotify; (3) jq агрегатор; (4) ограничения на аварийното изключване (приети); (5) регресии върху окончателния commit; (6) трите по-стари проверки на S1Б — **изяснени в Е3**: `checkLudoExplicitForfeit` и `checkLudoServerRestartRecovery` минават, когато се пуснат от `server/` с `--server-root=.`; `checkLudoMatchNotFoundLifecycle` е остарял тест от списъка със заварените (не е регресия) | B2 → смоук (`[net-flags]` ред; `connected` без `netFlags`; ендпоинтът връща `4xx` за невалидно тяло) → F2. Флагове `0` | Флаг (N/A при `0`); frontend `--rollback`; backend — повторен deploy на предишния commit (адитивно) |
+| 2 | **G2** | **B2** (`netFlags` сървър, телеметричен ендпоинт, B3) + **F2** (`netFlags` клиент, ReloadGate-core, TransportControl, телеметрия, адаптери, Ludo контекст) | PLAN §4: (1) реалната Nginx конфигурация за `X-Forwarded-For`; (2) Linux `fs.watch`/inotify; (3) агрегатор на `[net-diag]` — на VPS няма `jq`: Python 3 еквивалент `ops/net-recovery/netdiag_aggregate.py` (синтетична проверка сега, реален журнал при първото `telemetry`); (4) ограничения на аварийното изключване (приети); (5) регресии върху окончателния commit; (6) трите по-стари проверки на S1Б — **изяснени в Е3**: `checkLudoExplicitForfeit` и `checkLudoServerRestartRecovery` минават, когато се пуснат от `server/` с `--server-root=.`; `checkLudoMatchNotFoundLifecycle` е остарял тест от списъка със заварените (не е регресия) | B2 → смоук (`[net-flags]` ред; `connected` без `netFlags`; ендпоинтът връща `4xx` за невалидно тяло) → F2. Флагове `0` | Флаг (N/A при `0`); frontend `--rollback`; backend — повторен deploy на предишния commit (адитивно) |
 | 3 | **G3** | **F3** (лоби reconcile/Retry, първо свързване) | Само ако G2 е стабилен; флагове `0` | Frontend; смоук | Флаг; frontend `--rollback` |
 | 4 | **G4** | **F4** (ReloadGate политика, ConnectionSupervisor, PWA безопасност) | PLAN §4, G4: (1) наличност на старите hashed JS/CSS след deploy и `--rollback`; (2) стар frontend ↔ нов Service Worker (и обратно); (3) реални Android/iOS вкл. PWA standalone (DEVICE-CHECKLIST §4). `--gc-assets` не се пуска | Frontend; смоук; проверка (1) преди и след | Флаг; frontend `--rollback` (пулът с hashed файлове не се пипа) |
 
@@ -37,7 +37,7 @@
 
 | Стъпка | Флаг(ове) | Клас | Условие да се мине нататък | Следи |
 |---|---|---|---|---|
-| 0 | `telemetry` | B | Проверен jq агрегатор; ендпоинтът не бави event loop | броячи по `build×ctx×layout`; няма `suppressed` лавина |
+| 0 | `telemetry` | B | Проверен агрегатор (Python 3, `ops/net-recovery/netdiag_aggregate.py`) върху реален журнал; ендпоинтът не бави event loop | броячи по `build×ctx×layout`; няма `suppressed` лавина |
 | 1 | `ludoCtx` (+ `ludoEndResolve`) | A | Данни и в двете рамена; `reloadAuto` в `ctx=ludo` пада; `unresolved` малък дял | `reloadAuto`, `softOk`, `[ludo-leave]`, `/ws` свързвания на клиент-час |
 | 2 | `ludoLiveness` | A | Няма фалшиво изоставяне (`liveAbandon` ≪ реални прекъсвания) | `liveAbandon`, `[ws-close]` кодове |
 | 3 | `lobbyReconcile`, после `lobbySoftRetry` | A | `reloadAuto` в `ctx=lobby` пада; `retryClick` без `retryOk` пада | `lb_*`, `reloadUser` |
@@ -76,7 +76,7 @@
 | Група | Блокери преди production deploy | Какво НЕ е блокер |
 |---|---|---|
 | **G1** | (1) **T-BG13** — Back guard на реален Android и iOS, вкл. PWA (DEVICE-CHECKLIST §1) | Няма флаг → единственият лост е `--rollback`; затова (1) е строго задължителна |
-| **G2** | (1) Nginx `X-Forwarded-For` на VPS; (2) Linux `fs.watch`/inotify; (3) jq агрегатор върху реален журнал; (4) **повторно пускане на пакета §1 върху окончателния commit за deploy** (Е3 е на `d285d49e`) | Трите „по-стари проверки на S1Б“ са изяснени (две минават от `server/`, третата е в заварените остарели) |
+| **G2** | (1) Nginx `X-Forwarded-For` на VPS; (2) Linux `fs.watch`/inotify; (3) агрегатор на `[net-diag]` (Python 3; на VPS няма `jq`) — синтетично сега, върху реален журнал при първото `telemetry`; (4) **повторно пускане на пакета §1 върху окончателния commit за deploy** (Е3 е на `d285d49e`) | Трите „по-стари проверки на S1Б“ са изяснени (две минават от `server/`, третата е в заварените остарели) |
 | **G3** | Стабилен G2; регресиите върху commit-а за deploy | — |
 | **G4** | (1) наличност на старите hashed JS/CSS на реалния сървър след deploy и `--rollback`; (2) стар frontend ↔ нов Service Worker върху реален build; (3) реални Android/iOS вкл. PWA standalone (DEVICE-CHECKLIST §4) | Междутабов протокол (решено: не се разработва) |
 
