@@ -1,0 +1,1062 @@
+{
+  "version": 1,
+  "kind": "proven-price-history",
+  "generatedAt": "2026-12-20T12:41:32.546Z",
+  "campaignStart": "2026-12-23T22:00:00.000Z",
+  "windowStart": "2026-11-23T22:00:00.000Z",
+  "evidenceUntil": "2026-12-20T12:32:49.184Z",
+  "maxGapHours": 6,
+  "archives": [
+    {
+      "name": "belot-v2-20261122T234100Z.sqlite.zst",
+      "stamp": "2026-11-22T23:41:00.000Z",
+      "sha256": "a2461ea4c97a4473a45957503f000720d70f4bee5f8b2cf1632fa4cda19a0e5c",
+      "sha256Matches": true
+    },
+    {
+      "name": "belot-v2-20261211T174100Z.sqlite.zst",
+      "stamp": "2026-12-11T17:41:00.000Z",
+      "sha256": "7471aab5e1bd05be6afc2dacbdd4a28ee469746287a2fb54a2192e3645040795",
+      "sha256Matches": true
+    },
+    {
+      "name": "belot-v2-20261213T054100Z.sqlite.zst",
+      "stamp": "2026-12-13T05:41:00.000Z",
+      "sha256": "d9099aa7afb72c9ab513dce4a43b66794dfa649aa6d54f20626fc61b5b0c0471",
+      "sha256Matches": true
+    }
+  ],
+  "summary": {
+    "products": 21,
+    "proven": 18,
+    "provenBoundedGap": 0,
+    "unproven": 3,
+    "contradictions": 0,
+    "serverWouldConfirm": 18,
+    "contentChangedInWindow": 0
+  },
+  "products": [
+    {
+      "key": "coins/coin-package-mini",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 199,
+      "earliestStartStrict": "2026-12-23T10:26:13.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:26:13.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:44:16.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 199,
+          "coins": 60000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:26:13.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 199,
+          "coins": 40000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.75
+        }
+      ],
+      "title": "Мини",
+      "current": {
+        "priceCents": 199,
+        "coins": 40000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:26:13.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-djob",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 349,
+      "earliestStartStrict": "2026-12-23T10:26:56.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:26:56.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:44:50.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 349,
+          "coins": 120000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:26:56.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 349,
+          "coins": 80000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.77
+        }
+      ],
+      "title": "Джоб",
+      "current": {
+        "priceCents": 349,
+        "coins": 80000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:26:56.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-standard",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 499,
+      "earliestStartStrict": "2026-12-23T10:27:33.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:27:33.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:45:32.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 499,
+          "coins": 180000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:27:33.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 499,
+          "coins": 120000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.78
+        }
+      ],
+      "title": "Стандарт",
+      "current": {
+        "priceCents": 499,
+        "coins": 120000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:27:33.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-plus",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 749,
+      "earliestStartStrict": "2026-12-23T10:28:32.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:28:32.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:46:31.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 749,
+          "coins": 300000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:28:32.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 749,
+          "coins": 200000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.79
+        }
+      ],
+      "title": "Плюс",
+      "current": {
+        "priceCents": 749,
+        "coins": 200000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:28:32.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-comfort",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 999,
+      "earliestStartStrict": "2026-12-23T10:29:23.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:29:23.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:46:46.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 999,
+          "coins": 450000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:29:23.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 999,
+          "coins": 300000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.81
+        }
+      ],
+      "title": "Комфорт",
+      "current": {
+        "priceCents": 999,
+        "coins": 300000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:29:23.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-golyam",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 1499,
+      "earliestStartStrict": "2026-12-23T10:30:06.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:30:06.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:47:06.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 1499,
+          "coins": 900000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:30:06.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 1499,
+          "coins": 600000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.82
+        }
+      ],
+      "title": "Голям",
+      "current": {
+        "priceCents": 1499,
+        "coins": 600000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:30:06.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-elite",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 1699,
+      "earliestStartStrict": "2026-12-23T10:30:32.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:30:32.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:48:01.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 1699,
+          "coins": 2250000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:30:32.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 1699,
+          "coins": 1500000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.83
+        }
+      ],
+      "title": "Елит",
+      "current": {
+        "priceCents": 1699,
+        "coins": 1500000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:30:32.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-pro",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 2749,
+      "earliestStartStrict": "2026-12-23T10:31:14.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:31:14.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:48:44.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 2749,
+          "coins": 3300000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:31:14.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 2749,
+          "coins": 2200000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.84
+        }
+      ],
+      "title": "Про",
+      "current": {
+        "priceCents": 2749,
+        "coins": 2200000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:31:14.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-premium",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 3499,
+      "earliestStartStrict": "2026-12-23T10:31:56.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:31:56.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:49:25.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 3499,
+          "coins": 4800000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:31:56.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 3499,
+          "coins": 3200000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.85
+        }
+      ],
+      "title": "Премиум",
+      "current": {
+        "priceCents": 3499,
+        "coins": 3200000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:31:56.000Z"
+      }
+    },
+    {
+      "key": "coins/coin-package-ultra",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 4499,
+      "earliestStartStrict": "2026-12-23T10:32:54.000Z",
+      "earliestStartWithBoundedGaps": "2026-12-23T10:32:54.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-20T07:50:21.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 4499,
+          "coins": 6750000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-11-23T10:32:54.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 4499,
+          "coins": 4500000,
+          "vipDays": 0,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": 10.87
+        }
+      ],
+      "title": "Ултра",
+      "current": {
+        "priceCents": 4499,
+        "coins": 4500000,
+        "vipDays": 0,
+        "currency": "EUR",
+        "updatedAt": "2026-11-23T10:32:54.000Z"
+      }
+    },
+    {
+      "key": "bundle/7ec02500-b2bb-4df5-87ab-ea22513ce590",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 499,
+      "earliestStartStrict": "2026-10-25T07:32:01.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:32:01.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:32:01.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 499,
+          "coins": 40000,
+          "vipDays": 10,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Мини",
+      "current": {
+        "priceCents": 499,
+        "coins": 40000,
+        "vipDays": 10,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:32:01.000Z"
+      }
+    },
+    {
+      "key": "bundle/d1619338-42e4-4202-a1ea-6269bd6ea6b6",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 999,
+      "earliestStartStrict": "2026-10-25T07:32:23.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:32:23.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:32:23.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 999,
+          "coins": 120000,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Стандарт",
+      "current": {
+        "priceCents": 999,
+        "coins": 120000,
+        "vipDays": 30,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:32:23.000Z"
+      }
+    },
+    {
+      "key": "bundle/5338e43a-5c49-4c27-a268-c3fcd62c5caf",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 1249,
+      "earliestStartStrict": "2026-10-25T07:32:51.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:32:51.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:32:51.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 1249,
+          "coins": 200000,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Плюс",
+      "current": {
+        "priceCents": 1249,
+        "coins": 200000,
+        "vipDays": 30,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:32:51.000Z"
+      }
+    },
+    {
+      "key": "bundle/82bfaa26-4765-46d9-9ac4-59e79b791a1a",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 3299,
+      "earliestStartStrict": "2026-10-25T07:33:12.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:33:12.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:33:12.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 3299,
+          "coins": 600000,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Голям",
+      "current": {
+        "priceCents": 3299,
+        "coins": 600000,
+        "vipDays": 180,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:33:12.000Z"
+      }
+    },
+    {
+      "key": "bundle/7186c8da-74a7-475c-bc5c-5493a14ce322",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 3499,
+      "earliestStartStrict": "2026-10-25T07:33:35.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:33:35.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:33:35.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 3499,
+          "coins": 1500000,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Елит",
+      "current": {
+        "priceCents": 3499,
+        "coins": 1500000,
+        "vipDays": 180,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:33:35.000Z"
+      }
+    },
+    {
+      "key": "bundle/7c175e6b-1282-4a16-aa08-c4ff439eb4c1",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 5849,
+      "earliestStartStrict": "2026-10-25T07:34:03.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:34:03.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:34:03.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 5849,
+          "coins": 2200000,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Про",
+      "current": {
+        "priceCents": 5849,
+        "coins": 2200000,
+        "vipDays": 365,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:34:03.000Z"
+      }
+    },
+    {
+      "key": "bundle/2f7ec133-1f8c-4eec-af9f-29362febc4bd",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 6399,
+      "earliestStartStrict": "2026-10-25T07:34:16.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:34:16.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:34:16.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 6399,
+          "coins": 3200000,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Премиум",
+      "current": {
+        "priceCents": 6399,
+        "coins": 3200000,
+        "vipDays": 365,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:34:16.000Z"
+      }
+    },
+    {
+      "key": "bundle/57515b88-33c5-44ca-8e53-e57c5c8e7b0c",
+      "level": "PROVEN",
+      "serverWouldConfirm": true,
+      "problems": [],
+      "holes": [],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 7299,
+      "earliestStartStrict": "2026-10-25T07:34:29.000Z",
+      "earliestStartWithBoundedGaps": "2026-10-25T07:34:29.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-09-25T07:34:29.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 7299,
+          "coins": 4500000,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst",
+            "belot-v2-20261211T174100Z.sqlite.zst",
+            "belot-v2-20261213T054100Z.sqlite.zst",
+            "current"
+          ],
+          "unobservedGapBeforeHours": null
+        }
+      ],
+      "title": "Ултра",
+      "current": {
+        "priceCents": 7299,
+        "coins": 4500000,
+        "vipDays": 365,
+        "currency": "EUR",
+        "updatedAt": "2026-09-25T07:34:29.000Z"
+      }
+    },
+    {
+      "key": "vip/vip_30",
+      "level": "UNPROVEN",
+      "serverWouldConfirm": false,
+      "problems": [],
+      "holes": [
+        {
+          "from": "2026-11-23T22:00:00.000Z",
+          "to": "2026-12-11T17:09:06.000Z",
+          "kind": "between_observations",
+          "hours": 427.15
+        },
+        {
+          "from": "2026-12-11T17:41:00.000Z",
+          "to": "2026-12-11T22:09:54.000Z",
+          "kind": "between_observations",
+          "hours": 4.48
+        },
+        {
+          "from": "2026-12-13T05:41:00.000Z",
+          "to": "2026-12-13T11:18:09.000Z",
+          "kind": "between_observations",
+          "hours": 5.62
+        }
+      ],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 769,
+      "earliestStartStrict": "2027-01-12T11:18:09.000Z",
+      "earliestStartWithBoundedGaps": "2027-01-10T17:09:06.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-22T13:52:30.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 769,
+          "coins": 0,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-12-11T17:09:06.000Z",
+          "provenUntil": "2026-12-11T17:41:00.000Z",
+          "priceCents": 769,
+          "coins": 0,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 449.47
+        },
+        {
+          "writtenAt": "2026-12-11T22:09:54.000Z",
+          "provenUntil": "2026-12-13T05:41:00.000Z",
+          "priceCents": 769,
+          "coins": 0,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261213T054100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 4.48
+        },
+        {
+          "writtenAt": "2026-12-13T11:18:09.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 769,
+          "coins": 0,
+          "vipDays": 30,
+          "status": "active",
+          "observedIn": [
+            "current"
+          ],
+          "unobservedGapBeforeHours": 5.62
+        }
+      ],
+      "title": "VIP 30 дни",
+      "current": {
+        "priceCents": 769,
+        "coins": 0,
+        "vipDays": 30,
+        "currency": "EUR",
+        "updatedAt": "2026-12-13T11:18:09.000Z"
+      }
+    },
+    {
+      "key": "vip/vip_180",
+      "level": "UNPROVEN",
+      "serverWouldConfirm": false,
+      "problems": [],
+      "holes": [
+        {
+          "from": "2026-11-23T22:00:00.000Z",
+          "to": "2026-12-11T17:09:06.000Z",
+          "kind": "between_observations",
+          "hours": 427.15
+        },
+        {
+          "from": "2026-12-11T17:41:00.000Z",
+          "to": "2026-12-11T22:09:54.000Z",
+          "kind": "between_observations",
+          "hours": 4.48
+        },
+        {
+          "from": "2026-12-13T05:41:00.000Z",
+          "to": "2026-12-13T11:18:09.000Z",
+          "kind": "between_observations",
+          "hours": 5.62
+        }
+      ],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 2499,
+      "earliestStartStrict": "2027-01-12T11:18:09.000Z",
+      "earliestStartWithBoundedGaps": "2027-01-10T17:09:06.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-22T13:52:30.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 2499,
+          "coins": 0,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-12-11T17:09:06.000Z",
+          "provenUntil": "2026-12-11T17:41:00.000Z",
+          "priceCents": 2499,
+          "coins": 0,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 449.47
+        },
+        {
+          "writtenAt": "2026-12-11T22:09:54.000Z",
+          "provenUntil": "2026-12-13T05:41:00.000Z",
+          "priceCents": 2499,
+          "coins": 0,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261213T054100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 4.48
+        },
+        {
+          "writtenAt": "2026-12-13T11:18:09.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 2499,
+          "coins": 0,
+          "vipDays": 180,
+          "status": "active",
+          "observedIn": [
+            "current"
+          ],
+          "unobservedGapBeforeHours": 5.62
+        }
+      ],
+      "title": "VIP 180 дни",
+      "current": {
+        "priceCents": 2499,
+        "coins": 0,
+        "vipDays": 180,
+        "currency": "EUR",
+        "updatedAt": "2026-12-13T11:18:09.000Z"
+      }
+    },
+    {
+      "key": "vip/vip_365",
+      "level": "UNPROVEN",
+      "serverWouldConfirm": false,
+      "problems": [],
+      "holes": [
+        {
+          "from": "2026-11-23T22:00:00.000Z",
+          "to": "2026-12-11T17:09:06.000Z",
+          "kind": "between_observations",
+          "hours": 427.15
+        },
+        {
+          "from": "2026-12-11T17:41:00.000Z",
+          "to": "2026-12-11T22:09:54.000Z",
+          "kind": "between_observations",
+          "hours": 4.48
+        },
+        {
+          "from": "2026-12-13T05:41:00.000Z",
+          "to": "2026-12-13T11:18:09.000Z",
+          "kind": "between_observations",
+          "hours": 5.62
+        }
+      ],
+      "contentChangedAt": null,
+      "lowestPriceInWindowCents": 3899,
+      "earliestStartStrict": "2027-01-12T11:18:09.000Z",
+      "earliestStartWithBoundedGaps": "2027-01-10T17:09:06.000Z",
+      "segments": [
+        {
+          "writtenAt": "2026-11-22T13:52:30.000Z",
+          "provenUntil": "2026-11-22T23:41:00.000Z",
+          "priceCents": 3899,
+          "coins": 0,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261122T234100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": null
+        },
+        {
+          "writtenAt": "2026-12-11T17:09:06.000Z",
+          "provenUntil": "2026-12-11T17:41:00.000Z",
+          "priceCents": 3899,
+          "coins": 0,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261211T174100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 449.47
+        },
+        {
+          "writtenAt": "2026-12-11T22:09:54.000Z",
+          "provenUntil": "2026-12-13T05:41:00.000Z",
+          "priceCents": 3899,
+          "coins": 0,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "belot-v2-20261213T054100Z.sqlite.zst"
+          ],
+          "unobservedGapBeforeHours": 4.48
+        },
+        {
+          "writtenAt": "2026-12-13T11:18:09.000Z",
+          "provenUntil": "2026-12-20T12:32:49.184Z",
+          "priceCents": 3899,
+          "coins": 0,
+          "vipDays": 365,
+          "status": "active",
+          "observedIn": [
+            "current"
+          ],
+          "unobservedGapBeforeHours": 5.62
+        }
+      ],
+      "title": "VIP 365 дни",
+      "current": {
+        "priceCents": 3899,
+        "coins": 0,
+        "vipDays": 365,
+        "currency": "EUR",
+        "updatedAt": "2026-12-13T11:18:09.000Z"
+      }
+    }
+  ]
+}

@@ -1,6 +1,6 @@
 # Празнични оферти — документация и статус
 
-Последна актуализация: 2026-12-20 (интеграция на v2 + Етап 3 — админ панел + Етап 4 — клиентски магазин и банери + корекции след финалния одит: H1, L-A, L-B). Клон: `feature/shop-promotions` (от `v2-clean-architecture` e67c0e56).
+Последна актуализация: 2026-12-20 (интеграция на v2 + Етап 3 — админ панел + Етап 4 — клиентски магазин и банери + корекции след финалния одит: H1, L-A, L-B + доказана ценова история за 18 продукта). Клон: `feature/shop-promotions` (от `v2-clean-architecture` e67c0e56).
 
 > **Интеграция на v2 (2026-12-20):** `origin/v2-clean-architecture` (5b3c2b43) е слят в `feature/shop-promotions` чрез merge (3e6f81d7), без конфликти. Разработката е подновена с Етап 3 (админ панел). Окончателното финансово одобрение остава след Етап 4. Историческа бележка: на 2026-12-17 разработката беше временно прекъсната (работен checkpoint 7b476571, не окончателно одобрение).
 
@@ -247,6 +247,46 @@
 - `check:shop-promotions-shop-browser` **17/0** (реален Chromium + Vite + сървър; фикстурата състарява историята с 40 дни; нов [A5]: зачертава се най-ниската предишна цена, не редовната; при непълна история — само таксуваната цена; `expectedPriceCents` = таксуваната). Втора кампания със същите цени вече НЕ показва зачертаване (предишната промоция участва).
 - `check:shop-promotions-http` 19/0 (публичният изглед няма `percent` и носи `comparison: null` при непълна история), `check:shop-promotions-store` 38/0, `-final-fixes-store` 18/0, `-catalog-guard` 16/0, `-admin-model` 14/0, `-admin-panel-browser` 19/0 (колоната „Сравнителна цена“), `-final-fixes-http` 14/0, `-migration-upgrade` 9/0 (новата миграция).
 - `tsc --noEmit` чист за клиента, сървъра и скриптовете.
+
+## Доказана ценова история и подготовка за release (2026-12-20)
+
+### Решение на собственика (окончателно)
+- Въвежда се **доказаната** история за **18 продукта** със статус `PROVEN`: 10 пакета жълтици и 8 комбинирани пакета.
+- **VIP (3 предложения) НЕ се въвежда** (недоказана: дупки между снимките; цените им са менени в прозореца). Могат да участват в промоции, но **без зачертана цена и процент**, докато няма потвърдена история (сървърът сам не потвърждава — достатъчно е липсата на записи).
+- Разследването е приключено; не се теглят още архиви. Банер офертите не се ограничават. Сървърната проверка на 30-дневния прозорец остава според **действителното начало на всяка кампания**.
+
+### Какво е добавено
+- **Миграция `20261221_001_seed_proven_price_history.sql`** (генерирана от `docs/shop-price-history-evidence/proven-history-2026-12-20.json` с `scripts/shop-price-evidence/generate-proven-history-migration.mjs`; възпроизводима). По един ред `regular_change` във `shop_price_history` за всеки от 18-те продукта с **реалния момент на записа** (23.11.2026 ~10:26–10:33Z за жълтиците; 25.09.2026 за комбинираните), реалната цена и съдържание, `evidence` блок (архиви + SHA-256).
+- **Защита:** ред се вмъква само ако към момента на deploy продуктът е точно в доказаното текущо състояние (цена, съдържание, валута, статус **и** `updated_at`); иначе — нищо за него (безопасно: няма сравнителна цена). Идемпотентна; само `INSERT … SELECT … WHERE`; не пипа каталога, цените, тригерите, плащанията.
+- **Съвместимост:** последна по име след `20261217_001…004` и `20261220_001` (във v2 няма по-нови миграции); чиста/чужда база я приема без редове; тригерите `trg_shop_price_history_*` продължават да записват бъдещите промени на цените (проверено).
+- **Ефект върху сървърната проверка:** за кампания с начало ≥ **23.12.2026 10:33Z** (най-късният запис на жълтици 23.11 10:32:54Z + 30 дни; т.е. 24.12 00:00 София = 23.12 22:00Z е ОК) и 18-те продукта са с потвърдена сравнителна цена; за по-ранен старт жълтиците не са (прозорецът започва преди записа → `partial_history`), комбинираните са (запис от 25.09). VIP — не.
+- **Проверка върху копие на production база:** `server/scripts/checkShopPromotionsMigrationsOnCopy.ts` (виж плана по-долу).
+- **Диагностичният пакет** е преместен в `scripts/shop-price-evidence/` (път `scripts/*` е `non-runtime` в `classify_path()` на Smart Deploy; под `ops/` непознати файлове дават `unclassified` → STOP). Доказателствата (JSON, без лични данни) са в `docs/shop-price-history-evidence/` (`docs/*` също е `non-runtime`).
+
+### Проверки (целеви)
+- `check:proven-history-migration` **7/0** — възпроизводимост от доказателството; 18 реда (10+8), без VIP; реален момент/цена/съдържание/evidence; идемпотентност; защита при променена цена / `updated_at` / съдържание / статус; тригерите за бъдещи цени; ефект върху `computeReferencePrice` по действителен старт.
+- `check:shop-promotions-migration-upgrade` **9/0** (с новата миграция). `checkShopPromotionsMigrationsOnCopy` е изпитан върху синтетично production-подобно копие (9/0; 18/18 при съвпадащо състояние, 17/18 при пипнат продукт). `tsc` чист.
+
+### План за release (кратък; нищо от него още не е изпълнено)
+**1. Синхронизация и merge** (без `main`, без Net Recovery/Domino). Към 2026-12-20 `origin/v2-clean-architecture` = `5b3c2b43` = базата на `feature/shop-promotions` (само `feature/shop-promotions` е напред) → чист fast-forward. Преди merge: `git fetch`; ако `v2` е напреднал — първо merge на `v2` във feature (както преди), пак `tsc` + целевите тестове. После: `git checkout v2-clean-architecture && git merge --ff-only feature/shop-promotions && git push` (или `--no-ff` merge commit — по ваше решение). Merge НЕ е deploy.
+
+**2. Миграциите върху копие на production базата** (на VPS, не между :35 и :50; само четене на production):
+```bash
+umask 077; install -d -m 700 /var/tmp/promo-copy /var/tmp/promo-check
+f=$(ls -t /var/backups/pikabg-db/belot-v2-*.sqlite.zst | head -1)
+nice -n 19 ionice -c3 zstd -dc "$f" > /var/tmp/promo-copy/snapshot.sqlite
+git -C /var/www/belot-v2 fetch origin
+git -C /var/www/belot-v2 archive origin/v2-clean-architecture server/src server/database server/scripts server/package.json server/tsconfig.json | tar -x -C /var/tmp/promo-check
+ln -s /var/www/belot-v2/server/node_modules /var/tmp/promo-check/server/node_modules
+cd /var/tmp/promo-check/server && node node_modules/tsx/dist/cli.mjs scripts/checkShopPromotionsMigrationsOnCopy.ts --server-root=. --source-db=/var/tmp/promo-copy/snapshot.sqlite
+```
+Очаквано: 6 чакащи миграции, **9/9 PASS**, `ИНФО: въведени доказани редове: 18 от 18` (по-малко = някой продукт е пипан след 20.12 → безопасно; запиши кой). После `rm -rf /var/tmp/promo-copy /var/tmp/promo-check`.
+
+**3. Smart Deploy** (флагът `SHOP_PROMOTIONS_ENABLED` остава НЕзададен): `git pull --ff-only` на VPS до целевия commit, после `bash scripts/deploy-production.sh`. Очаквана класификация: frontend + backend + **migration**, без `unclassified` (проверено локално върху реалната delta). Няма нови npm зависимости → не е нужен `npm ci`. Backend worker-ът прави backup и иска потвърждение (RESTART текст с миграциите) — в тих час (рестартът прекъсва игрите за кратко). Следва проверка: 6 нови реда в `server_migrations` (`20261217_001…004`, `20261220_001`, `20261221_001`); `/health`; `GET /api/shop/promotions` → `enabled:false`; магазинът работи по старому; `scripts/shop-price-evidence/price-evidence.sql` секция 0 (`has_price_history_table = 1`) и брой доказани редове (`SELECT COUNT(*) FROM shop_price_history WHERE content_json LIKE '%pikabg-db-archive-proof%'` → 18).
+
+**4. Преди активиране** (от „Оставащи условия преди production“): Stripe Dashboard — методи на плащане (L5), webhook събития и секрет; една реална малка покупка по редовна цена; нов frontend е разпространен (L-C).
+
+**5. Активация** (отделно одобрение): `SHOP_PROMOTIONS_ENABLED=1` + рестарт; чернова на кампанията → „Преглед“ → „Преглед на цените“ (колоната „Сравнителна цена“ трябва да показва „ще се показва“ за 18-те продукта и „не е потвърдена“ за VIP) → активиране с потвърждение **с начален час ≥ 23.12 10:33Z** → първа малка покупка по промо цена (сума в Stripe = ledger `price_cents`, `promotion_id`). Авария: „Стоп“, после флагът (L-D).
 
 ## Установени финансови рискове (статус след одита)
 
