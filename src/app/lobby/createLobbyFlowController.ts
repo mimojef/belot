@@ -27,6 +27,14 @@ import type { GiftLimitErrorPayload, PikaTeamDailyGiftLimitErrorPayload, Marketi
 import { applyRouteSeo } from '../seo/applyRouteSeo'
 import { setPublicInfoPageLoadListener } from './publicInfoPagesLazy'
 import { LUDO_GAME_SCREEN_Z_INDEX } from '../games/ludo/ludoLayerHierarchy'
+import { createLudoBackGuard } from '../games/ludo/ludoBackGuard'
+import {
+  LOBBY_DRAFT_ID,
+  attachDraftLifecycle,
+  createBrowserDraftEnv,
+  createDraftStore,
+  type DraftSendTicket,
+} from '../drafts/draftStore'
 import {
   MATCHMAKING_COUNTDOWN_PENDING_TEXT,
   formatMatchmakingCountdown,
@@ -186,6 +194,7 @@ import type {
   AdCampaignManagementDto,
   AdCampaignDispatchClientDto,
   ActiveLudoGiftSnapshot,
+  LudoLeaveSource,
   SvaraPublicTable,
   SvaraMatchSnapshotMessage,
   SvaraMatchTimingMessage,
@@ -201,6 +210,7 @@ import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
+import { createSvaraRecoveryDiagnostics, createSvaraRecoveryMarker, decideRecoveredFinishedOpen, type SvaraRecoveryEvent } from '../games/svara/svaraRecovery'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
 import { createDefaultTableCreateDraft } from '../tables/tableCreateForm'
@@ -515,6 +525,11 @@ export type CreateLobbyFlowControllerOptions = {
   onGuestTrialLoginClick?: () => void
   tryUnlockDocumentAudio?: () => void
   getAuthSession?: () => LobbyAuthSession | null
+  /**
+   * S1В-1: `false` докато сесията е само от локалния кеш и още не е потвърдена от сървъра —
+   * черновите не се четат/пишат за неудостоверен профил (A§9.3). По подразбиране (липсва) — потвърдена.
+   */
+  isAuthSessionConfirmed?: () => boolean
   getSignupBonusYellowCoins?: () => number
   getProfileNameChangePrice?: () => number
   getOnlinePlayersCount?: () => number
@@ -1068,7 +1083,15 @@ export type CreateLobbyFlowControllerOptions = {
   // Етап 1: дали при 'connected' да се прати сляпата проба за активен Ludo
   // мач (по подразбиране — да). main.ts я спира, докато профилът е на Белот маса.
   shouldProbeLudoGameStateOnConnect?: () => boolean
-  onLudoMatchLeave?: (matchId: string) => void
+  // `source` (S1А-2) е само диагностичен; виж createGameServerClient::LudoLeaveSource.
+  // Резултатът (net-recovery S1Б): false — кадърът е изпуснат (сокетът не е OPEN); void/true — изпратен или без информация.
+  onLudoMatchLeave?: (matchId: string, source?: LudoLeaveSource) => void | boolean
+  // S1Б (net-recovery): входът на мача е заключен до потвърдена синхронизация (main.ts; липсва → не е).
+  isLudoInputLocked?: () => boolean
+  // S1Б, флаг `ludoCtx`: изгубен `end_ack` (сокетът не е бил OPEN) се изпраща наново при следващото `connected` (D14а).
+  shouldRetryDroppedLudoEndAck?: () => boolean
+  // S1Б, флаг `ludoEndResolve`: мач, монтиран вече приключен, показва финалния прозорец (D14б).
+  shouldPresentFinishedLudoOnMount?: () => boolean
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — извиква се ЕДИНСТВЕНО при onGameEndAcknowledged() (реално
   // приключен И acknowledged Ludo match — виж call site-а по-долу), НИКОГА
@@ -1797,6 +1820,8 @@ export type LobbyFlowController = {
   }
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
+  /** Диагностика `[svara-recovery]` на прекъсването/възстановяването (main.ts: причина за прекъсване, нов socket). */
+  noteSvaraRecovery: (event: SvaraRecoveryEvent, detail?: Record<string, string | number | boolean | null>) => void
   /** Пълният списък на „Свара“ (през режима на абонамента — Етап 6Б6Б). */
   requestSvaraTablesList: () => void
   hasSvaraTableView: () => boolean
@@ -1817,6 +1842,24 @@ export type LobbyFlowController = {
    * _ludoController обявлението).
    */
   hasActiveLudoMatch: () => boolean
+  /** S1Б: мач на „Човече“ с участник (не зрител) — основание за Ludo reconnect контекста. */
+  hasActiveLudoParticipantMatch: () => boolean
+  /** S1В-2: има неизпратена чернова на лоби чата или личен чат (данни в риск за ReloadGate). */
+  hasUnsentDraft: () => boolean
+  /** S2А: незабавен запис на чакащите чернови (преди reload); без ефект върху изпращането или интерфейса. */
+  flushDrafts: () => void
+  /**
+   * S2А: записва чакащите чернови и ги чете ОБРАТНО от хранилището. 'none' — няма неизпратен текст; 'saved' — всеки
+   * неизпратен текст е потвърдено в sessionStorage; 'unconfirmed' — поне един не е (квота, частен режим, над лимита,
+   * непотвърдена сесия, ключ, който не се пази). Само това основание позволява твърдение „запазено“.
+   */
+  confirmDraftsSaved: () => 'none' | 'saved' | 'unconfirmed'
+  /** S1Б: състояние на монтирания мач на участник (null — няма/зрител). */
+  getActiveLudoMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+  /** S1Б: финален прозорец след потвърден от B3/списък край (без пълен приключил снапшот). */
+  presentLudoConfirmedEnd: (winnerProfileId: string | null) => void
+  /** S1Б: ЛОКАЛНО затваряне на мача и връщане към списъка — БЕЗ leave_ludo_match (никога не губи мач). */
+  exitLudoMatchLocally: () => void
   /** „Свара“: собствен започнал мач или наблюдение на започнал мач (известията за маси по време на игра). */
   hasActiveSvaraGameView: () => boolean
   /**
@@ -3835,6 +3878,13 @@ export function createLobbyFlowController(
   options: CreateLobbyFlowControllerOptions,
 ): LobbyFlowController {
   const state = createInitialState()
+  // S1В-1: чернови на личния и лоби чата (sessionStorage; профилът е от потвърдената сесия).
+  const _drafts = createDraftStore(createBrowserDraftEnv(() => {
+    if (options.isAuthSessionConfirmed?.() === false) return null
+    return options.getAuthSession?.()?.profile?.profileId ?? null
+  }))
+  let _lobbyDraftHydratedGeneration = -1
+  let _lobbyChatSendTicket: { requestId: string; ticket: DraftSendTicket | null } | null = null
   // Глобалните известия за частната маса (syncPrivateRoomNoticeHost) — тук,
   // преди първия render(), за да няма TDZ при ранен render по време на init.
   let privateRoomNoticeHostEl: HTMLElement | null = null
@@ -3870,6 +3920,8 @@ export function createLobbyFlowController(
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushActiveTopicThreadSeen()
     })
+    // S1В-1: принудителен запис на чакащите чернови при pagehide / скриване на страницата.
+    attachDraftLifecycle(_drafts, window, document)
   }
   state.privateRoomInGameNotificationsEnabled = options.initialPrivateRoomInGameNotificationsEnabled ?? true
   state.privateRoomCreatedSoundEnabled = options.initialPrivateRoomCreatedSoundEnabled ?? true
@@ -3884,14 +3936,22 @@ export function createLobbyFlowController(
   // openGiftItemModal/closeGiftItemModal коментара.
   let _giftItemCatalogRequestToken = 0
 
+  // S1А-2 (D1): history guard за мач на играч (постоянна поправка, без флаг) —
+  // виж games/ludo/ludoBackGuard.ts и popstate слушателя най-долу.
+  const _ludoBackGuard = createLudoBackGuard()
+
   let _ludoController: {
     destroy: () => void
     applyAuthoritativeSnapshot: (snapshot: import('../network/createGameServerClient').LudoGameStateSnapshot, prizeAmount: number | null) => void
+    getMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+    presentConfirmedEnd: (winnerProfileId: string | null) => void
     applyEmojiReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', emojiId: string) => void
     applyPhraseReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', phraseId: string, receivedAt?: number) => void
     applySpectatorViewers: (matchId: string, viewers: Array<{ profileId: string; displayName: string }>) => void
     notifyGameplayActionRejected: () => void
     requestExit: () => void
+    // Системно „Назад“: играч → потвърждение (true = guard-ът се възстановява); зрител → директен изход (false).
+    handleSystemBack: () => boolean
     applyGiftSent: (message: {
       matchId: string
       transactionId: string
@@ -3914,6 +3974,10 @@ export function createLobbyFlowController(
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
   } | null = null
   const _acknowledgedLudoMatchIds = new Set<string>()
+  // S1Б (D14а, флаг `ludoCtx`): matchId на потвърдени (OK) приключили мачове, чийто `end_ack` кадър е изпуснат (сокетът не е
+  // бил OPEN). Изпраща се наново при всяко следващо `connected`, докато не дойде `ludo_match_left` (който го изчиства).
+  // Ограничено (≤8); без таймер.
+  const _undeliveredLudoEndAckMatchIds = new Set<string>()
   // Spectator mode ("Гледай", Ludo Spectator Mode Phase 2) — единственият
   // source of truth за "кой match се опитвам/съм да гледам в момента".
   // null = никакъв активен spectator intent. Служи ДВОЙНО: (1) race/staleness
@@ -4226,7 +4290,19 @@ export function createLobbyFlowController(
   // Reconnect/reload: сървърът праща snapshot на участника при свързване
   // (svaraLobby.reconnect), а svara_tables_list — при абонамента на връзката.
   const _svaraAutoOpenedMatches = new Set<string>()
+  // Възстановяване на КОНКРЕТНИЯ мач: маркер „този браузър е виждал мача като започнат“ (виж svaraRecovery.ts) и диагностика.
+  const _svaraRecoveryMarker = createSvaraRecoveryMarker()
+  const _svaraRecoveryDiag = createSvaraRecoveryDiagnostics()
+  let _svaraReconnectStartedAt: number | null = null
+  let _svaraReconnectAttempts = 0
+  function localProfileIdForSvaraRecovery(): string | null {
+    return options.getAuthSession?.()?.profile.profileId ?? null
+  }
   function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
+    if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
+      const profileId = localProfileIdForSvaraRecovery()
+      if (profileId !== null) _svaraRecoveryMarker.remember(matchId, profileId)
+    }
     if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) return
     if (_svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId)) return
     if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); return }
@@ -4244,14 +4320,46 @@ export function createLobbyFlowController(
     if (!_navigationReady) { _loadPath = '/games/svara'; return }
     showSvaraPage()
   }
+  /**
+   * Мачът приключи, докато връзката беше прекъсната, а новата връзка (презареждане, възстановен таб/PWA) идва другаде
+   * освен на екрана „Свара“: сървърът праща snapshot на приключилия мач на участника (до изричното му затваряне или
+   * 10 мин), но досега клиентът го пропускаше и играчът оставаше в лобито без резултат. Отваря се САМО ако този браузър
+   * е виждал същия мач като започнат (маркер за същия профил) — обикновен вход, чужд/стар мач и изрично затворен
+   * резултат (сървърът вече не го праща; маркерът е изтрит) никога не отварят резултат.
+   */
+  function autoOpenRecoveredFinishedSvaraMatch(matchId: string, phase: string): void {
+    if (phase !== 'finished') return
+    const profileId = localProfileIdForSvaraRecovery()
+    if (profileId === null) return
+    const ownTableId = _svaraLobbyController?.getMyTableId() ?? null
+    const decision = decideRecoveredFinishedOpen({
+      marked: _svaraRecoveryMarker.matches(matchId, profileId),
+      dismissedOrHandled: _svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId),
+      onSvaraScreen: state.currentScreen === 'svara',
+      // Стар резултат не прекъсва друга игра или друг мач/маса на Свара (известен от контролера или от последния snapshot).
+      otherActivity: _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
+        || (ownTableId !== null && ownTableId !== matchId)
+        || (_svaraLastSnapshot !== null && _svaraLastSnapshot.matchId !== matchId && _svaraLastSnapshot.phase !== 'finished'),
+    })
+    if (decision === 'skip') return
+    if (decision === 'handled') { _svaraAutoOpenedMatches.add(matchId); return }
+    _svaraAutoOpenedMatches.add(matchId)
+    _svaraRecoveryDiag.record('result_opened', { via: 'marker' })
+    if (!_navigationReady) { _loadPath = '/games/svara'; return }
+    showSvaraPage()
+  }
   function beginSvaraReconnect(): boolean {
     if (state.currentScreen !== 'svara') return false
     const matchId = _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
     if (!matchId || _svaraDismissedMatches.has(matchId)) return false
     _svaraReconnect = { matchId, listed: false, snapshotRevision: null }
+    if (_svaraReconnectStartedAt === null) { _svaraReconnectStartedAt = Date.now(); _svaraReconnectAttempts = 0 }
+    _svaraReconnectAttempts += 1
+    _svaraRecoveryDiag.record('resync_begin', { attempt: _svaraReconnectAttempts })
     return true
   }
   function clearSvaraView(): void {
+    _svaraRecoveryMarker.clear()
     _svaraLastSnapshotRevision = null
     _svaraLastSnapshot = null
     _svaraLastTiming = null
@@ -4403,6 +4511,14 @@ export function createLobbyFlowController(
     if (phase === 'in-progress' || phase === 'finished') options.onSvaraWalletRefresh?.()
   }
   function finishSvaraReconnect(): void {
+    if (_svaraReconnect !== null) {
+      _svaraRecoveryDiag.record('resolved', {
+        outageMs: _svaraReconnectStartedAt === null ? null : Math.max(0, Date.now() - _svaraReconnectStartedAt),
+        attempts: _svaraReconnectAttempts,
+      })
+    }
+    _svaraReconnectStartedAt = null
+    _svaraReconnectAttempts = 0
     _svaraReconnect = null
     syncSvaraTablesSubscription()
     // Балансът от сървъра след всяко възстановяване (вкл. мач, започнал или
@@ -4782,6 +4898,8 @@ export function createLobbyFlowController(
         onGiftRecipientProfileLoad: options.onProfileByIdLoad,
         onGiftRecipientBlocked: (profileId, code) => { showGiftRecipientBlockedPopup(profileId, code) },
         isConnected: () => state.isConnected,
+        isInputLocked: () => options.isLudoInputLocked?.() === true,
+        presentFinishedOnMount: options.shouldPresentFinishedLudoOnMount?.() === true,
         getWalletBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         onGiftBalanceUpdate: (newBalance) => {
           const authSession = options.getAuthSession?.() ?? null
@@ -4790,15 +4908,24 @@ export function createLobbyFlowController(
         initialActiveGifts,
         onOpenProfile: (profileId, displayNameHint) => { void openProtectedProfileById(profileId, displayNameHint, 'other') },
       },
-      onExit: (matchId) => {
-        if (matchId) options.onLudoMatchLeave?.(matchId)
+      // `source` е само диагностичен (S1А-2): стига до `[ludo-leave] src` на сървъра.
+      onExit: (matchId, source) => {
+        if (matchId) options.onLudoMatchLeave?.(matchId, source)
         else closeLudoGameOverlay()
       },
       onGameEndAcknowledged: (matchId) => {
+        // Идемпотентно (S1А-2: „точно веднъж“) — повторно потвърждение на същия мач не праща втори кадър.
+        if (_acknowledgedLudoMatchIds.has(matchId)) return
         _acknowledgedLudoMatchIds.add(matchId)
-        options.onLudoMatchLeave?.(matchId)
+        const endAckSent = options.onLudoMatchLeave?.(matchId, 'end_ack')
+        // D14а: изпуснатият кадър (затворен сокет) не се губи — сървърът държи приключилия мач до 10 s и освобождава
+        // профила при `leave`; повторно изпращане при следващото `connected` (идемпотентно на сървъра).
+        if (endAckSent === false && options.shouldRetryDroppedLudoEndAck?.() === true && _undeliveredLudoEndAckMatchIds.size < 8) {
+          _undeliveredLudoEndAckMatchIds.add(matchId)
+        }
         closeLudoGameOverlay()
-        if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+        // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+        _ludoBackGuard.navigateAfterMatch('/games')
         options.onLudoRoomsOpen?.()
         // Виж ensureLudoLobbyControllerAndRefreshGames doc коментара —
         // гарантира, че "Играещи"/"Приключили" отразяват DB веднага при
@@ -4820,6 +4947,9 @@ export function createLobbyFlowController(
         maybeShowNextCampaignRewardCongratulations()
       },
     })
+    // S1А-2: мач на играч (не зрител) → предпазен запис в историята, за да е първото
+    // системно „Назад“ винаги popstate в документа (потвърждение вместо тихо напускане).
+    _ludoBackGuard.ensure()
     options.onActiveGameViewChanged?.()
     pruneRecentLudoPhraseReactions()
     for (const entry of _recentLudoPhraseReactions) {
@@ -7927,7 +8057,9 @@ export function createLobbyFlowController(
         // Нарочно без render(): чист локален state update, докато потребителят пише.
         // Браузърът пази фокуса/каретата в живия <input> без нужда от re-render;
         // state само служи като "чернова backup", ползван при следващ фонов re-render.
+        syncDraftSession()
         state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: draft }
+        if (friendshipId !== PENDING_VIP_DM_UPLOAD_KEY) _drafts.setText('personal', friendshipId, draft)
       },
       onChatImageSelect: (friendshipId, file) => {
         selectChatImage(friendshipId, file)
@@ -18987,6 +19119,7 @@ export function createLobbyFlowController(
     // преди да стигне дотук, за да не презапише по-нов разговор с остаряла заявка.
     state.activeChatRequestGeneration += 1
     state.activeChatFriendshipId = friendshipId
+    restorePersonalDraft(friendshipId)
     if (state.currentScreen === 'topics' && state.topicsMode === 'personal') {
       state.topicsPersonalView = 'conversation'
     }
@@ -19667,6 +19800,9 @@ export function createLobbyFlowController(
       return
     }
 
+    // S1В-1: версията на черновата към момента на изпращането (изчиства се САМО тя при успех).
+    syncDraftSession()
+    const draftTicket = _drafts.beginSend('personal', friendshipId)
     const previousInput = options.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       `[data-lobby-chat-form="${selectorEscape(friendshipId)}"] [data-lobby-chat-message-input="1"]`,
     )
@@ -19719,7 +19855,13 @@ export function createLobbyFlowController(
 
     // Изчистваме черновата и избраната снимка едва тук — след потвърден
     // успех от сървъра.
-    state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    // S1В-1: изпратената версия се маха; по-нов текст, написан междувременно, ОСТАВА;
+    // смяна на профил по време на изпращането („stale“) → нито полето, нито хранилището се пипат.
+    syncDraftSession()
+    const draftOutcome = draftTicket === null ? 'cleared' : _drafts.completeSend(draftTicket, 'ok')
+    if (draftOutcome === 'cleared') {
+      state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    }
     clearChatPendingImage(friendshipId)
     // Разговор е изтрит, докато заявката е била в движение — историята в
     // отговора може да е отпреди изтриването; взимаме свежото състояние.
@@ -21513,8 +21655,64 @@ export function createLobbyFlowController(
     sync.done(true)
   }
 
+  // ── S1В-1: чернови на личния и лоби чата (sessionStorage) ─────────────────────────────
+  function restorePersonalDraftNow(friendshipId: string): void {
+    if (friendshipId === PENDING_VIP_DM_UPLOAD_KEY) return
+    if ((state.chatDraftByFriendshipId[friendshipId] ?? '') !== '') return
+    // Само разговор на ТЕКУЩИЯ профил (списъкът е зареден от сървъра за тази сесия).
+    if (!state.chatConversations.some((conversation) => conversation.friendshipId === friendshipId)) return
+    const restored = _drafts.restore('personal', friendshipId)
+    if (restored !== null) state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: restored }
+  }
+
+  function restorePersonalDraft(friendshipId: string): void {
+    syncDraftSession()
+    restorePersonalDraftNow(friendshipId)
+  }
+
+  /**
+   * Сверява профила на сесията (вика се при всеки render и преди работа с чернови). При смяна/изход
+   * черновите в паметта се изчистват, чакащото изпращане на лоби чата се анулира (закъснял отговор не
+   * пипа новия профил). При нов профил лениво се възстановява лоби черновата и отвореният разговор.
+   */
+  function syncDraftSession(): void {
+    const change = _drafts.syncSession()
+    if (change.changed && change.previousProfileId !== null) {
+      state.chatDraftByFriendshipId = {}
+      state.lobbyChatDraft = ''
+      state.lobbyChatSending = false
+      state.lobbyChatPendingRequestId = null
+      _lobbyChatSendTicket = null
+      clearLiveDraftInputs()
+    }
+    if (change.profileId !== null && _lobbyDraftHydratedGeneration !== _drafts.generation) {
+      _lobbyDraftHydratedGeneration = _drafts.generation
+      if (state.lobbyChatDraft === '') {
+        const restored = _drafts.restore('lobby', LOBBY_DRAFT_ID)
+        if (restored !== null) state.lobbyChatDraft = restored
+      }
+      if (state.activeChatFriendshipId !== null) restorePersonalDraftNow(state.activeChatFriendshipId)
+    }
+  }
+
+  /**
+   * Живите полета може да са същите DOM елементи и след смяна на профил (рендерът не ги заменя, когато
+   * HTML-ът е идентичен) — написаното от стария профил не бива да остане видимо/да влезе в чернова на новия.
+   */
+  function clearLiveDraftInputs(): void {
+    options.root
+      .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-lobby-livechat-input="1"], [data-lobby-chat-message-input="1"]')
+      .forEach((element) => {
+        if (element.value === '') return
+        element.value = ''
+        if (element instanceof HTMLTextAreaElement) element.style.height = ''
+      })
+  }
+
   function updateLobbyChatDraft(value: string): void {
+    syncDraftSession()
     state.lobbyChatDraft = value
+    _drafts.setText('lobby', LOBBY_DRAFT_ID, value)
   }
 
   function setLobbyChatFullscreen(value: boolean): void {
@@ -21543,6 +21741,10 @@ export function createLobbyFlowController(
     }
 
     const requestId = `lc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    // S1В-1: версията на черновата към момента на изпращането; успехът (lobby_chat_message със същия
+    // requestId) изчиства само нея, а не по-нов текст, написан междувременно.
+    syncDraftSession()
+    _lobbyChatSendTicket = { requestId, ticket: _drafts.beginSend('lobby', LOBBY_DRAFT_ID) }
     state.lobbyChatSending = true
     state.lobbyChatErrorText = null
     state.lobbyChatPendingRequestId = requestId
@@ -21586,6 +21788,7 @@ export function createLobbyFlowController(
   })
 
   function render(): void {
+    syncDraftSession()
     options.onBeforeRender?.()
     // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
     // рендер (напускането на страницата на Свара минава оттук).
@@ -22893,6 +23096,8 @@ export function createLobbyFlowController(
   }
 
   function resetToLobby(): void {
+    // S1В-1: logout/login минават оттук — черновите на предишния профил се изчистват/анулират първи.
+    syncDraftSession()
     switchToLobby()
     // resetToLobby() се вика и на logout, и на login/register success (виж
     // main.ts) — единствената обща точка за двете. Изчиства stale gift
@@ -22968,6 +23173,8 @@ export function createLobbyFlowController(
       // Етап 1: не и докато профилът играе Белот (виж main.ts) — там Ludo
       // мач е невъзможен, а отговорът „не е намерена“ е чужд за масата.
       if (options.shouldProbeLudoGameStateOnConnect?.() ?? true) options.onLudoGameStateOpen?.()
+      // D14а: изпуснатите `end_ack` — по новата връзка; записът се маха едва при отговора `ludo_match_left` (идемпотентно на сървъра).
+      for (const undeliveredMatchId of _undeliveredLudoEndAckMatchIds) options.onLudoMatchLeave?.(undeliveredMatchId, 'end_ack')
       // Spectator reconnect (Ludo Spectator Mode Phase 2, виж task-а т.7) —
       // ако spectator overlay-ят все още е активен (watch intent survives
       // WS drop), преизпрати explicit watch_ludo_match за СЪЩИЯ matchId.
@@ -23126,7 +23333,11 @@ export function createLobbyFlowController(
       const currentId = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (currentId && currentId !== message.matchId) return true
       _svaraDismissedMatches.add(message.matchId)
-      if (_svaraReconnect?.matchId === message.matchId) finishSvaraReconnect()
+      _svaraRecoveryMarker.clear(message.matchId)
+      if (_svaraReconnect?.matchId === message.matchId) {
+        _svaraRecoveryDiag.record('dismissed', { code: 'table_left' })
+        finishSvaraReconnect()
+      }
       _svaraLastSnapshotRevision = null
       // Изчистваме и кеша (не само revision tracker-а) — иначе бъдещ mount
       // (друга маса) би reply-нал snapshot/timing данни от ВЕЧЕ напуснатата
@@ -23175,6 +23386,7 @@ export function createLobbyFlowController(
       if (message.requestId && _svaraLobbyController?.failPendingGift(message.requestId, message.message)) return true
       if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
+        _svaraRecoveryDiag.record('dismissed', { code: message.code })
         clearSvaraView()
         finishSvaraReconnect()
         if (['unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
@@ -23289,6 +23501,7 @@ export function createLobbyFlowController(
     if (message.type === 'svara_match_snapshot') {
       // Сървърът праща snapshot само на участник в собствения му мач.
       autoOpenStartedSvaraMatch(message.matchId, message.phase, message.you.status, null)
+      autoOpenRecoveredFinishedSvaraMatch(message.matchId, message.phase)
       const expected = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (_svaraDismissedMatches.has(message.matchId) || (expected && expected !== message.matchId)) return true
       // Equal revisions still confirm a fresh connection, without replaying UI.
@@ -23372,8 +23585,11 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'ludo_match_left') {
+      // Отговор на наново изпратен `end_ack`: играчът вече е затворил мача и може да е другаде — без затваряне/навигация.
+      if (_undeliveredLudoEndAckMatchIds.delete(message.matchId)) return true
       closeLudoGameOverlay()
-      if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+      // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+      _ludoBackGuard.navigateAfterMatch('/games')
       // Explicit "Изход"/forfeit по време на мач — same lifecycle gap като
       // natural finish (виж onGameEndAcknowledged/ensureLudoLobbyControllerAndRefreshGames
       // doc коментара), затова same guaranteed fresh refresh при връщане.
@@ -24286,6 +24502,8 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_message') {
+      // S1В-1: смяна/изход на профил анулира чакащото изпращане → закъснял отговор не пипа новия профил.
+      syncDraftSession()
       const alreadyHave = state.lobbyChatMessages.some((m) => m.messageId === message.messageId)
       if (!alreadyHave) {
         state.lobbyChatMessages = [
@@ -24306,7 +24524,11 @@ export function createLobbyFlowController(
       }
 
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
-        state.lobbyChatDraft = ''
+        const sendTicket = _lobbyChatSendTicket?.requestId === message.requestId ? _lobbyChatSendTicket.ticket : null
+        _lobbyChatSendTicket = null
+        const draftOutcome = sendTicket === null ? 'cleared' : _drafts.completeSend(sendTicket, 'ok')
+        // „newer“: потребителят е написал нов текст по време на изпращането → остава; „stale“: друг профил → не се пипа.
+        if (draftOutcome === 'cleared') state.lobbyChatDraft = ''
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
         state.lobbyChatErrorText = null
@@ -24323,7 +24545,12 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_error') {
+      syncDraftSession()
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
+        if (_lobbyChatSendTicket?.requestId === message.requestId) {
+          if (_lobbyChatSendTicket.ticket !== null) _drafts.completeSend(_lobbyChatSendTicket.ticket, 'failed') // черновата остава
+          _lobbyChatSendTicket = null
+        }
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
       }
@@ -26108,7 +26335,11 @@ export function createLobbyFlowController(
     if (handleWindowPopstate()) return
     if (handleTopicThreadPopstate()) return
     if (_ludoController) {
-      _ludoController.requestExit()
+      // S1А-2 (D1): играч → само потвърждението за напускане (НИКОГА leave_ludo_match
+      // без потвърждение); предпазният запис е изразходван → връща се на същия адрес
+      // (историята не расте). Вече отворено потвърждение не се дублира (виж
+      // openExitConfirmPopup). Зрител: непроменено — директен изход, без guard.
+      if (_ludoController.handleSystemBack()) _ludoBackGuard.restoreAfterBack()
       return
     }
     if (_ludoLobbyController) {
@@ -26534,6 +26765,7 @@ export function createLobbyFlowController(
     handleServerMessage,
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
+    noteSvaraRecovery: (event, detail) => _svaraRecoveryDiag.record(event, detail),
     requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
@@ -26562,6 +26794,31 @@ export function createLobbyFlowController(
           && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))),
     }),
     hasActiveLudoMatch: () => _ludoController !== null,
+    hasActiveLudoParticipantMatch: () => _ludoController !== null && _ludoSpectatorMatchId === null,
+    hasUnsentDraft: () => state.lobbyChatDraft.trim() !== ''
+      || Object.values(state.chatDraftByFriendshipId).some((draft) => draft.trim() !== ''),
+    flushDrafts: () => { _drafts.flush() },
+    confirmDraftsSaved: () => {
+      _drafts.flush()
+      const unsent: Array<{ kind: 'lobby' | 'personal'; id: string; text: string }> = []
+      if (state.lobbyChatDraft.trim() !== '') unsent.push({ kind: 'lobby', id: LOBBY_DRAFT_ID, text: state.lobbyChatDraft })
+      for (const [friendshipId, text] of Object.entries(state.chatDraftByFriendshipId)) {
+        if (text.trim() !== '') unsent.push({ kind: 'personal', id: friendshipId, text })
+      }
+      if (unsent.length === 0) return 'none'
+      return unsent.every((item) => _drafts.isPersisted(item.kind, item.id, item.text)) ? 'saved' : 'unconfirmed'
+    },
+    getActiveLudoMatchInfo: () => (_ludoController !== null && _ludoSpectatorMatchId === null ? _ludoController.getMatchInfo() : null),
+    presentLudoConfirmedEnd: (winnerProfileId) => {
+      if (_ludoController !== null && _ludoSpectatorMatchId === null) _ludoController.presentConfirmedEnd(winnerProfileId)
+    },
+    exitLudoMatchLocally: () => {
+      if (_ludoController === null || _ludoSpectatorMatchId !== null) return
+      closeLudoGameOverlay()
+      _ludoBackGuard.navigateAfterMatch('/games')
+      options.onLudoRoomsOpen?.()
+      ensureLudoLobbyControllerAndRefreshGames()
+    },
     hasActiveSvaraGameView: () => state.currentScreen === 'svara' && (
       (_svaraLobbyController?.isInActiveMatch() ?? false)
       || (_svaraLobbyController?.isSpectating() ?? false)

@@ -22,8 +22,19 @@ import { classifyStoredRoomRow, mergeConfirmedRoomCandidate, type RoomVerifyOutc
 import { createBelotSettlementScanner } from './game/belotSettlementScan.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
+import { createLudoMatchStatusRateLimiter, resolveLudoMatchStatus, type LudoMatchStatusRecordView, type LudoMatchStatusState } from './game/ludoMatchStatus.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
+import {
+  classifyLudoLeaveResult,
+  createLudoLifecycleDiagnostics,
+  decideLudoDisconnectLink,
+  decideLudoReconnectLink,
+  readLudoLeavePreState,
+  readLudoPlayerLinkState,
+} from './diagnostics/ludoLifecycleDiagnostics.js'
 import { BELOT_LAG_API_BASE_PATH, createBelotLagHttpHandler, createBelotLagSwitch, getBelotLagDiagnosticsOffFile } from './diagnostics/belotLagDiagnostics.js'
+import { createNetFlagsService, getNetFlagsDirectory, type NetFlagsState } from './diagnostics/netFlags.js'
+import { NET_DIAG_API_BASE_PATH, createNetDiagHttpHandler, createNetDiagSwitch, getNetDiagClientKey, getNetDiagOffFile } from './diagnostics/netDiagSummary.js'
 import {
   createRateLimitedLogWriter,
   formatResumeRoomLogLine,
@@ -1196,6 +1207,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'kick_from_ludo_room':
     case 'start_ludo_room':
     case 'ludo_game_state_request':
+    case 'ludo_match_status_request': // B3 (S1Б): само четене
     case 'leave_ludo_match':
     case 'ludo_roll_request':
     case 'ludo_move_request':
@@ -6258,6 +6270,14 @@ let matchmakingState: MatchmakingState = createInitialMatchmakingState()
 let matchmakingCapacityRetryAt = 0
 
 const socketRegistry = new Map<ConnectionId, WebSocket>()
+// Диагностика на връзката на участник в мач на Свара (само наблюдение): най-много 60 реда в минута, с един обобщаващ ред за
+// пропуснатите. Без имена, e-mail, IP, карти и токени — само опаки идентификатори (както `[ludo-link]`).
+const writeSvaraLinkLine = createRateLimitedLogWriter({
+  tag: '[svara-link]',
+  maxPerWindow: 60,
+  windowMs: 60_000,
+  write: (line) => console.log(line),
+})
 const svaraService = await createPersistentSvaraLobby({
   databaseFilePath: databaseBootstrap.databaseFilePath,
   // Етап 4Б: „Интервал за увеличаване на антето“ (Админ → Настройки), само за нови маси.
@@ -6351,6 +6371,7 @@ const svaraService = await createPersistentSvaraLobby({
   onError: (error) => console.error('[svara-lobby] request failed', error),
   // Етап 7Б: траен технически отказ на бот/системно действие — един ред на серия, с ограничение на честотата (без карти).
   onStuck: (event) => console.error(formatSvaraStuckLine(event, Date.now())),
+  onLink: (event) => writeSvaraLinkLine(`[svara-link] ${JSON.stringify({ at: new Date().toISOString(), ...event })}`),
   onSystemRetryRecovered: ({ matchId, failures, durationMs }) => console.warn(`[svara-lobby] system command recovered after ${failures} failed write(s) in ${durationMs} ms match=${matchId}`),
   onAdmission: (profileId) => endBelotSpectatingForProfile(profileId, 'game_commitment'),
   clock: createSvaraRealClock((label, durationMs) => mainThreadTimings.record('timer', label, durationMs)),
@@ -7602,6 +7623,9 @@ function sendLudoRoomUpdate(room: LudoRoom): void {
 
 const LUDO_FINISHED_VISIBILITY_HOURS = 2
 
+// B3 (net-recovery S1Б; A§8.2): лимит по връзка за ludo_match_status_request (3 burst, 6/мин).
+const ludoMatchStatusLimiter = createLudoMatchStatusRateLimiter()
+
 function buildLudoRoomMatchOccupant(player: {
   profileId: string
   displayName: string
@@ -8289,8 +8313,15 @@ function resolveLudoDurableFinishedAt(matchId: string): string | null {
   }
 }
 
+// Net-recovery 1А-1: структурирана диагностика на Ludo lifecycle ([ludo-leave],
+// [ludo-finish], [ludo-link]) — само наблюдение, без DB, с ограничен обем.
+const ludoLifecycleDiagnostics = createLudoLifecycleDiagnostics({ write: (line) => console.log(line) })
+
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
+    // Net-recovery 1А-1: край на мач (причина по терминалния преход) и поемане
+    // на контрол от бот — преди уреждането, за да се запише и при по-късна грешка.
+    ludoLifecycleDiagnostics.recordSnapshot(snapshot)
     // Етап 9Д.3Г: финалът тук е ВЕЧЕ трайно записан заедно с изплащането или
     // задържането (атомарното приключване). Довършват се прогрес, кампания,
     // история и почистване — всяка стъпка идемпотентна; незавършеното се
@@ -8643,6 +8674,8 @@ for (const persisted of restoredLudoMatches) {
   // (изплащане по мач, прогрес, кампания, история, почистване). Задържаният
   // случай не се изплаща; доказателствата остават.
   if (persisted.state.status === 'finished') {
+    // Net-recovery 1А-1: терминалните събития не са налични при boot recovery → recovered_unknown.
+    ludoLifecycleDiagnostics.recordRecoveredFinish(persisted)
     restoredLudoCompletionStates[completeLudoFinishedMatch(persisted, null).state] += 1
   }
 }
@@ -28330,6 +28363,34 @@ const handleBelotLagRequest = createBelotLagHttpHandler({
   write: (line) => console.log(line),
 })
 
+// net-recovery S1Φ — netFlags (контролирана активация на новите reconnect механизми,
+// A§10) и телеметрия на тихите възстановявания (A§11.3). Без база; всички флагове по
+// подразбиране са 0. Файл: database/diagnostics/net-flags.json (виж diagnostics/netFlags.ts).
+function broadcastNetFlags(state: NetFlagsState): void {
+  const message = { type: 'net_flags' as const, rev: state.rev, flags: state.flags }
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.status !== 'connected') continue
+    safeSendToConnection(conn.id, message)
+  }
+}
+const netFlagsDirectory = getNetFlagsDirectory()
+const netFlags = createNetFlagsService({
+  dir: netFlagsDirectory,
+  write: (line) => console.log(line),
+  onChange: broadcastNetFlags,
+})
+const handleNetDiagRequest = createNetDiagHttpHandler({
+  isEnabled: createNetDiagSwitch({
+    offFile: getNetDiagOffFile(netFlagsDirectory),
+    getTelemetryPercent: () => netFlags.getFlag('telemetry'),
+  }),
+  isAllowedOrigin: (req) => isAllowedVisitorRequestOrigin(req),
+  readJsonBody: (req, maxBytes) => readJsonRequestBody(req, maxBytes),
+  // Телеметрията не вярва на първия запис на X-Forwarded-For (подаден от клиента) — виж getNetDiagClientKey.
+  getClientKey: (req) => getNetDiagClientKey(req),
+  write: (line) => console.log(line),
+})
+
 async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -28358,6 +28419,10 @@ async function handleHttpRequest(
   activityCounters.incrementHttpCategory(classifyHttpRequestPath(requestUrl.pathname))
 
   if (requestUrl.pathname.startsWith(BELOT_LAG_API_BASE_PATH) && await handleBelotLagRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (requestUrl.pathname.startsWith(NET_DIAG_API_BASE_PATH) && await handleNetDiagRequest(req, res, requestUrl.pathname)) {
     return
   }
 
@@ -29231,6 +29296,7 @@ function handleWsConnectionAuthenticated(
     authenticated: connection.sessionId !== null,
   }))
 
+  const connectedNetFlags = netFlags.getState()
   sendJsonMessage(socket, {
     type: 'connected',
     clientId: connection.id,
@@ -29245,7 +29311,12 @@ function handleWsConnectionAuthenticated(
     lagDiagnostics: isBelotLagDiagnosticsEnabled(),
     // Етап 6Б6Б: абонамент само за брояча на чакащите маси в „Свара“.
     svaraWaitingTablesCount: true,
+    // net-recovery S1Φ: състоянието на netFlags; липсва, когато няма нищо включено (rev 0) —
+    // клиентът го чете като „всичко изключено“ (A§10.2).
+    ...(connectedNetFlags.rev > 0 ? { netFlags: { rev: connectedNetFlags.rev, flags: connectedNetFlags.flags } } : {}),
   })
+  // Само ако наблюдението на директорията не е налично: лениво препрочитане (≤1 на 30 s, без таймер).
+  netFlags.noteConnected()
 
   // Фаза 10 — bootstrap flush на всяко ново connection (login/reconnect/
   // restart), УМИШЛЕНО извън profileId!==null guard-а по-долу: Белот
@@ -30145,6 +30216,9 @@ function handleWsConnectionAuthenticated(
           })
           return
         }
+
+        // Мястото не е било под бот: същата стая → без удължаване на хода, запис и излишен snapshot.
+        if (result.room === room) return
 
         // Етап 9Д.4Б: строг commit — контролът се връща едва след трайния запис.
         commitDirectRoomAction({
@@ -31860,7 +31934,8 @@ function handleWsConnectionAuthenticated(
 
       if (message.type === 'request_ludo_rooms_list') {
         const latestConnection = getConnectionById(serverState, connection.id)
-        if (latestConnection?.profileId) {
+        // Изместена връзка не пренасочва членството в стаята към себе си (списъкът е само за четене).
+        if (latestConnection?.profileId && latestConnection.status === 'connected') {
           const room = ludoRoomsStore.reconnectMember(connection.id, latestConnection.profileId)
           if (room) safeSendToConnection(connection.id, ludoRoomUpdatedMessageFor(room, latestConnection.profileId))
         }
@@ -31877,6 +31952,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (status 'disconnected') не създава стая (виж ludo_game_state_request).
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31953,6 +32030,8 @@ function handleWsConnectionAuthenticated(
         // Огледално на create_ludo_room по-горе — преди тази поправка тук
         // липсваше и active-room, и cross-game проверка (виж audit бележките
         // в тикета за cross-game commitment guard-а).
+        // Изместена връзка (status 'disconnected') не сяда в стая.
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31987,6 +32066,8 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'leave_ludo_room') {
+        // Изместена връзка не напуска стаята (членството е на актуалната връзка след reconnectMember).
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const room = ludoRoomsStore.getRoomByConnectionId(connection.id)
         // Етап 9Д.3Б: стартът е с неясен резултат (възможно удържан вход) —
         // участниците не могат да напуснат, докато не се провери базата.
@@ -32001,12 +32082,15 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'kick_from_ludo_room') {
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.kickMember(connection.id, message.profileId)
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         return
       }
 
       if (message.type === 'start_ludo_room') {
+        // Изместена връзка не стартира мач и не предизвиква удържане на залози.
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.startRoom(connection.id)
         if (!result.ok) {
           safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
@@ -32019,9 +32103,15 @@ function handleWsConnectionAuthenticated(
       if (message.type === 'ludo_game_state_request') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) return
+        // Изместена връзка (displaceProfileConnections → status 'disconnected'): `ws` предава
+        // входящи съобщения и докато затварянето тече — тя не бива да пренасочва мача към себе си.
+        if (latestConnection.status !== 'connected') return
         logLudoDiagnosticEvent('ludo_state_request_received', { profileId: latestConnection.profileId })
+        // Net-recovery 1А-1: връзката на играча ПРЕДИ reconnect() (само четене) — за [ludo-link] reconnect.
+        const linkBeforeReconnect = readLudoPlayerLinkState(ludoMatchRuntime, latestConnection.profileId)
         const snapshot = ludoMatchRuntime.reconnect(latestConnection.profileId, connection.id)
         if (snapshot) {
+          ludoLifecycleDiagnostics.link(decideLudoReconnectLink(linkBeforeReconnect, connection.id, latestConnection.profileId))
           safeSendToConnection(connection.id, {
             type: 'ludo_game_state',
             snapshot: toLudoGameProtocolSnapshot(snapshot),
@@ -32053,13 +32143,72 @@ function handleWsConnectionAuthenticated(
         return
       }
 
+      // B3 (net-recovery S1Б; A§8.2) — САМО четене: един map lookup в runtime-а + най-много една заявка по първичен
+      // ключ в ludo_room_matches. Не вика reconnect()/disconnect()/leave(), не пипа profileToMatch, таймери, ledger,
+      // статистика. Еднакъв `unknown` за липсващ мач / липса на профил / не-участник / лимит / грешка в БД.
+      if (message.type === 'ludo_match_status_request') {
+        const statusReply = (state: LudoMatchStatusState, extra: { winnerProfileId?: string | null; finishedAt?: number | null } = {}): void => {
+          safeSendToConnection(connection.id, { type: 'ludo_match_status', matchId: message.matchId, state, ...extra })
+        }
+        try {
+          if (!ludoMatchStatusLimiter.tryTake(connection.id)) {
+            statusReply('unknown')
+            return
+          }
+          const profileId = getConnectionById(serverState, connection.id)?.profileId ?? null
+          if (profileId === null) {
+            statusReply('unknown')
+            return
+          }
+          let record: LudoMatchStatusRecordView | null | 'error'
+          try {
+            const stored = ludoRoomMatchStore.getMatch(message.matchId)
+            const finishedAtMs = stored?.finishedAt != null ? Date.parse(dbDateToUtc(stored.finishedAt)) : null
+            record = stored === null ? null : {
+              status: stored.status,
+              players: stored.players.map((player) => ({ profileId: player.profileId, color: player.color })),
+              winnerProfileId: stored.winnerProfileId,
+              finishedAtMs: finishedAtMs !== null && Number.isFinite(finishedAtMs) ? finishedAtMs : null,
+            }
+          } catch {
+            record = 'error'
+          }
+          const liveMatch = ludoMatchRuntime.getMatch(message.matchId)
+          const result = resolveLudoMatchStatus({
+            profileId,
+            runtime: liveMatch === undefined ? null : {
+              status: liveMatch.state.status,
+              leftColors: liveMatch.state.leftColors,
+              winnerColor: liveMatch.state.winnerColor,
+            },
+            record,
+          })
+          statusReply(result.state, result.state === 'ended' ? { winnerProfileId: result.winnerProfileId ?? null, finishedAt: result.finishedAt ?? null } : {})
+        } catch {
+          statusReply('unknown')
+        }
+        return
+      }
+
       if (message.type === 'leave_ludo_match') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) {
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не може да подаде изричен изход (отказ от мача).
+        if (latestConnection.status !== 'connected') return
+        // Net-recovery 1А-1: състоянието ПРЕДИ leave() (само четене, сървърно) + диагностичният
+        // source от клиента. source никога не влияе на leave() — подава се само на логера.
+        const leavePreState = readLudoLeavePreState(ludoMatchRuntime.getMatch(message.matchId), latestConnection.profileId)
         const result = ludoMatchRuntime.leave(message.matchId, latestConnection.profileId)
+        ludoLifecycleDiagnostics.leave({
+          matchId: message.matchId,
+          profileId: latestConnection.profileId,
+          source: message.source ?? 'unknown_legacy',
+          pre: leavePreState,
+          result: classifyLudoLeaveResult(result, leavePreState),
+        })
         if (!result.ok) {
           if (result.code === 'ludo_match_not_found') {
             safeSendToConnection(connection.id, { type: 'ludo_match_left', matchId: message.matchId })
@@ -32078,6 +32227,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не изпълнява игрови действия.
+        if (latestConnection.status !== 'connected') return
         // Diagnostic "received" + before-state snapshot — само за roll/move
         // (виж task spec §2, reclaim не е поискан). getMatch() е read-only,
         // не мутира нищо (виж ludoMatchRuntime.ts) — четем ПРЕДИ action-а,
@@ -34283,6 +34434,7 @@ function handleWsConnectionAuthenticated(
     adCampaignManagementSubscriberConnectionIds.delete(connection.id)
     topicsDirectorySubscriberConnectionIds.delete(connection.id)
     tournamentMatchesViewerRegistry.unsubscribe(connection.id)
+    ludoMatchStatusLimiter.forget(connection.id)
 
     const disconnectedTopicId = topicMessageSubscriberTopicIdByConnectionId.get(connection.id)
     if (disconnectedTopicId !== undefined) {
@@ -34316,7 +34468,23 @@ function handleWsConnectionAuthenticated(
       removeConnectionFromMatchmaking(connection.id)
       privateRoomsStore.removeConnection(connection.id)
       ludoRoomsStore.removeConnection(connection.id)
-      if (connection.profileId) ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+      if (connection.profileId) {
+        // Изместена връзка (status 'disconnected' от displaceProfileConnections), чийто профил вече
+        // има жива нова връзка: мястото принадлежи на новата — затварянето на старата не го дава на бот.
+        // Проверката за друга връзка тече само за вече-изместени връзки (без O(n) обхождане при масово затваряне).
+        const supersededByLiveConnectionId = preDisconnectConnection?.status === 'disconnected'
+          ? Object.values(serverState.connections).find((candidate) =>
+              candidate.id !== connection.id && candidate.profileId === connection.profileId && candidate.status === 'connected')?.id ?? null
+          : null
+        if (supersededByLiveConnectionId !== null) {
+          ludoMatchRuntime.reconnect(connection.profileId, supersededByLiveConnectionId)
+        } else {
+          // Net-recovery 1А-1: състоянието ПРЕДИ disconnect() (само четене) → [ludo-link] disconnect/ignored_stale.
+          const linkBeforeDisconnect = readLudoPlayerLinkState(ludoMatchRuntime, connection.profileId)
+          ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+          ludoLifecycleDiagnostics.link(decideLudoDisconnectLink(linkBeforeDisconnect, connection.id, connection.profileId))
+        }
+      }
 
       // Финален close: участникът в стаята -> disconnected + O(1) премахване
       // на записа от serverState.connections на място (виж
@@ -35428,6 +35596,7 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
     let exitCode = 0
     isServerShuttingDown = true
     svaraLobby.shutdown()
+    netFlags.stop()
 
     try {
       wsServer.close((error) => {
@@ -35580,6 +35749,12 @@ try {
   if (prunedBelotVisualUploads > 0) console.log(`[belot-visual] pruned ${prunedBelotVisualUploads} unreferenced upload(s)`)
 } catch (error) {
   console.error('[belot-visual] startup prune failed:', error)
+}
+// net-recovery S1Φ: първото четене на netFlags — преди първата връзка (грешка/липса = всичко 0).
+try {
+  await netFlags.start()
+} catch (error) {
+  console.error('[net-flags] start failed:', error instanceof Error ? error.message : String(error))
 }
 startupTimeline.measure('httpServer.listen', () => httpServer.listen(PORT, HOST, () => {
   console.log(`[http] Belot V2 server is running at http://${HOST}:${PORT}`)

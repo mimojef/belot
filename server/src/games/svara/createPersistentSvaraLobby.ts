@@ -17,6 +17,8 @@ export async function createPersistentSvaraLobby(deps: {
   onSystemRetryRecovered?: (info: { matchId: string; failures: number; durationMs: number }) => void
   /** Етап 7Б: диагностика на траен технически отказ (виж createSvaraLobby). */
   onStuck?: (event: import('./runtime/createSvaraLifecycle.js').SvaraStuckEvent) => void
+  /** Диагностика на връзката на участник (ред `[svara-link]`, виж createSvaraLobby). */
+  onLink?: (event: import('./createSvaraLobby.js').SvaraLinkEvent) => void
   onAdmission?: (profileId: string) => void
   /** Ролята по profileId — достъпът на всички участници при старт на нов мач. */
   getProfileRole?: (profileId: string) => string | null
