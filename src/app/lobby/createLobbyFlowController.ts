@@ -1,4 +1,7 @@
 import type { HumanTurnTimeoutMs } from '../../../server/src/shared/humanTurnTimeoutOptions'
+import { describePurchaseFailure, resolveDisplayedShopPrice } from './shopPromotionsPricing'
+import { CLOSED_SHOP_BANNER_OFFER_POPUP, type ShopBannerOfferPopupState } from './renderShopBannerOfferPopup'
+import type { ShopPromoCategory } from '../network/createGameServerClient'
 import { isTopicsPersonalEnabled } from '../../../server/src/shared/topicsPersonalFeatureFlag'
 import { isErrorResponseTo, isOtherGameErrorForLudo, LUDO_GAMEPLAY_ACTION_REQUEST_TYPES } from '../network/serverErrorCorrelation'
 import type { AdminSvaraHeldData, AdminSvaraHeldSettleInput, AdminSvaraHeldState } from './adminSvaraHeldPayouts'
@@ -144,6 +147,9 @@ import type {
   GiftItemSnapshot,
   CoinPackageStatus,
   CoinPurchaseSnapshot,
+  ShopBannerOffer,
+  ShopPromotionsSnapshot,
+  ShopPurchaseStartFailure,
   VipPackageSnapshot,
   BundlePackageInput,
   BundlePackageSnapshot,
@@ -746,9 +752,9 @@ export type CreateLobbyFlowControllerOptions = {
   // Backend resolve-ва recipient/eligibility/price canonical (виж
   // coinPurchaseStore/vipPurchaseStore/bundlePurchaseStore.createPendingPurchase);
   // клиентът никога не подава друго освен package identifier + recipient id.
-  onShopPurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onShopPurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; purchases: CoinPurchaseSnapshot[]; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
   >
   onShopPurchaseResume?: (purchaseId: string) => Promise<
     | { ok: true; checkoutUrl: string }
@@ -762,9 +768,9 @@ export type CreateLobbyFlowControllerOptions = {
     | { ok: true; packages: VipPackageSnapshot[] }
     | { ok: false; message: string }
   >
-  onVipPurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onVipPurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
   >
   onBundlePackagesLoad?: () => Promise<
     | { ok: true; packages: BundlePackageSnapshot[] }
@@ -774,9 +780,18 @@ export type CreateLobbyFlowControllerOptions = {
     | { ok: true; purchases: BundlePurchaseSnapshot[] }
     | { ok: false; message: string }
   >
-  onBundlePurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onBundlePurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
+  >
+  // „Празнични оферти“ (Етап 4): публични промоции и банер оферти. Цената е на сървъра;
+  // клиентът потвърждава показаната цена с expectedPriceCents.
+  onShopPromotionsLoad?: () => Promise<ShopPromotionsSnapshot | null>
+  onShopBannerOffersLoad?: () => Promise<ShopBannerOffer[]>
+  onShopBannerOfferShown?: (offerId: string) => void | Promise<void>
+  onShopOfferPurchaseStart?: (offerId: string, expectedPriceCents: number) => Promise<
+    | { ok: true; message: string }
+    | ShopPurchaseStartFailure
   >
   onAdminStatsLoad?: () => Promise<
     | { ok: true; stats: AdminStatsSnapshot }
@@ -1732,6 +1747,8 @@ export type LobbyFlowController = {
   resetToLobby: () => void
   /** Фаза 9 — опит за показване на следващата опашена кампанийна поздравление, ако е безопасен момент (виж isSafeToShowCampaignRewardCongratulations); no-op ако опашката е празна или моментът не е безопасен. Извиква се от main.ts's showLobby() (Белот End Game "затвори" -> лоби). */
   maybeShowCampaignRewardCongratulations: () => void
+  /** „Празнични оферти“ (Етап 4): показва следващия банер, ако е безопасен момент (лоби, не в игра, без друг popup). Троттлиран; no-op без сесия/оферти. */
+  maybeShowShopBannerOffers: () => void
   openTournamentBetaAccessModal: () => void
   showTournamentDetail: (tournamentId: string) => void
   showTournamentInterRoundPendingResult: (
@@ -2298,6 +2315,10 @@ type InternalLobbyFlowState = {
   shopPackages: CoinPackageSnapshot[]
   shopPackagesLoading: boolean
   shopPackagesErrorText: string | null
+  /** „Празнични оферти“ (Етап 4): публичен изглед на намаленията; null = няма/изключено → редовни цени. */
+  shopPromotions: ShopPromotionsSnapshot | null
+  shopBannerOffers: ShopBannerOffer[]
+  shopBannerOfferPopup: ShopBannerOfferPopupState
   shopPurchases: CoinPurchaseSnapshot[]
   shopPurchasesVisible: boolean
   shopPurchasesLoading: boolean
@@ -3186,6 +3207,9 @@ function createInitialState(): InternalLobbyFlowState {
     shopPackages: [],
     shopPackagesLoading: false,
     shopPackagesErrorText: null,
+    shopPromotions: null,
+    shopBannerOffers: [],
+    shopBannerOfferPopup: { ...CLOSED_SHOP_BANNER_OFFER_POPUP },
     shopPurchases: [],
     shopPurchasesVisible: false,
     shopPurchasesLoading: false,
@@ -6582,6 +6606,9 @@ export function createLobbyFlowController(
       shopPackages: state.shopPackages,
       shopPackagesLoading: state.shopPackagesLoading,
       shopPackagesErrorText: state.shopPackagesErrorText,
+      shopPromotions: state.shopPromotions,
+      shopBannerOffers: state.shopBannerOffers,
+      shopBannerOfferPopup: state.shopBannerOfferPopup,
       shopPurchases: state.shopPurchases,
       shopPurchasesVisible: state.shopPurchasesVisible,
       shopPurchasesLoading: state.shopPurchasesLoading,
@@ -7423,6 +7450,10 @@ export function createLobbyFlowController(
       onShopPurchaseClick: (packageId) => {
         openShopPurchaseConfirm(packageId)
       },
+      onShopBannerOfferOpen: (offerId) => openShopBannerOffer(offerId),
+      onShopBannerOfferBuy: (offerId) => { void buyShopBannerOffer(offerId) },
+      onShopBannerOfferBack: () => backShopBannerOffer(),
+      onShopBannerOfferClose: () => closeShopBannerOffer(),
       onShopPurchaseConfirm: () => {
         const dispatch = computeShopPurchaseConfirmDispatch(
           state.shopPurchaseResumeId,
@@ -14348,6 +14379,9 @@ export function createLobbyFlowController(
       return
     }
 
+    // Промоциите се освежават при всяко влизане (кампания може да е стартирала/спряла).
+    void refreshShopPromotions()
+
     if (state.shopPackages.length > 0 && state.shopPackagesErrorText === null) {
       render()
       await Promise.all([loadShopPurchases(), loadVipPackages(true)])
@@ -14482,6 +14516,160 @@ export function createLobbyFlowController(
     }
   }
 
+  // ─── „Празнични оферти“ (Етап 4) ──────────────────────────────────────────
+
+  /** Цената, която се ПОКАЗВА (и се потвърждава с expectedPriceCents): промоционалната, ако има; иначе редовната. */
+  function getShopDisplayedPriceCents(category: ShopPromoCategory, productId: string, regularPriceCents: number, currency: string): number {
+    return resolveDisplayedShopPrice(state.shopPromotions, category, productId, regularPriceCents, currency).effectivePriceCents
+  }
+
+  /** Банер оферти за показване: нов списък + запазване на офертата от отворения popup (сървърът вече може да не я връща — честота). */
+  function mergeShopBannerOffers(next: ShopBannerOffer[]): ShopBannerOffer[] {
+    const openId = state.shopBannerOfferPopup.offerId
+    if (openId === null || next.some((offer) => offer.offerId === openId)) return next
+    const retained = state.shopBannerOffers.find((offer) => offer.offerId === openId)
+    return retained === undefined ? next : [...next, retained]
+  }
+
+  /** Освежава промоциите (и банер офертите за влезлия профил). Грешка/изключено → редовни цени, магазинът работи както досега. */
+  async function refreshShopPromotions(): Promise<void> {
+    if (!options.onShopPromotionsLoad) return
+    const promotions = await options.onShopPromotionsLoad()
+    state.shopPromotions = promotions
+    if ((options.getAuthSession?.() ?? null) !== null && options.onShopBannerOffersLoad) {
+      state.shopBannerOffers = mergeShopBannerOffers(await options.onShopBannerOffersLoad())
+    } else if (state.shopBannerOfferPopup.offerId === null) {
+      state.shopBannerOffers = []
+    }
+    render()
+  }
+
+  /** След 409 price_changed/preview_mode: презарежда промоциите и всички списъци с пакети, за да се види актуалната цена. */
+  async function reloadShopAfterPriceChange(): Promise<void> {
+    await refreshShopPromotions()
+    if (options.onShopPackagesLoad) {
+      const result = await options.onShopPackagesLoad()
+      if (result.ok) {
+        state.shopPackages = result.packages
+        state.shopPackagesErrorText = null
+      }
+    }
+    void loadLobbyPackages()
+    if (state.currentScreen === 'shop') {
+      await Promise.all([loadVipPackages(true), loadBundlePackages(true)])
+    }
+    render()
+  }
+
+  // Банер оферти: показват се само в лобито, веднъж на оферта за зареждане на страницата
+  // (честотата „веднъж/дневно“ допълнително се пази на сървъра).
+  const shownShopBannerOfferIds = new Set<string>()
+  let shopBannerOffersCheckInFlight = false
+  let shopBannerOffersLastCheckAt = 0
+
+  function isSafeToShowShopBannerOffer(): boolean {
+    if (state.shopBannerOfferPopup.offerId !== null) return false
+    if (state.currentScreen !== 'lobby') return false
+    return isSafeToShowCampaignRewardCongratulations()
+  }
+
+  async function maybeShowShopBannerOffers(): Promise<void> {
+    if (shopBannerOffersCheckInFlight) return
+    if ((options.getAuthSession?.() ?? null) === null || !options.onShopBannerOffersLoad) return
+    if (!isSafeToShowShopBannerOffer()) return
+    const nowMs = Date.now()
+    if (nowMs - shopBannerOffersLastCheckAt < 30_000) return
+    shopBannerOffersLastCheckAt = nowMs
+    shopBannerOffersCheckInFlight = true
+    try {
+      const offers = await options.onShopBannerOffersLoad()
+      state.shopBannerOffers = mergeShopBannerOffers(offers)
+      // Моментът е могъл да се промени по време на заявката (игра, друг popup).
+      if (!isSafeToShowShopBannerOffer()) { render(); return }
+      const next = offers.find((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+      if (next === undefined) { render(); return }
+      shownShopBannerOfferIds.add(next.offerId)
+      state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
+      render()
+      // Отчита показване (честота); тиха операция.
+      void options.onShopBannerOfferShown?.(next.offerId)
+    } finally {
+      shopBannerOffersCheckInFlight = false
+    }
+  }
+
+  function openShopBannerOffer(offerId: string): void {
+    if (state.shopBannerOfferPopup.offerId !== offerId || state.shopBannerOfferPopup.busy) return
+    state.shopBannerOfferPopup = { ...state.shopBannerOfferPopup, phase: 'confirm', message: null }
+    render()
+  }
+
+  function backShopBannerOffer(): void {
+    if (state.shopBannerOfferPopup.offerId === null || state.shopBannerOfferPopup.busy) return
+    state.shopBannerOfferPopup = { ...state.shopBannerOfferPopup, phase: 'banner', message: null }
+    render()
+  }
+
+  function closeShopBannerOffer(): void {
+    if (state.shopBannerOfferPopup.busy) return
+    state.shopBannerOfferPopup = { ...CLOSED_SHOP_BANNER_OFFER_POPUP }
+    render()
+  }
+
+  async function buyShopBannerOffer(offerId: string): Promise<void> {
+    const popup = state.shopBannerOfferPopup
+    if (popup.offerId !== offerId || popup.busy || popup.blocked) return
+    const offer = state.shopBannerOffers.find((candidate) => candidate.offerId === offerId)
+    if (offer === undefined) {
+      closeShopBannerOffer()
+      return
+    }
+    // Непубликувана оферта (режим „Преглед“, само за администрацията) НИКОГА не се купува.
+    if (offer.isPreview) {
+      state.shopBannerOfferPopup = { ...popup, message: 'Това е преглед на непубликувана оферта — не може да се купи.' }
+      render()
+      return
+    }
+    if ((options.getAuthSession?.() ?? null) === null) {
+      state.authModalMode = 'cta'
+      state.authErrorText = null
+      render()
+      return
+    }
+    if (!options.onShopOfferPurchaseStart) {
+      state.shopBannerOfferPopup = { ...popup, message: 'Покупките временно не са налични.' }
+      render()
+      return
+    }
+    state.shopBannerOfferPopup = { ...popup, busy: true, message: null }
+    render()
+
+    // expectedPriceCents = показаната цена на офертата (потвърждение; сървърът решава цената).
+    const result = await options.onShopOfferPurchaseStart(offer.offerId, offer.priceCents)
+    const current = state.shopBannerOfferPopup
+    if (current.offerId !== offerId) return
+
+    if (!result.ok) {
+      const handling = describePurchaseFailure(result.code, result.message)
+      if (result.code === 'price_changed' && typeof result.currentPriceCents === 'number') {
+        // Новата цена идва от сървъра; потребителят я вижда и потвърждава отново (не се купува автоматично).
+        const newPrice = result.currentPriceCents
+        state.shopBannerOffers = state.shopBannerOffers.map((candidate) => candidate.offerId === offerId ? { ...candidate, priceCents: newPrice } : candidate)
+        state.shopBannerOfferPopup = { ...current, busy: false, message: handling.message }
+      } else if (result.code === 'offer_unavailable') {
+        state.shopBannerOfferPopup = { ...current, busy: false, blocked: true, message: handling.message }
+      } else {
+        state.shopBannerOfferPopup = { ...current, busy: false, message: handling.message }
+      }
+      render()
+      if (result.code === 'preview_mode') void refreshShopPromotions()
+      return
+    }
+    // Успех: страницата се пренасочва към Stripe; бутонът остава заключен (без двойно натискане).
+    state.shopBannerOfferPopup = { ...current, busy: true, message: result.message }
+    render()
+  }
+
   async function startVipPurchase(packageId: string): Promise<void> {
     if (state.vipPurchaseActionPackageId !== null) {
       return
@@ -14493,17 +14681,28 @@ export function createLobbyFlowController(
       return
     }
 
+    const vipPackage = state.vipPackages.find((item) => item.packageId === packageId)
+    if (vipPackage === undefined) {
+      state.vipPurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    // Потвърждаваме ТОЧНО показаната цена; сървърът определя цената и връща 409 при разминаване.
+    const expectedPriceCents = getShopDisplayedPriceCents('vip', packageId, vipPackage.priceCents, vipPackage.currency)
+
     state.vipPurchaseActionPackageId = packageId
     state.vipPurchaseMessageText = null
     render()
 
-    const result = await options.onVipPurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onVipPurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.vipPurchaseActionPackageId = null
 
     if (!result.ok) {
-      state.vipPurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.vipPurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14606,17 +14805,27 @@ export function createLobbyFlowController(
       return
     }
 
+    const bundlePackage = state.bundlePackages.find((item) => item.packageId === packageId)
+    if (bundlePackage === undefined) {
+      state.bundlePurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    const expectedPriceCents = getShopDisplayedPriceCents('bundle', packageId, bundlePackage.priceCents, bundlePackage.currency)
+
     state.bundlePurchaseActionPackageId = packageId
     state.bundlePurchaseMessageText = null
     render()
 
-    const result = await options.onBundlePurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onBundlePurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.bundlePurchaseActionPackageId = null
 
     if (!result.ok) {
-      state.bundlePurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.bundlePurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14713,18 +14922,32 @@ export function createLobbyFlowController(
       return
     }
 
+    const coinPackage =
+      state.shopPackages.find((item) => item.packageId === packageId) ??
+      state.lobbyPackages.find((item) => item.packageId === packageId)
+    if (coinPackage === undefined) {
+      state.shopPurchaseConfirmPackageId = null
+      state.shopPurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    // Потвърждаваме ТОЧНО показаната цена (промоционална или редовна).
+    const expectedPriceCents = getShopDisplayedPriceCents('coins', packageId, coinPackage.priceCents, coinPackage.currency)
+
     state.shopPurchaseActionPackageId = packageId
     state.shopPurchaseMessageText = null
     render()
 
-    const result = await options.onShopPurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onShopPurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.shopPurchaseActionPackageId = null
     state.shopPurchaseConfirmPackageId = null
 
     if (!result.ok) {
-      state.shopPurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.shopPurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14738,6 +14961,8 @@ export function createLobbyFlowController(
       purchases: state.shopPurchases,
       shopPackages: state.shopPackages,
       lobbyPackages: state.lobbyPackages,
+      // Поръчка, създадена по промоционална цена, остава „актуална“ докато кампанията тече.
+      getEffectivePriceCents: (coinPackage) => getShopDisplayedPriceCents('coins', coinPackage.packageId, coinPackage.priceCents, coinPackage.currency),
     })
 
     if (!result.ok) {
@@ -16760,6 +16985,7 @@ export function createLobbyFlowController(
       return
     }
 
+    void refreshShopPromotions()
     const result = await options.onLobbyPackagesLoad()
     _initPackagesDone = true
     maybeHideInitialOverlay()
@@ -26556,6 +26782,7 @@ export function createLobbyFlowController(
     },
     resetToLobby,
     maybeShowCampaignRewardCongratulations: maybeShowNextCampaignRewardCongratulations,
+    maybeShowShopBannerOffers: () => { void maybeShowShopBannerOffers() },
     openTournamentBetaAccessModal,
     showTournamentDetail,
     showTournamentInterRoundPendingResult,

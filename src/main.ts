@@ -74,6 +74,10 @@ import {
   type BundlePackageStatus,
   type BundlePurchaseSnapshot,
   type BundleCheckoutResponse,
+  type ShopPromotionsSnapshot,
+  type ShopBannerOffer,
+  type ShopOfferPurchaseSnapshot,
+  type ShopPurchaseStartFailure,
   type FriendshipsSnapshot,
   type GameServerClient,
   type LeaderboardsSnapshot,
@@ -223,6 +227,7 @@ import { createVoiceMobileUi, type VoiceMobileUi } from './app/voice/ui/createVo
 import { isInVoice, type VoiceUiSeat } from './app/voice/ui/voiceUiStatus'
 import { setVoiceSpeakingSlotsEnabled } from './app/voice/ui/voiceSpeakingIndicator'
 import type { LudoGameStateSnapshot, LudoRoomSnapshot, RoomSnapshotMessage, SvaraPublicTable } from './app/network/createGameServerClient'
+import { parsePurchaseFailureCode } from './app/lobby/shopPromotionsPricing'
 
 // Общият 3D стил на основните виолетови бутони в светлия мобилен дизайн —
 // веднъж, преди първия рендер (класът се слага само в светлите клонове).
@@ -1292,6 +1297,9 @@ async function loadAuthSession(): Promise<void> {
       lobby.refreshDailyRewardsStatus()
       lobby.refreshSupportUnread()
       startSupportUnreadPolling()
+      // „Празнични оферти“: банер оферта (ако има) — след като останалите popup-и са се показали;
+      // контролерът проверява, че е лоби, не е игра и няма друг popup.
+      window.setTimeout(() => lobby.maybeShowShopBannerOffers(), 2500)
     } else {
       lobby.refreshDailyRewardsStatus()
       stopSupportUnreadPolling()
@@ -2135,9 +2143,44 @@ async function loadShopPurchases(checkoutSessionId?: string): Promise<
   }
 }
 
-async function startShopPurchase(packageId: string, recipientProfileId?: string | null): Promise<
+// „Празнични оферти“ (Етап 4): отказът на платежен маршрут носи код (price_changed,
+// preview_mode, offer_unavailable, checkout_session_not_recorded) и — при price_changed —
+// сумата, която сървърът би таксувал сега. Контролерът решава какво да покаже/обнови.
+function readShopPurchaseFailure(data: unknown, fallbackMessage: string): ShopPurchaseStartFailure {
+  const record = typeof data === 'object' && data !== null ? (data as Record<string, unknown>) : {}
+  const message = typeof record.message === 'string' && record.message.length > 0 ? record.message : fallbackMessage
+  const code = parsePurchaseFailureCode(record.code)
+  const current = typeof record.currentPriceCents === 'number' && Number.isFinite(record.currentPriceCents) ? record.currentPriceCents : undefined
+  return {
+    ok: false,
+    message,
+    ...(code === undefined ? {} : { code }),
+    ...(current === undefined ? {} : { currentPriceCents: current }),
+  }
+}
+
+// expectedPriceCents = ТОЧНО показаната на потребителя цена (потвърждение, не цена):
+// сървърът винаги определя цената сам и връща 409 price_changed при разминаване.
+function buildCheckoutRequestBody(
+  packageId: string,
+  recipientProfileId: string | null | undefined,
+  expectedPriceCents: number | null | undefined,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = { packageId }
+  if (recipientProfileId) body.recipientProfileId = recipientProfileId
+  if (typeof expectedPriceCents === 'number' && Number.isSafeInteger(expectedPriceCents) && expectedPriceCents >= 0) {
+    body.expectedPriceCents = expectedPriceCents
+  }
+  return body
+}
+
+async function startShopPurchase(
+  packageId: string,
+  recipientProfileId?: string | null,
+  expectedPriceCents?: number | null,
+): Promise<
   | { ok: true; purchases: CoinPurchaseSnapshot[]; message: string }
-  | { ok: false; message: string }
+  | ShopPurchaseStartFailure
 > {
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/shop/checkout`, {
@@ -2148,25 +2191,14 @@ async function startShopPurchase(packageId: string, recipientProfileId?: string 
       credentials: 'include',
       // "Подари авоари" (§25 в брифа) — recipientProfileId се подава САМО в
       // gift mode; сървърът resolve-ва canonical recipient/eligibility,
-      // клиентът никога не подава display name/price/coins.
-      body: JSON.stringify(
-        recipientProfileId ? { packageId, recipientProfileId } : { packageId },
-      ),
+      // клиентът никога не подава display name/price/coins. expectedPriceCents
+      // е само потвърждение на показаната цена.
+      body: JSON.stringify(buildCheckoutRequestBody(packageId, recipientProfileId, expectedPriceCents)),
     })
     const data = (await response.json()) as CoinCheckoutResponse
 
-    if (!response.ok) {
-      return {
-        ok: false,
-        message: data.ok ? 'Stripe плащането не беше стартирано.' : data.message,
-      }
-    }
-
-    if (!data.ok) {
-      return {
-        ok: false,
-        message: data.message,
-      }
+    if (!response.ok || !data.ok) {
+      return readShopPurchaseFailure(data, 'Stripe плащането не беше стартирано.')
     }
 
     window.location.assign(data.checkoutUrl)
@@ -2246,9 +2278,13 @@ async function loadVipPurchases(): Promise<
   }
 }
 
-async function startVipPurchase(packageId: string, recipientProfileId?: string | null): Promise<
+async function startVipPurchase(
+  packageId: string,
+  recipientProfileId?: string | null,
+  expectedPriceCents?: number | null,
+): Promise<
   | { ok: true; message: string }
-  | { ok: false; message: string }
+  | ShopPurchaseStartFailure
 > {
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/vip/checkout`, {
@@ -2257,17 +2293,12 @@ async function startVipPurchase(packageId: string, recipientProfileId?: string |
         'Content-Type': 'application/json',
       },
       credentials: 'include',
-      body: JSON.stringify(
-        recipientProfileId ? { packageId, recipientProfileId } : { packageId },
-      ),
+      body: JSON.stringify(buildCheckoutRequestBody(packageId, recipientProfileId, expectedPriceCents)),
     })
     const data = (await response.json()) as VipCheckoutResponse
 
     if (!response.ok || !data.ok || !data.checkoutUrl) {
-      return {
-        ok: false,
-        message: data.message ?? 'Stripe плащането не беше стартирано.',
-      }
+      return readShopPurchaseFailure(data, 'Stripe плащането не беше стартирано.')
     }
 
     window.location.assign(data.checkoutUrl)
@@ -2344,9 +2375,13 @@ async function loadBundlePurchases(checkoutSessionId?: string): Promise<
   }
 }
 
-async function startBundlePurchase(packageId: string, recipientProfileId?: string | null): Promise<
+async function startBundlePurchase(
+  packageId: string,
+  recipientProfileId?: string | null,
+  expectedPriceCents?: number | null,
+): Promise<
   | { ok: true; message: string }
-  | { ok: false; message: string }
+  | ShopPurchaseStartFailure
 > {
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/shop/bundle-checkout`, {
@@ -2355,17 +2390,12 @@ async function startBundlePurchase(packageId: string, recipientProfileId?: strin
         'Content-Type': 'application/json',
       },
       credentials: 'include',
-      body: JSON.stringify(
-        recipientProfileId ? { packageId, recipientProfileId } : { packageId },
-      ),
+      body: JSON.stringify(buildCheckoutRequestBody(packageId, recipientProfileId, expectedPriceCents)),
     })
     const data = (await response.json()) as BundleCheckoutResponse
 
     if (!response.ok || !data.ok || !data.checkoutUrl) {
-      return {
-        ok: false,
-        message: !data.ok ? data.message : 'Stripe плащането не беше стартирано.',
-      }
+      return readShopPurchaseFailure(data, 'Stripe плащането не беше стартирано.')
     }
 
     window.location.assign(data.checkoutUrl)
@@ -2379,6 +2409,89 @@ async function startBundlePurchase(packageId: string, recipientProfileId?: strin
       ok: false,
       message: 'Няма връзка със сървъра за Stripe плащане.',
     }
+  }
+}
+
+// ─── „Празнични оферти“ (Етап 4): промоции, банер оферти, покупка на оферта ───
+
+// Относителният URL на изображението от сървъра става абсолютен (API базата).
+function absolutizePromoImageUrl(url: string | null): string | null {
+  if (url === null) return null
+  return /^https?:/i.test(url) ? url : `${getApiBaseUrl()}${url}`
+}
+
+// Публичен изглед на намаленията. Без промоции / изключена функция / грешка
+// → null: магазинът работи както досега (редовни цени).
+async function loadShopPromotions(): Promise<ShopPromotionsSnapshot | null> {
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/shop/promotions`, { method: 'GET', credentials: 'include', cache: 'no-store' })
+    const data = (await response.json()) as { ok?: boolean; enabled?: boolean; discount?: ShopPromotionsSnapshot['discount'] }
+    if (!response.ok || data.ok !== true || typeof data.enabled !== 'boolean') return null
+    const discount = data.discount ?? null
+    return {
+      enabled: data.enabled,
+      discount: discount === null ? null : { ...discount, imageUrl: absolutizePromoImageUrl(discount.imageUrl) },
+    }
+  } catch {
+    return null
+  }
+}
+
+async function loadShopBannerOffers(): Promise<ShopBannerOffer[]> {
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/shop/promotions/banner-offers`, { method: 'GET', credentials: 'include', cache: 'no-store' })
+    const data = (await response.json()) as { ok?: boolean; offers?: ShopBannerOffer[] }
+    if (!response.ok || data.ok !== true || !Array.isArray(data.offers)) return []
+    return data.offers.map((offer) => ({ ...offer, imageUrl: absolutizePromoImageUrl(offer.imageUrl) ?? offer.imageUrl }))
+  } catch {
+    return []
+  }
+}
+
+// Отчита показване (честота: веднъж за профил / дневно). Тиха операция — грешка не пречи.
+async function recordShopBannerOfferShown(offerId: string): Promise<void> {
+  try {
+    await fetch(`${getApiBaseUrl()}/api/shop/promotions/banner-offers/${encodeURIComponent(offerId)}/shown`, { method: 'POST', credentials: 'include' })
+  } catch {
+    // Показването е само за честотата; никога не блокира лобито.
+  }
+}
+
+async function startShopOfferPurchase(
+  offerId: string,
+  expectedPriceCents: number,
+): Promise<{ ok: true; message: string } | ShopPurchaseStartFailure> {
+  try {
+    const response = await fetch(`${getApiBaseUrl()}/api/shop/offer-checkout`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({ offerId, expectedPriceCents }),
+    })
+    const data = (await response.json()) as { ok?: boolean; checkoutUrl?: string }
+    if (!response.ok || data.ok !== true || typeof data.checkoutUrl !== 'string' || data.checkoutUrl.length === 0) {
+      return readShopPurchaseFailure(data, 'Stripe плащането не беше стартирано.')
+    }
+    window.location.assign(data.checkoutUrl)
+    return { ok: true, message: 'Пренасочване към Stripe Checkout...' }
+  } catch {
+    return { ok: false, message: 'Няма връзка със сървъра за Stripe плащане.' }
+  }
+}
+
+async function loadShopOfferPurchases(checkoutSessionId?: string): Promise<
+  | { ok: true; purchases: ShopOfferPurchaseSnapshot[] }
+  | { ok: false; message: string }
+> {
+  try {
+    const response = await fetch(`${getApiBaseUrl()}${withCheckoutSessionQuery('/api/shop/offer-purchases', checkoutSessionId)}`, { method: 'GET', credentials: 'include' })
+    const data = (await response.json()) as { ok?: boolean; purchases?: ShopOfferPurchaseSnapshot[]; message?: string }
+    if (!response.ok || data.ok !== true || !Array.isArray(data.purchases)) {
+      return { ok: false, message: data.message ?? 'Историята на офертите не беше заредена.' }
+    }
+    return { ok: true, purchases: data.purchases }
+  } catch {
+    return { ok: false, message: 'Няма връзка със сървъра за покупки на оферти.' }
   }
 }
 
@@ -2646,6 +2759,31 @@ async function waitForPaidBundlePurchase(
   return null
 }
 
+// Mirror на waitForPaidBundlePurchase — полира /api/shop/offer-purchases. Success redirect URL-ът е
+// СПОДЕЛЕН за всички продукти, затова оферта се разпознава по точна сесия (providerCheckoutSessionId).
+async function waitForPaidOfferPurchase(
+  checkoutSessionId: string,
+): Promise<ShopOfferPurchaseSnapshot | null> {
+  const normalizedSessionId = checkoutSessionId.trim()
+  if (!normalizedSessionId) return null
+
+  const startedAt = Date.now()
+  const timeoutMs = 8500
+
+  while (Date.now() - startedAt <= timeoutMs) {
+    const result = await loadShopOfferPurchases(normalizedSessionId)
+
+    if (result.ok) {
+      const purchase = result.purchases.find((item) => item.providerCheckoutSessionId === normalizedSessionId)
+      if (purchase?.status === 'paid') return purchase
+    }
+
+    await delay(700)
+  }
+
+  return null
+}
+
 function formatVipActiveUntilLabel(activeUntilIso: string): string | null {
   const parsed = new Date(activeUntilIso)
   if (!Number.isFinite(parsed.getTime())) return null
@@ -2703,6 +2841,13 @@ async function showVipPurchaseSuccessMessage(purchase: VipPurchaseSnapshot): Pro
 // handleStripePaymentSuccessReturn). title/yellowCoinsAmount/vipDays идват
 // изцяло от settled BundlePurchaseSnapshot (webhook-fulfilled ledger row) —
 // никога от current package config/URL.
+// Банер оферта: съдържанието идва от settled ledger snapshot (никога от текущата оферта).
+function showOfferPurchaseSuccessMessage(purchase: ShopOfferPurchaseSnapshot): void {
+  if (purchase.vipDays > 0) lobby.invalidateOwnVipStatus()
+  playVipPurchaseConfirmedSound()
+  lobby.showBundlePurchaseSuccessPopup(purchase.offerName, purchase.yellowCoinsAmount, purchase.vipDays)
+}
+
 function showBundlePurchaseSuccessMessage(purchase: BundlePurchaseSnapshot): void {
   // Bundle credit-ва VIP тоже (27+30=57 extend семантика) — own VIP status
   // трябва да се invalidate-не, mirror на showVipPurchaseSuccessMessage,
@@ -2755,11 +2900,12 @@ async function handleStripePaymentSuccessReturn(checkoutSessionId: string | null
     | { kind: 'coin'; purchase: CoinPurchaseSnapshot }
     | { kind: 'vip'; purchase: VipPurchaseSnapshot }
     | { kind: 'bundle'; purchase: BundlePurchaseSnapshot }
+    | { kind: 'offer'; purchase: ShopOfferPurchaseSnapshot }
 
   const resolved = await new Promise<ResolvedPurchase | null>((resolvePromise) => {
     let settled = false
     let nullCount = 0
-    const pollerCount = 3
+    const pollerCount = 4
 
     const settleOnce = (value: ResolvedPurchase | null): void => {
       if (settled) return
@@ -2793,6 +2939,15 @@ async function handleStripePaymentSuccessReturn(checkoutSessionId: string | null
       nullCount += 1
       if (nullCount === pollerCount) settleOnce(null)
     })
+
+    waitForPaidOfferPurchase(normalizedSessionId).then((purchase) => {
+      if (purchase !== null) {
+        settleOnce({ kind: 'offer', purchase })
+        return
+      }
+      nullCount += 1
+      if (nullCount === pollerCount) settleOnce(null)
+    })
   })
 
   if (resolved === null) {
@@ -2813,6 +2968,12 @@ async function handleStripePaymentSuccessReturn(checkoutSessionId: string | null
 
   await loadAuthSession()
   lobby.resetToLobby()
+
+  // Банер оферта (Празнични оферти): само за купувача, без подаръци — собствен success popup.
+  if (resolved.kind === 'offer') {
+    showOfferPurchaseSuccessMessage(resolved.purchase)
+    return
+  }
 
   // "Подари авоари" (§3 в брифа) — унифициран payer success modal за
   // трите продукта, САМО за gift покупки (payerSuccessText != null,
@@ -8010,14 +8171,18 @@ lobby = createLobbyFlowController({
   onLobbyPackagesLoad: () => loadLobbyPackages(),
   onShopPackagesLoad: () => loadShopPackages(),
   onShopPurchasesLoad: () => loadShopPurchases(),
-  onShopPurchaseStart: (packageId, recipientProfileId) => startShopPurchase(packageId, recipientProfileId),
+  onShopPurchaseStart: (packageId, recipientProfileId, expectedPriceCents) => startShopPurchase(packageId, recipientProfileId, expectedPriceCents),
   onShopPurchaseResume: (purchaseId) => resumeShopPurchase(purchaseId),
   onShopPurchaseHide: (purchaseId) => hideShopPurchase(purchaseId),
   onVipPackagesLoad: () => loadVipPackages(),
-  onVipPurchaseStart: (packageId, recipientProfileId) => startVipPurchase(packageId, recipientProfileId),
+  onVipPurchaseStart: (packageId, recipientProfileId, expectedPriceCents) => startVipPurchase(packageId, recipientProfileId, expectedPriceCents),
   onBundlePackagesLoad: () => loadBundlePackages(),
   onBundlePurchasesLoad: () => loadBundlePurchases(),
-  onBundlePurchaseStart: (packageId, recipientProfileId) => startBundlePurchase(packageId, recipientProfileId),
+  onBundlePurchaseStart: (packageId, recipientProfileId, expectedPriceCents) => startBundlePurchase(packageId, recipientProfileId, expectedPriceCents),
+  onShopPromotionsLoad: () => loadShopPromotions(),
+  onShopBannerOffersLoad: () => loadShopBannerOffers(),
+  onShopBannerOfferShown: (offerId) => recordShopBannerOfferShown(offerId),
+  onShopOfferPurchaseStart: (offerId, expectedPriceCents) => startShopOfferPurchase(offerId, expectedPriceCents),
   onAdminDailyRewardsLoad: () => loadAdminDailyRewards(),
   onAdminDailyRewardAdd: (amount) => addAdminDailyReward(amount),
   onAdminDailyRewardRemove: (tierId) => removeAdminDailyReward(tierId),

@@ -170,6 +170,15 @@ function resolveConversationNameColor(
 import { renderGuestTrialPopup, attachGuestTrialPopupEventListeners, type GuestTrialPopupState } from './renderGuestTrialPopup'
 import { renderRegistrationVerificationPopup, attachRegistrationVerificationPopupEventListeners, type RegistrationVerificationPopupState } from './renderRegistrationVerificationPopup'
 import { renderVipPurchaseSuccessPopup, attachVipPurchaseSuccessPopupEventListeners, type VipPurchaseSuccessPopupState } from './renderVipPurchaseSuccessPopup'
+import { renderShopPriceInner, renderShopPromoHeader, renderShopPreviewNotice, type ShopPromoTone } from './renderShopPromotions'
+import { isShopPreviewActive, resolveDisplayedShopPrice } from './shopPromotionsPricing'
+import {
+  renderShopBannerOfferPopup,
+  attachShopBannerOfferPopupEventListeners,
+  CLOSED_SHOP_BANNER_OFFER_POPUP,
+  type ShopBannerOfferPopupState,
+} from './renderShopBannerOfferPopup'
+import type { ShopBannerOffer, ShopPromoCategory, ShopPromotionsSnapshot } from '../network/createGameServerClient'
 import { renderCampaignRewardCongratulationsPopup, attachCampaignRewardCongratulationsPopupEventListeners, type CampaignRewardCongratulationsGroup } from '../../ui/overlays/renderCampaignRewardCongratulationsPopup'
 import { renderGuestLockedStakePopup, attachGuestLockedStakePopupEventListeners, type GuestLockedStakePopupState } from './renderGuestLockedStakePopup'
 import { renderLevelLockedStakePopup, attachLevelLockedStakePopupEventListeners, type LevelLockedStakePopupState } from './renderLevelLockedStakePopup'
@@ -795,6 +804,11 @@ export type LobbyScreenState = {
   shopPackages: CoinPackageSnapshot[]
   shopPackagesLoading: boolean
   shopPackagesErrorText: string | null
+  /** „Празнични оферти“ (Етап 4): публичен изглед на намаленията (null = няма/изключено → редовни цени). */
+  shopPromotions: ShopPromotionsSnapshot | null
+  /** Банер оферти за профила (само за показване; цената и наградата са на сървъра). */
+  shopBannerOffers: ShopBannerOffer[]
+  shopBannerOfferPopup: ShopBannerOfferPopupState
   shopPurchases: CoinPurchaseSnapshot[]
   shopPurchasesVisible: boolean
   shopPurchasesLoading: boolean
@@ -1345,6 +1359,11 @@ export type RenderLobbyScreenOptions = {
   onShopClick: () => void
   onGamesClick: () => void
   onShopPurchaseClick: (packageId: string) => void
+  /** „Празнични оферти“ (Етап 4) — банер popup: отваря потвърждение / купува / назад / затваря. */
+  onShopBannerOfferOpen?: (offerId: string) => void
+  onShopBannerOfferBuy?: (offerId: string) => void
+  onShopBannerOfferBack?: () => void
+  onShopBannerOfferClose?: () => void
   onShopPurchaseConfirm: () => void
   onShopPurchaseCancel: () => void
   onShopPurchaseResumePay: (purchaseId: string) => void
@@ -3053,6 +3072,31 @@ function renderLevelBadge(level: number | null | undefined, size: 'sm' | 'md' = 
   return `<div style="position:absolute;right:4px;bottom:4px;min-width:${sz};height:${sz};border-radius:999px;background:#000000;display:flex;align-items:center;justify-content:center;padding:0 3px;line-height:1;z-index:1;color:#ffffff;font-size:${fs};font-weight:700;">${Math.trunc(level)}</div>`
 }
 
+/**
+ * Цената на пакет за показване: БЕЗ намаление — същият текст като преди; С намаление —
+ * стара цена (избледняла, червена зачертаваща линия) + нова цена. Цената, която се
+ * таксува, е само на сървъра; тук се показва и после се потвърждава (expectedPriceCents).
+ */
+function shopPriceHtml(
+  promotions: ShopPromotionsSnapshot | null | undefined,
+  category: ShopPromoCategory,
+  productId: string,
+  priceCents: number,
+  currency: string,
+  tone: ShopPromoTone = 'dark',
+): string {
+  return renderShopPriceInner(resolveDisplayedShopPrice(promotions ?? null, category, productId, priceCents, currency), tone)
+}
+
+/** Заглавен блок на магазина (общо квадратно изображение + бележка за „Преглед“). Празен без кампания. */
+function renderShopPromoBlock(state: LobbyScreenState, tone: ShopPromoTone): string {
+  const header = renderShopPromoHeader(state.shopPromotions ?? null, tone)
+  const previewNotice = state.shopPromotions?.discount?.isPreview === true
+    ? ''
+    : renderShopPreviewNotice(isShopPreviewActive(state.shopPromotions ?? null, state.shopBannerOffers ?? []), tone)
+  return header === '' && previewNotice === '' ? '' : `<div data-shop-promo-block="1" style="display:grid;gap:10px;">${header}${previewNotice}</div>`
+}
+
 function formatPackagePrice(priceCents: number, currency: string): string {
   return new Intl.NumberFormat('bg-BG', {
     style: 'currency',
@@ -3142,7 +3186,7 @@ export function renderShopPurchaseConfirmModal(state: LobbyScreenState, light = 
   if (!coinPackage) return ''
 
   const isProcessing = state.shopPurchaseActionPackageId === packageId
-  const priceLabel = formatPackagePrice(coinPackage.priceCents, coinPackage.currency)
+  const priceHtml = shopPriceHtml(state.shopPromotions, 'coins', packageId, coinPackage.priceCents, coinPackage.currency, light ? 'light' : 'dark')
   // "Подари авоари" (§26/§27 в брифа) — checkout потвърждението трябва
   // недвусмислено да покаже "за <recipient>", не "Крайна цена" общо.
   // displayName е preview (§12 — НЕ authoritative), backend валидира отново
@@ -3183,7 +3227,7 @@ export function renderShopPurchaseConfirmModal(state: LobbyScreenState, light = 
             <div style="display:grid;gap:5px;min-width:0;">
               <div style="font-size:11.5px;font-weight:800;color:#667085;text-transform:uppercase;letter-spacing:0.06em;overflow-wrap:anywhere;">${escapeHtml(coinPackage.title)}</div>
               <div style="font-size:19px;font-weight:800;color:#17233C;line-height:1.2;overflow-wrap:anywhere;">${formatAmount(coinPackage.yellowCoinsAmount)} жълтици${isGiftCheckout ? ` за ${recipientHtml}` : ''}</div>
-              <div style="font-size:15px;font-weight:700;color:#111827;">Цена: ${escapeHtml(priceLabel)}</div>
+              <div style="font-size:15px;font-weight:700;color:#111827;">Цена: ${priceHtml}</div>
             </div>
           </div>
 
@@ -3234,7 +3278,7 @@ export function renderShopPurchaseConfirmModal(state: LobbyScreenState, light = 
             <div style="display:grid;gap:7px;min-width:0;">
               <div style="font-size:12px;font-weight:900;color:rgba(255,255,255,0.48);text-transform:uppercase;letter-spacing:0.08em;">${escapeHtml(coinPackage.title)}</div>
               <div style="font-size:24px;font-weight:900;color:#d4a520;line-height:1;">${formatAmount(coinPackage.yellowCoinsAmount)} жълтици${isGiftCheckout ? ` за ${escapeHtml(giftRecipientLabel)}` : ''}</div>
-              <div style="font-size:16px;font-weight:900;color:#ffffff;">Цена: ${escapeHtml(priceLabel)}</div>
+              <div style="font-size:16px;font-weight:900;color:#ffffff;">Цена: ${priceHtml}</div>
             </div>
           </div>
 
@@ -6482,6 +6526,7 @@ export function renderBottomSection(
   hasUnclaimedDailyReward = false,
   useMobileLayout = false,
   privateRoomsCount = 0,
+  promotions: ShopPromotionsSnapshot | null = null,
 ): string {
   const footerDecorHtml = useMobileLayout
     ? ''
@@ -6509,7 +6554,7 @@ export function renderBottomSection(
       <div style="display:flex; flex-direction:column; justify-content:center; align-items:flex-start; min-width:0; container-type:inline-size;">
         ${renderLobbyOfferAmountRow(pkg, { maxPx: 21, minPx: 12, coinIconPx: 20, gapPx: 5, fontWeight: 800 })}
         <div style="font-size:16px; line-height:1; font-weight:400; color:#ffffff; margin-top:6px; margin-bottom:7px; white-space:nowrap;">
-          ${escapeHtml(formatPackagePrice(pkg.priceCents, pkg.currency))}
+          ${shopPriceHtml(promotions, 'coins', pkg.packageId, pkg.priceCents, pkg.currency)}
         </div>
         <button data-lobby-buy-coins-button="1" data-lobby-buy-coins-package="${escapeHtml(pkg.packageId)}" data-lobby-buy-coins-logged="${isLoggedIn ? '1' : '0'}" style="
           background:linear-gradient(135deg, #f4c95b 0%, #c98f13 100%);
@@ -7184,7 +7229,7 @@ function renderMobileStakeSection(
   `
 }
 
-export function renderMobileOffersSection(lobbyPackages: CoinPackageSnapshot[], isLoggedIn: boolean): string {
+export function renderMobileOffersSection(lobbyPackages: CoinPackageSnapshot[], isLoggedIn: boolean, promotions: ShopPromotionsSnapshot | null = null): string {
   if (lobbyPackages.length === 0) return ''
 
   const cards = lobbyPackages.map((pkg, index) => {
@@ -7208,7 +7253,7 @@ export function renderMobileOffersSection(lobbyPackages: CoinPackageSnapshot[], 
         <div style="min-width:0;container-type:inline-size;">
           ${renderLobbyOfferAmountRow(pkg, { maxPx: 21, minPx: 12, coinIconPx: 20, gapPx: 6, fontWeight: 900 })}
           <div style="margin-top:5px;font-size:14px;font-weight:800;color:#ffffff;white-space:nowrap;">
-            ${escapeHtml(formatPackagePrice(pkg.priceCents, pkg.currency))}
+            ${shopPriceHtml(promotions, 'coins', pkg.packageId, pkg.priceCents, pkg.currency)}
           </div>
           <button type="button" data-lobby-buy-coins-package="${escapeHtml(pkg.packageId)}" data-lobby-buy-coins-logged="${isLoggedIn ? '1' : '0'}" style="
             margin-top:10px;height:34px;padding:0 12px;border:0;border-radius:7px;
@@ -8817,7 +8862,8 @@ function renderMobileLeaderboardsDirectory(state: LobbyScreenState, light = fals
 
 export function renderMobileShopPanel(state: LobbyScreenState): string {
   const isLoggedIn = state.profile.profileId !== null
-  const tabBarHtml = `<div style="padding:12px 12px 0;">${renderShopTabBar(state.shopActiveTab)}</div>`
+  const promoBlockHtml = renderShopPromoBlock(state, 'dark')
+  const tabBarHtml = `<div style="padding:12px 12px 0;">${renderShopTabBar(state.shopActiveTab)}</div>${promoBlockHtml === '' ? '' : `<div style="padding:12px 12px 0;">${promoBlockHtml}</div>`}`
 
   if (state.shopActiveTab === 'vip') {
     const maxDays = state.vipPackages.reduce((max, current) => Math.max(max, current.days), 0)
@@ -8850,7 +8896,7 @@ export function renderMobileShopPanel(state: LobbyScreenState): string {
                   <div style="width:100%;padding:0 16px 18px;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;">
                     ${renderCampaignPackageUnitsBadge(vipPackage.packageId, 22) ? `<div data-shop-campaign-units-row="1" style="margin:2px 0 10px;font-size:20px;line-height:1;margin-left:-6px;">${renderCampaignPackageUnitsBadge(vipPackage.packageId, 22)}</div>` : ''}
                     <div style="width:100%;height:1px;background:rgba(212,165,32,0.20);"></div>
-                    <div style="margin-top:12px;font-size:24px;font-weight:900;color:#d4a520;white-space:nowrap;">${escapeHtml(formatPackagePrice(vipPackage.priceCents, vipPackage.currency))}</div>
+                    <div style="margin-top:12px;font-size:24px;font-weight:900;color:#d4a520;white-space:nowrap;">${shopPriceHtml(state.shopPromotions, 'vip', vipPackage.packageId, vipPackage.priceCents, vipPackage.currency)}</div>
                     <button
                       type="button"
                       data-vip-purchase-package="${escapeHtml(vipPackage.packageId)}"
@@ -8933,7 +8979,7 @@ export function renderMobileShopPanel(state: LobbyScreenState): string {
 
                 <div style="position:relative;width:190px;max-width:100%;aspect-ratio:900/290;margin-top:12px;">
                   <img src="${escapeHtml(PRICE_BRUSH_ASSET_URL)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;" loading="lazy">
-                  <div style="position:relative;z-index:1;display:flex;align-items:center;justify-content:center;width:100%;height:100%;font-size:25px;font-weight:900;color:#241300;white-space:nowrap;">${escapeHtml(formatPackagePrice(bundlePackage.priceCents, bundlePackage.currency))}</div>
+                  <div style="position:relative;z-index:1;display:flex;align-items:center;justify-content:center;width:100%;height:100%;font-size:25px;font-weight:900;color:#241300;white-space:nowrap;">${shopPriceHtml(state.shopPromotions, 'bundle', bundlePackage.packageId, bundlePackage.priceCents, bundlePackage.currency, 'brush')}</div>
                 </div>
 
                 <button
@@ -8984,7 +9030,7 @@ export function renderMobileShopPanel(state: LobbyScreenState): string {
               <div style="font-size:12px;font-weight:900;color:rgba(255,255,255,0.48);text-transform:uppercase;">${escapeHtml(coinPackage.title)}</div>
               <div style="margin-top:4px;font-size:22px;font-weight:900;color:#d4a520;display:flex;align-items:center;flex-wrap:wrap;row-gap:4px;">${formatAmount(coinPackage.yellowCoinsAmount)}${renderCampaignPackageUnitsBadge(coinPackage.packageKey, 22)}</div>
               <div style="margin-top:4px;font-size:14px;font-weight:900;color:#ffffff;white-space:nowrap;">
-                ${escapeHtml(formatPackagePrice(coinPackage.priceCents, coinPackage.currency))}
+                ${shopPriceHtml(state.shopPromotions, 'coins', coinPackage.packageId, coinPackage.priceCents, coinPackage.currency)}
               </div>
               <button type="button" data-lobby-shop-package="${escapeHtml(coinPackage.packageId)}" ${isPurchasing ? 'disabled' : ''} style="margin-top:10px;height:38px;width:100%;border:0;border-radius:8px;background:linear-gradient(180deg,#f4c95b 0%,#c98f13 100%);color:#080808;font-size:13px;font-weight:900;opacity:${isPurchasing ? '0.62' : '1'};">${isPurchasing ? 'Зарежда...' : isLoggedIn ? 'Купи' : 'Влез за покупка'}</button>
             </div>
@@ -9063,11 +9109,12 @@ function renderGuestShopPriceRow(
   kind: 'coins' | 'vip' | 'bundle',
   packageId: string,
   purchase: { isPurchasing: boolean } | null = null,
+  promotions: ShopPromotionsSnapshot | null = null,
 ): string {
   const buttonStyle = `${guestLobbyPlayButtonStyle()}width:auto;height:38px;flex:0 0 auto;padding:0 16px;font-size:14px;`
   return `
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;">
-      <span style="color:${GUEST_LOBBY_VIOLET};font-size:17px;font-weight:900;white-space:nowrap;">${escapeHtml(formatPackagePrice(priceCents, currency))}</span>
+      <span style="color:${GUEST_LOBBY_VIOLET};font-size:17px;font-weight:900;white-space:nowrap;">${shopPriceHtml(promotions, kind, packageId, priceCents, currency, 'light')}</span>
       ${purchase
         ? `<button type="button" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" ${MEMBER_SHOP_PURCHASE_ATTRIBUTE[kind]}="${escapeHtml(packageId)}" ${purchase.isPurchasing ? 'disabled' : ''} style="${buttonStyle}min-width:84px;opacity:${purchase.isPurchasing ? '0.62' : '1'};">${purchase.isPurchasing ? 'Зарежда...' : 'Купи'}</button>`
         : `<button type="button" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" data-lobby-guest-auth-gate="1" data-lobby-guest-shop-buy="${kind}" data-lobby-guest-shop-package="${escapeHtml(packageId)}" style="${buttonStyle}">Влез за покупка</button>`}
@@ -9153,6 +9200,7 @@ function renderGuestMobileShopPanel(state: LobbyScreenState): string {
     </section>
     ${giftLabel && state.shopGiftRecipientErrorText ? renderGuestShopMessage(state.shopGiftRecipientErrorText, 'error') : ''}
     ${renderGuestShopTabBar(state.shopActiveTab)}
+    ${renderShopPromoBlock(state, 'light')}
   `
   const notice = (text: string | null): string => text ? renderGuestShopMessage(text) : ''
   const list = (cards: string): string => `<section data-lobby-guest-shop-list="${state.shopActiveTab}" style="padding:14px 0 4px;display:grid;gap:12px;">${cards}</section>`
@@ -9169,7 +9217,7 @@ function renderGuestMobileShopPanel(state: LobbyScreenState): string {
           <div style="min-width:0;">
             <div style="color:${GUEST_SHOP_TITLE};font-size:16px;font-weight:900;line-height:1.2;">${escapeHtml(vipPackage.title)}</div>
             ${units ? `<div data-shop-campaign-units-row="1" style="margin-top:6px;display:flex;margin-left:-6px;">${units}</div>` : ''}
-            ${renderGuestShopPriceRow(vipPackage.priceCents, vipPackage.currency, 'vip', vipPackage.packageId, purchase(state.vipPurchaseActionPackageId === vipPackage.packageId))}
+            ${renderGuestShopPriceRow(vipPackage.priceCents, vipPackage.currency, 'vip', vipPackage.packageId, purchase(state.vipPurchaseActionPackageId === vipPackage.packageId), state.shopPromotions ?? null)}
           </div>
         </article>
       `
@@ -9189,7 +9237,7 @@ function renderGuestMobileShopPanel(state: LobbyScreenState): string {
           <div style="margin-top:6px;">${renderGuestShopCoinsAmount(bundlePackage.yellowCoinsAmount, bundlePackage.packageKey)}</div>
           <span style="display:inline-block;margin-top:6px;border-radius:999px;background:#F1ECFF;color:${GUEST_LOBBY_VIOLET};padding:4px 10px;font-size:12px;font-weight:800;">+ ${bundlePackage.vipDays} дни VIP</span>
           ${bundlePackage.description ? `<div style="margin-top:8px;color:${GUEST_SHOP_MUTED};font-size:12px;font-weight:600;line-height:1.4;">${escapeHtml(bundlePackage.description)}</div>` : ''}
-          ${renderGuestShopPriceRow(bundlePackage.priceCents, bundlePackage.currency, 'bundle', bundlePackage.packageId, purchase(state.bundlePurchaseActionPackageId === bundlePackage.packageId))}
+          ${renderGuestShopPriceRow(bundlePackage.priceCents, bundlePackage.currency, 'bundle', bundlePackage.packageId, purchase(state.bundlePurchaseActionPackageId === bundlePackage.packageId), state.shopPromotions ?? null)}
         </div>
       </article>
     `).join(''))}${bundleHistory}`
@@ -9206,7 +9254,7 @@ function renderGuestMobileShopPanel(state: LobbyScreenState): string {
       <div style="min-width:0;">
         <div style="color:${GUEST_SHOP_MUTED};font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:0.02em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(coinPackage.title)}</div>
         <div style="margin-top:4px;">${renderGuestShopCoinsAmount(coinPackage.yellowCoinsAmount, coinPackage.packageKey)}</div>
-        ${renderGuestShopPriceRow(coinPackage.priceCents, coinPackage.currency, 'coins', coinPackage.packageId, purchase(state.shopPurchaseActionPackageId === coinPackage.packageId))}
+        ${renderGuestShopPriceRow(coinPackage.priceCents, coinPackage.currency, 'coins', coinPackage.packageId, purchase(state.shopPurchaseActionPackageId === coinPackage.packageId), state.shopPromotions ?? null)}
       </div>
     </article>
   `).join(''))}${coinsHistory}`
@@ -9934,7 +9982,7 @@ function renderMobileLobbyScreenContent(
         : renderMobileGuestCard(state.signupBonusYellowCoins ?? 0)}
       ${renderMobileLobbyChatSection(state)}
       ${renderMobileStakeSection(state.selectedStake, canStartSearch, state.isSearching, state.matchRooms, state.profile.level ?? 1, state.matchRoomsLoading, state.profile.profileId === null)}
-      ${renderMobileOffersSection(state.lobbyPackages, state.profile.profileId !== null)}
+      ${renderMobileOffersSection(state.lobbyPackages, state.profile.profileId !== null, state.shopPromotions ?? null)}
       ${renderMobileQuickActions(state.dailyMissionsUnclaimedCount, getUnclaimedDailyRewardsBadgeCount(state) > 0, getPrivateRoomsBadgeCount(state.privateRooms))}
     </main>
   `
@@ -11336,7 +11384,7 @@ function renderVipShopPanel(state: LobbyScreenState): string {
               ${renderCampaignPackageUnitsBadge(vipPackage.packageId, 26) ? `<div data-shop-campaign-units-row="1" style="margin:2px 0 12px;font-size:22px;line-height:1;margin-left:-6px;">${renderCampaignPackageUnitsBadge(vipPackage.packageId, 26)}</div>` : ''}
               <div style="width:100%;height:1px;background:rgba(212,165,32,0.20);"></div>
 
-              <div style="margin-top:16px;font-size:28px;font-weight:900;color:#d4a520;line-height:1;white-space:nowrap;">${escapeHtml(formatPackagePrice(vipPackage.priceCents, vipPackage.currency))}</div>
+              <div style="margin-top:16px;font-size:28px;font-weight:900;color:#d4a520;line-height:1;white-space:nowrap;">${shopPriceHtml(state.shopPromotions, 'vip', vipPackage.packageId, vipPackage.priceCents, vipPackage.currency)}</div>
 
               <button
                 type="button"
@@ -11488,7 +11536,7 @@ function renderBundleShopPanel(state: LobbyScreenState): string {
 
             <div style="position:relative;width:220px;max-width:100%;aspect-ratio:900/290;margin-top:14px;">
               <img src="${escapeHtml(PRICE_BRUSH_ASSET_URL)}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;" loading="lazy">
-              <div style="position:relative;z-index:1;display:flex;align-items:center;justify-content:center;width:100%;height:100%;font-size:25px;font-weight:900;color:#241300;white-space:nowrap;">${escapeHtml(formatPackagePrice(bundlePackage.priceCents, bundlePackage.currency))}</div>
+              <div style="position:relative;z-index:1;display:flex;align-items:center;justify-content:center;width:100%;height:100%;font-size:25px;font-weight:900;color:#241300;white-space:nowrap;">${shopPriceHtml(state.shopPromotions, 'bundle', bundlePackage.packageId, bundlePackage.priceCents, bundlePackage.currency, 'brush')}</div>
             </div>
 
             <button
@@ -11543,7 +11591,7 @@ function renderShopGiftModeHeader(state: LobbyScreenState, normalTitle: string):
 }
 
 export function renderShopPanel(state: LobbyScreenState): string {
-  const tabBar = renderShopTabBar(state.shopActiveTab, 'desktop')
+  const tabBar = renderShopTabBar(state.shopActiveTab, 'desktop') + renderShopPromoBlock(state, 'dark')
 
   if (state.shopActiveTab === 'bundle') {
     return `
@@ -11723,7 +11771,7 @@ export function renderShopPanel(state: LobbyScreenState): string {
               <div style="font-size:15px;font-weight:900;color:#ffffff;margin-bottom:14px;">${escapeHtml(coinPackage.title)}</div>
 
               <div data-lobby-shop-price-row="1" style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding-right:80px;">
-                <div style="font-size:17px;font-weight:900;color:#ffffff;white-space:nowrap;">${escapeHtml(formatPackagePrice(coinPackage.priceCents, coinPackage.currency))}</div>
+                <div style="font-size:17px;font-weight:900;color:#ffffff;white-space:nowrap;">${shopPriceHtml(state.shopPromotions, 'coins', coinPackage.packageId, coinPackage.priceCents, coinPackage.currency)}</div>
                 <button type="button" data-lobby-shop-package="${escapeHtml(coinPackage.packageId)}" ${isPurchasing ? 'disabled' : ''} style="position:relative;z-index:1;flex:0 0 auto;height:34px;padding:0 14px;border:0;border-radius:8px;background:linear-gradient(180deg,#f4c95b 0%,#c98f13 100%);color:#080808;font-size:12px;font-weight:900;white-space:nowrap;cursor:${isPurchasing ? 'wait' : 'pointer'};transition:filter 0.15s,transform 0.1s;">
                   ${isPurchasing ? 'Зарежда...' : isLoggedIn ? 'Купи' : 'Влез за покупка'}
                 </button>
@@ -18040,6 +18088,7 @@ export function renderLobbyScreen(
       ${renderGuestTrialPopup(state.guestTrialPopup, state.signupBonusYellowCoins, isGuestMobileLight)}
       ${renderRegistrationVerificationPopup(state.registrationVerification)}
       ${renderVipPurchaseSuccessPopup(state.vipPurchaseSuccessPopup, isMobileLightFrame)}
+      ${renderShopBannerOfferPopup(state.shopBannerOfferPopup ?? CLOSED_SHOP_BANNER_OFFER_POPUP, state.shopBannerOffers ?? [], isMobileLightFrame)}
       ${renderCampaignRewardCongratulationsPopup(state.campaignRewardCongratulationsModal)}
       ${renderGuestLockedStakePopup(state.guestLockedStakePopup, isGuestMobileLight)}
       ${renderLevelLockedStakePopup(state.levelLockedStakePopup)}
@@ -18265,6 +18314,7 @@ export function renderLobbyScreen(
                 getUnclaimedDailyRewardsBadgeCount(state) > 0,
                 isPhoneLayout,
                 privateRoomsCount,
+                state.shopPromotions ?? null,
               )}
             `}
           ${state.view === 'topics' ? '' : renderFooter()}
@@ -18340,6 +18390,7 @@ export function renderLobbyScreen(
       ${renderGuestTrialPopup(state.guestTrialPopup, state.signupBonusYellowCoins)}
       ${renderRegistrationVerificationPopup(state.registrationVerification)}
       ${renderVipPurchaseSuccessPopup(state.vipPurchaseSuccessPopup)}
+      ${renderShopBannerOfferPopup(state.shopBannerOfferPopup ?? CLOSED_SHOP_BANNER_OFFER_POPUP, state.shopBannerOffers ?? [])}
       ${renderCampaignRewardCongratulationsPopup(state.campaignRewardCongratulationsModal)}
       ${renderGuestLockedStakePopup(state.guestLockedStakePopup)}
       ${renderLevelLockedStakePopup(state.levelLockedStakePopup)}
@@ -21843,6 +21894,13 @@ export function renderLobbyScreen(
 
   attachVipPurchaseSuccessPopupEventListeners(root, {
     onClose: options.onVipPurchaseSuccessClose,
+  })
+
+  attachShopBannerOfferPopupEventListeners(root, {
+    onOpen: (offerId) => options.onShopBannerOfferOpen?.(offerId),
+    onBuy: (offerId) => options.onShopBannerOfferBuy?.(offerId),
+    onBack: () => options.onShopBannerOfferBack?.(),
+    onClose: () => options.onShopBannerOfferClose?.(),
   })
 
   attachCampaignRewardCongratulationsPopupEventListeners(root, {

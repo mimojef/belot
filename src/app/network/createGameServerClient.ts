@@ -5089,3 +5089,85 @@ export function createGameServerClient(
     clickAdCampaignDispatch,
   }
 }
+
+// ─── „Празнични оферти“ (Етап 4): публични изгледи на промоциите ─────────────
+// Огледало на server/src/shopPromotions/shopPromotionService.ts (ShopDiscountView,
+// BannerOfferView) и на GET /api/shop/promotions[/banner-offers]. Клиентът само
+// ПОКАЗВА тези стойности — цената, която се таксува, се определя на сървъра;
+// клиентът праща `expectedPriceCents` единствено като потвърждение.
+
+export type ShopPromoCategory = 'coins' | 'vip' | 'bundle'
+
+export type ShopPromoDiscountItem = {
+  category: ShopPromoCategory
+  productId: string
+  regularPriceCents: number
+  salePriceCents: number
+  currency: string
+  percent: number | null
+}
+
+export type ShopPromoDiscount = {
+  campaignId: string
+  /** true = непубликувана кампания, видима само на администратора в режим „Преглед“. */
+  isPreview: boolean
+  /** Абсолютен URL (клиентът добавя API базата); null = без изображение. */
+  imageUrl: string | null
+  startsAt: string | null
+  endsAt: string | null
+  items: ShopPromoDiscountItem[]
+}
+
+export type ShopPromotionsSnapshot = {
+  enabled: boolean
+  discount: ShopPromoDiscount | null
+}
+
+export type ShopBannerOffer = {
+  offerId: string
+  isPreview: boolean
+  /** Абсолютен URL (клиентът добавя API базата). */
+  imageUrl: string
+  coinsAmount: number
+  vipDays: number
+  priceCents: number
+  currency: 'EUR'
+  frequency: 'once_per_profile' | 'daily' | 'every_session'
+  priority: number
+}
+
+export type ShopOfferPurchaseStatus = 'pending' | 'paid' | 'canceled' | 'failed'
+
+export type ShopOfferPurchaseSnapshot = {
+  purchaseId: string
+  offerId: string
+  offerName: string
+  yellowCoinsAmount: number
+  vipDays: number
+  priceCents: number
+  currency: string
+  provider: string
+  providerCheckoutSessionId: string | null
+  status: ShopOfferPurchaseStatus
+  creditedAt: string | null
+  vipGrantId: string | null
+  hiddenAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+/** Кодовете на отказ от платежните маршрути, които клиентът обработва специално. */
+export type ShopPurchaseFailureCode =
+  | 'price_changed'
+  | 'preview_mode'
+  | 'offer_unavailable'
+  | 'checkout_session_not_recorded'
+
+/** Резултат на старт на покупка (монети/VIP/пакет/оферта) към контролера. */
+export type ShopPurchaseStartFailure = {
+  ok: false
+  message: string
+  code?: ShopPurchaseFailureCode
+  /** Сумата, която сървърът би таксувал сега (само при price_changed). */
+  currentPriceCents?: number
+}

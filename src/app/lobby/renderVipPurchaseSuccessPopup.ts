@@ -168,7 +168,7 @@ export function renderVipPurchaseSuccessPopup(state: VipPurchaseSuccessPopupStat
   const successBodyText = isGift
     ? `Подаръкът за ${escapeHtml(state.giftRecipientDisplayName ?? '')} (${state.days} ${daysWord} VIP) е изпратен успешно.`
     : isBundle
-      ? `Вие успешно закупихте ${escapeHtml(state.bundleTitle ?? '')} — ${bundleCoinsWord} 🟡 + ${state.days} ${daysWord} VIP.`
+      ? `Вие успешно закупихте ${escapeHtml(state.bundleTitle ?? '')} — ${[(state.bundleYellowCoinsAmount ?? 0) > 0 ? `${bundleCoinsWord} 🟡` : null, state.days > 0 ? `${state.days} ${daysWord} VIP` : null].filter((part): part is string => part !== null).join(' + ')}.`
       : `Вие успешно закупихте VIP за ${state.days} ${daysWord}.`
 
   // Established VIP-only заглавие "Успешно плащане" остава непроменено
