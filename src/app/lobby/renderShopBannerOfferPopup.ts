@@ -62,7 +62,9 @@ export function renderShopBannerOfferPopup(
   const content = describeOfferContent(offer.coinsAmount, offer.vipDays)
   const price = formatShopMoney(offer.priceCents, offer.currency)
   const backdrop = light ? 'rgba(16,24,40,0.55)' : 'rgba(0,0,0,0.72)'
-  const closeButton = `<button type="button" data-banner-offer-close="1" aria-label="Затвори" style="position:absolute;top:-14px;right:-14px;width:36px;height:36px;border-radius:999px;border:2px solid rgba(255,255,255,0.85);background:#111111;color:#ffffff;font-size:18px;font-weight:900;line-height:1;cursor:pointer;z-index:2;">✕</button>`
+  // right: банерът е широк до 92vw, т.е. отстои най-малко 4vw от ръба на екрана. На десктоп бутонът стърчи
+  // 14 px извън ъгъла; на тесен екран отместването навън се свива, за да остане ≥10 px от десния ръб.
+  const closeButton = `<button type="button" data-banner-offer-close="1" aria-label="Затвори" style="position:absolute;top:-14px;right:max(-14px,calc(10px - 4vw));width:36px;height:36px;border-radius:999px;border:2px solid rgba(255,255,255,0.85);background:#111111;color:#ffffff;font-size:18px;font-weight:900;line-height:1;cursor:pointer;z-index:2;">✕</button>`
   const previewRibbon = offer.isPreview
     ? `<div data-banner-offer-preview="1" style="position:absolute;left:10px;top:10px;z-index:2;padding:4px 10px;border-radius:999px;background:#0284c7;color:#ffffff;font-size:12px;font-weight:900;">ПРЕГЛЕД · само за администрацията</div>`
     : ''
