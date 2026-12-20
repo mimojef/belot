@@ -134,10 +134,16 @@ try {
   await check('история: baseline = пакети жълтици + комбинирани + 3 VIP; въведените доказани редове са само за известните продукти', () => {
     const baseline = (db.prepare(`SELECT COUNT(*) AS c FROM shop_price_history WHERE event_kind = 'baseline'`).get() as { c: number }).c
     assert(baseline === packageCount + 3, `baseline ${baseline}, очаквани ${packageCount + 3}`)
-    const seeded = db.prepare(`SELECT category, product_id, regular_price_cents, recorded_at FROM shop_price_history WHERE content_json LIKE '%pikabg-db-archive-proof%' ORDER BY category, product_id`).all() as Array<{ category: string; product_id: string; regular_price_cents: number; recorded_at: string }>
-    assert(seeded.length <= 18 && seeded.every((r) => r.category !== 'vip'), `въведени ${seeded.length}; VIP не се въвежда`)
-    console.log(`  ИНФО: въведени доказани редове: ${seeded.length} от 18 (по-малко = за някои продукти състоянието вече се различава от доказаното → безопасно, без сравнителна цена за тях)`)
-    for (const row of seeded) console.log(`        ${row.category}/${row.product_id.slice(0, 24).padEnd(24)} ${String(row.regular_price_cents).padStart(5)} ц. от ${row.recorded_at}`)
+    const provenance = db.prepare(`SELECT category, product_id, regular_price_cents, recorded_at, content_json LIKE '%owner-attested-black-friday-2026%' AS bonus FROM shop_price_history WHERE content_json LIKE '%pikabg-db-archive-proof%' ORDER BY category, product_id, recorded_at`).all() as Array<{ category: string; product_id: string; regular_price_cents: number; recorded_at: string; bonus: number }>
+    const proven = provenance.filter((r) => r.bonus === 0)
+    const bonus = provenance.filter((r) => r.bonus === 1)
+    const attestations = db.prepare('SELECT product_id, attested_since FROM shop_price_attestations ORDER BY product_id').all() as Array<{ product_id: string; attested_since: string }>
+    assert(proven.length <= 18 && proven.every((r) => r.category !== 'vip'), `доказани редове (001): ${proven.length}; VIP не се въвежда`)
+    assert(bonus.length <= 10 && bonus.every((r) => r.category === 'coins'), `редове за Черен петък (002): ${bonus.length}; само жълтици`)
+    assert(attestations.length <= 3 && attestations.every((r) => r.product_id.startsWith('vip_')), `атестации (002): ${attestations.length}; само VIP`)
+    assert((db.prepare(`SELECT COUNT(*) AS c FROM shop_price_history WHERE recorded_at LIKE '2026-06-%'`).get() as { c: number }).c === 0, 'в историята няма ред с дата 20.06 (атестацията не е запис)')
+    console.log(`  ИНФО: доказани редове от 001: ${proven.length} от 18; редове за Черен петък от 002: ${bonus.length} от 10; атестации за VIP: ${attestations.length} от 3 (по-малко = състоянието на продукта вече се различава от доказаното → безопасно, без сравнителна цена за него)`)
+    for (const row of bonus) console.log(`        бонус ${row.product_id.slice(0, 24).padEnd(24)} ${String(row.regular_price_cents).padStart(5)} ц. от ${row.recorded_at}`)
   })
 
   await check('тригерите за бъдещи цени работят (само върху копието): смяна на цена → нов ред в историята', () => {
