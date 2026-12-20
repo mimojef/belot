@@ -147,6 +147,29 @@ export type LowestPriceWindow = {
   historyStartedAt: string | null
 }
 
+export type ReferencePriceReason =
+  | 'partial_history'
+  | 'no_history'
+  | 'price_change_during_promotion'
+  | 'content_changed'
+
+/**
+ * Сравнителна цена на продукт в кампания: най-ниската доказана цена за 30-те
+ * дни ПРЕДИ началото ѝ (без самото намаление; предишните промоции участват).
+ * `referencePriceCents` е годна за показване само при `confirmed`.
+ */
+export type ReferencePrice = {
+  category: ShopCategory
+  productId: string
+  referencePriceCents: number | null
+  confirmed: boolean
+  coverage: 'full' | 'partial' | 'none'
+  reason: ReferencePriceReason | null
+  windowStart: string
+  windowEnd: string
+  computedAt: string
+}
+
 export type DiscountCampaignInput = {
   name: unknown
   startsAt?: unknown
@@ -175,6 +198,8 @@ export type PromotionImageRecord = {
 
 export type PublicPromotionState = {
   discount: DiscountCampaignSnapshot | null
+  /** Фиксираните сравнителни цени на активната кампания (празно без кампания). */
+  discountReferences: ReferencePrice[]
   offers: BannerOfferSnapshot[]
 }
 
@@ -223,6 +248,13 @@ export type ShopPromotionStore = {
   listEvents(options?: { subjectType?: PromotionSubjectType; subjectId?: string; limit?: number }): PromotionEventRow[]
   listPriceHistory(category: ShopCategory, productId: string, limit?: number): PriceHistoryRow[]
   getLowestPriceInWindow(category: ShopCategory, productId: string, windowDays?: number): LowestPriceWindow
+  /**
+   * Сравнителна цена КЪМ момента `asOfIso` (30 дни назад до него), само четене,
+   * без запис. Кампаниите я фиксират при старта; за преглед/админ се смята „сега“.
+   */
+  computeReferencePrice(category: ShopCategory, productId: string, asOfIso: string): ReferencePrice
+  /** Фиксираните (записани при старта) сравнителни цени на кампания. */
+  listReferencePrices(campaignId: string): ReferencePrice[]
   getPriceHistoryStartedAt(): string | null
   getDiscountStats(): Map<string, PromotionStats>
   getOfferStats(): Map<string, PromotionStats>
@@ -659,6 +691,21 @@ export async function createShopPromotionStore(
       const product = catalog[index] as ShopCatalogProduct
       const price = prices[index]
       if (price === undefined || !price.discounted) continue
+      if (kind === 'promotion_start') {
+        // Сравнителната цена се фиксира ТУК — ПРЕДИ записа на началото на тази
+        // промоция в историята, за да не включва самото намаление. Не се
+        // променя до края на кампанията (тригер в базата забранява UPDATE).
+        const reference = computeReferencePrice(product.category, product.productId, recordedAtIso)
+        run(
+          `INSERT OR IGNORE INTO shop_discount_reference_prices
+             (campaign_id, category, product_id, reference_price_cents, confirmed, coverage, reason,
+              window_start, window_end, computed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          campaignId, product.category, product.productId, reference.referencePriceCents,
+          reference.confirmed ? 1 : 0, reference.coverage, reference.reason,
+          reference.windowStart, reference.windowEnd, reference.computedAt,
+        )
+      }
       run(
         `INSERT INTO shop_price_history
            (category, product_id, event_kind, regular_price_cents, sale_price_cents,
@@ -1318,6 +1365,8 @@ export async function createShopPromotionStore(
     )
     return {
       discount: discountRow === undefined ? null : toDiscountSnapshot(discountRow),
+      // Една заявка при зареждане на кеша (не при всеки достъп).
+      discountReferences: discountRow === undefined ? [] : listReferencePrices(discountRow.campaign_id),
       offers: offerRows.map(toOfferSnapshot),
     }
   }
@@ -1464,20 +1513,53 @@ export async function createShopPromotionStore(
    * измисля: при по-къс период coverage е 'partial'.
    */
   function getLowestPriceInWindow(category: ShopCategory, productId: string, windowDays = 30): LowestPriceWindow {
-    const now = nowFn()
-    const nowIso = now.toISOString()
-    const windowStartIso = new Date(now.getTime() - windowDays * 86_400_000).toISOString()
+    const evaluated = evaluateLowestPrice(category, productId, nowFn().toISOString(), windowDays)
+    return {
+      lowestPriceCents: evaluated.lowestPriceCents,
+      coverage: evaluated.coverage,
+      confirmed: evaluated.confirmed,
+      historyStartedAt: evaluated.historyStartedAt,
+    }
+  }
+
+  function contentKeyOf(row: HistoryDbRow): string {
+    // Цената е сравнима само за същия продукт: жълтици, VIP дни и валута.
+    try {
+      const content = JSON.parse(row.content_json) as { coins?: unknown; vipDays?: unknown }
+      return `${String(content.coins)}|${String(content.vipDays)}|${row.currency.toUpperCase()}`
+    } catch {
+      return `unreadable|${row.history_id}`
+    }
+  }
+
+  /**
+   * Най-ниската ефективна цена в [asOf − windowDays, asOf] по записаната история.
+   * Предишните промоции участват (ефективна цена = продажна, когато има такава).
+   * Потвърдена е САМО при пълно покритие и без аномалия: редовна цена, сменена
+   * по време на промоция, или промяна на съдържанието/валутата в прозореца
+   * (цената вече не е за същия продукт). Историята не се измисля.
+   */
+  function evaluateLowestPrice(
+    category: ShopCategory,
+    productId: string,
+    asOfIso: string,
+    windowDays: number,
+  ): LowestPriceWindow & { reason: ReferencePriceReason | null; windowStart: string } {
+    const windowStartIso = new Date(Date.parse(asOfIso) - windowDays * 86_400_000).toISOString()
     const rows = all<HistoryDbRow>(
       `SELECT * FROM shop_price_history WHERE category = ? AND product_id = ? AND recorded_at <= ?
         ORDER BY recorded_at, history_id`,
-      category, productId, nowIso,
+      category, productId, asOfIso,
     )
     const historyStartedAt = getPriceHistoryStartedAt()
-    if (rows.length === 0) return { lowestPriceCents: null, coverage: 'none', confirmed: false, historyStartedAt }
+    if (rows.length === 0) {
+      return { lowestPriceCents: null, coverage: 'none', confirmed: false, historyStartedAt, reason: 'no_history', windowStart: windowStartIso }
+    }
 
     let regular: number | null = null
     let sale: number | null = null
     let lowest: number | null = null
+    let contentKey: string | null = null
     const consider = (): void => {
       if (regular === null) return
       const effective = sale ?? regular
@@ -1487,11 +1569,18 @@ export async function createShopPromotionStore(
     // изчислението (каталогът я заключва, така че това е аномалия): не се
     // представя като потвърдена.
     let anomaly = false
+    let contentChanged = false
+    // Смяната на съдържанието се отчита само ВЪТРЕ в прозореца: състоянието към
+    // началото му е базата за сравнение.
+    let inWindow = false
     const apply = (row: HistoryDbRow): void => {
       if (row.event_kind === 'regular_change' && sale !== null) anomaly = true
       regular = row.regular_price_cents
       if (row.event_kind === 'promotion_start') sale = row.sale_price_cents
       else if (row.event_kind === 'promotion_end') sale = null
+      const key = contentKeyOf(row)
+      if (inWindow && contentKey !== null && key !== contentKey) contentChanged = true
+      contentKey = key
     }
 
     let coverage: 'full' | 'partial' = 'partial'
@@ -1501,12 +1590,70 @@ export async function createShopPromotionStore(
       coverage = 'full'
       index += 1
     }
+    inWindow = true
     consider()
     for (; index < rows.length; index += 1) {
       apply(rows[index] as HistoryDbRow)
       consider()
     }
-    return { lowestPriceCents: lowest, coverage, confirmed: coverage === 'full' && !anomaly, historyStartedAt }
+
+    let reason: ReferencePriceReason | null = null
+    if (coverage !== 'full') reason = 'partial_history'
+    else if (anomaly) reason = 'price_change_during_promotion'
+    else if (contentChanged) reason = 'content_changed'
+    return {
+      lowestPriceCents: lowest,
+      coverage,
+      confirmed: reason === null,
+      historyStartedAt,
+      reason,
+      windowStart: windowStartIso,
+    }
+  }
+
+  function computeReferencePrice(category: ShopCategory, productId: string, asOfIso: string): ReferencePrice {
+    const evaluated = evaluateLowestPrice(category, productId, asOfIso, 30)
+    return {
+      category,
+      productId,
+      referencePriceCents: evaluated.lowestPriceCents !== null && evaluated.lowestPriceCents > 0 ? evaluated.lowestPriceCents : null,
+      confirmed: evaluated.confirmed && evaluated.lowestPriceCents !== null && evaluated.lowestPriceCents > 0,
+      coverage: evaluated.coverage,
+      reason: evaluated.reason,
+      windowStart: evaluated.windowStart,
+      windowEnd: asOfIso,
+      computedAt: nowFn().toISOString(),
+    }
+  }
+
+  type ReferenceDbRow = {
+    category: ShopCategory
+    product_id: string
+    reference_price_cents: number | null
+    confirmed: number
+    coverage: 'full' | 'partial' | 'none'
+    reason: ReferencePriceReason | null
+    window_start: string
+    window_end: string
+    computed_at: string
+  }
+
+  function listReferencePrices(campaignId: string): ReferencePrice[] {
+    return all<ReferenceDbRow>(
+      `SELECT category, product_id, reference_price_cents, confirmed, coverage, reason, window_start, window_end, computed_at
+         FROM shop_discount_reference_prices WHERE campaign_id = ? ORDER BY category, product_id`,
+      campaignId,
+    ).map((row) => ({
+      category: row.category,
+      productId: row.product_id,
+      referencePriceCents: row.reference_price_cents,
+      confirmed: row.confirmed === 1,
+      coverage: row.coverage,
+      reason: row.reason,
+      windowStart: row.window_start,
+      windowEnd: row.window_end,
+      computedAt: row.computed_at,
+    }))
   }
 
   function getDiscountStats(): Map<string, PromotionStats> {
@@ -1569,6 +1716,8 @@ export async function createShopPromotionStore(
     listEvents,
     listPriceHistory,
     getLowestPriceInWindow,
+    computeReferencePrice,
+    listReferencePrices,
     getPriceHistoryStartedAt,
     getDiscountStats,
     getOfferStats,

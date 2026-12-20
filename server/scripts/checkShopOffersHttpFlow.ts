@@ -471,6 +471,25 @@ await t.check('[F3] оферта спряна след започнат checkout
   t.assertEqual(wallet(b1.profileId) - before, 800_000, 'стартираното плащане се кредитира')
 })
 
+await t.check('[F3b] L-B: оферта спряна ДОКАТО сървърът чака Stripe → 409 offer_unavailable (не „цената е променена“); без нова сесия', async () => {
+  const offerId = await createOffer('Спряна по време на проверката', 600_000, 0, 449)
+  const first = await offerCheckout(b1, offerId, 449)
+  t.assert(first.status === 200, JSON.stringify(first.body))
+  const sid = first.body.checkoutSessionId as string
+  // Сесията е „complete“ (плащането се обработва) → следващото „Купи“ ще иска нов ред с нова сесия.
+  mock.setSessionStatus(sid, 'complete', 'unpaid')
+  let stopStatus = 0
+  mock.onNextSessionRetrieve(async () => {
+    stopStatus = (await adminCall('POST', `/offers/${offerId}/stop`, {})).status
+  })
+  const sessionsBefore = mock.createCalls.length
+  const raced = await offerCheckout(b1, offerId, 449)
+  t.assertEqual(stopStatus, 200, 'офертата е спряна по време на заявката към Stripe')
+  t.assert(raced.status === 409 && raced.body.code === 'offer_unavailable', JSON.stringify(raced.body))
+  t.assertEqual(raced.body.message, 'Тази оферта вече не е налична.', 'ясно съобщение')
+  t.assertEqual(mock.createCalls.length, sessionsBefore, 'без нова Stripe сесия')
+})
+
 await t.check('[F4] режим „Преглед“: администраторът не може да купува (дори публична оферта); без сесия и без запис', async () => {
   const draft = await createOffer('Чернова за преглед', 100_000, 0, 199, false)
   const set = await adminCall('PUT', '/preview', { discountCampaignId: null, offerIds: [draft] })

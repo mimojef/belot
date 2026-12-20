@@ -169,7 +169,7 @@ await t.check('[M2-1] изтекла активна кампания при из
   t.assert(released.allowed, `каталогът е освободен след приключването: ${released.error}`)
   const historyEnds = (raw.prepare(`SELECT COUNT(*) AS c FROM shop_price_history WHERE promotion_id = ? AND event_kind = 'promotion_end'`).get(first) as { c: number }).c
   t.assert(historyEnds > 0, 'ценовата история има promotion_end за приключената кампания')
-  t.assertEqual(service.getPublicState(), { discount: null, offers: [] }, 'нищо публично при изключен флаг')
+  t.assertEqual(service.getPublicState(), { discount: null, discountReferences: [], offers: [] }, 'нищо публично при изключен флаг')
   t.assertEqual(service.resolvePurchasePricing({ category: 'coins', productId: COIN.packageId, title: 't', regularPriceCents: 1000, currency: 'EUR', coinsAmount: 1, vipDays: 0 }).promotionId, null, 'без промо цена при изключен флаг')
   // Изчистване за следващите проверки: втората се връща в чернова и се изтрива.
   ok(promoStore.unscheduleDiscountCampaign(second, ADMIN), 'unschedule')

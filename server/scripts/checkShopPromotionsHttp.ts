@@ -399,6 +399,9 @@ await t.check('публично намаление: цени от ядрото; 
   t.assertEqual(discount.isPreview, false, 'не е преглед')
   const price = (id: string) => discount.items.find((i: { productId: string }) => i.productId === id)
   t.assertEqual([price('coin-a').salePriceCents, price('coin-b').salePriceCents, price('coin-b').regularPriceCents], [399, 500, 999], 'цени и приоритети (ръчна > обща)')
+  // H1: историята на току-що създадената база не покрива 30 дни → без сравнителна цена и процент.
+  t.assertEqual([price('coin-a').comparison, price('coin-b').comparison], [null, null], 'непълна история → без сравнение (само таксуваната цена)')
+  t.assert(!('percent' in price('coin-a')), 'публичният изглед не носи процент на правило')
   const text = JSON.stringify(reply.json)
   for (const leaked of ['createdByProfileId', 'rules', 'stats', 'duplicatedFromId', 'admin-1']) t.assert(!text.includes(leaked), `не изтича ${leaked}`)
   t.assertEqual((await call('GET', PUBLIC, null)).json?.discount?.campaignId, campaignId, 'виждат го и анонимни (витрина)')

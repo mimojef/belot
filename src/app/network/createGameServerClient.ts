@@ -5098,13 +5098,25 @@ export function createGameServerClient(
 
 export type ShopPromoCategory = 'coins' | 'vip' | 'bundle'
 
+/**
+ * Сравнение за показване (зачертана цена + процент) — определя се САМО на
+ * сървъра и присъства само при потвърдена 30-дневна история преди старта на
+ * кампанията и реално намаление спрямо нея. null = без сравнителна цена.
+ */
+export type ShopPromoComparison = {
+  referencePriceCents: number
+  percent: number | null
+}
+
 export type ShopPromoDiscountItem = {
   category: ShopPromoCategory
   productId: string
+  /** Текущата редовна цена на каталога (за съгласуваност; не е сравнителна цена). */
   regularPriceCents: number
+  /** Таксуваната цена. */
   salePriceCents: number
   currency: string
-  percent: number | null
+  comparison: ShopPromoComparison | null
 }
 
 export type ShopPromoDiscount = {

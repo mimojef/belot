@@ -13,7 +13,7 @@ import type {
   PromotionSubjectType,
   ShopPromotionStore,
 } from './shopPromotionStore.js'
-import type { ShopPromotionService } from './shopPromotionService.js'
+import { buildDiscountComparison, type ShopPromotionService } from './shopPromotionService.js'
 import { isShopCategory, validateRuleSetAgainstCatalog, type ShopCatalogProduct } from './shopPricing.js'
 
 // HTTP слой на „Празнични оферти“ (Етап 1: само backend).
@@ -434,15 +434,39 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
       const catalog = deps.getCatalog()
       const validation = validateRuleSetAgainstCatalog(campaign.rules, catalog)
       const titleByKey = new Map(catalog.map((product) => [`${product.category}/${product.productId}`, product.title]))
+      // Сравнителна цена (30 дни преди старта): за стартирала кампания — фиксираната;
+      // за чернова/насрочена — изчислена „към сега“ само за преглед (реалната се
+      // фиксира при действителния старт). Показва се на администратора ДО активиране
+      // кои продукти ще получат зачертана цена и процент и кои — не.
+      const fixedByKey = new Map(store.listReferencePrices(id).map((reference) => [`${reference.category}/${reference.productId}`, reference]))
+      const isUnpublishedCampaign = campaign.status === 'draft' || campaign.status === 'scheduled'
+      const previewAsOfIso = new Date().toISOString()
       send(res, 200, {
         ok: true,
         errors: validation.errors,
         warnings: validation.warnings,
         discountedCount: validation.discountedCount,
-        prices: validation.prices.map((price) => ({
-          ...price,
-          title: titleByKey.get(`${price.category}/${price.productId}`) ?? price.productId,
-        })),
+        prices: validation.prices.map((price) => {
+          const key = `${price.category}/${price.productId}`
+          const fixed = fixedByKey.get(key)
+          const reference = fixed ?? (price.discounted && isUnpublishedCampaign
+            ? store.computeReferencePrice(price.category, price.productId, previewAsOfIso)
+            : undefined)
+          return {
+            ...price,
+            title: titleByKey.get(key) ?? price.productId,
+            reference: reference === undefined
+              ? null
+              : {
+                  source: fixed === undefined ? 'preview' : 'fixed',
+                  referencePriceCents: reference.referencePriceCents,
+                  confirmed: reference.confirmed,
+                  coverage: reference.coverage,
+                  reason: reference.reason,
+                  comparison: price.discounted ? buildDiscountComparison(reference, price.salePriceCents) : null,
+                },
+          }
+        }),
       })
       return true
     }

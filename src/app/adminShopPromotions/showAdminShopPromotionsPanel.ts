@@ -22,6 +22,7 @@ import {
   buildOfferPayload,
   CATEGORY_LABELS,
   describeEventPayload,
+  describeReferenceInfo,
   discountToForm,
   emptyDiscountForm,
   emptyOfferForm,
@@ -401,12 +402,13 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
         <td style="padding:6px 8px;white-space:nowrap;">${escapeHtml(formatEuro(row.regularPriceCents))}</td>
         <td style="padding:6px 8px;white-space:nowrap;font-weight:800;color:${row.discounted ? '#86efac' : '#e2e8f0'};">${escapeHtml(formatEuro(row.salePriceCents))}</td>
         <td style="padding:6px 8px;font-size:12px;${MUTED}">${escapeHtml(SOURCE_LABELS[row.source] ?? row.source)}${row.percent === null ? '' : ` (−${row.percent}%)`}</td>
+        <td data-asp-reference="${escapeHtml(`${row.category}/${row.productId}`)}" style="padding:6px 8px;font-size:12px;${row.discounted ? '' : MUTED}">${row.discounted ? escapeHtml(describeReferenceInfo(row.reference, formatEuro).text) : '—'}</td>
       </tr>`).join('')
     return `
       <div data-asp-prices="1" style="${CARD_STYLE}">
         <div style="font-size:14px;font-weight:800;margin-bottom:8px;">Преглед на цените (от сървъра, по текущия каталог) · намалени продукти: ${prices.discountedCount}</div>
         ${errors}${warnings}
-        <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="text-align:left;${MUTED}font-size:11px;text-transform:uppercase;"><th style="padding:4px 8px;">Продукт</th><th style="padding:4px 8px;">Редовна</th><th style="padding:4px 8px;">С намаление</th><th style="padding:4px 8px;">Правило</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="text-align:left;${MUTED}font-size:11px;text-transform:uppercase;"><th style="padding:4px 8px;">Продукт</th><th style="padding:4px 8px;">Редовна</th><th style="padding:4px 8px;">С намаление</th><th style="padding:4px 8px;">Правило</th><th style="padding:4px 8px;">Сравнителна цена (30 дни преди старта)</th></tr></thead><tbody>${rows}</tbody></table></div>
       </div>`
   }
 

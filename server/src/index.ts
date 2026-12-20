@@ -17063,6 +17063,27 @@ async function handleShopOfferCheckoutRequest(
   })
 
   if (!obtained.ok) {
+    if (obtained.code === 'price_changed') {
+      // Офертата е спряна/изтекла/изключена след като редът е създаден (или докато
+      // се е чакал Stripe) → „не е налична“, не „цената е променена“. Иначе —
+      // условията са се променили и клиентът получава новата сума за ново потвърждение.
+      const currentTerms = readCurrentOfferTerms()
+      if (currentTerms === null) {
+        sendJsonResponse(res, 409, {
+          ok: false,
+          code: 'offer_unavailable',
+          message: 'Тази оферта вече не е налична.',
+        })
+        return true
+      }
+      sendJsonResponse(res, 409, {
+        ok: false,
+        code: 'price_changed',
+        message: obtained.message,
+        currentPriceCents: currentTerms.priceCents,
+      })
+      return true
+    }
     sendJsonResponse(
       res,
       obtained.status,

@@ -82,6 +82,10 @@ let bundleId = ''
   if (created.status !== 200) throw new Error(`bundle: ${created.status} ${JSON.stringify(created.body)}`)
   bundleId = created.body.package.packageId as string
 }
+// ФИКСТУРА: система, внедрена преди 40 дни с непроменени цени. На production историята на
+// цените започва от деня на миграцията и 30-дневното покритие се трупа с времето; тук то се
+// симулира изрично, за да се види потвърденото сравнение. Историята НЕ се измисля от кода.
+db.prepare('UPDATE shop_price_history SET recorded_at = ?').run(new Date(Date.now() - 40 * 86_400_000).toISOString())
 
 async function createDiscount(name: string, rules: unknown, activate: boolean): Promise<string> {
   const created = await adminApi('POST', '/discounts', { name, rules })
@@ -212,6 +216,7 @@ const newestSessionAmount = (): number => [...mock.sessions.values()].at(-1)!.am
 const sessionCount = (): number => mock.createCalls.length
 
 let campaignA = ''
+let campaignASalePrice = 0
 
 // ═══ A. Магазин с активна кампания ═══
 await t.check('[A1] монети: заглавен блок с квадратно изображение; намален продукт — стара зачеркната червено + нова ярка; продукт без намаление — непроменен', async () => {
@@ -228,6 +233,7 @@ await t.check('[A1] монети: заглавен блок с квадратн�
   t.assertEqual(await header.locator('[data-shop-promo-preview]').count(), 0, 'публична кампания: без бележка за преглед')
 
   const sale = (await publicSalePrice('coins', COIN_PROMO.productId))!
+  campaignASalePrice = sale
   t.assert(sale < COIN_PROMO.regularPriceCents, 'сървърът дава по-ниска цена')
   const card = s.page.locator('article, div').filter({ has: s.page.locator(`[data-lobby-shop-package="${COIN_PROMO.productId}"]`) }).last()
   const old = card.locator('[data-shop-price-old="1"]').first()
@@ -242,7 +248,8 @@ await t.check('[A1] монети: заглавен блок с квадратн�
   t.assert(newStyle.size > oldStyle.size, 'новата е по-едра от старата')
   t.assert(Number(newStyle.weight) >= 800, 'новата е удебелена')
   t.assert(await fresh.isVisible() && (await fresh.innerText()).includes(euro(sale).replace(/ /g, ' ').trim().slice(0, 4)), `нова цена видима: ${await fresh.innerText()}`)
-  t.assert((await old.innerText()).replace(/\s/g, '') === euro(COIN_PROMO.regularPriceCents).replace(/\s/g, ''), 'старата цена = редовната')
+  t.assert((await old.innerText()).replace(/\s/g, '') === euro(COIN_PROMO.regularPriceCents).replace(/\s/g, ''), 'старата цена = най-ниската за 30 дни преди старта (тук непроменената редовна)')
+  t.assert(await header.locator('xpath=self::*[@data-shop-promo-claims-discount="1"]').count() === 1, 'потвърдено сравнение → заглавието говори за намаления')
   // Продукт без намаление: никакви значки/зачертаване.
   const plainCard = s.page.locator('article, div').filter({ has: s.page.locator(`[data-lobby-shop-package="${COIN_PLAIN.productId}"]`) }).last()
   t.assertEqual(await plainCard.locator('[data-shop-price-old]').count(), 0, 'продуктът без намаление няма стара цена')
@@ -368,7 +375,7 @@ await t.check('[C1] кампанията спира след зареждане 
   t.assertEqual(lastRequest(s, 'POST', '/api/shop/checkout')!.body!.expectedPriceCents, promoPrice, 'клиентът е потвърдил старата (показаната) цена')
   t.assertEqual(sessionCount(), before, 'НЕ е създадена Stripe сесия')
   await waitFor('съобщение', async () => (await bodyText(s.page)).includes('Цената е променена'))
-  await waitFor('обновен магазин (без намаление)', async () => (await s.page.locator('[data-shop-price-old]').count()) === 0)
+  await waitFor('обновен магазин (без намаление)', async () => (await s.page.locator('[data-shop-price-old], [data-shop-price-current]').count()) === 0)
   t.assertEqual(await s.page.locator('[data-shop-promo-header]').count(), 0, 'заглавният блок е изчезнал')
   await buyCoinViaUi(s, COIN_PROMO.productId)
   await waitFor('нова покупка', () => sessionCount() === before + 1)
@@ -387,7 +394,12 @@ await t.check('[C2] кампанията стартира след зарежд�
   await waitFor('отговор 409', () => lastRequest(s, 'POST', '/api/shop/checkout')?.status === 409)
   t.assertEqual(lastRequest(s, 'POST', '/api/shop/checkout')!.body!.expectedPriceCents, COIN_PROMO.regularPriceCents, 'потвърдена е показаната (редовна) цена')
   t.assertEqual(sessionCount(), before, 'без Stripe сесия по неразпозната цена')
-  await waitFor('промо цената се показва', async () => (await s.page.locator('[data-shop-price-old]').count()) > 0)
+  await waitFor('промо цената се показва', async () => (await s.page.locator('[data-shop-price-current]').count()) > 0)
+  // Предишната кампания (същите цени) участва в 30-дневния прозорец → таксуваната цена не е под най-ниската
+  // предишна → показва се САМО цената, без зачертаване, процент и заглавие за „намаления“.
+  t.assertEqual(await s.page.locator('[data-shop-price-old], [data-shop-price-percent]').count(), 0, 'без зачертана цена и процент (няма реално намаление спрямо предишната промоция)')
+  t.assertEqual(await s.page.locator('[data-shop-promo-claims-discount="1"]').count(), 0, 'заглавието не твърди намаления')
+  t.assert(!(await s.page.locator('[data-shop-promo-header]').innerText()).includes('Намаления'), 'неутрален текст на заглавния блок')
   const sale = (await publicSalePrice('coins', COIN_PROMO.productId))!
   await buyCoinViaUi(s, COIN_PROMO.productId)
   await waitFor('покупка по промо цената', () => sessionCount() === before + 1)
@@ -404,7 +416,7 @@ await t.check('[C3] M1: вече започната валидна Stripe сес
   const balance = async (): Promise<number> => Number((db.prepare('SELECT yellow_coins_balance AS b FROM profile_wallets WHERE profile_id = ?').get(buyer.profileId) as { b: number } | undefined)?.b ?? 0)
   const s = await openSession(buyer, '/shop')
   await waitShop(s)
-  await s.page.locator('[data-shop-price-old]').first().waitFor({ timeout: 15_000 })
+  await s.page.locator('[data-shop-price-current], [data-shop-price-old]').first().waitFor({ timeout: 15_000 })
   const before = sessionCount()
   const balanceBefore = await balance()
   await buyCoinViaUi(s, COIN_PROMO.productId)
@@ -558,6 +570,49 @@ await t.check('[E3] непубликувана оферта (преглед, с�
   await adminApi('DELETE', `/offers/${draft}`)
 })
 
+// ═══ A5. Сравнителна цена: непълна история и предишна промоция ═══
+await t.check('[A5] H1: зачертава се най-ниската предишна цена (не редовната); при непълна история — само таксуваната цена, без сравнение и процент', async () => {
+  // vip_30: историята му започва едва преди 5 дни (непълна за 30-дневния прозорец).
+  db.prepare("UPDATE shop_price_history SET recorded_at = ? WHERE category = 'vip' AND product_id = 'vip_30' AND event_kind = 'baseline'").run(new Date(Date.now() - 5 * 86_400_000).toISOString())
+  const rules = {
+    categoryPercent: { coins: 30 },
+    products: [{ category: 'coins', productId: COIN_PLAIN.productId, excluded: true }, { category: 'vip', productId: 'vip_30', percent: 10 }],
+  }
+  const campaign = await createDiscount('Сравнителна цена', rules, true)
+  const view = (await asUser(buyer, 'GET', '/api/shop/promotions')).body.discount.items as Array<{ category: string; productId: string; salePriceCents: number; comparison: { referencePriceCents: number; percent: number | null } | null }>
+  const coin = view.find((i) => i.category === 'coins' && i.productId === COIN_PROMO.productId)!
+  const vip = view.find((i) => i.category === 'vip' && i.productId === 'vip_30')!
+  // Най-ниската цена за 30 дни е предишната промоция A (не редовната): зачертава се тя.
+  t.assertEqual(coin.comparison?.referencePriceCents, campaignASalePrice, 'сървърът: сравнителната цена е най-ниската предишна (кампания A), не редовната')
+  t.assertEqual(vip.comparison, null, 'сървърът: непълна история → без сравнение')
+  t.assert(vip.salePriceCents === 710, `vip_30 се таксува 7,10: ${vip.salePriceCents}`)
+
+  const s = await openSession(buyer, '/shop')
+  await waitShop(s)
+  const coinCard = s.page.locator('article, div').filter({ has: s.page.locator(`[data-lobby-shop-package="${COIN_PROMO.productId}"]`) }).last()
+  const old = coinCard.locator('[data-shop-price-old="1"]').first()
+  await old.waitFor({ timeout: 15_000 })
+  t.assertEqual((await old.innerText()).replace(/\s/g, ''), euro(campaignASalePrice).replace(/\s/g, ''), 'зачертана е най-ниската предишна цена')
+  t.assert((await old.innerText()).replace(/\s/g, '') !== euro(COIN_PROMO.regularPriceCents).replace(/\s/g, ''), 'не е редовната цена')
+  const expectedPercent = Math.floor(((campaignASalePrice - coin.salePriceCents) * 100) / campaignASalePrice)
+  t.assertEqual((await coinCard.locator('[data-shop-price-percent="1"]').first().innerText()).replace(/\s/g, ''), `−${expectedPercent}%`, 'процентът е спрямо сравнителната цена (закръглен надолу)')
+
+  await openShopTab(s, 'vip')
+  const vipCard = s.page.locator('article').filter({ has: s.page.locator('[data-vip-purchase-package="vip_30"]') }).first()
+  await vipCard.locator('[data-shop-price-current="1"]').waitFor({ timeout: 15_000 })
+  t.assertEqual(await vipCard.locator('[data-shop-price-old], [data-shop-price-percent], s').count(), 0, 'непълна история: без зачертана цена и процент')
+  t.assertEqual((await vipCard.locator('[data-shop-price-current="1"]').innerText()).replace(/\s/g, ''), euro(710).replace(/\s/g, ''), 'само таксуваната цена 7,10')
+  // Покупката потвърждава ТОЧНО показаната (таксуваната) цена — платежната архитектура е непроменена.
+  const before = sessionCount()
+  await vipCard.locator('[data-vip-purchase-package="vip_30"]').click()
+  await waitFor('VIP сесия', () => sessionCount() === before + 1)
+  t.assertEqual(lastRequest(s, 'POST', '/api/vip/checkout')!.body!.expectedPriceCents, 710, 'expectedPriceCents = показаната таксувана цена')
+  t.assertEqual(newestSessionAmount(), 710, 'Stripe: 7,10')
+  await shot(s, 'compare-vip')
+  await s.context.close()
+  await stopDiscount(campaign)
+})
+
 // ═══ F. Изключени промоции ═══
 await t.check('[F1] изключени промоции: магазинът работи както досега — редовни цени, без блокове; покупка по редовна цена; без банер', async () => {
   const campaign = await createDiscount('Преди изключване', PROMO_RULES(), true)
@@ -569,7 +624,7 @@ await t.check('[F1] изключени промоции: магазинът ра
   await sleep(1500)
   t.assertEqual(await s.page.locator('[data-shop-promo-header]').count(), 0, 'без заглавен блок')
   t.assertEqual(await s.page.locator('[data-shop-price-old]').count(), 0, 'без зачеркнати цени')
-  t.assertEqual(await s.page.locator('[data-shop-price-discounted]').count(), 0, 'без промо цени')
+  t.assertEqual(await s.page.locator('[data-shop-price-discounted], [data-shop-price-current]').count(), 0, 'без промо цени')
   const plainCard = s.page.locator('article, div').filter({ has: s.page.locator(`[data-lobby-shop-package="${COIN_PROMO.productId}"]`) }).last()
   t.assert((await plainCard.innerText()).replace(/\s/g, '').includes(euro(COIN_PROMO.regularPriceCents).replace(/\s/g, '')), 'редовната цена')
   const before = sessionCount()

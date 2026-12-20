@@ -14,6 +14,7 @@ import type {
   DiscountCampaignSnapshot,
   PromotionImageRecord,
   PublicPromotionState,
+  ReferencePrice,
   ShopPromotionStore,
 } from './shopPromotionStore.js'
 
@@ -42,13 +43,52 @@ const TIMER_SLACK_MS = 25
 const MAX_PREVIEW_OFFERS = 20
 const RETRY_STALE_BOUNDARY_MS = 60_000
 
+/**
+ * Сравнение за показване (зачертана цена + процент). Присъства САМО при
+ * потвърдена история (30 дни преди старта, без самото намаление) и реално
+ * намаление спрямо тази цена. Иначе `comparison` е null и клиентът показва
+ * само таксуваната цена — без сравнителна цена, процент или твърдение за намаление.
+ */
+export type ShopDiscountComparisonView = {
+  referencePriceCents: number
+  /** Цял процент, закръглен НАДОЛУ (никога не завишава намалението); null, ако е под 1%. */
+  percent: number | null
+}
+
 export type ShopDiscountItemView = {
   category: ShopCategory
   productId: string
+  /** Текущата редовна цена на каталога (за съгласуваност с клиента; НЕ е сравнителна цена). */
   regularPriceCents: number
+  /** Таксуваната цена. */
   salePriceCents: number
   currency: string
-  percent: number | null
+  comparison: ShopDiscountComparisonView | null
+}
+
+/** Закръглен надолу процент на намалението спрямо сравнителната цена. */
+export function computeComparisonPercent(referencePriceCents: number, salePriceCents: number): number | null {
+  if (!(referencePriceCents > 0) || !(salePriceCents < referencePriceCents)) return null
+  const percent = Math.floor(((referencePriceCents - salePriceCents) * 100) / referencePriceCents)
+  return percent >= 1 ? percent : null
+}
+
+export function buildDiscountComparison(
+  reference: ReferencePrice | undefined,
+  salePriceCents: number,
+): ShopDiscountComparisonView | null {
+  if (
+    reference === undefined
+    || !reference.confirmed
+    || reference.referencePriceCents === null
+    || reference.referencePriceCents <= salePriceCents
+  ) {
+    return null
+  }
+  return {
+    referencePriceCents: reference.referencePriceCents,
+    percent: computeComparisonPercent(reference.referencePriceCents, salePriceCents),
+  }
 }
 
 export type ShopDiscountView = {
@@ -163,7 +203,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
   const clearTimer = deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as NodeJS.Timeout))
   const logError = deps.logError ?? ((message: string, error: unknown) => console.error(message, error))
 
-  const EMPTY_STATE: PublicPromotionState = { discount: null, offers: [] }
+  const EMPTY_STATE: PublicPromotionState = { discount: null, discountReferences: [], offers: [] }
 
   let cache: { state: PublicPromotionState; nextBoundaryMs: number | null } | null = null
   let timerHandle: unknown = null
@@ -351,18 +391,30 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
 
   // ─── Изглед на намаленията ───
 
-  function buildDiscountView(campaign: DiscountCampaignSnapshot, isPreview: boolean): ShopDiscountView {
+  function buildDiscountView(
+    campaign: DiscountCampaignSnapshot,
+    isPreview: boolean,
+    fixedReferences: readonly ReferencePrice[],
+  ): ShopDiscountView {
     const prices = resolveCatalogPrices(deps.getCatalog(), campaign.rules)
+    const referenceByKey = new Map(fixedReferences.map((reference) => [`${reference.category}/${reference.productId}`, reference]))
+    const previewAsOfIso = isPreview ? nowFn().toISOString() : null
     const items: ShopDiscountItemView[] = []
     for (const price of prices) {
       if (!price.discounted) continue
+      // Публична кампания: ФИКСИРАНАТА при старта сравнителна цена (без запис —
+      // няма запис = няма сравнение). Преглед (още не е стартирала): изчислена
+      // „към сега“ само за показване на администратора; реалната се фиксира при старта.
+      const reference = previewAsOfIso === null
+        ? referenceByKey.get(`${price.category}/${price.productId}`)
+        : store.computeReferencePrice(price.category, price.productId, previewAsOfIso)
       items.push({
         category: price.category,
         productId: price.productId,
         regularPriceCents: price.regularPriceCents,
         salePriceCents: price.salePriceCents,
         currency: price.currency,
-        percent: price.percent,
+        comparison: buildDiscountComparison(reference, price.salePriceCents),
       })
     }
     return {
@@ -382,12 +434,19 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
       const preview = getPreview(viewer.profileId)
       if (preview.discountCampaignId !== null) {
         const campaign = store.getDiscountCampaign(preview.discountCampaignId)
-        if (campaign !== null && isUnpublished(campaign.status)) return buildDiscountView(campaign, true)
+        if (campaign !== null && isUnpublished(campaign.status)) return buildDiscountView(campaign, true, [])
       }
     }
 
-    const active = getPublicState().discount
-    return active === null ? null : buildDiscountView(active, false)
+    const state = getPublicState()
+    const active = state.discount
+    if (active === null) return null
+    // Същата проверка като при цената за покупка (resolvePurchasePricing): ако
+    // автоматичното приключване още не е успяло (повторен опит до 60 s), изтекла
+    // кампания НЕ се показва — иначе клиентът би виждал промо цена, а сървърът би
+    // таксувал редовната (цикъл от 409 price_changed).
+    if (active.endsAt !== null && Date.parse(active.endsAt) <= nowFn().getTime()) return null
+    return buildDiscountView(active, false, state.discountReferences)
   }
 
   // ─── Банер оферти ───

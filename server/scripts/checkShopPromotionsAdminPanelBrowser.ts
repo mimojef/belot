@@ -222,6 +222,8 @@ await t.check('[B1] създаване на кампания: правила п�
   t.assert(pricesText.includes('намалени продукти'), 'има обобщение')
   t.assert(/1,50/.test(pricesText), `ръчната цена се вижда в прегледа: ${pricesText.slice(0, 200)}`)
   t.assert(pricesText.includes('изключен'), 'изключеният продукт е означен')
+  // H1: админът вижда ДО активиране кои продукти ще покажат зачертана цена и процент (свежа база → историята е непълна → никой).
+  t.assert(/сравнителна цена/i.test(pricesText) && pricesText.includes('не е потвърдена') && pricesText.includes('без зачертана цена и процент'), `сравнителната цена е обяснена: ${pricesText.slice(0, 600)}`)
   t.assert(requestsMatching('GET', '/prices').length >= 1, 'цените са поискани от сървъра')
   await panel.locator('[data-asp-prices]').scrollIntoViewIfNeeded()
   await shot('editor-discount')

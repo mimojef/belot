@@ -128,6 +128,18 @@ export type LowestPriceWindow = {
   historyStartedAt: string | null
 }
 
+/** Сравнителната цена на продукт в кампания (30 дни преди старта; от сървъра). */
+export type ReferencePriceInfo = {
+  /** fixed = записана при старта; preview = изчислена „сега“ за чернова/насрочена (реалната се фиксира при старта). */
+  source: 'fixed' | 'preview'
+  referencePriceCents: number | null
+  confirmed: boolean
+  coverage: 'full' | 'partial' | 'none'
+  reason: string | null
+  /** Какво ще види играчът: зачертана цена + процент; null = само таксуваната цена. */
+  comparison: { referencePriceCents: number; percent: number | null } | null
+}
+
 export type ResolvedPriceRow = {
   category: ShopCategory
   productId: string
@@ -137,6 +149,32 @@ export type ResolvedPriceRow = {
   discounted: boolean
   source: string
   percent: number | null
+  reference?: ReferencePriceInfo | null
+}
+
+export const REFERENCE_REASON_LABELS: Record<string, string> = {
+  partial_history: 'историята не покрива 30 дни',
+  no_history: 'няма история',
+  price_change_during_promotion: 'редовна цена е сменена по време на промоция',
+  content_changed: 'съдържанието/валутата са сменени в прозореца',
+}
+
+/** Кратко описание на сравнителната цена за админ прегледа. */
+export function describeReferenceInfo(
+  reference: ReferencePriceInfo | null | undefined,
+  formatMoney: (cents: number) => string,
+): { text: string; shown: boolean } {
+  if (reference === null || reference === undefined) return { text: '—', shown: false }
+  const prefix = reference.source === 'preview' ? 'към сега: ' : ''
+  if (reference.comparison !== null) {
+    const percent = reference.comparison.percent === null ? '' : `, −${reference.comparison.percent}%`
+    return { text: `${prefix}${formatMoney(reference.comparison.referencePriceCents)}${percent} — ще се показва`, shown: true }
+  }
+  if (!reference.confirmed) {
+    const reason = reference.reason === null ? '' : ` (${REFERENCE_REASON_LABELS[reference.reason] ?? reference.reason})`
+    return { text: `${prefix}не е потвърдена${reason} — без зачертана цена и процент`, shown: false }
+  }
+  return { text: `${prefix}потвърдена, но цената не е под нея — без зачертана цена и процент`, shown: false }
 }
 
 // ─── Етикети ─────────────────────────────────────────────────────────────────

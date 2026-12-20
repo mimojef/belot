@@ -15,14 +15,26 @@ import type {
   ShopPurchaseFailureCode,
 } from '../network/createGameServerClient'
 
+export type DisplayedShopPriceComparison = {
+  /** Сравнителната (зачертаваната) цена — най-ниската доказана за 30 дни преди старта. */
+  referencePriceCents: number
+  /** Процент спрямо сравнителната цена (null, ако е под 1%). */
+  percent: number | null
+}
+
 export type DisplayedShopPrice = {
   /** Редовната цена (от каталога на пакета). */
   regularPriceCents: number
   /** Цената, която се показва и се потвърждава (промоционалната, ако има). */
   effectivePriceCents: number
+  /** true = сървърът таксува промоционална цена (само за потвърждението expectedPriceCents). */
   discounted: boolean
-  /** Процент на намалението (само за процентните правила). */
-  percent: number | null
+  /**
+   * Сравнение (зачертана цена + процент) САМО при потвърдена история и реално
+   * намаление спрямо нея. null = показва се само таксуваната цена, без каквото
+   * и да е твърдение за намаление.
+   */
+  comparison: DisplayedShopPriceComparison | null
   currency: string
 }
 
@@ -57,9 +69,31 @@ export function resolveDisplayedShopPrice(
     && item.salePriceCents < regularPriceCents
     && item.salePriceCents > 0
   ) {
-    return { regularPriceCents, effectivePriceCents: item.salePriceCents, discounted: true, percent: item.percent, currency }
+    return { regularPriceCents, effectivePriceCents: item.salePriceCents, discounted: true, comparison: readComparison(item), currency }
   }
-  return { regularPriceCents, effectivePriceCents: regularPriceCents, discounted: false, percent: null, currency }
+  return { regularPriceCents, effectivePriceCents: regularPriceCents, discounted: false, comparison: null, currency }
+}
+
+/**
+ * Сравнението се приема само ако е вътрешно съгласувано: сравнителната цена е
+ * цяло положително число СТРОГО над таксуваната. Иначе — без сравнение (клиентът
+ * никога не измисля сравнителна цена или процент сам).
+ */
+function readComparison(item: ShopPromoDiscountItem): DisplayedShopPriceComparison | null {
+  const comparison = item.comparison
+  if (comparison === null || comparison === undefined) return null
+  const reference = comparison.referencePriceCents
+  if (!Number.isSafeInteger(reference) || reference <= item.salePriceCents) return null
+  // Процентът се приема само ако съвпада с изчислението от двете цени (закръглен надолу).
+  const derived = Math.floor(((reference - item.salePriceCents) * 100) / reference)
+  const percent = comparison.percent === derived && derived >= 1 ? derived : null
+  return { referencePriceCents: reference, percent }
+}
+
+/** true = поне един продукт в кампанията показва сравнение с предишна цена (затова заглавието може да говори за намаления). */
+export function hasConfirmedComparison(promotions: ShopPromotionsSnapshot | null): boolean {
+  if (promotions === null || !promotions.enabled || promotions.discount === null) return false
+  return promotions.discount.items.some((item) => readComparison(item) !== null)
 }
 
 /** Режимът „Преглед“ е активен за този профил (само администратор получава непубликувано). */

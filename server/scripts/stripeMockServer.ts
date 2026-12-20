@@ -54,6 +54,8 @@ export type StripeMock = {
   setSessionStatus(id: string, status: 'open' | 'complete' | 'expired', paymentStatus?: 'paid' | 'unpaid'): void
   /** Забавя отговора на create (за конкурентни заявки). */
   setCreateDelayMs(ms: number): void
+  /** Изпълнява функцията (и я изчаква) при СЛЕДВАЩОТО извличане на сесия, преди да отговори — за състезания „докато сървърът чака Stripe“. */
+  onNextSessionRetrieve(hook: () => Promise<void> | void): void
   close(): Promise<void>
 }
 
@@ -106,6 +108,7 @@ export async function startStripeMock(): Promise<StripeMock> {
   let failCreates = 0
   let dropNextResponse = false
   let createDelayMs = 0
+  let retrieveHook: (() => Promise<void> | void) | null = null
   let counter = 0
 
   const server: Server = createServer(async (req, res) => {
@@ -201,6 +204,11 @@ export async function startStripeMock(): Promise<StripeMock> {
 
       const sessionMatch = /^\/v1\/checkout\/sessions\/([^/]+)$/.exec(path)
       if (req.method === 'GET' && sessionMatch !== null) {
+        if (retrieveHook !== null) {
+          const hook = retrieveHook
+          retrieveHook = null
+          await hook()
+        }
         const session = sessions.get(decodeURIComponent(sessionMatch[1]))
         if (session === undefined) {
           sendJson(res, 404, { error: { type: 'invalid_request_error', message: 'No such checkout.session' } })
@@ -259,6 +267,7 @@ export async function startStripeMock(): Promise<StripeMock> {
       if (paymentStatus !== undefined) session.payment_status = paymentStatus
     },
     setCreateDelayMs(ms: number) { createDelayMs = ms },
+    onNextSessionRetrieve(hook) { retrieveHook = hook },
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections?.()
       server.close(() => resolve())

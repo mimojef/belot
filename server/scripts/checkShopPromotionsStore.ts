@@ -645,7 +645,7 @@ await t.check('service: изключен флаг → празно, без DB з
   enabled = false
   clock.set('2027-01-10T10:00:00.000Z')
   const before = loadPublicStateCalls
-  t.assertEqual(service.getPublicState(), { discount: null, offers: [] }, 'празно състояние')
+  t.assertEqual(service.getPublicState(), { discount: null, discountReferences: [], offers: [] }, 'празно състояние')
   t.assertEqual(service.getDiscountView(ADMIN_VIEWER), null, 'няма изглед на намаления')
   t.assertEqual(service.getBannerOffersView({ profileId: 'p-1', isAdmin: false }), [], 'няма банери')
   t.assertEqual(service.recordOfferShown({ profileId: 'p-1', isAdmin: false }, 'x'), { ok: false }, 'няма отчитане')
