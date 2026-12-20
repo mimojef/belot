@@ -270,6 +270,14 @@ export type ShopPromotionStoreDeps = {
 }
 
 const INFINITY_ISO = '9999-12-31T23:59:59.999Z'
+
+// Единственото ИСТОРИЧЕСКО изключение: Черният петък 2026 — временно увеличено количество жълтици на
+// СЪЩАТА цена (+50%, 20.11–23.11.2026), доказано от архивни снимки и потвърдено от собственика
+// (docs/shop-price-history-evidence/owner-attestation-2026-12-20.md). Изключението важи само за ред с
+// точно този идентификатор и само за края на бонуса в тези дати; нов бонус изисква промяна на кода.
+const HISTORICAL_BONUS_ID = 'owner-attested-black-friday-2026'
+const HISTORICAL_BONUS_START_AFTER = '2026-11-01T00:00:00.000Z'
+const HISTORICAL_BONUS_END_BEFORE = '2026-11-30T00:00:00.000Z'
 const NAME_MAX_LENGTH = 120
 const ISO_INPUT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/
 const MIN_SCHEDULE_YEAR = 2000
@@ -1533,6 +1541,56 @@ export async function createShopPromotionStore(
   }
 
   /**
+   * Край на ИСТОРИЧЕСКИЯ временен бонус (Черен петък 2026: повече жълтици на същата цена). Не е промяна
+   * на цената и не прави прозореца непотвърден САМО когато едновременно: предходният ред носи
+   * temporaryBonus.id = HISTORICAL_BONUS_ID (записва се само от миграцията с доказателство); и двата
+   * реда са regular_change в историческия период; цената и валутата са същите; жълтиците НЕ се
+   * увеличават; VIP дните са същите. Всяка друга промяна на съдържанието (бъдещи редакции, друг бонус,
+   * увеличение) остава блокираща.
+   */
+  function isHistoricalBonusEnd(previous: HistoryDbRow | null, row: HistoryDbRow): boolean {
+    if (previous === null) return false
+    if (previous.event_kind !== 'regular_change' || row.event_kind !== 'regular_change') return false
+    if (previous.recorded_at < HISTORICAL_BONUS_START_AFTER || row.recorded_at > HISTORICAL_BONUS_END_BEFORE) return false
+    if (previous.regular_price_cents !== row.regular_price_cents || previous.currency.toUpperCase() !== row.currency.toUpperCase()) return false
+    try {
+      const before = JSON.parse(previous.content_json) as { coins?: number; vipDays?: number; temporaryBonus?: { id?: unknown } }
+      const after = JSON.parse(row.content_json) as { coins?: number; vipDays?: number }
+      return before.temporaryBonus?.id === HISTORICAL_BONUS_ID
+        && Number(after.coins) <= Number(before.coins)
+        && Number(after.vipDays) === Number(before.vipDays)
+    } catch {
+      return false
+    }
+  }
+
+  type AttestationDbRow = { regular_price_cents: number; currency: string; coins: number; vip_days: number }
+
+  /**
+   * АТЕСТИРАНА начална стойност (не запис на промяна): собственикът потвърждава, че продуктът е държал
+   * това състояние от attested_since. Ползва се САМО като начално състояние, когато историята няма запис
+   * на/преди началото на прозореца, атестираната дата е на/преди него и атестираното състояние СЪВПАДА с
+   * първия записан ред (цена, валута, съдържание). Иначе се игнорира.
+   */
+  function findApplicableAttestation(
+    category: ShopCategory,
+    productId: string,
+    windowStartIso: string,
+    first: HistoryDbRow | undefined,
+  ): AttestationDbRow | null {
+    if (first === undefined) return null
+    const attestation = get<AttestationDbRow>(
+      `SELECT regular_price_cents, currency, coins, vip_days FROM shop_price_attestations
+        WHERE category = ? AND product_id = ? AND attested_since <= ? ORDER BY attested_since LIMIT 1`,
+      category, productId, windowStartIso,
+    )
+    if (attestation === undefined) return null
+    if (attestation.regular_price_cents !== first.regular_price_cents || attestation.currency.toUpperCase() !== first.currency.toUpperCase()) return null
+    if (contentKeyOf(first) !== `${attestation.coins}|${attestation.vip_days}|${attestation.currency.toUpperCase()}`) return null
+    return attestation
+  }
+
+  /**
    * Най-ниската ефективна цена в [asOf − windowDays, asOf] по записаната история.
    * Предишните промоции участват (ефективна цена = продажна, когато има такава).
    * Потвърдена е САМО при пълно покритие и без аномалия: редовна цена, сменена
@@ -1573,14 +1631,16 @@ export async function createShopPromotionStore(
     // Смяната на съдържанието се отчита само ВЪТРЕ в прозореца: състоянието към
     // началото му е базата за сравнение.
     let inWindow = false
+    let previousRow: HistoryDbRow | null = null
     const apply = (row: HistoryDbRow): void => {
       if (row.event_kind === 'regular_change' && sale !== null) anomaly = true
       regular = row.regular_price_cents
       if (row.event_kind === 'promotion_start') sale = row.sale_price_cents
       else if (row.event_kind === 'promotion_end') sale = null
       const key = contentKeyOf(row)
-      if (inWindow && contentKey !== null && key !== contentKey) contentChanged = true
+      if (inWindow && contentKey !== null && key !== contentKey && !isHistoricalBonusEnd(previousRow, row)) contentChanged = true
       contentKey = key
+      previousRow = row
     }
 
     let coverage: 'full' | 'partial' = 'partial'
@@ -1589,6 +1649,14 @@ export async function createShopPromotionStore(
       apply(rows[index] as HistoryDbRow)
       coverage = 'full'
       index += 1
+    }
+    if (coverage !== 'full') {
+      const attestation = findApplicableAttestation(category, productId, windowStartIso, rows[0])
+      if (attestation !== null) {
+        regular = attestation.regular_price_cents
+        contentKey = `${attestation.coins}|${attestation.vip_days}|${attestation.currency.toUpperCase()}`
+        coverage = 'full'
+      }
     }
     inWindow = true
     consider()

@@ -54,7 +54,7 @@ await t.check('миграцията е точно изходът на генер
 
 await t.check('подредба: след всички останали миграции; чиста база я приема без редове и без грешки', async () => {
   const names = readdirSync(join(serverRoot, 'database', 'migrations')).filter((n) => n.endsWith('.sql')).sort((a, b) => a.localeCompare(b, 'en'))
-  t.assertEqual(names.at(-1), MIGRATION_NAME, 'последна по име')
+  t.assert(names.indexOf(MIGRATION_NAME) >= names.length - 2, '001 е последна или предпоследна (след нея е само 20261221_002)')
   t.assert(names.indexOf('20261217_001_create_shop_promotions.sql') < names.indexOf(MIGRATION_NAME), 'след създаването на историята')
   t.assert(names.indexOf('20261220_001_shop_discount_reference_prices.sql') < names.indexOf(MIGRATION_NAME), 'след таблицата на сравнителните цени')
   const { databaseFilePath, cleanup } = await createTempDatabase()

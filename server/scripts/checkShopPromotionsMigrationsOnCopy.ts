@@ -38,6 +38,7 @@ const EXPECTED_NEW = [
   '20261217_004_allow_unknown_payment_review_issue_type.sql',
   '20261220_001_shop_discount_reference_prices.sql',
   '20261221_001_seed_proven_price_history.sql',
+  '20261221_002_seed_attested_price_history.sql',
 ]
 
 function sha256(path: string): Promise<string> {
@@ -88,9 +89,10 @@ try {
   before.close()
   console.log(`  чакащи миграции (${pending.length}): ${pending.join(', ') || '—'}`)
 
-  await check('чакащите миграции са точно очакваните и в правилния ред (без чужди)', () => {
-    assert(JSON.stringify(pending) === JSON.stringify(EXPECTED_NEW), `очаквани ${EXPECTED_NEW.join(', ')}; чакащи ${pending.join(', ')}`)
-    assert(pending.at(-1) === '20261221_001_seed_proven_price_history.sql', 'последна е миграцията за доказаната история')
+  await check('чакащите миграции са непрекъснат СУФИКС от очаквания списък (без чужди и без пропуснати) и последната е 20261221_002', () => {
+    assert(pending.length >= 1, 'няма чакащи миграции — копието вече е след deploy-а на всички')
+    assert(JSON.stringify(pending) === JSON.stringify(EXPECTED_NEW.slice(EXPECTED_NEW.length - pending.length)), `очаквани суфикс на ${EXPECTED_NEW.join(', ')}; чакащи ${pending.join(', ')}`)
+    assert(pending.at(-1) === '20261221_002_seed_attested_price_history.sql', 'последна е миграцията за атестираната история')
   })
 
   const startedAt = Date.now()
@@ -116,7 +118,7 @@ try {
   })
 
   await check('схема: нови таблици, колони, тригери и индекси на място', () => {
-    for (const table of ['shop_price_history', 'shop_discount_campaigns', 'shop_discount_rules', 'shop_banner_offers', 'shop_offer_purchase_ledger', 'shop_discount_reference_prices']) {
+    for (const table of ['shop_price_history', 'shop_discount_campaigns', 'shop_discount_rules', 'shop_banner_offers', 'shop_offer_purchase_ledger', 'shop_discount_reference_prices', 'shop_price_attestations']) {
       assert(db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`).get(table) !== undefined, `липсва ${table}`)
     }
     for (const ledger of ['coin_purchase_ledger', 'vip_purchase_ledger', 'bundle_purchase_ledger']) {
