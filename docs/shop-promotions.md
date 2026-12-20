@@ -2,7 +2,7 @@
 
 Последна актуализация: 2026-12-17 (финални корекции след одита; работен checkpoint, разработката е временно прекъсната). Клон: `feature/shop-promotions` (от `v2-clean-architecture` e67c0e56).
 
-> **РАЗРАБОТКАТА Е ВРЕМЕННО ПРЕКЪСНАТА (2026-12-17)** след финансовите корекции на Етап 2 — заради приоритетен проблем на production. Commit-ът `fix(shop-promotions): address financial audit findings` е **работен checkpoint, а НЕ окончателно финансово одобрение**. Етап 3 не е започнат; флагът е изключен; нищо не е deploy-нато. Виж „Временно прекъсване и отворени точки“.
+> **Интеграция на v2 (2026-12-20):** `origin/v2-clean-architecture` (5b3c2b43) е слят в `feature/shop-promotions` чрез merge (3e6f81d7), без конфликти. Разработката е подновена с Етап 3 (админ панел). Окончателното финансово одобрение остава след Етап 4. Историческа бележка: на 2026-12-17 разработката беше временно прекъсната (работен checkpoint 7b476571, не окончателно одобрение).
 
 ## Статус
 
@@ -113,7 +113,7 @@
 
 **Етап 1 (не е регресирал):** pricing 17/0, store 38/0, catalog-guard 16/0, http 18/0 (адаптиран за M2), migration-upgrade 9/0.
 
-**Поправени регресионни тестове:** `checkAdminPaymentsCombinedPagination` 5/0 (на чист e67c0e56 и на d926ee9e пада само от регистрацията; с поправката минава 5/5). `check:vip-price-refresh-bug` 17/4 — проверки [0]–[6] (схема, цени, snapshot) вече минават; [10], [12b], [13], [18] са остарели regex проверки върху клиентския код и **остават неразрешени** (виж по-горе; извън обхвата „схема и регистрация“).
+**Поправени регресионни тестове:** `checkAdminPaymentsCombinedPagination` 5/0 (на чист e67c0e56 и на d926ee9e пада само от регистрацията; с поправката минава 5/5). `check:vip-price-refresh-bug` — проверки [0]–[6] (схема, цени, snapshot) минават; [10], [12b], [13], [18] са остарели regex проверки върху клиентския код и бяха обновени на 2026-12-20 (21/0, виж „Временно прекъсване и отворени точки“ → 1).
 
 **Релевантни checkout/webhook регресии — всички минават:** `vip-purchase-store` 21; `bundle-purchase-store` 26; `shop-purchase-flow` 45; `stale-pending-purchase-offer` 32; `stripe-old-session-and-payment-review` 23; `payment-retry-and-checkout-names` 24; `payment-migrations-upgrade` 6; `campaign-purchase-hooks` 21; `paid-gift-shop-stores` 26; `paid-gift-notification-delivery` 12; `gift-pending-unique-index-null-semantics` 20; `gift-recipient-hard-delete-fallback` 7; `admin-vip-price-settings` 12; `admin-payments-vip-aggregation` 54; `admin-payments` 142; `admin-info-payment-stats-http` 15; `profile-deletion-financial-attribution` 20; `stripe-webhook-payment-review-http` 14; `shop-bundle-checkout-http` 22; `vip-checkout-http-flow` 20; `profile-customization-checkout-webhook-http` 41.
 
@@ -157,30 +157,40 @@
 
 Разработката на Празнични оферти е **временно прекъсната на 2026-12-17** след финансовите корекции на Етап 2 (приоритетен проблем на production). Състоянието е запазено в commit `fix(shop-promotions): address financial audit findings` (работен checkpoint, **не окончателно финансово одобрение**). След този commit не са изпълнявани допълнителни тестове, анализи или корекции; Етап 3 не е започнат; флагът `SHOP_PROMOTIONS_ENABLED` е изключен; не е правен merge, rebase или deploy; `feature/domino` не е пипан.
 
-### 1. Четири неразрешени regex проверки в `check:vip-price-refresh-bug` (17 минават / 4 падат)
+### 1. Четири остарели regex проверки в `check:vip-price-refresh-bug` — ОБНОВЕНИ (2026-12-20)
 
-Схемата на скрипта е поправена (идва от реалните миграции) и проверки [0]–[6] минават. Останалите четири падат, защото са **regex проверки върху изходния код на клиента** (`src/app/lobby/createLobbyFlowController.ts`, `src/main.ts`), който е еволюирал след писането им. Не са свързани със схемата, регистрацията или Етап 2: `src/` се различава от e67c0e56 само с един тип в `adminPaymentsTypes.ts`. Оставени са непроменени (assertions не са отслабвани); нужно е отделно решение — да се обновят към новия клиент или да се премахнат.
+Проверките [10], [12b], [13] и [18] четат изходния код на клиента (`createLobbyFlowController.ts`, `main.ts`), който е еволюирал. След интеграцията на v2 те са **обновени към текущия клиент със запазен смисъл** (нито една защита не е премахната или отслабена); резултат **21/0**.
 
-| Проверка | Какво твърди |
-|---|---|
-| [10] | `switchShopTab()` остава чист локален state switch (без принудителен network round-trip при просто превключване) — клиентът вече има таб „bundle“ в `switchShopTab` |
-| [12b] | `handleStripePaymentSuccessReturn` не използва `Promise.all` за двата poller-а — в клиента вече има `pollerCount` |
-| [13] | `showVipPurchaseSuccessMessage` подава `purchase.days` към popup-а, а датата идва от `/api/vip/status`, не се изчислява в клиента |
-| [18] | Един popup instance за целия преход loading → success/delayed (никога два stacked popup-а) |
+| Проверка | Какво пази (непроменено) | Какво е обновено |
+|---|---|---|
+| [10] | `switchShopTab()` е чист локален state switch — никакъв принудителен refresh при превключване | подписът не е фиксиран към `'coins' \| 'vip'` (има и `'bundle'`); забраната обхваща всеки `load*Packages(true)`, не само VIP; позволено е само мързеливо първоначално зареждане |
+| [12b] | без `Promise.all`; poller-ите стартират паралелно; първият non-null резултат settle-ва веднага; delayed само след като ВСИЧКИ потвърдят null | вместо `nullCount === 2`: `pollerCount` трябва да е равен на реално стартираните poller-и (сега 3: coin/VIP/bundle) и всеки има guard `nullCount === pollerCount`; добавени bundle poller и `settleOnce` за bundle |
+| [13] | popup-ът получава `purchase.days` (реалният пакет), датата идва от `/api/vip/status`, не се изчислява в клиента | вече има трети аргумент (получател при подарък) — регексът проверява първите два аргумента; добавена проверка, че получателят е от `recipientDisplayNameSnapshot` на ledger реда |
+| [18] | един popup instance за целия преход (никога два stacked popup-а) | точният брой присвоявания (6) е разделен на 4 отваряния (processing/success/bundle-success/delayed) + 2 затваряния; подписите не са фиксирани; добавена забрана за отделно popup състояние |
+
+Проверено с мутации върху копие на клиента (в temp, не в repo-то): `pollerCount` 3→2, хардкоднати дни към popup-а, `loadBundlePackages(true)` в `switchShopTab` и допълнително `isOpen: true` присвояване в delayed handler-а — и четирите проверки се провалят (17/4), т.е. не са празни.
 
 ### 2. Констатация за профилната персонализация (извън обхвата, НЕ е поправена)
 
 Платените цвят/емоджи на ника (`attachOrderCheckoutSession`) имат същия **непазен запис на Stripe сесия**, какъвто L2 поправи за монети, VIP, пакети и оферти: `UPDATE ... WHERE order_id = ? AND status = 'pending'` не проверява очакваната предишна сесия (няма CAS), не проверява броя засегнати редове, а функцията връща поръчката независимо дали записът е успял. При състезание или при вече платена/приключила поръчка може да се върне URL към сесия, която редът не е записал, или да се презапише по-нова сесия (`server/src/profileCustomization/profileCustomizationStore.ts`, `index.ts` ~24256). Не е пипана, защото искането обхващаше само coin, VIP, bundle и shop_offer. Не е свързана с флага за промоции и не е регресия от Етап 2. Препоръка за по-късно: да се добави същият защитен attach (CAS + `settleGuardedCheckoutAttach`) и тест за състезание.
 
-### 3. Какво остава при подновяване на работата
+### 3. Какво остава
 
-- Преглед на корекциите по одита (M2, L1, L2, L3, L6) от собственика; решение за 4-те проверки и за профилната персонализация.
-- Етап 3 (админ панел) и Етап 4 (клиент, включително `expectedPriceCents`) — не са започнати.
-- Условията в „Оставащи условия преди production“ (особено L5 — платежните методи в Stripe Dashboard).
+- Преглед на корекциите по одита (M2, L1, L2, L3, L6) от собственика; профилната персонализация остава отделна задача (логиката ѝ не е променяна).
+- Етап 3 (админ панел) — в разработка от 2026-12-20; Етап 4 (клиент, включително `expectedPriceCents`) — не е започнат.
+- Условията в „Оставащи условия преди production“ (особено L5 — платежните методи в Stripe Dashboard). Окончателното финансово одобрение остава след Етап 4.
+
+### 4. Интеграция на v2 (2026-12-20)
+
+- `git merge --no-ff origin/v2-clean-architecture` (5b3c2b43) → **3e6f81d7**, без конфликти. Базата на промоциите (e67c0e56) → 18 нови commit-а във v2 (Net Recovery, Ludo/Svara reconnect, чернови на чата).
+- Припокриване само в `server/package.json` (3 нови `check:*` реда за Ludo/Svara) и `server/src/index.ts` (WS/Ludo/Svara/`belot-lag` участъци; нищо за магазина и плащанията). Миграции във v2 няма. Net Recovery и игровата логика не са пипани.
+- Клиентските `src/main.ts` и `createLobbyFlowController.ts` са силно променени във v2 (там е кодът на магазина) — важно за Етап 4.
+- **Проверки след сливането (целеви, всички минават):** `tsc --noEmit` чист за `server/src`, `tsconfig.scripts.json` и клиента; shop-promotions pricing 17, store 38, catalog-guard 16, http 18, purchase-pricing 18, offer-purchase-store 25, final-fixes-store 18, final-fixes-http 14, migration-upgrade 9, shop-offers-http 38; shop-purchase-flow 45; vip-checkout-http-flow 20; shop-bundle-checkout-http 22; stripe-webhook-payment-review-http 14; `check:vip-price-refresh-bug` 21/0. Не са повтаряни широките регресии.
+- Бележка за тестовете: spawned-server проверките изискват актуален `dist` извън repo-то и реално копие на `src`/`database` в `--server-root` (`cp` не копира junction); не се пускат паралелно. Един преходен срив при старт на bundle HTTP проверката не се повтори (22/0).
 
 ## Продължаване от домашния компютър
 
-1. `git fetch origin && git checkout feature/shop-promotions && git pull --ff-only`. Очакван HEAD: commit „fix(shop-promotions): address financial audit findings“ (работен checkpoint) върху d926ee9e („feat(shop-promotions): implement Stripe payments and fulfillment“). Не прави merge, rebase или deploy.
+1. `git fetch origin && git checkout feature/shop-promotions && git pull --ff-only`. Очакван HEAD: виж `git log` (след 3e6f81d7 — merge на v2; преди него checkpoint 7b476571 върху d926ee9e) („feat(shop-promotions): implement Stripe payments and fulfillment“). Не прави merge, rebase или deploy.
 2. Не пипай `feature/domino` (4a11c3eb), `v2-clean-architecture` (e67c0e56), `main`, stash-овете и diagnostics worktree.
 3. Зависимости: `npm i` в корена трие `sharp`/`ws` — възстанови с `--no-save` (виж паметта „Dev среда“). За сървъра: `cd server && npm i` при нужда. Работното дърво е CRLF на Windows (commit-нато като LF); предупрежденията „LF will be replaced by CRLF“ са нормални.
 4. Проверка (само ако е нужно; без реален Stripe и без production DB): `cd server && npm run check:shop-promotions` (включва новите проверки `check:shop-promotions-final-fixes-store` и `check:shop-promotions-final-fixes-http`); `npx tsc --noEmit -p tsconfig.json`. **Тестовете със spawned сървър копират `server/dist`** — той е git-ignored и може да е остарял; при `Timeout: server ready` постройте актуален `dist` (`tsc` със собствен `--outDir`, без да пипате repo `dist`) и подайте `--server-root=<папка>`. Не стартирайте няколко такива теста паралелно (претоварването дава `Worker did not send ready`).
