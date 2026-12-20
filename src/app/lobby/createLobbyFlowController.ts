@@ -691,6 +691,8 @@ export type CreateLobbyFlowControllerOptions = {
   onAdminVoiceChatRequest?: () => void
   /** „Забрани за съвместна игра“ (Етап 5) — admin меню: main.ts отваря панела. */
   onAdminCoPlayRestrictionsRequest?: () => void
+  /** „Празнични оферти“ (Етап 3) — admin меню: main.ts отваря панела. */
+  onAdminShopPromotionsRequest?: () => void
   onAdminHardDeleteProfile?: (
     targetProfileId: string,
     reason: string,
@@ -9333,6 +9335,10 @@ export function createLobbyFlowController(
       onAdminCoPlayRestrictionsOpen: () => {
         if (!isFullAdminAuthSession(options.getAuthSession?.() ?? null)) return
         options.onAdminCoPlayRestrictionsRequest?.()
+      },
+      onAdminShopPromotionsOpen: () => {
+        if (!isFullAdminAuthSession(options.getAuthSession?.() ?? null)) return
+        options.onAdminShopPromotionsRequest?.()
       },
       onAdminCampaignsBack: () => {
         void showAdminPanel()

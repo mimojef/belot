@@ -515,6 +515,47 @@ await t.check('история на цените през API: потвърден
   t.assertEqual(lowest.confirmed, lowest.coverage === 'full', 'confirmed = пълно покритие')
 })
 
+// ═══ Етап 3: авторитетен преглед на цените на кампания (само четене) ═══
+
+await t.check('GET /discounts/:id/prices: права, 404, само за кампании, авторитетни цени, без странични ефекти', async () => {
+  const campaignId = await createDraftDiscount('преглед на цени', {
+    globalPercent: 10,
+    products: [{ category: 'coins', productId: 'coin-a', fixedPriceCents: 250 }, { category: 'vip', productId: 'vip_30', excluded: true }],
+  })
+  const path = `${ADMIN}/discounts/${campaignId}/prices`
+  t.assertEqual((await call('GET', path, null)).status, 401, 'без сесия')
+  t.assertEqual((await call('GET', path, 'player')).status, 403, 'играч')
+  t.assertEqual((await call('GET', path, 'subadmin')).status, 403, 'помощник')
+  t.assertEqual((await call('GET', path, 'admin1', undefined)).status, 200, 'admin')
+  t.assertEqual((await call('POST', path, 'admin1', {})).status, 405, 'само GET')
+  t.assertEqual((await call('GET', `${ADMIN}/discounts/00000000-0000-0000-0000-000000000000/prices`, 'admin1')).status, 404, 'липсваща кампания')
+  const offerId = await createDraftOffer('оферта без цени')
+  t.assertEqual((await call('GET', `${ADMIN}/offers/${offerId}/prices`, 'admin1')).status, 404, 'оферта няма преглед на цени')
+
+  const before = JSON.stringify(store.getDiscountCampaign(campaignId))
+  const reply = await call('GET', path, 'admin1')
+  t.assertEqual(reply.json?.ok, true, 'ok')
+  t.assertEqual(reply.json?.errors, [], 'без грешки')
+  const rows = reply.json?.prices as Array<Record<string, any>>
+  t.assertEqual(rows.length, TEST_CATALOG.length, 'ред за всеки продукт от каталога')
+  const byId = new Map(rows.map((row) => [`${row.category}/${row.productId}`, row]))
+  t.assertEqual(byId.get('coins/coin-a')?.salePriceCents, 250, 'ръчната цена печели')
+  t.assertEqual(byId.get('coins/coin-a')?.source, 'fixed', 'източник fixed')
+  t.assertEqual(byId.get('coins/coin-b')?.salePriceCents, 899, 'общ процент 10% от 999 → 899 (закръглено от сървъра)')
+  t.assertEqual(byId.get('vip/vip_30')?.discounted, false, 'изключеният не е намален')
+  t.assertEqual(byId.get('vip/vip_30')?.salePriceCents, 789, 'изключеният остава на редовна цена')
+  t.assertEqual(byId.get('coins/coin-a')?.title, 'Малък', 'заглавие от каталога')
+  t.assertEqual(reply.json?.discountedCount, rows.filter((row) => row.discounted).length, 'броят съвпада')
+  t.assert(Array.isArray(reply.json?.warnings), 'има списък с предупреждения')
+  t.assertEqual(JSON.stringify(store.getDiscountCampaign(campaignId)), before, 'четенето не променя кампанията')
+
+  // Чернова без правила: прегледът връща грешките, които биха блокирали активирането.
+  const emptyId = await createDraftDiscount('празна', null)
+  const empty = await call('GET', `${ADMIN}/discounts/${emptyId}/prices`, 'admin1')
+  t.assertEqual(empty.status, 200, 'празна кампания → 200')
+  t.assert((empty.json?.errors as string[]).length > 0, 'празна кампания → грешки за активиране')
+})
+
 // Последна: сървърът затваря връзката при твърде голямо тяло.
 await t.check('твърде голямо тяло на заявката за изображение → 400 и нищо не се записва', async () => {
   const campaignId = await createDraftDiscount('голямо тяло')

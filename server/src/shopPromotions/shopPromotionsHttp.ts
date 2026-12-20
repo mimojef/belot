@@ -14,7 +14,7 @@ import type {
   ShopPromotionStore,
 } from './shopPromotionStore.js'
 import type { ShopPromotionService } from './shopPromotionService.js'
-import { isShopCategory, type ShopCatalogProduct } from './shopPricing.js'
+import { isShopCategory, validateRuleSetAgainstCatalog, type ShopCatalogProduct } from './shopPricing.js'
 
 // HTTP слой на „Празнични оферти“ (Етап 1: само backend).
 //
@@ -415,6 +415,35 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
         return true
       }
       send(res, 405, { ok: false, message: 'Method not allowed' })
+      return true
+    }
+
+    // Авторитетен преглед на цените на кампания (само четене): какво би получил
+    // всеки продукт от ТЕКУЩИЯ каталог + грешките/предупрежденията, които биха
+    // блокирали или съпроводили активирането. Не променя нищо.
+    if (segment === 'prices') {
+      if (!isDiscount || req.method !== 'GET') {
+        send(res, isDiscount ? 405 : 404, { ok: false, message: isDiscount ? 'Method not allowed' : 'Not found' })
+        return true
+      }
+      const campaign = store.getDiscountCampaign(id)
+      if (campaign === null) {
+        sendFailure(res, { ok: false, reason: 'not_found', message: 'Промоцията не е намерена.' })
+        return true
+      }
+      const catalog = deps.getCatalog()
+      const validation = validateRuleSetAgainstCatalog(campaign.rules, catalog)
+      const titleByKey = new Map(catalog.map((product) => [`${product.category}/${product.productId}`, product.title]))
+      send(res, 200, {
+        ok: true,
+        errors: validation.errors,
+        warnings: validation.warnings,
+        discountedCount: validation.discountedCount,
+        prices: validation.prices.map((price) => ({
+          ...price,
+          title: titleByKey.get(`${price.category}/${price.productId}`) ?? price.productId,
+        })),
+      })
       return true
     }
 

@@ -75,7 +75,8 @@ export type RunningServer = {
 
 /** env: допълнителни/презаписващи променливи (напр. SHOP_PROMOTIONS_ENABLED). */
 export async function startShopServer(root: IsolatedServerRoot, env: Record<string, string>): Promise<RunningServer> {
-  const port = await getFreePort()
+  // env.PORT (напр. 3001 за истинския клиент, който търси API на localhost:3001) има предимство пред случаен порт.
+  const port = env.PORT !== undefined ? Number(env.PORT) : await getFreePort()
   const chunks: string[] = []
   const child = spawn(process.execPath, [join('node_modules', 'tsx', 'dist', 'cli.mjs'), join('src', 'index.ts')], {
     cwd: root.serverDir,

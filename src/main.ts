@@ -1716,6 +1716,18 @@ function openAdminCoPlayRestrictionsPanel(): void {
     .catch(() => {})
 }
 
+/**
+ * „Празнични оферти“ (Етап 3) — само пълен admin; правата са на сървъра
+ * (/api/admin/shop-promotions). Отделен chunk (dynamic import) — не увеличава
+ * главния bundle. Работи и при изключен SHOP_PROMOTIONS_ENABLED (само четене и спиране).
+ */
+function openAdminShopPromotionsPanel(): void {
+  if (currentAuthSession?.account.role !== 'admin') return
+  void import('./app/adminShopPromotions/showAdminShopPromotionsPanel')
+    .then((module) => module.showAdminShopPromotionsPanel({ getApiBaseUrl }))
+    .catch(() => {})
+}
+
 async function submitRegisterRequest(body: Record<string, string>): Promise<{
   errorText: string | null
   pending?: { pendingRegistrationId: string; maskedEmail: string; expiresAt: string; deliveryWarning?: string } | null
@@ -7948,6 +7960,7 @@ lobby = createLobbyFlowController({
   onAdminProfileCustomizationRequest: () => openAdminProfileCustomizationPanel(),
   onAdminVoiceChatRequest: () => openAdminVoiceChatPanel(),
   onAdminCoPlayRestrictionsRequest: () => openAdminCoPlayRestrictionsPanel(),
+  onAdminShopPromotionsRequest: () => openAdminShopPromotionsPanel(),
   onProfileCustomizationRequest: () => openProfileCustomizationWindow(),
   onAdminProfileCustomizationGrantRequest: (profileId) => openAdminProfileCustomizationGrantWindow(profileId),
   onRegisterSubmit: (displayName, email, password, gender) =>
