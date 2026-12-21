@@ -123,6 +123,8 @@
     "check:game-worker-batch-forensics": "tsx scripts/checkGameWorkerBatchForensics.ts",
     "check:room-shadow-synchronizer": "tsx scripts/checkRoomShadowSynchronizer.ts",
     "check:startup-timeline": "tsx scripts/checkStartupTimeline.ts",
+    "check:queue-stake-reconcile-equivalence": "tsx scripts/checkQueueStakeReconcileEquivalence.ts",
+    "measure:queue-stake-reconcile": "tsx scripts/measureQueueStakeReconcilePerformance.ts",
     "bench:main-thread-timing-overhead": "tsx scripts/benchMainThreadTimingOverhead.ts",
     "bench:game-worker-batch-forensics": "tsx scripts/benchGameWorkerBatchForensics.ts",
     "check:gc-metrics": "tsx scripts/checkGcMetrics.ts",

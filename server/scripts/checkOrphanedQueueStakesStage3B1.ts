@@ -123,12 +123,13 @@ async function main(): Promise<void> {
       const r = boot()
       const reasonOf = (scope: string) => r.ambiguous.find((i) => i.queueScope === scope)?.reason
       check('свързан с изчезнала маса без запис за завършен мач → bound-room-missing-without-completion', reasonOf('queue:bound-missing-1') === 'bound-room-missing-without-completion')
-      check('удържан преди проследяването → pre-tracking-debit', reasonOf('queue:historic-1') === 'pre-tracking-debit')
-      check('в същата секунда като epoch → pre-tracking-debit (строго „след“)', reasonOf('queue:same-second-1') === 'pre-tracking-debit')
+      // Историческите (pre-tracking) са само в точните броячи (не се изброяват поотделно).
+      check('удържан преди проследяването + в същата секунда като epoch (строго „след“) → точно 2 pre-tracking-debit', r.counts.preTracking === 2 && reasonOf('queue:historic-1') === undefined && reasonOf('queue:same-second-1') === undefined, r.counts)
       check('нито един от тях не е върнат', ['p-bound-missing', 'p-historic', 'p-same-second'].every((p) => balance(p) === START_BALANCE - STAKE))
 
       raw.prepare(`UPDATE match_economy_ledger SET profile_id = NULL, deleted_profile_id_snapshot = 'p-deleted' WHERE room_id = 'queue:historic-1'`).run()
-      check('изтрит профил → deleted-profile', boot().ambiguous.find((i) => i.queueScope === 'queue:historic-1')?.reason === 'deleted-profile')
+      const rDeleted = boot()
+      check('изтрит профил → deleted-profile (с детайли, дори преди epoch)', rDeleted.ambiguous.find((i) => i.queueScope === 'queue:historic-1')?.reason === 'deleted-profile' && rDeleted.counts.deletedProfile === 1 && rDeleted.counts.preTracking === 1, rDeleted.counts)
 
       const savedEpoch = epoch!
       raw.prepare('DELETE FROM server_migrations WHERE filename = ?').run(MATCHMAKING_STAKE_BINDINGS_MIGRATION)
@@ -196,12 +197,12 @@ async function main(): Promise<void> {
       const commitAt = src.indexOf('let nextServerState = commitServerRoomWithSnapshot(initializedRoom)', bindAtCrlf)
       check('опашка: връзката се записва преди записа на стаята', bindAtCrlf > 0 && commitAt > bindAtCrlf)
       check('опашка: неуспешна връзка → масата не се създава (stakeCollectionFailed)', /if \(!bindResult\.ok\) \{[\s\S]{0,200}stakeCollectionFailed = true/.test(src) && failAt > bindAtCrlf && failAt < commitAt)
-      const restoreAt = src.indexOf('let serverState: ServerState = loadPersistedServerState()')
+      const restoreAt = src.indexOf("let serverState: ServerState = startupTimeline.measure('loadPersistedServerState', () => loadPersistedServerState())")
       const reconcileAt = src.indexOf('reconcileOrphanedQueueStakesOnBoot(serverState)')
       check('старт: след възстановяването на масите', restoreAt > 0 && reconcileAt > restoreAt)
       check('старт: преди runtime-а и опашката да тръгнат', reconcileAt < src.indexOf('const activeRoomRuntime =') && reconcileAt < src.indexOf('httpServer.listen(PORT'))
       check('старт: допълва връзки за възстановените маси', /bindQueueStakesToRoom\(room\.roomId, room\.queueStakes\)/.test(src))
-      check('refund само през съществуващия refundParticipantScopedStake', /const refund = refundParticipantScopedStake\(row\.queue_scope, row\.profile_id\)/.test(readFileSync(join(import.meta.dirname, '../src/db/matchEconomyStore.ts'), 'utf8')))
+      check('refund само през съществуващия refundParticipantScopedStake', /refundParticipantScopedStake\(row\.queue_scope, row\.profile_id as ProfileId\)/.test(readFileSync(join(import.meta.dirname, '../src/db/matchEconomyStore.ts'), 'utf8')))
     }
     raw.close()
   } finally {

@@ -50,7 +50,7 @@ function manualScheduler() {
 // ─── [1] labels ──────────────────────────────────────────────────────────────
 console.log('\n[1] fixed bounded labels')
 {
-  check('17 fixed labels, unique', STARTUP_TIMELINE_STEPS.length === 17 && new Set(STARTUP_TIMELINE_STEPS).size === 17)
+  check('26 fixed labels, unique', STARTUP_TIMELINE_STEPS.length === 26 && new Set(STARTUP_TIMELINE_STEPS).size === 26)
   check('labels are code identifiers (no IDs)', STARTUP_TIMELINE_STEPS.every((label) => /^[A-Za-z][A-Za-z0-9.]{2,63}$/.test(label)))
   const timeline = createStartupTimeline({ ...manualScheduler(), log: () => {} })
   timeline.measure('room-123' as never, () => 1)
@@ -133,6 +133,41 @@ console.log('\n[4] exactly one structured log line')
   check('all fixed labels present (null when not measured)', Object.keys(parsed.stepsMs).length === STARTUP_TIMELINE_STEPS.length && parsed.stepsMs.createMonitoringSampler === null)
 }
 
+// ─── [4b] pre-seed фази и listen ─────────────────────────────────────────────
+console.log('\n[4b] pre-seed phases, nested steps and listening uptime')
+{
+  const clock = fakeClock(0)
+  const scheduler = manualScheduler()
+  const lines: string[] = []
+  const timeline = createStartupTimeline({ now: clock.now, ...scheduler, log: (line) => lines.push(line) })
+  clock.advance(1300)
+  timeline.recordSince('moduleLoadAndImports', 0) // от старта на процеса (clock = 0)
+  timeline.measure('ensureServerDatabaseReady', () => clock.advance(100))
+  timeline.measure('reconcileOrphanedQueueStakesOnBoot', () => clock.advance(2000))
+  timeline.measure('registerHeldPayoutsForRestoredRoomsOnBoot', () => {
+    timeline.measure('registerMissingPayoutsFromCompletionLedger', () => clock.advance(1400))
+    clock.advance(10)
+  })
+  clock.advance(40) // неизмерен sync код преди края на seed-а
+  timeline.armFirstLoopTurnProbes({ restoredRoomCount: 0, workerCount: 1, readShadowTotals: () => null })
+  timeline.measure('svaraLobby.initializeRecovery', () => clock.advance(5))
+  scheduler.immediates[0]!()
+  const snap = JSON.parse(lines[0]!.slice('[startup-timeline] '.length)) as StartupTimelineSnapshot
+  check('moduleLoadAndImports = uptime при създаване на тялото (1300)', snap.stepsMs.moduleLoadAndImports === 1300)
+  check('pre-seed стъпките не влизат в measuredAfterSeedMs (само svara 5)', snap.measuredAfterSeedMs === 5, String(snap.measuredAfterSeedMs))
+  check('preSeedMeasuredMs не брои вложената стъпка два пъти (1300+100+2000+1410)', snap.preSeedMeasuredMs === 4810, String(snap.preSeedMeasuredMs))
+  check('uptimeAtSeedEndMs = 4850; preSeedUnattributedMs = 40', snap.uptimeAtSeedEndMs === 4850 && snap.preSeedUnattributedMs === 40, JSON.stringify([snap.uptimeAtSeedEndMs, snap.preSeedUnattributedMs]))
+  check('uptimeAtListenMs още липсва в първия ред', snap.uptimeAtListenMs === null)
+  clock.advance(7)
+  timeline.markListening()
+  timeline.markListening()
+  check('markListening: точно един допълнителен ред с префикс [startup-listen] (не [startup-timeline]), еднократно', lines.length === 2 && lines[1] === '[startup-listen] uptimeAtListenMs=4862' && timeline.getSnapshot()!.uptimeAtListenMs === 4862, lines.join(' | '))
+  const brokenLog = createStartupTimeline({ ...manualScheduler(), log: () => { throw new Error('stdout closed') } })
+  let threw = false
+  try { brokenLog.markListening() } catch { threw = true }
+  check('throwing logger never propagates from markListening', !threw)
+}
+
 // ─── [5] no IDs / user data ──────────────────────────────────────────────────
 console.log('\n[5] no IDs or user data')
 {
@@ -158,8 +193,8 @@ console.log('\n[5] no IDs or user data')
   check('coordinator tick keeps only whitelisted metrics', JSON.stringify(Object.keys(parsed.coordinatorStartupTick ?? {}).sort()) ===
     JSON.stringify(['commitRoomMs', 'commitRooms', 'durationMs', 'notifyAssignments', 'processedMatches', 'sqlMs', 'sqlStatements', 'tournaments']))
   check('top-level keys are fixed', JSON.stringify(Object.keys(parsed).sort()) === JSON.stringify([
-    'coordinatorStartupTick', 'measuredAfterSeedMs', 'restoredRoomCount', 'schedulerStartupTick', 'shadow', 'stepsMs',
-    'totalUntilFirstImmediateMs', 'totalUntilFirstTimeout0Ms', 'unattributedAfterSeedMs', 'workerCount',
+    'coordinatorStartupTick', 'measuredAfterSeedMs', 'preSeedMeasuredMs', 'preSeedUnattributedMs', 'restoredRoomCount', 'schedulerStartupTick', 'shadow', 'stepsMs',
+    'totalUntilFirstImmediateMs', 'totalUntilFirstTimeout0Ms', 'unattributedAfterSeedMs', 'uptimeAtListenMs', 'uptimeAtSeedEndMs', 'workerCount',
   ]))
   timeline.captureCoordinatorTick({ durationMs: 1 })
   check('only the startup (first) coordinator tick is kept', timeline.getSnapshot()!.coordinatorStartupTick?.durationMs === 4000)

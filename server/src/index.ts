@@ -1024,6 +1024,8 @@ setServerSweepEligibilityObserver((observation) => {
 // Startup timeline diagnostics — само startup, in-memory, един log ред на
 // първия реален event-loop turn след seedRestoredActiveRooms().
 const startupTimeline: StartupTimeline = createStartupTimeline()
+// Време от старта на процеса до тук = Node bootstrap + зареждане на всички импортирани модули.
+startupTimeline.recordSince('moduleLoadAndImports', 0)
 
 // Периодичен main-thread job: синхронната част → 'job', а ако callback-ът
 // върне Promise — wall времето до settle → 'jobAsync'. Същият timer handle и
@@ -1282,6 +1284,7 @@ if (isLocalTournamentTestModeEnabled()) {
 // Етап 9Д.7: координационно заключване ПРЕДИ миграциите и първия достъп до
 // основната база. Държи се до излизането на процеса (ОС го освобождава при
 // срив); при BUSY чака до 20 s, при друга грешка старт не се позволява.
+const acquireDatabaseCoordinationLockStartedAt = startupTimeline.now()
 const serverDatabaseCoordinationLock: DatabaseCoordinationLockHandle = await (async () => {
   try {
     const handle = await acquireServerDatabaseCoordinationLock(getServerDatabaseFilePath())
@@ -1293,8 +1296,13 @@ const serverDatabaseCoordinationLock: DatabaseCoordinationLockHandle = await (as
   }
 })()
 void serverDatabaseCoordinationLock
+startupTimeline.recordSince('acquireDatabaseCoordinationLock', acquireDatabaseCoordinationLockStartedAt)
 
+const ensureServerDatabaseReadyStartedAt = startupTimeline.now()
 const databaseBootstrap = await ensureServerDatabaseReady()
+startupTimeline.recordSince('ensureServerDatabaseReady', ensureServerDatabaseReadyStartedAt)
+// Започва тук: каталог ботове, всички store-ове и охранителни проверки до първата boot reconcile стъпка.
+const initializeStoresAndGuardsStartedAt = startupTimeline.now()
 if (isLocalTournamentTestModeEnabled()) {
   console.log(`[local-tournament-test] database file: ${databaseBootstrap.databaseFilePath}`)
 }
@@ -2265,6 +2273,7 @@ initializeProfileDeletionHistory()
 // блокирани профили е надеждна — блокът се прилага и стартът продължава без
 // забавяне. При ненадеждна оценка: асинхронно повторение с ограничен backoff, до
 // 20 s (PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS — само за тестове, ≤ 20 s), после отказ.
+const profileDeletionHistoryStartupGateStartedAt = startupTimeline.now()
 try {
   await awaitReliableProfileDeletionHistoryAssessment({
     assess: refreshProfileDeletionHistory,
@@ -2282,6 +2291,7 @@ try {
   console.error(`[profile-deletion-history] СТАРТЪТ СЕ ОТКАЗВА: ${error.message}. Защитата на регистъра на изтриванията не може да се провери — профил, доказан като изтрит, не бива да получава достъп. Провери регистъра (${PROFILE_DELETION_LEDGER_PATH}) и базата; при restore изпълни reconcile преди старт.`)
   process.exit(1)
 }
+startupTimeline.recordSince('profileDeletionHistoryStartupGate', profileDeletionHistoryStartupGateStartedAt)
 
 let profileDeletionHistoryInterval: ReturnType<typeof setInterval> | null = timedSetInterval(
   'profileDeletionHistoryGuard',
@@ -5537,20 +5547,27 @@ function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
   const startedAtMs = performance.now()
   try {
     const activeRooms = Object.values(state.rooms).map((room) => ({ roomId: room.id, queueStakes: getQueueStakesOfRoom(room) }))
+    const bindStartedAtMs = performance.now()
     for (const room of activeRooms) {
       const bindResult = matchEconomyStore.bindQueueStakesToRoom(room.roomId, room.queueStakes)
       if (!bindResult.ok) console.error(`[queue-stake-reconcile] binding backfill failed room=${room.roomId}: ${bindResult.message}`)
     }
+    const bindBackfillMs = performance.now() - bindStartedAtMs
 
     const report = matchEconomyStore.reconcileOrphanedQueueStakes({ activeRooms })
-    const countBy = (reason: string) => report.ambiguous.filter((item) => item.reason === reason).length
+    // Броячите са точни и при бързия път (историческите pre-tracking не се изброяват поотделно).
+    const counts = report.counts
     console.log(
-      `[queue-stake-reconcile] epoch=${report.trackingEpoch ?? 'none'} refunded=${report.refunded.length}`
-        + ` inActiveRoom=${report.inActiveRoom.length} consumed=${report.consumedByCompletedMatch.length}`
-        + ` refundFailed=${report.refundFailed.length} ambiguous=${report.ambiguous.length}`
-        + ` (preTracking=${countBy('pre-tracking-debit')} noEpoch=${countBy('no-tracking-epoch')}`
-        + ` boundRoomMissing=${countBy('bound-room-missing-without-completion')} deletedProfile=${countBy('deleted-profile')})`
-        + ` durationMs=${Math.round(performance.now() - startedAtMs)}`,
+      `[queue-stake-reconcile] epoch=${report.trackingEpoch ?? 'none'} refunded=${counts.refunded}`
+        + ` inActiveRoom=${counts.inActiveRoom} consumed=${counts.consumed}`
+        + ` refundFailed=${counts.refundFailed} ambiguous=${counts.ambiguous}`
+        + ` (preTracking=${counts.preTracking} noEpoch=${counts.noEpoch}`
+        + ` boundRoomMissing=${counts.boundRoomMissing} deletedProfile=${counts.deletedProfile})`
+        + ` durationMs=${Math.round(performance.now() - startedAtMs)}`
+        + ` strategy=${report.timings.strategy} activeRooms=${activeRooms.length} bindBackfillMs=${Math.round(bindBackfillMs)}`
+        + ` queryMs=${Math.round(report.timings.queryMs)} refundMs=${Math.round(report.timings.refundMs)}`
+        + ` detailedRows=${report.timings.detailedRows} cacheKiB=${report.timings.cacheKiB ?? 'none'}`
+        + (report.timings.fallbackReason === null ? '' : ` fallback=${JSON.stringify(report.timings.fallbackReason)}`),
     )
     for (const item of report.refunded) {
       console.log(`[queue-stake-reconcile] refunded scope=${item.queueScope} profile=${item.profileId} amount=${item.amount} debitedAt=${item.debitedAt}`)
@@ -5559,7 +5576,8 @@ function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
       console.error(`[queue-stake-reconcile] refund FAILED (${item.kind}) scope=${item.queueScope} profile=${item.profileId} amount=${item.amount}: ${item.message}`)
     }
     // Историческите (отпреди проследяването) могат да са хиляди — само брой
-    // по-горе; подробно се логват само случаите, които изискват проверка.
+    // по-горе; подробно се логват само случаите, които изискват проверка
+    // (отделени по ред на created_at; ambiguous винаги съдържа всички такива).
     for (const item of report.ambiguous.filter((entry) => entry.reason !== 'pre-tracking-debit').slice(0, 100)) {
       console.warn(`[queue-stake-reconcile] NEEDS REVIEW reason=${item.reason} scope=${item.queueScope} profile=${item.profileId} amount=${item.amount} debitedAt=${item.debitedAt}`)
     }
@@ -5695,7 +5713,7 @@ function registerHeldPayoutsForRestoredRoomsOnBoot(state: ServerState): void {
   // без winner_payout и без ред в регистъра — напр. срив между края на мача
   // и изплащането/записа, или изтрит snapshot. Само регистрация за преглед.
   try {
-    const diagnostic = matchEconomyStore.registerMissingPayoutsFromCompletionLedger()
+    const diagnostic = startupTimeline.measure('registerMissingPayoutsFromCompletionLedger', () => matchEconomyStore.registerMissingPayoutsFromCompletionLedger())
     if (diagnostic.found > 0 || diagnostic.failed.length > 0) {
       console.warn(
         `[match-economy] missing-payout diagnostic found=${diagnostic.found} registered=${diagnostic.registered.length} failed=${diagnostic.failed.length}`,
@@ -6247,7 +6265,8 @@ function removeCommittedServerRoom(
   return detachConnectionsBoundToRoom(nextState, roomId)
 }
 
-reconcileLegacySoloTournamentEntriesOnBoot()
+startupTimeline.recordSince('initializeStoresAndGuards', initializeStoresAndGuardsStartedAt)
+startupTimeline.measure('reconcileLegacySoloTournamentEntriesOnBoot', () => reconcileLegacySoloTournamentEntriesOnBoot())
 
 // Belot Spectator Mode ("Гледай", Phase 2A) — in-memory, НЕ persisted
 // spectator subscriptions (виж core/belotSpectatorRegistry.ts). Деклариран
@@ -6263,14 +6282,14 @@ const tournamentMatchesLiveTokenSigner = createTournamentMatchesLiveTokenSigner(
 // lastNotifiedPrivateGameScoreByRoomId). Чисти се при room removal.
 const lastNotifiedTournamentMatchesScoreByRoomId = new Map<string, string>()
 
-let serverState: ServerState = loadPersistedServerState()
+let serverState: ServerState = startupTimeline.measure('loadPersistedServerState', () => loadPersistedServerState())
 // Етап 3Б.1: СЛЕД възстановяването на активните маси (и техните
 // financialTerms) и ПРЕДИ опашката/връзките да тръгнат — синхронно, при
 // инициализацията. Връща само доказано осиротелите queue:<id> входове.
 startupTimeline.measure('reconcileOrphanedQueueStakesOnBoot', () => reconcileOrphanedQueueStakesOnBoot(serverState))
 // Етап 3Б.2: възстановени, вече приключили маси с невалидни financialTerms,
 // чието задържане не е стигнало до регистъра преди рестарта.
-registerHeldPayoutsForRestoredRoomsOnBoot(serverState)
+startupTimeline.measure('registerHeldPayoutsForRestoredRoomsOnBoot', () => registerHeldPayoutsForRestoredRoomsOnBoot(serverState))
 const roomRevisionRegistry = createRoomRevisionRegistry()
 // Zombie-room liveness tracking (root-cause audit "session_in_game lock") —
 // runtime-only, NOT persisted, intentionally reconstructable from nothing on
@@ -35804,6 +35823,7 @@ try {
   console.error('[net-flags] start failed:', error instanceof Error ? error.message : String(error))
 }
 startupTimeline.measure('httpServer.listen', () => httpServer.listen(PORT, HOST, () => {
+  startupTimeline.markListening()
   console.log(`[http] Belot V2 server is running at http://${HOST}:${PORT}`)
   // Етап 4K2 — след възстановяването на Белот/Не се сърди човече/Свара (по-горе).
   reconcileProfileDeletionRequestsWithGameCommitments('startup')
