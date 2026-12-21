@@ -2,7 +2,8 @@
 // банер оферта (жълтици и/или VIP за фиксирана цена).
 //
 //   фаза 'banner'  — само изображението на банера (статично, без карусели);
-//                    целият банер е бутон → отваря потвърждението;
+//                    целият банер е бутон → отваря потвърждението; затваря се САМО с ✕
+//                    (клик извън банера не прави нищо и не стига до лобито отдолу);
 //   фаза 'confirm' — какво се получава, цена, „само с карта“, [Купи] / [Назад].
 //
 // Покупка на непубликувана оферта (режим „Преглед“, само за администрацията) е
@@ -71,7 +72,7 @@ export function renderShopBannerOfferPopup(
 
   if (popup.phase === 'banner') {
     return `
-      <div data-banner-offer-root="1" style="position:fixed;inset:0;z-index:12500;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
+      <div data-banner-offer-root="1" style="position:fixed;inset:0;z-index:12500;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;touch-action:none;overscroll-behavior:contain;">
         <div data-banner-offer-backdrop="1" style="position:absolute;inset:0;background:${backdrop};"></div>
         <div role="dialog" aria-modal="true" aria-label="Специална оферта" style="position:relative;max-width:min(92vw,720px);">
           ${closeButton}
@@ -93,7 +94,7 @@ export function renderShopBannerOfferPopup(
   const buyDisabled = popup.busy || offer.isPreview || popup.blocked === true
   const buyLabel = popup.busy ? 'Пренасочване…' : offer.isPreview ? 'Преглед — без покупка' : `Купи за ${price}`
   return `
-    <div data-banner-offer-root="1" style="position:fixed;inset:0;z-index:12500;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
+    <div data-banner-offer-root="1" style="position:fixed;inset:0;z-index:12500;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;touch-action:none;overscroll-behavior:contain;">
       <div data-banner-offer-backdrop="1" style="position:absolute;inset:0;background:${backdrop};"></div>
       <div role="dialog" aria-modal="true" aria-labelledby="banner-offer-confirm-title" style="position:relative;width:min(100%,420px);box-sizing:border-box;border-radius:12px;border:${panelBorder};background:${panelBg};padding:20px;text-align:center;display:grid;gap:12px;">
         ${previewRibbon}
@@ -127,7 +128,9 @@ export function attachShopBannerOfferPopupEventListeners(root: ParentNode, handl
   root.querySelectorAll<HTMLElement>('[data-banner-offer-close]').forEach((element) => {
     element.addEventListener('click', () => handlers.onClose())
   })
-  root.querySelectorAll<HTMLElement>('[data-banner-offer-backdrop]').forEach((element) => {
-    element.addEventListener('click', () => handlers.onClose())
+  // Клик/докосване ИЗВЪН банера не прави нищо: ръчно затваряне е само с бутона ✕ (в потвърждението — „Назад“).
+  // Кликът се спира тук, за да не стига до делегираните обработчици на лобито отдолу.
+  root.querySelectorAll<HTMLElement>('[data-banner-offer-root]').forEach((element) => {
+    element.addEventListener('click', (event) => event.stopPropagation())
   })
 }

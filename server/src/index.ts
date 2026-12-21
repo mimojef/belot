@@ -164,6 +164,7 @@ import { isCampaignsFeatureEnabled } from './campaigns/campaignsFeatureFlag.js'
 import { createShopPromotionStore } from './shopPromotions/shopPromotionStore.js'
 import { createShopPromotionService } from './shopPromotions/shopPromotionService.js'
 import { createShopPromotionsHttpHandler } from './shopPromotions/shopPromotionsHttp.js'
+import { createShopBannerOffersBroadcaster } from './shopPromotions/shopBannerOffersBroadcaster.js'
 import { isShopPromotionsEnabled } from './shopPromotions/shopPromotionsFeatureFlag.js'
 import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
@@ -4564,6 +4565,22 @@ if (isShopPromotionsEnabled()) {
   // каталога) + таймер, ако има активна с краен час. Нищо публично.
   shopPromotionService.settleWhileDisabled()
 }
+// Банер оферти в реално време: промяна на набора публични оферти (активиране, насрочен старт, прекратяване,
+// изтичане) се изпраща на онлайн профилите през съществуващия WebSocket (виж shopBannerOffersBroadcaster.ts).
+// Използва вече наличния onChange на услугата — без нов таймер и без периодични заявки.
+// (serverState/safeSendToConnection се четат лениво — деклариране по-надолу във файла.)
+createShopBannerOffersBroadcaster({
+  service: shopPromotionService,
+  listConnections: () => {
+    const targets: Array<{ connectionId: string; profileId: string }> = []
+    for (const conn of Object.values(serverState.connections)) {
+      if (conn.status !== 'connected' || conn.profileId === null) continue
+      targets.push({ connectionId: conn.id, profileId: conn.profileId })
+    }
+    return targets
+  },
+  send: (connectionId, message) => safeSendToConnection(connectionId, message),
+})
 const campaignScheduler = campaignsStore !== null
   ? createCampaignScheduler({
       store: campaignsStore,
@@ -29362,6 +29379,15 @@ function handleWsConnectionAuthenticated(
       if (!sendSessionInGameIfNeeded(connection.id, connection.profileId)) {
         displaceProfileConnections(connection.profileId, connection.id)
         svaraLobby.reconnect(connection.id)
+      }
+
+      // „Празнични оферти“: банер оферта, която е стартирала/приключила, докато връзката е била
+      // прекъсната, се синхронизира със САМОТО свързване (по WS, без HTTP от клиента). Без активни оферти
+      // съобщението е константно и не чете базата; иначе е едно четене „кога е показана“ на профил.
+      try {
+        sendJsonMessage(socket, { type: 'shop_banner_offers', ...shopPromotionService.getBannerOffersPush(connection.profileId, authSession !== null && isFullAdminSession(authSession)) })
+      } catch (error) {
+        console.error('[shop-banner-offers] bootstrap push failed', error)
       }
 
       const pendingFriendships = friendshipStore.listForProfile(connection.profileId)

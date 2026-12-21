@@ -112,6 +112,19 @@ export type BannerOfferView = {
   priority: number
 }
 
+/**
+ * Банер оферти за WebSocket push към профил в реално време (без HTTP). `offers` е същото, което връща
+ * GET /banner-offers (честота и приоритет вече приложени, празно при игра); `liveOfferIds` са ВСИЧКИ
+ * публично активни, неизтекли оферти (без честота) — клиентът затваря показан банер, чиято оферта вече
+ * не е сред тях (прекратена/изтекла); `deferred` = има активни оферти, но профилът е в игра и ги
+ * получава едва при връщане в лобито.
+ */
+export type BannerOffersPush = {
+  offers: BannerOfferView[]
+  liveOfferIds: string[]
+  deferred: boolean
+}
+
 export type PreviewSelection = {
   discountCampaignId: string | null
   offerIds: string[]
@@ -155,6 +168,8 @@ export type ShopPromotionService = {
   getDiscountView(viewer: ViewerContext): ShopDiscountView | null
   getBannerOffersView(viewer: { profileId: string; isAdmin: boolean }): BannerOfferView[]
   recordOfferShown(viewer: { profileId: string; isAdmin: boolean }, offerId: string): { ok: boolean }
+  /** Съдържанието на WS съобщението `shop_banner_offers` за профил (публично; без администраторски прегледи). */
+  getBannerOffersPush(profileId: string, isAdmin?: boolean): BannerOffersPush
   // ─── Гаранции за покупки (Етап 2) ───
   /** Цена за ПОКУПКА: само публично активна кампания, никога „Преглед“. */
   resolvePurchasePrice(product: ShopCatalogProduct): ResolvedShopPrice
@@ -509,6 +524,16 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     return result.map((entry) => entry.view)
   }
 
+  function getBannerOffersPush(profileId: string, isAdmin = false): BannerOffersPush {
+    if (!isEnabled()) return { offers: [], liveOfferIds: [], deferred: false }
+    const nowMs = nowFn().getTime()
+    const liveOfferIds = getPublicState().offers
+      .filter((offer) => offer.endsAt === null || Date.parse(offer.endsAt) > nowMs)
+      .map((offer) => offer.offerId)
+    const offers = getBannerOffersView({ profileId, isAdmin })
+    return { offers, liveOfferIds, deferred: liveOfferIds.length > 0 && deps.hasActiveGameCommitment(profileId) }
+  }
+
   function recordOfferShown(viewer: { profileId: string; isAdmin: boolean }, offerId: string): { ok: boolean } {
     if (!isEnabled()) return { ok: false }
     if (deps.hasActiveGameCommitment(viewer.profileId)) return { ok: false }
@@ -614,6 +639,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     onChange,
     getDiscountView,
     getBannerOffersView,
+    getBannerOffersPush,
     recordOfferShown,
     resolvePurchasePrice,
     resolvePurchasePricing,

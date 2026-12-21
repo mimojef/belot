@@ -4003,6 +4003,7 @@ export type ServerMessage =
   | PendingPaidGiftNotificationsMessage
   | PendingCampaignRewardNotificationsMessage
   | ActiveCampaignThemeMessage
+  | ShopBannerOffersMessage
   | TournamentPartnerInviteReceivedMessage
   | TournamentPartnerInvitePopupDismissedMessage
   | TournamentPartnerInviteResolvedMessage
@@ -5146,6 +5147,16 @@ export type ShopBannerOffer = {
   currency: 'EUR'
   frequency: 'once_per_profile' | 'daily' | 'every_session'
   priority: number
+}
+
+/** WS push (сървърът → онлайн профил): персонален списък банер оферти в реално време. imageUrl е относителен до обработката в main.ts. */
+export type ShopBannerOffersMessage = {
+  type: 'shop_banner_offers'
+  offers: ShopBannerOffer[]
+  /** Всички публично активни оферти — показан банер, чиято оферта липсва тук, се затваря (прекратена/изтекла). */
+  liveOfferIds: string[]
+  /** Профилът е в игра: офертите се искат при връщане в лобито. */
+  deferred: boolean
 }
 
 export type ShopOfferPurchaseStatus = 'pending' | 'paid' | 'canceled' | 'failed'

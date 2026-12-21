@@ -1285,6 +1285,26 @@ export type ActiveCampaignThemeMessage = {
   belotVisual: BelotVisualAssets
 }
 
+/** „Празнични оферти“: персонални банер оферти в реално време (виж shopBannerOffersBroadcaster.ts). */
+export type ShopBannerOffersMessage = {
+  type: 'shop_banner_offers'
+  offers: Array<{
+    offerId: string
+    isPreview: boolean
+    imageUrl: string
+    coinsAmount: number
+    vipDays: number
+    priceCents: number
+    currency: 'EUR'
+    frequency: 'once_per_profile' | 'daily' | 'every_session'
+    priority: number
+  }>
+  /** Всички публично активни оферти (без честота) — за затваряне на показан банер при прекратяване/изтичане. */
+  liveOfferIds: string[]
+  /** Има активни оферти, но профилът е в игра — клиентът ги иска при връщане в лобито. */
+  deferred: boolean
+}
+
 export type BelotVisualAssets = {
   tableBgDesktopUrl: string | null
   tableBgMobileUrl: string | null

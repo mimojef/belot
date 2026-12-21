@@ -1749,6 +1749,10 @@ export type LobbyFlowController = {
   maybeShowCampaignRewardCongratulations: () => void
   /** „Празнични оферти“ (Етап 4): показва следващия банер, ако е безопасен момент (лоби, не в игра, без друг popup). Троттлиран; no-op без сесия/оферти. */
   maybeShowShopBannerOffers: () => void
+  /** Връзката със сървъра е прекъсната: известните банер оферти може да са остарели — не се показват от списъка до синхронизацията при свързване. */
+  markShopBannerOffersStale: () => void
+  /** Сесията е потвърдена: прилага банер офертите, получени по WebSocket преди това (без заявка, без забавяне). */
+  flushBufferedShopBannerPush: () => void
   openTournamentBetaAccessModal: () => void
   showTournamentDetail: (tournamentId: string) => void
   showTournamentInterRoundPendingResult: (
@@ -3904,6 +3908,10 @@ export function createLobbyFlowController(
   options: CreateLobbyFlowControllerOptions,
 ): LobbyFlowController {
   const state = createInitialState()
+  // „Празнични оферти“: true = има известна, още непоказана банер оферта, но моментът не беше безопасен
+  // (друг екран/popup). render() я показва веднага щом стане безопасно (напр. при връщане от магазина в
+  // лобито) — без заявка и таймер. Декларирана тук, защото render() може да се извика рано.
+  let shopBannerPendingDisplay = false
   // S1В-1: чернови на личния и лоби чата (sessionStorage; профилът е от потвърдената сесия).
   const _drafts = createDraftStore(createBrowserDraftEnv(() => {
     if (options.isAuthSessionConfirmed?.() === false) return null
@@ -14537,7 +14545,8 @@ export function createLobbyFlowController(
     const promotions = await options.onShopPromotionsLoad()
     state.shopPromotions = promotions
     if ((options.getAuthSession?.() ?? null) !== null && options.onShopBannerOffersLoad) {
-      state.shopBannerOffers = mergeShopBannerOffers(await options.onShopBannerOffersLoad())
+      const pushSeqAtRequest = shopBannerPushSeq
+      state.shopBannerOffers = mergeShopBannerOffers(reconcileShopBannerOffersWithPush(await options.onShopBannerOffersLoad(), pushSeqAtRequest))
     } else if (state.shopBannerOfferPopup.offerId === null) {
       state.shopBannerOffers = []
     }
@@ -14573,16 +14582,188 @@ export function createLobbyFlowController(
     return isSafeToShowCampaignRewardCongratulations()
   }
 
+  // Реално време (WS `shop_banner_offers`): сървърът праща персоналния списък при активиране/насрочен старт/
+  // прекратяване/изтичане. Първата проверка след зареждане и проверката след игра остават единични HTTP заявки
+  // (по събитие, не периодични); при push не се прави HTTP заявка за списъка.
+  let shopBannerInitialChecked = false
+  // true = сървърът каза, че има активни оферти, но профилът е бил в игра (получава ги при връщане в лобито).
+  let shopBannerDeferred = false
+  // Остарели данни: (1) връзката е прекъсната — списъкът може вече да е неактуален и не се показва от него
+  // до синхронизацията при свързване (сървърът праща `shop_banner_offers` със самото свързване);
+  // (2) HTTP отговор, изпреварен от по-нов push, не може да върне вече прекратена оферта.
+  let shopBannerStateStale = false
+  // Първият push след зареждането (bootstrap при свързване) е „началната проверка“: без HTTP заявка и без
+  // изкуствено забавяне. Ако пристигне повече от 3 s след стартирането на лобито (бавна мрежа), лобито вече е
+  // интерактивно и офертата не се натрапва — чака безопасно връщане в лобито (от игра или от друг екран).
+  const SHOP_BANNER_BOOTSTRAP_WINDOW_MS = 3000
+  let shopBannerBootstrapSeen = false
+  // Момент на стартиране на лобито в тази страница (от тогава потребителят вижда и може да докосва лобито).
+  const shopBannerStartedAtMs = performance.now()
+  let shopBannerBufferedPush: { message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }; late: boolean } | null = null
+  let shopBannerHeldLate = false
+  let shopBannerLeftLobbyWhileHeld = false
+  // Защита от случайно докосване: през първите 800 ms след появата на банера не се отваря потвърждение за покупка (✕ работи веднага).
+  const SHOP_BANNER_OPEN_GUARD_MS = 800
+  let shopBannerShownAtMs = 0
+  let shopBannerPushSeq = 0
+  let shopBannerLiveIds: Set<string> | null = null
+
+  /** HTTP списък, получен, докато е пристигнал по-нов push: оставят се само още активните (и админ прегледите). */
+  function reconcileShopBannerOffersWithPush(offers: ShopBannerOffer[], pushSeqAtRequest: number): ShopBannerOffer[] {
+    if (pushSeqAtRequest === shopBannerPushSeq || shopBannerLiveIds === null) return offers
+    const live = shopBannerLiveIds
+    return offers.filter((offer) => offer.isPreview || live.has(offer.offerId))
+  }
+  // Отчитането „показано“ при push е на случаен интервал: много онлайн профили виждат банера в един миг и
+  // иначе биха пратили едновременно записи към базата. При напускане на страницата се изпраща веднага.
+  const SHOP_BANNER_SHOWN_REPORT_JITTER_MS = 8000
+  const pendingShopBannerShownReports = new Map<string, number>()
+  let shopBannerPageHideBound = false
+
+  function flushShopBannerShownReports(): void {
+    for (const [offerId, timerId] of pendingShopBannerShownReports) {
+      window.clearTimeout(timerId)
+      void options.onShopBannerOfferShown?.(offerId)
+    }
+    pendingShopBannerShownReports.clear()
+  }
+
+  function reportShopBannerShown(offerId: string, spread: boolean): void {
+    if (!spread) {
+      void options.onShopBannerOfferShown?.(offerId)
+      return
+    }
+    if (!shopBannerPageHideBound) {
+      shopBannerPageHideBound = true
+      window.addEventListener('pagehide', flushShopBannerShownReports)
+    }
+    if (pendingShopBannerShownReports.has(offerId)) return
+    const timerId = window.setTimeout(() => {
+      pendingShopBannerShownReports.delete(offerId)
+      void options.onShopBannerOfferShown?.(offerId)
+    }, Math.floor(Math.random() * SHOP_BANNER_SHOWN_REPORT_JITTER_MS))
+    pendingShopBannerShownReports.set(offerId, timerId)
+  }
+
+  /** Отваря следващата още непоказана оферта от известния списък (без HTTP, без render). true = отворена. */
+  function claimNextShopBannerOffer(spreadReport: boolean): boolean {
+    if (shopBannerStateStale || !isSafeToShowShopBannerOffer()) return false
+    const next = state.shopBannerOffers.find((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+    if (next === undefined) return false
+    shownShopBannerOfferIds.add(next.offerId)
+    state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
+    shopBannerShownAtMs = performance.now()
+    // Отчита показване (честота); тиха операция.
+    reportShopBannerShown(next.offerId, spreadReport)
+    return true
+  }
+
+  /** Показва следващата още непоказана оферта от вече известния списък (без HTTP). */
+  function showNextShopBannerOfferFromState(spreadReport: boolean): void {
+    if (claimNextShopBannerOffer(spreadReport)) render()
+  }
+
+  /** Извиква се в началото на render(): отложена оферта (виж shopBannerPendingDisplay), когато вече е безопасно. */
+  function claimPendingShopBannerOffer(): void {
+    if (!state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))) {
+      shopBannerPendingDisplay = false
+      return
+    }
+    if (claimNextShopBannerOffer(true)) {
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+    }
+  }
+
+  /**
+   * WS push от сървъра: ново състояние на банер офертите за профила.
+   *  • показан банер, чиято оферта вече не е активна (прекратена/изтекла) → затваря се;
+   *  • новите (не показвани в тази страница) оферти се показват, ако е лоби и няма друг popup;
+   *  • по време на игра нищо не се показва — `deferred` пази намерението за връщането в лобито.
+   * Честотата и приоритетът са приложени от сървъра в `offers`; затворена оферта не се показва пак
+   * (shownShopBannerOfferIds), а „веднъж/дневно“ допълнително се пази на сървъра.
+   */
+  function handleShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }): void {
+    const firstPush = !shopBannerBootstrapSeen
+    shopBannerBootstrapSeen = true
+    const late = firstPush && performance.now() - shopBannerStartedAtMs > SHOP_BANNER_BOOTSTRAP_WINDOW_MS
+    if ((options.getAuthSession?.() ?? null) === null) {
+      // Сесията още не е потвърдена (WS е по-бърз от /api/auth/me): запазва се и се прилага при потвърждението.
+      shopBannerBufferedPush = { message, late }
+      return
+    }
+    shopBannerBufferedPush = null
+    applyShopBannerOffersPush(message, firstPush, late)
+  }
+
+  /** Прилага запазения (преди потвърждението на сесията) push; безопасно извикване без такъв. */
+  function flushBufferedShopBannerPush(): void {
+    const buffered = shopBannerBufferedPush
+    if (buffered === null || (options.getAuthSession?.() ?? null) === null) return
+    shopBannerBufferedPush = null
+    applyShopBannerOffersPush(buffered.message, true, buffered.late)
+  }
+
+  function applyShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }, firstPush: boolean, late: boolean): void {
+    shopBannerPushSeq += 1
+    shopBannerLiveIds = new Set(message.liveOfferIds)
+    shopBannerStateStale = false
+    shopBannerInitialChecked = true
+    const popup = state.shopBannerOfferPopup
+    let closedVanished = false
+    if (popup.offerId !== null && !popup.busy) {
+      const shown = state.shopBannerOffers.find((offer) => offer.offerId === popup.offerId)
+      if (shown !== undefined && !shown.isPreview && !message.liveOfferIds.includes(popup.offerId)) {
+        state.shopBannerOfferPopup = { ...CLOSED_SHOP_BANNER_OFFER_POPUP }
+        closedVanished = true
+      }
+    }
+    // Администраторските прегледи (isPreview) идват при свързване (за администратор); по-късните push-ове не ги
+    // съдържат — те се запазват от вече известното състояние.
+    const previews = state.shopBannerOffers.filter((offer) => offer.isPreview && !message.offers.some((offer2) => offer2.offerId === offer.offerId))
+    state.shopBannerOffers = mergeShopBannerOffers([...message.offers, ...previews])
+    // Сървърът е решил честотата и „в игра“ за ТОЗИ момент: true само докато профилът е бил в игра.
+    shopBannerDeferred = message.deferred
+    const hasUnshown = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+    if (late && hasUnshown) {
+      // Закъсняла начална оферта: не изскача върху вече интерактивното лоби — чака безопасно връщане в лобито.
+      shopBannerHeldLate = true
+      shopBannerLeftLobbyWhileHeld = false
+      shopBannerPendingDisplay = false
+      return
+    }
+    shopBannerPendingDisplay = hasUnshown
+    // Началният показ (при зареждане) е не-разпръснат: зареждания на страници не са синхронни, а бързото
+    // презареждане не бива да губи отчитането за честотата; push-овете при събитие се разпръскват.
+    if (state.shopBannerOfferPopup.offerId === null && claimNextShopBannerOffer(!firstPush)) {
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+      render()
+      return
+    }
+    if (closedVanished) render()
+  }
+
   async function maybeShowShopBannerOffers(): Promise<void> {
     if (shopBannerOffersCheckInFlight) return
     if ((options.getAuthSession?.() ?? null) === null || !options.onShopBannerOffersLoad) return
     if (!isSafeToShowShopBannerOffer()) return
+    // Връщане в лобито (след игра): известните оферти се показват без заявка; HTTP само ако сървърът е
+    // казал, че е държал офертите заради играта.
+    if (shopBannerInitialChecked && !shopBannerDeferred) {
+      shopBannerHeldLate = false
+      shopBannerLeftLobbyWhileHeld = false
+      showNextShopBannerOfferFromState(false)
+      return
+    }
     const nowMs = Date.now()
-    if (nowMs - shopBannerOffersLastCheckAt < 30_000) return
+    if (!shopBannerDeferred && nowMs - shopBannerOffersLastCheckAt < 30_000) return
     shopBannerOffersLastCheckAt = nowMs
     shopBannerOffersCheckInFlight = true
     try {
-      const offers = await options.onShopBannerOffersLoad()
+      const pushSeqAtRequest = shopBannerPushSeq
+      const loaded = await options.onShopBannerOffersLoad()
+      const offers = reconcileShopBannerOffersWithPush(loaded, pushSeqAtRequest)
+      shopBannerInitialChecked = true
+      shopBannerDeferred = false
       state.shopBannerOffers = mergeShopBannerOffers(offers)
       // Моментът е могъл да се промени по време на заявката (игра, друг popup).
       if (!isSafeToShowShopBannerOffer()) { render(); return }
@@ -14590,9 +14771,12 @@ export function createLobbyFlowController(
       if (next === undefined) { render(); return }
       shownShopBannerOfferIds.add(next.offerId)
       state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
+      shopBannerShownAtMs = performance.now()
+      shopBannerHeldLate = false
+      shopBannerLeftLobbyWhileHeld = false
       render()
       // Отчита показване (честота); тиха операция.
-      void options.onShopBannerOfferShown?.(next.offerId)
+      reportShopBannerShown(next.offerId, false)
     } finally {
       shopBannerOffersCheckInFlight = false
     }
@@ -14600,6 +14784,8 @@ export function createLobbyFlowController(
 
   function openShopBannerOffer(offerId: string): void {
     if (state.shopBannerOfferPopup.offerId !== offerId || state.shopBannerOfferPopup.busy) return
+    // Първите 800 ms след появата: докосване по банера (вероятно неволно, по лобито отдолу) не отваря покупка.
+    if (state.shopBannerOfferPopup.phase === 'banner' && performance.now() - shopBannerShownAtMs < SHOP_BANNER_OPEN_GUARD_MS) return
     state.shopBannerOfferPopup = { ...state.shopBannerOfferPopup, phase: 'confirm', message: null }
     render()
   }
@@ -22020,6 +22206,16 @@ export function createLobbyFlowController(
   })
 
   function render(): void {
+    if (shopBannerHeldLate) {
+      // Закъсняла начална оферта: освобождава се при връщане в лобито от друг екран (след като е била напуснато).
+      if (state.currentScreen !== 'lobby') shopBannerLeftLobbyWhileHeld = true
+      else if (shopBannerLeftLobbyWhileHeld) {
+        shopBannerHeldLate = false
+        shopBannerLeftLobbyWhileHeld = false
+        shopBannerPendingDisplay = true
+      }
+    }
+    if (shopBannerPendingDisplay) claimPendingShopBannerOffer()
     syncDraftSession()
     options.onBeforeRender?.()
     // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
@@ -24027,6 +24223,12 @@ export function createLobbyFlowController(
     // пререндерираме, за да не остане остарял бонус след activate/finish/смяна.
     if (message.type === 'active_campaign_theme') {
       render()
+      return true
+    }
+
+    // „Празнични оферти“: банер оферти в реално време (активиране/старт/прекратяване/изтичане).
+    if (message.type === 'shop_banner_offers') {
+      handleShopBannerOffersPush(message)
       return true
     }
 
@@ -26783,6 +26985,8 @@ export function createLobbyFlowController(
     resetToLobby,
     maybeShowCampaignRewardCongratulations: maybeShowNextCampaignRewardCongratulations,
     maybeShowShopBannerOffers: () => { void maybeShowShopBannerOffers() },
+    markShopBannerOffersStale: () => { shopBannerStateStale = true },
+    flushBufferedShopBannerPush: () => { flushBufferedShopBannerPush() },
     openTournamentBetaAccessModal,
     showTournamentDetail,
     showTournamentInterRoundPendingResult,

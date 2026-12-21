@@ -1297,9 +1297,10 @@ async function loadAuthSession(): Promise<void> {
       lobby.refreshDailyRewardsStatus()
       lobby.refreshSupportUnread()
       startSupportUnreadPolling()
-      // „Празнични оферти“: банер оферта (ако има) — след като останалите popup-и са се показали;
-      // контролерът проверява, че е лоби, не е игра и няма друг popup.
-      window.setTimeout(() => lobby.maybeShowShopBannerOffers(), 2500)
+      // „Празнични оферти“: без изкуствено забавяне и без HTTP заявка — офертата идва по WebSocket със самото
+      // свързване. Ако е пристигнала преди потвърждението на сесията, се прилага сега (контролерът проверява,
+      // че е лоби, не е игра и няма друг popup).
+      lobby.flushBufferedShopBannerPush()
     } else {
       lobby.refreshDailyRewardsStatus()
       stopSupportUnreadPolling()
@@ -2451,7 +2452,7 @@ async function loadShopBannerOffers(): Promise<ShopBannerOffer[]> {
 // Отчита показване (честота: веднъж за профил / дневно). Тиха операция — грешка не пречи.
 async function recordShopBannerOfferShown(offerId: string): Promise<void> {
   try {
-    await fetch(`${getApiBaseUrl()}/api/shop/promotions/banner-offers/${encodeURIComponent(offerId)}/shown`, { method: 'POST', credentials: 'include' })
+    await fetch(`${getApiBaseUrl()}/api/shop/promotions/banner-offers/${encodeURIComponent(offerId)}/shown`, { method: 'POST', credentials: 'include', keepalive: true })
   } catch {
     // Показването е само за честотата; никога не блокира лобито.
   }
@@ -8731,6 +8732,9 @@ const activeRoom = createActiveRoomFlowController({
     // точно се напусна, играчът е потвърдено обратно в лобито. Безопасен
     // момент да опитаме следващото опашено кампанийно поздравление, ако има.
     lobby.maybeShowCampaignRewardCongratulations()
+    // „Празнични оферти“: оферта, активирана докато играчът е играл, се показва при връщането в лобито
+    // (без заявка, освен ако сървърът е казал, че я е задържал заради играта).
+    lobby.maybeShowShopBannerOffers()
   },
   startNewGame: (stake, displayName) => {
     lobby.setConnected(client.isConnected())
@@ -10317,6 +10321,8 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     requestPwaUpdateApplyAttempt()
   },
   onClose: () => {
+    // Банер оферти: списъкът може да остарее, докато връзката е прекъсната; сървърът го синхронизира със свързването.
+    lobby.markShopBannerOffersStale()
     // Гласов чат: 120 s клиентски защитен таймер (само ако гласът е в употреба).
     voiceController?.setGameConnection(false)
     if (isSessionDisplaced || isPageUnloading || isModerationForcedExitPending || isSelfDeletionExitPending) {
@@ -10809,6 +10815,16 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
 
     if (message.type === 'pending_friend_requests') {
       lobby.handleServerMessage(message)
+      return
+    }
+
+    // „Празнични оферти“: банер оферти в реално време. Подава се на лобито и при активна стая —
+    // контролерът сам решава (не показва по време на игра, показва при връщане в лобито).
+    if (message.type === 'shop_banner_offers') {
+      lobby.handleServerMessage({
+        ...message,
+        offers: message.offers.map((offer) => ({ ...offer, imageUrl: absolutizePromoImageUrl(offer.imageUrl) ?? offer.imageUrl })),
+      })
       return
     }
 

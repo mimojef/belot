@@ -486,6 +486,7 @@ await t.check('[E1] банер: статичен кликаем банер → �
   t.assertEqual(await root.locator('[data-banner-offer-buy]').count(), 0, 'банерът е само изображение (без бутон за покупка)')
   await waitFor('отчетено показване', () => countRequests(s, 'POST', `/banner-offers/${offerA}/shown`) === 1)
   await shot(s, 'banner')
+  await sleep(900) // защита от неволно докосване: първите 800 ms след появата банерът не отваря потвърждение
   await root.locator('[data-banner-offer-open]').click()
   const confirm = s.page.locator('[data-banner-offer-root="1"]')
   await confirm.locator('[data-banner-offer-content]').waitFor()
@@ -532,6 +533,7 @@ await t.check('[E2] честота: „веднъж за профил“ не с
     const box = await m.page.locator('[data-banner-offer-image="1"]').boundingBox()
     t.assert(box !== null && box.width <= 390 && box.x >= 0, `банерът се побира на телефон: ${JSON.stringify(box)}`)
     await shot(m, 'banner-mobile')
+    await sleep(900) // защита от неволно докосване (800 ms)
     await open.click()
     await m.page.locator('[data-banner-offer-content]').waitFor()
     await shot(m, 'banner-mobile-confirm')
@@ -552,6 +554,7 @@ await t.check('[E3] непубликувана оферта (преглед, с�
   const root = s.page.locator('[data-banner-offer-root="1"]')
   await root.waitFor({ timeout: 40_000 })
   t.assertEqual(await root.locator('[data-banner-offer-preview="1"]').count(), 1, 'лента „ПРЕГЛЕД“')
+  await sleep(900) // защита от неволно докосване: първите 800 ms след появата банерът не отваря потвърждение
   await root.locator('[data-banner-offer-open]').click()
   const buy = s.page.locator('[data-banner-offer-buy]').first()
   await buy.waitFor()
