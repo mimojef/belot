@@ -39,8 +39,21 @@ type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 type SqlInput = string | number | bigint | null | Uint8Array
 
 export type PromotionStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session'
-export const BANNER_FREQUENCIES: readonly BannerFrequency[] = ['once_per_profile', 'daily', 'every_session']
+export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
+export const BANNER_FREQUENCIES: readonly BannerFrequency[] = ['once_per_profile', 'daily', 'every_session', 'hourly']
+
+/** „На всеки час“ = интервал от 60 минути след последното показване. */
+export const HOURLY_BANNER_INTERVAL_MINUTES = 60
+
+/** Кодиране в базата (виж миграция 20261223_001): hourly = 'every_session' + repeat_minutes 60. */
+function encodeFrequency(frequency: BannerFrequency): { column: 'once_per_profile' | 'daily' | 'every_session'; repeatMinutes: number | null } {
+  return frequency === 'hourly'
+    ? { column: 'every_session', repeatMinutes: HOURLY_BANNER_INTERVAL_MINUTES }
+    : { column: frequency, repeatMinutes: null }
+}
+function decodeFrequency(column: string, repeatMinutes: number | null | undefined): BannerFrequency {
+  return column === 'every_session' && repeatMinutes === HOURLY_BANNER_INTERVAL_MINUTES ? 'hourly' : (column as BannerFrequency)
+}
 
 export type PromotionActor =
   | { type: 'admin'; profileId: string; displayName: string | null }
@@ -326,7 +339,8 @@ type OfferRow = CommonRow & {
   price_cents: number
   currency: string
   priority: number
-  frequency: BannerFrequency
+  frequency: 'once_per_profile' | 'daily' | 'every_session'
+  repeat_minutes: number | null
   paused_at: string | null
   duplicated_from_id: string | null
   created_by_profile_id: string | null
@@ -580,7 +594,7 @@ export async function createShopPromotionStore(
       priceCents: row.price_cents,
       currency: 'EUR',
       priority: row.priority,
-      frequency: row.frequency,
+      frequency: decodeFrequency(row.frequency, row.repeat_minutes),
       startsAt: row.starts_at,
       endsAt: row.ends_at,
       imageId: row.image_id,
@@ -1233,10 +1247,10 @@ export async function createShopPromotionStore(
       const nowIso = nowFn().toISOString()
       run(
         `INSERT INTO shop_banner_offers
-           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency,
+           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency, repeat_minutes,
             starts_at, ends_at, created_by_profile_id, created_at, updated_at)
-         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, ?, ?, ?, ?, ?)`,
-        offerId, offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, offer.frequency,
+         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        offerId, offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, encodeFrequency(offer.frequency).column, encodeFrequency(offer.frequency).repeatMinutes,
         offer.startsAt, offer.endsAt, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
       )
       appendEvent('banner_offer', offerId, 'created', actor, {
@@ -1257,10 +1271,10 @@ export async function createShopPromotionStore(
       const nowIso = nowFn().toISOString()
       run(
         `UPDATE shop_banner_offers
-            SET name = ?, coins_amount = ?, vip_days = ?, price_cents = ?, priority = ?, frequency = ?,
+            SET name = ?, coins_amount = ?, vip_days = ?, price_cents = ?, priority = ?, frequency = ?, repeat_minutes = ?,
                 starts_at = ?, ends_at = ?, updated_at = ?
           WHERE offer_id = ?`,
-        offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, offer.frequency,
+        offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, encodeFrequency(offer.frequency).column, encodeFrequency(offer.frequency).repeatMinutes,
         offer.startsAt, offer.endsAt, nowIso, offerId,
       )
       appendEvent('banner_offer', offerId, 'updated', actor, {
@@ -1376,11 +1390,11 @@ export async function createShopPromotionStore(
       const newId = randomUUID()
       run(
         `INSERT INTO shop_banner_offers
-           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency,
+           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency, repeat_minutes,
             starts_at, ends_at, duplicated_from_id, created_by_profile_id, created_at, updated_at)
-         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
         newId, truncateName(source.name, ' (копие)'), source.coins_amount, source.vip_days, source.price_cents,
-        source.priority, source.frequency, offerId, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
+        source.priority, source.frequency, source.repeat_minutes, offerId, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
       )
       if (source.image_id !== null) {
         const copiedImageId = copyImage(source.image_id, nowIso)

@@ -8513,6 +8513,11 @@ lobby = createLobbyFlowController({
   onAdCampaignManagementScreenLeave: () => {
     client.unsubscribeAdCampaignManagement()
   },
+  onShopBannerOffersRecheck: () => {
+    if (!client.isConnected()) return false
+    client.requestShopBannerOffers()
+    return true
+  },
   requestPendingAdCampaigns: () => {
     client.requestPendingAdCampaigns()
   },

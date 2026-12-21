@@ -789,6 +789,8 @@ export type CreateLobbyFlowControllerOptions = {
   onShopPromotionsLoad?: () => Promise<ShopPromotionsSnapshot | null>
   onShopBannerOffersLoad?: () => Promise<ShopBannerOffer[]>
   onShopBannerOfferShown?: (offerId: string) => void | Promise<void>
+  /** „Празнични оферти“: пита сървъра по WebSocket за допустима оферта. true = изпратено; false = няма връзка (остава в изчакване). */
+  onShopBannerOffersRecheck?: () => boolean
   onShopOfferPurchaseStart?: (offerId: string, expectedPriceCents: number) => Promise<
     | { ok: true; message: string }
     | ShopPurchaseStartFailure
@@ -14577,21 +14579,181 @@ export function createLobbyFlowController(
   // САМО първата за тази страница. Останалите известни в този момент оферти се отлагат (не се редят опашка);
   // отложената оферта е „нова“ отново, когато е напускала активните (пауза → продължи) и се върне.
   const deferredShopBannerOfferIds = new Set<string>()
-  const isShopBannerOfferPending = (offerId: string): boolean =>
-    !shownShopBannerOfferIds.has(offerId) && !deferredShopBannerOfferIds.has(offerId)
-  /** Отбелязва показана оферта; другите известни в момента се отлагат за тази страница. */
+  // „На всеки час“: показана часова оферта може да се покаже пак след 60 минути (по локалния часовник на показването),
+  // стига сървърът да я е върнал като допустима. Локалната защита покрива и забавеното отчитане „показано“ (≤8 s),
+  // така че reconnect/ново push-ване в интервала никога не я връща. Другите честоти остават „веднъж на страница“.
+  const SHOP_BANNER_HOURLY_MS = 60 * 60_000
+  const hourlyShopBannerShownAtMs = new Map<string, number>()
+  const knownHourlyShopBannerOfferIds = new Set<string>()
+  const isShopBannerOfferPending = (offerId: string): boolean => {
+    if (shownShopBannerOfferIds.has(offerId)) {
+      const shownAt = hourlyShopBannerShownAtMs.get(offerId)
+      return shownAt !== undefined && Date.now() - shownAt >= SHOP_BANNER_HOURLY_MS
+    }
+    return !deferredShopBannerOfferIds.has(offerId)
+  }
+  /** Отбелязва показана оферта; другите известни в момента се отлагат за тази страница (един банер на кръг). */
   function markShopBannerOfferShown(offerId: string, listed: readonly ShopBannerOffer[]): void {
     shownShopBannerOfferIds.add(offerId)
-    for (const offer of listed) {
-      if (offer.offerId !== offerId && !shownShopBannerOfferIds.has(offer.offerId)) deferredShopBannerOfferIds.add(offer.offerId)
+    const shownOffer = listed.find((offer) => offer.offerId === offerId)
+    if (shownOffer?.frequency === 'hourly' && !shownOffer.isPreview) {
+      hourlyShopBannerShownAtMs.set(offerId, Date.now())
+      armShopBannerRecheck(SHOP_BANNER_HOURLY_MS)
     }
+    for (const offer of listed) {
+      if (offer.offerId === offerId) continue
+      if (!shownShopBannerOfferIds.has(offer.offerId)) {
+        // Друга допустима оферта се отлага до следващия кръг (един банер на кръг).
+        deferredShopBannerOfferIds.add(offer.offerId)
+      } else if (shownOffer?.frequency === 'hourly' && !shownOffer.isPreview && hourlyShopBannerShownAtMs.has(offer.offerId)) {
+        // Часов прозорец е ОБЩ: вече показвана на тази страница часова оферта пак чака цял час от ТОВА показване
+        // (иначе би изскочила веднага след затваряне на новата).
+        hourlyShopBannerShownAtMs.set(offer.offerId, Date.now())
+      }
+    }
+  }
+
+  // ─── „На всеки час“: ЕДНО еднократно запитване по WebSocket след изтичане на интервала ───
+  // Без периодични заявки и без таймери на сървъра: сървърът казва в push-а след колко ms най-рано часова оферта става
+  // допустима (recheckInMs); клиентът държи ЕДИН setTimeout (със случаен разсип, против синхронни заявки на много
+  // профили) и при изтичането му пита сървъра. Не се пита и нищо не се показва във фонов режим, в игра или с друг
+  // активен прозорец — „дължимата“ проверка изчаква (връщане на преден план / излизане от играта / затваряне на прозорец).
+  const SHOP_BANNER_RECHECK_MARGIN_MS = 10_000
+  const SHOP_BANNER_RECHECK_JITTER_MS = 60_000
+  let shopBannerRecheckAtMs: number | null = null
+  let shopBannerRecheckTimer: number | null = null
+  let shopBannerRecheckDue = false
+  let shopBannerForegroundBound = false
+
+  function armShopBannerRecheck(delayMs: number): void {
+    const target = Date.now() + Math.max(0, delayMs)
+    if (shopBannerRecheckAtMs !== null && shopBannerRecheckAtMs <= target) return
+    shopBannerRecheckAtMs = target
+    if (shopBannerRecheckTimer !== null) window.clearTimeout(shopBannerRecheckTimer)
+    const wait = Math.max(0, delayMs) + SHOP_BANNER_RECHECK_MARGIN_MS + Math.floor(Math.random() * SHOP_BANNER_RECHECK_JITTER_MS)
+    shopBannerRecheckTimer = window.setTimeout(() => {
+      shopBannerRecheckTimer = null
+      shopBannerRecheckAtMs = null
+      shopBannerRecheckDue = true
+      tryShopBannerRecheck()
+    }, wait)
+    if (!shopBannerForegroundBound) {
+      shopBannerForegroundBound = true
+      const onForeground = (): void => {
+        if (document.visibilityState !== 'visible') return
+        // Таймерите във фонов режим се забавят/замразяват: при връщане се сравнява времето, не таймерът.
+        if (shopBannerRecheckAtMs !== null && Date.now() >= shopBannerRecheckAtMs) {
+          if (shopBannerRecheckTimer !== null) window.clearTimeout(shopBannerRecheckTimer)
+          shopBannerRecheckTimer = null
+          shopBannerRecheckAtMs = null
+          shopBannerRecheckDue = true
+        }
+        tryShopBannerRecheck()
+        if (shopBannerPendingDisplay) render() // отложена оферта (изчакала фонов режим) — hook-ът в render() я показва
+      }
+      document.addEventListener('visibilitychange', onForeground)
+      window.addEventListener('pageshow', onForeground)
+    }
+  }
+
+  /** Игра (Белот / Свара / Не се сърди човече): банери не се показват и проверка не се прави до излизане от нея. */
+  function isShopBannerGameActive(): boolean {
+    if (options.getIsInGame?.() ?? false) return true
+    if (_ludoController !== null) return true
+    return state.currentScreen === 'svara' && (
+      (_svaraLobbyController?.isInActiveMatch() ?? false)
+      || (_svaraLobbyController?.isSpectating() ?? false)
+      || (_svaraLastSnapshot !== null && _svaraLastSnapshot.phase !== 'lobby' && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))
+    )
+  }
+
+  /** Друг активен модален прозорец (вкл. платежни/потвърждения/поздравления) — банерът не се показва върху него. */
+  function isAnotherModalOpenInDom(): boolean {
+    const nodes = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
+    for (const node of nodes) {
+      if (node.closest('[data-banner-offer-root]') !== null) continue
+      if (node.getClientRects().length === 0) continue
+      if (window.getComputedStyle(node).visibility === 'hidden') continue
+      return true
+    }
+    return false
+  }
+
+  // Сървърът приема едно запитване на 15 s на връзка и мълчаливо пренебрегва по-честите. За да не се загуби показване:
+  //  • клиентът НИКОГА не праща по-често от 16 s (по-ранен опит се отлага еднократно, не се губи);
+  //  • проверката остава „дължима“, докато не пристигне push (отговор); ако няма отговор, еднократен повтарящ опит след 20 s
+  //    (най-много 3 пъти) — без периодичност.
+  const SHOP_BANNER_RECHECK_MIN_GAP_MS = 16_000
+  const SHOP_BANNER_RECHECK_RETRY_MS = 20_000
+  const SHOP_BANNER_RECHECK_MAX_RETRIES = 3
+  let shopBannerRecheckLastSentAt = 0
+  let shopBannerRecheckRetryTimer: number | null = null
+  let shopBannerRecheckRetries = 0
+
+  function scheduleShopBannerRecheckRetry(delayMs: number, countsAsRetry: boolean): void {
+    if (shopBannerRecheckRetryTimer !== null) return
+    shopBannerRecheckRetryTimer = window.setTimeout(() => {
+      shopBannerRecheckRetryTimer = null
+      if (!shopBannerRecheckDue) return
+      if (countsAsRetry) {
+        if (shopBannerRecheckRetries >= SHOP_BANNER_RECHECK_MAX_RETRIES) return
+        shopBannerRecheckRetries += 1
+      }
+      tryShopBannerRecheck()
+    }, delayMs)
+  }
+
+  /** Пита сървъра (WS) за допустима оферта, ако проверката е „дължима“ и моментът е безопасен за самото запитване. */
+  function tryShopBannerRecheck(): void {
+    if (!shopBannerRecheckDue) return
+    if ((options.getAuthSession?.() ?? null) === null) return
+    if (document.visibilityState !== 'visible') return
+    if (isShopBannerGameActive()) return
+    const sinceLast = Date.now() - shopBannerRecheckLastSentAt
+    if (sinceLast < SHOP_BANNER_RECHECK_MIN_GAP_MS) {
+      // Твърде скоро след предишно запитване: сървърът би го пренебрегнал — отлага се, не се губи.
+      scheduleShopBannerRecheckRetry(SHOP_BANNER_RECHECK_MIN_GAP_MS - sinceLast + 500, false)
+      return
+    }
+    if (options.onShopBannerOffersRecheck?.() !== true) return // няма връзка: остава дължима до bootstrap-а при свързване
+    shopBannerRecheckLastSentAt = Date.now()
+    releaseDeferredHourlyShopBannerOffers()
+    // Дължима остава до отговора (push); без отговор — еднократен повтарящ опит.
+    scheduleShopBannerRecheckRetry(SHOP_BANNER_RECHECK_RETRY_MS, true)
+  }
+
+  // Прозорец, затворен без прерисуване на лобито (външен overlay): чакащата оферта се показва след следващото действие на
+  // потребителя (клик/клавиш) — събитие, не периодична проверка; без презареждане и без смяна на екран.
+  let shopBannerModalWatchBound = false
+  let shopBannerModalWatchTimer: number | null = null
+  function bindShopBannerModalWatch(): void {
+    if (shopBannerModalWatchBound) return
+    shopBannerModalWatchBound = true
+    const onUserAction = (): void => {
+      if (!shopBannerPendingDisplay || shopBannerModalWatchTimer !== null) return
+      shopBannerModalWatchTimer = window.setTimeout(() => {
+        shopBannerModalWatchTimer = null
+        if (shopBannerPendingDisplay && isSafeToShowShopBannerOffer()) render()
+      }, 300)
+    }
+    document.addEventListener('click', onUserAction, true)
+    document.addEventListener('keyup', onUserAction, true)
+  }
+
+  /** Нов кръг на часовия интервал: отложените ЧАСОВИ оферти пак участват (сървърът ги подрежда по редуване). */
+  function releaseDeferredHourlyShopBannerOffers(): void {
+    for (const offerId of knownHourlyShopBannerOfferIds) deferredShopBannerOfferIds.delete(offerId)
   }
   let shopBannerOffersCheckInFlight = false
   let shopBannerOffersLastCheckAt = 0
 
   function isSafeToShowShopBannerOffer(): boolean {
+    // Във фонов режим нищо не се показва и не се отчита (PWA/мобилно): оферта чака връщане на преден план.
+    if (document.visibilityState !== 'visible') return false
     if (state.shopBannerOfferPopup.offerId !== null) return false
     if (state.currentScreen !== 'lobby') return false
+    if (isShopBannerGameActive()) return false
+    if (isAnotherModalOpenInDom()) return false
     return isSafeToShowCampaignRewardCongratulations()
   }
 
@@ -14612,7 +14774,7 @@ export function createLobbyFlowController(
   let shopBannerBootstrapSeen = false
   // Момент на стартиране на лобито в тази страница (от тогава потребителят вижда и може да докосва лобито).
   const shopBannerStartedAtMs = performance.now()
-  let shopBannerBufferedPush: { message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }; late: boolean } | null = null
+  let shopBannerBufferedPush: { message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }; late: boolean } | null = null
   let shopBannerHeldLate = false
   let shopBannerLeftLobbyWhileHeld = false
   // Защита от случайно докосване: през първите 800 ms след появата на банера не се отваря потвърждение за покупка (✕ работи веднага).
@@ -14695,7 +14857,7 @@ export function createLobbyFlowController(
    * Честотата и приоритетът са приложени от сървъра в `offers`; затворена оферта не се показва пак
    * (shownShopBannerOfferIds), а „веднъж/дневно“ допълнително се пази на сървъра.
    */
-  function handleShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }): void {
+  function handleShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }): void {
     const firstPush = !shopBannerBootstrapSeen
     shopBannerBootstrapSeen = true
     const late = firstPush && performance.now() - shopBannerStartedAtMs > SHOP_BANNER_BOOTSTRAP_WINDOW_MS
@@ -14716,11 +14878,21 @@ export function createLobbyFlowController(
     applyShopBannerOffersPush(buffered.message, true, buffered.late)
   }
 
-  function applyShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean }, firstPush: boolean, late: boolean): void {
+  function applyShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }, firstPush: boolean, late: boolean): void {
     shopBannerPushSeq += 1
     shopBannerLiveIds = new Set(message.liveOfferIds)
     shopBannerStateStale = false
     shopBannerInitialChecked = true
+    for (const offer of message.offers) if (offer.frequency === 'hourly' && !offer.isPreview) knownHourlyShopBannerOfferIds.add(offer.offerId)
+    // Дължима часова проверка, чийто отговор е този push (напр. bootstrap след възстановена връзка): нов кръг.
+    if (shopBannerRecheckDue) {
+      shopBannerRecheckDue = false
+      shopBannerRecheckRetries = 0
+      if (shopBannerRecheckRetryTimer !== null) { window.clearTimeout(shopBannerRecheckRetryTimer); shopBannerRecheckRetryTimer = null }
+      releaseDeferredHourlyShopBannerOffers()
+    }
+    // Сървърът казва кога най-рано часова оферта става допустима → ЕДНО еднократно запитване (без периодичност).
+    if (typeof message.recheckInMs === 'number' && message.recheckInMs >= 0) armShopBannerRecheck(message.recheckInMs)
     for (const offerId of [...deferredShopBannerOfferIds]) {
       if (!shopBannerLiveIds.has(offerId)) deferredShopBannerOfferIds.delete(offerId)
     }
@@ -14748,6 +14920,7 @@ export function createLobbyFlowController(
       return
     }
     shopBannerPendingDisplay = hasUnshown
+    if (hasUnshown) bindShopBannerModalWatch()
     // Началният показ (при зареждане) е не-разпръснат: зареждания на страници не са синхронни, а бързото
     // презареждане не бива да губи отчитането за честотата; push-овете при събитие се разпръскват.
     if (state.shopBannerOfferPopup.offerId === null && claimNextShopBannerOffer(!firstPush)) {
@@ -14761,6 +14934,8 @@ export function createLobbyFlowController(
   async function maybeShowShopBannerOffers(): Promise<void> {
     if (shopBannerOffersCheckInFlight) return
     if ((options.getAuthSession?.() ?? null) === null || !options.onShopBannerOffersLoad) return
+    // Излизане от играта / безопасен екран: дължимата часова проверка се изпраща по WebSocket (един отговор).
+    tryShopBannerRecheck()
     if (!isSafeToShowShopBannerOffer()) return
     // Връщане в лобито (след игра): известните оферти се показват без заявка; HTTP само ако сървърът е
     // казал, че е държал офертите заради играта.
@@ -14768,6 +14943,13 @@ export function createLobbyFlowController(
       shopBannerHeldLate = false
       shopBannerLeftLobbyWhileHeld = false
       showNextShopBannerOfferFromState(false)
+      return
+    }
+    // Сървърът е държал офертите заради играта: иска се по WebSocket (един отговор; без HTTP). Няма връзка → остава
+    // дължимо и се решава с bootstrap-а при свързване.
+    if (shopBannerInitialChecked && shopBannerDeferred) {
+      shopBannerRecheckDue = true
+      tryShopBannerRecheck()
       return
     }
     const nowMs = Date.now()
@@ -22231,6 +22413,7 @@ export function createLobbyFlowController(
         shopBannerPendingDisplay = true
       }
     }
+    if (shopBannerRecheckDue) tryShopBannerRecheck()
     if (shopBannerPendingDisplay) claimPendingShopBannerOffer()
     syncDraftSession()
     options.onBeforeRender?.()

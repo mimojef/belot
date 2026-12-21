@@ -1261,6 +1261,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'subscribe_ad_campaign_management':
     case 'unsubscribe_ad_campaign_management':
     case 'request_pending_ad_campaigns':
+    case 'request_shop_banner_offers':
     case 'ad_campaign_mark_shown':
     case 'ad_campaign_dismiss':
     case 'ad_campaign_click':
@@ -6430,6 +6431,9 @@ const guestIdByConnection = new Map<ConnectionId, string>()
 // connect (никога от клиента); profileId на връзката не се сменя след това.
 // Само за проверките за съвместна игра, без SQL в честите пътища.
 const coPlayAccountIdByConnection = new Map<ConnectionId, string>()
+// „Празнични оферти“: последното обработено `request_shop_banner_offers` на връзка (ограничение на честотата).
+const shopBannerRequestLastAtByConnection = new Map<ConnectionId, number>()
+const SHOP_BANNER_REQUEST_MIN_INTERVAL_MS = 15_000
 const roomGameRuntimeRegistry = new Map<string, ServerGameRuntime>()
 
 const inProcessActiveRoomRuntime =
@@ -33592,6 +33596,30 @@ function handleWsConnectionAuthenticated(
         return
       }
 
+      if (message.type === 'request_shop_banner_offers') {
+        // „Празнични оферти“: еднократно запитване от клиента (изтекъл часов интервал / връщане от игра / преден план).
+        // Само четене + един отговор до ТАЗИ връзка; най-много едно на 15 s на връзка (против залпове при синхронни
+        // таймери); без нови таймери на сървъра. Допустимостта (честота, редуване, игра) е изцяло тук.
+        const requester = getConnectionById(serverState, connection.id)
+        if (requester?.profileId == null) return
+        const nowMs = Date.now()
+        if (nowMs - (shopBannerRequestLastAtByConnection.get(connection.id) ?? 0) < SHOP_BANNER_REQUEST_MIN_INTERVAL_MS) return
+        shopBannerRequestLastAtByConnection.set(connection.id, nowMs)
+        try {
+          const requesterSession = authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie))
+          safeSendToConnection(connection.id, {
+            type: 'shop_banner_offers',
+            ...shopPromotionService.getBannerOffersPush(
+              requester.profileId,
+              requesterSession !== null && isFullAdminSession(requesterSession),
+            ),
+          })
+        } catch (error) {
+          console.error('[shop-banner-offers] request failed', error)
+        }
+        return
+      }
+
       if (message.type === 'request_pending_ad_campaigns') {
         // Реален Lobby entry (Checkpoint B) — ре-заявяваме DB fresh (не
         // кеш), за да хванем delete/dismiss, случили се докато профилът е
@@ -34496,6 +34524,7 @@ function handleWsConnectionAuthenticated(
 
     guestIdByConnection.delete(connection.id)
     coPlayAccountIdByConnection.delete(connection.id)
+    shopBannerRequestLastAtByConnection.delete(connection.id)
     lobbyChatSubscriberConnectionIds.delete(connection.id)
     adCampaignManagementSubscriberConnectionIds.delete(connection.id)
     topicsDirectorySubscriberConnectionIds.delete(connection.id)

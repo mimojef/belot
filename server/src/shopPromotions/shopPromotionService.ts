@@ -17,6 +17,7 @@ import type {
   ReferencePrice,
   ShopPromotionStore,
 } from './shopPromotionStore.js'
+import { HOURLY_BANNER_INTERVAL_MINUTES } from './shopPromotionStore.js'
 
 // Кеш + публични изгледи + режим „Преглед“ на „Празнични оферти“.
 //
@@ -123,6 +124,8 @@ export type BannerOffersPush = {
   offers: BannerOfferView[]
   liveOfferIds: string[]
   deferred: boolean
+  /** Виж ShopBannerOffersMessage.recheckInMs („На всеки час“). */
+  recheckInMs: number | null
 }
 
 export type PreviewSelection = {
@@ -483,10 +486,14 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
   }
 
   function getBannerOffersView(viewer: { profileId: string; isAdmin: boolean }): BannerOfferView[] {
-    if (!isEnabled()) return []
+    return computeBannerOffers(viewer).offers
+  }
+
+  function computeBannerOffers(viewer: { profileId: string; isAdmin: boolean }): { offers: BannerOfferView[]; recheckInMs: number | null } {
+    if (!isEnabled()) return { offers: [], recheckInMs: null }
     // Никога по време на игра, reconnect или resume: сървърна защита в
     // дълбочина (клиентът също не показва).
-    if (deps.hasActiveGameCommitment(viewer.profileId)) return []
+    if (deps.hasActiveGameCommitment(viewer.profileId)) return { offers: [], recheckInMs: null }
 
     const now = nowFn()
     const nowMs = now.getTime()
@@ -498,15 +505,32 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     // виждал или е виждал НАЙ-ОТДАВНА (shop_banner_offer_frequency.last_shown_at — съществуващата история);
     // при равенство решава приоритетът (по-малко число = по-рано), после създаването. Reconnect не променя
     // историята — „показано“ се записва само при реално показване (веднъж на страница).
+    let recheckInMs: number | null = null
     const publicResult: Array<{ view: BannerOfferView; lastShownAt: string; order: number; created: string; id: string }> = []
     if (publicOffers.length > 0) {
       const lastShown = store.getLastShownAt(viewer.profileId, publicOffers.map((offer) => offer.offerId))
       const dayStartIso = getSofiaDayStartIso(now)
+      // „На всеки час“ е ОБЩ прозорец за профила: най-много един часови банер на 60 минути, независимо коя оферта е била
+      // показана (иначе нова сесия би показала втората часова оферта 15 минути след първата). Допустими са всички часови
+      // оферти едва след 60 мин от най-скорошното показване на КОЯТО И ДА Е часова оферта; редът е по редуване.
+      let hourlyGateAtMs = 0
+      let hasHourlyOffers = false
+      for (const offer of publicOffers) {
+        if (offer.frequency !== 'hourly') continue
+        hasHourlyOffers = true
+        const hourlyShownAt = lastShown.get(offer.offerId)
+        if (hourlyShownAt !== undefined) {
+          hourlyGateAtMs = Math.max(hourlyGateAtMs, Date.parse(hourlyShownAt) + HOURLY_BANNER_INTERVAL_MINUTES * 60_000)
+        }
+      }
+      const hourlyGateOpen = hourlyGateAtMs <= nowMs
+      if (hasHourlyOffers && !hourlyGateOpen) recheckInMs = hourlyGateAtMs - nowMs
       for (const offer of publicOffers) {
         const shownAt = lastShown.get(offer.offerId)
         let eligible = true
         if (offer.frequency === 'once_per_profile') eligible = shownAt === undefined
         else if (offer.frequency === 'daily') eligible = shownAt === undefined || shownAt < dayStartIso
+        else if (offer.frequency === 'hourly') eligible = hourlyGateOpen
         if (!eligible) continue
         const view = toBannerView(offer, false)
         // Невиждана оферта = '' (по-малко от всеки ISO момент) → първа.
@@ -530,17 +554,25 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
       }
     }
     previewResult.sort((a, b) => a.order - b.order || (a.created < b.created ? -1 : a.created > b.created ? 1 : 0))
-    return [...previewResult.map((entry) => entry.view), ...publicResult.map((entry) => entry.view)]
+    return {
+      offers: [...previewResult.map((entry) => entry.view), ...publicResult.map((entry) => entry.view)],
+      recheckInMs,
+    }
   }
 
   function getBannerOffersPush(profileId: string, isAdmin = false): BannerOffersPush {
-    if (!isEnabled()) return { offers: [], liveOfferIds: [], deferred: false }
+    if (!isEnabled()) return { offers: [], liveOfferIds: [], deferred: false, recheckInMs: null }
     const nowMs = nowFn().getTime()
     const liveOfferIds = getPublicState().offers
       .filter((offer) => offer.endsAt === null || Date.parse(offer.endsAt) > nowMs)
       .map((offer) => offer.offerId)
-    const offers = getBannerOffersView({ profileId, isAdmin })
-    return { offers, liveOfferIds, deferred: liveOfferIds.length > 0 && deps.hasActiveGameCommitment(profileId) }
+    const computed = computeBannerOffers({ profileId, isAdmin })
+    return {
+      offers: computed.offers,
+      liveOfferIds,
+      deferred: liveOfferIds.length > 0 && deps.hasActiveGameCommitment(profileId),
+      recheckInMs: computed.recheckInMs,
+    }
   }
 
   function recordOfferShown(viewer: { profileId: string; isAdmin: boolean }, offerId: string): { ok: boolean } {

@@ -13,7 +13,7 @@ import { sofiaLocalInputToUtcIso, utcIsoToSofiaLocalInput } from '../adminCampai
 export type ShopCategory = 'coins' | 'vip' | 'bundle'
 export const SHOP_CATEGORIES: readonly ShopCategory[] = ['coins', 'vip', 'bundle']
 export type PromotionStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session'
+export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
 
 export type ProductDiscountRule = {
   category: ShopCategory
@@ -202,6 +202,7 @@ export const FREQUENCY_LABELS: Record<BannerFrequency, string> = {
   once_per_profile: 'Веднъж за профил',
   daily: 'Веднъж дневно (по София)',
   every_session: 'При всяка сесия',
+  hourly: 'На всеки час',
 }
 
 export const SOURCE_LABELS: Record<string, string> = {

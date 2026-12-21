@@ -489,7 +489,7 @@ await t.check('оферти: валидация (жълтици/VIP/комбин
   refused(store.createBannerOffer({ ...base, coinsAmount: -1 }, ADMIN), 'invalid_input', 'отрицателни жълтици')
   refused(store.createBannerOffer({ ...base, vipDays: 4000 }, ADMIN), 'invalid_input', 'VIP над лимита')
   refused(store.createBannerOffer({ ...base, priority: 0 }, ADMIN), 'invalid_input', 'приоритет 0')
-  refused(store.createBannerOffer({ ...base, frequency: 'hourly' }, ADMIN), 'invalid_input', 'честота')
+  refused(store.createBannerOffer({ ...base, frequency: 'weekly' }, ADMIN), 'invalid_input', 'честота')
   refused(store.createBannerOffer({ ...base, startsAt: '2026-12-25', endsAt: undefined }, ADMIN), 'invalid_input', 'дата без час')
   const coinsOnly = ok(store.createBannerOffer({ ...base }, ADMIN), 'само жълтици')
   const vipOnly = ok(store.createBannerOffer({ ...base, coinsAmount: 0, vipDays: 30 }, ADMIN), 'само VIP')

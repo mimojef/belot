@@ -553,6 +553,13 @@ export type ClientMessage =
       type: 'request_pending_ad_campaigns'
     }
   | {
+      /**
+       * „Празнични оферти“: клиентът пита сървъра дали има допустима банер оферта (часов интервал изтекъл, връщане от игра,
+       * връщане на преден план). Отговорът е обичайното `shop_banner_offers`; допустимостта е изцяло на сървъра.
+       */
+      type: 'request_shop_banner_offers'
+    }
+  | {
       /** OK на popup "Заглушението изтече/е премахнато" — важи за профила на всички устройства. */
       type: 'ack_mute_end_notice'
       noticeId: string
@@ -1296,13 +1303,18 @@ export type ShopBannerOffersMessage = {
     vipDays: number
     priceCents: number
     currency: 'EUR'
-    frequency: 'once_per_profile' | 'daily' | 'every_session'
+    frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
     priority: number
   }>
   /** Всички публично активни оферти (без честота) — за затваряне на показан банер при прекратяване/изтичане. */
   liveOfferIds: string[]
   /** Има активни оферти, но профилът е в игра — клиентът ги иска при връщане в лобито. */
   deferred: boolean
+  /**
+   * „На всеки час“: след колко ms най-рано някоя часова оферта, която още не е допустима по интервал, става допустима
+   * (null = няма такава). Клиентът пуска ЕДНО еднократно запитване (без периодичност) след това време.
+   */
+  recheckInMs: number | null
 }
 
 export type BelotVisualAssets = {

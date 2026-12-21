@@ -673,7 +673,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       form.priceEuro = readInput('priceEuro')
       form.priority = readInput('priority')
       const frequency = readInput('frequency')
-      if (frequency === 'once_per_profile' || frequency === 'daily' || frequency === 'every_session') form.frequency = frequency
+      if (frequency === 'once_per_profile' || frequency === 'daily' || frequency === 'every_session' || frequency === 'hourly') form.frequency = frequency
       form.startsAtLocal = readInput('startsAtLocal')
       form.endsAtLocal = readInput('endsAtLocal')
     }

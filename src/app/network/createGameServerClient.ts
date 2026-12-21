@@ -1273,6 +1273,9 @@ export type ClientMessage =
       type: 'request_pending_ad_campaigns'
     }
   | {
+      type: 'request_shop_banner_offers'
+    }
+  | {
       type: 'ack_mute_end_notice'
       noticeId: string
     }
@@ -4296,6 +4299,8 @@ export type GameServerClient = {
   subscribeAdCampaignManagement: () => void
   unsubscribeAdCampaignManagement: () => void
   requestPendingAdCampaigns: () => void
+  /** „Празнични оферти“: пита сървъра за допустима банер оферта (отговорът е `shop_banner_offers`). */
+  requestShopBannerOffers: () => void
   ackMuteEndNotice: (noticeId: string) => void
   markAdCampaignDispatchShown: (dispatchId: string) => void
   dismissAdCampaignDispatch: (dispatchId: string) => void
@@ -4956,6 +4961,10 @@ export function createGameServerClient(
     send({ type: 'request_pending_ad_campaigns' })
   }
 
+  function requestShopBannerOffers(): void {
+    send({ type: 'request_shop_banner_offers' })
+  }
+
   function ackMuteEndNotice(noticeId: string): void {
     send({ type: 'ack_mute_end_notice', noticeId })
   }
@@ -5084,6 +5093,7 @@ export function createGameServerClient(
     subscribeAdCampaignManagement,
     unsubscribeAdCampaignManagement,
     requestPendingAdCampaigns,
+    requestShopBannerOffers,
     ackMuteEndNotice,
     markAdCampaignDispatchShown,
     dismissAdCampaignDispatch,
@@ -5145,7 +5155,7 @@ export type ShopBannerOffer = {
   vipDays: number
   priceCents: number
   currency: 'EUR'
-  frequency: 'once_per_profile' | 'daily' | 'every_session'
+  frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
   priority: number
 }
 
@@ -5157,6 +5167,8 @@ export type ShopBannerOffersMessage = {
   liveOfferIds: string[]
   /** Профилът е в игра: офертите се искат при връщане в лобито. */
   deferred: boolean
+  /** „На всеки час“: след колко ms най-рано оферта, още недопустима по интервал, става допустима (null = няма). */
+  recheckInMs: number | null
 }
 
 export type ShopOfferPurchaseStatus = 'pending' | 'paid' | 'canceled' | 'failed'

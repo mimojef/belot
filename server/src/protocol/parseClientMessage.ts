@@ -1063,6 +1063,10 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
       return { type: 'request_pending_ad_campaigns' }
     }
 
+    if (parsed.type === 'request_shop_banner_offers') {
+      return { type: 'request_shop_banner_offers' }
+    }
+
     if (parsed.type === 'ack_mute_end_notice') {
       const noticeId = normalizeRequiredText(parsed.noticeId)
       return noticeId === null ? null : { type: 'ack_mute_end_notice', noticeId }
