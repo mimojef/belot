@@ -14573,6 +14573,19 @@ export function createLobbyFlowController(
   // Банер оферти: показват се само в лобито, веднъж на оферта за зареждане на страницата
   // (честотата „веднъж/дневно“ допълнително се пази на сървъра).
   const shownShopBannerOfferIds = new Set<string>()
+  // Автоматично редуване: сървърът подрежда допустимите оферти (невидяна/най-отдавна видяна първа) и клиентът показва
+  // САМО първата за тази страница. Останалите известни в този момент оферти се отлагат (не се редят опашка);
+  // отложената оферта е „нова“ отново, когато е напускала активните (пауза → продължи) и се върне.
+  const deferredShopBannerOfferIds = new Set<string>()
+  const isShopBannerOfferPending = (offerId: string): boolean =>
+    !shownShopBannerOfferIds.has(offerId) && !deferredShopBannerOfferIds.has(offerId)
+  /** Отбелязва показана оферта; другите известни в момента се отлагат за тази страница. */
+  function markShopBannerOfferShown(offerId: string, listed: readonly ShopBannerOffer[]): void {
+    shownShopBannerOfferIds.add(offerId)
+    for (const offer of listed) {
+      if (offer.offerId !== offerId && !shownShopBannerOfferIds.has(offer.offerId)) deferredShopBannerOfferIds.add(offer.offerId)
+    }
+  }
   let shopBannerOffersCheckInFlight = false
   let shopBannerOffersLastCheckAt = 0
 
@@ -14648,9 +14661,9 @@ export function createLobbyFlowController(
   /** Отваря следващата още непоказана оферта от известния списък (без HTTP, без render). true = отворена. */
   function claimNextShopBannerOffer(spreadReport: boolean): boolean {
     if (shopBannerStateStale || !isSafeToShowShopBannerOffer()) return false
-    const next = state.shopBannerOffers.find((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+    const next = state.shopBannerOffers.find((offer) => isShopBannerOfferPending(offer.offerId))
     if (next === undefined) return false
-    shownShopBannerOfferIds.add(next.offerId)
+    markShopBannerOfferShown(next.offerId, state.shopBannerOffers)
     state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
     shopBannerShownAtMs = performance.now()
     // Отчита показване (честота); тиха операция.
@@ -14665,12 +14678,12 @@ export function createLobbyFlowController(
 
   /** Извиква се в началото на render(): отложена оферта (виж shopBannerPendingDisplay), когато вече е безопасно. */
   function claimPendingShopBannerOffer(): void {
-    if (!state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))) {
+    if (!state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))) {
       shopBannerPendingDisplay = false
       return
     }
     if (claimNextShopBannerOffer(true)) {
-      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
     }
   }
 
@@ -14708,6 +14721,9 @@ export function createLobbyFlowController(
     shopBannerLiveIds = new Set(message.liveOfferIds)
     shopBannerStateStale = false
     shopBannerInitialChecked = true
+    for (const offerId of [...deferredShopBannerOfferIds]) {
+      if (!shopBannerLiveIds.has(offerId)) deferredShopBannerOfferIds.delete(offerId)
+    }
     const popup = state.shopBannerOfferPopup
     let closedVanished = false
     if (popup.offerId !== null && !popup.busy) {
@@ -14723,7 +14739,7 @@ export function createLobbyFlowController(
     state.shopBannerOffers = mergeShopBannerOffers([...message.offers, ...previews])
     // Сървърът е решил честотата и „в игра“ за ТОЗИ момент: true само докато профилът е бил в игра.
     shopBannerDeferred = message.deferred
-    const hasUnshown = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+    const hasUnshown = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
     if (late && hasUnshown) {
       // Закъсняла начална оферта: не изскача върху вече интерактивното лоби — чака безопасно връщане в лобито.
       shopBannerHeldLate = true
@@ -14735,7 +14751,7 @@ export function createLobbyFlowController(
     // Началният показ (при зареждане) е не-разпръснат: зареждания на страници не са синхронни, а бързото
     // презареждане не бива да губи отчитането за честотата; push-овете при събитие се разпръскват.
     if (state.shopBannerOfferPopup.offerId === null && claimNextShopBannerOffer(!firstPush)) {
-      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
       render()
       return
     }
@@ -14767,9 +14783,9 @@ export function createLobbyFlowController(
       state.shopBannerOffers = mergeShopBannerOffers(offers)
       // Моментът е могъл да се промени по време на заявката (игра, друг popup).
       if (!isSafeToShowShopBannerOffer()) { render(); return }
-      const next = offers.find((offer) => !shownShopBannerOfferIds.has(offer.offerId))
+      const next = offers.find((offer) => isShopBannerOfferPending(offer.offerId))
       if (next === undefined) { render(); return }
-      shownShopBannerOfferIds.add(next.offerId)
+      markShopBannerOfferShown(next.offerId, offers)
       state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
       shopBannerShownAtMs = performance.now()
       shopBannerHeldLate = false

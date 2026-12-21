@@ -494,11 +494,13 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
       (offer) => offer.endsAt === null || Date.parse(offer.endsAt) > nowMs,
     )
 
-    const result: Array<{ view: BannerOfferView; order: number; created: string }> = []
-
+    // Автоматично редуване: сред допустимите (по честота) публични оферти първа е тази, която профилът не е
+    // виждал или е виждал НАЙ-ОТДАВНА (shop_banner_offer_frequency.last_shown_at — съществуващата история);
+    // при равенство решава приоритетът (по-малко число = по-рано), после създаването. Reconnect не променя
+    // историята — „показано“ се записва само при реално показване (веднъж на страница).
+    const publicResult: Array<{ view: BannerOfferView; lastShownAt: string; order: number; created: string; id: string }> = []
     if (publicOffers.length > 0) {
-      const frequencyChecked = publicOffers.filter((offer) => offer.frequency !== 'every_session')
-      const lastShown = store.getLastShownAt(viewer.profileId, frequencyChecked.map((offer) => offer.offerId))
+      const lastShown = store.getLastShownAt(viewer.profileId, publicOffers.map((offer) => offer.offerId))
       const dayStartIso = getSofiaDayStartIso(now)
       for (const offer of publicOffers) {
         const shownAt = lastShown.get(offer.offerId)
@@ -507,21 +509,28 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
         else if (offer.frequency === 'daily') eligible = shownAt === undefined || shownAt < dayStartIso
         if (!eligible) continue
         const view = toBannerView(offer, false)
-        if (view !== null) result.push({ view, order: offer.priority, created: offer.createdAt })
+        // Невиждана оферта = '' (по-малко от всеки ISO момент) → първа.
+        if (view !== null) publicResult.push({ view, lastShownAt: shownAt ?? '', order: offer.priority, created: offer.createdAt, id: offer.offerId })
       }
     }
+    publicResult.sort((a, b) =>
+      (a.lastShownAt < b.lastShownAt ? -1 : a.lastShownAt > b.lastShownAt ? 1 : 0)
+      || a.order - b.order
+      || (a.created < b.created ? -1 : a.created > b.created ? 1 : 0)
+      || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
 
+    // Администраторският преглед запазва приоритета си: прегледите (по приоритет) са преди публичните.
+    const previewResult: Array<{ view: BannerOfferView; order: number; created: string }> = []
     if (viewer.isAdmin) {
       for (const offerId of getPreview(viewer.profileId).offerIds) {
         const offer = store.getBannerOffer(offerId)
         if (offer === null || !isUnpublished(offer.status)) continue
         const view = toBannerView(offer, true)
-        if (view !== null) result.push({ view, order: offer.priority, created: offer.createdAt })
+        if (view !== null) previewResult.push({ view, order: offer.priority, created: offer.createdAt })
       }
     }
-
-    result.sort((a, b) => a.order - b.order || (a.created < b.created ? -1 : a.created > b.created ? 1 : 0))
-    return result.map((entry) => entry.view)
+    previewResult.sort((a, b) => a.order - b.order || (a.created < b.created ? -1 : a.created > b.created ? 1 : 0))
+    return [...previewResult.map((entry) => entry.view), ...publicResult.map((entry) => entry.view)]
   }
 
   function getBannerOffersPush(profileId: string, isAdmin = false): BannerOffersPush {
@@ -541,8 +550,9 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     const nowMs = nowFn().getTime()
     const offer = getPublicState().offers.find((candidate) => candidate.offerId === offerId)
     if (offer !== undefined && (offer.endsAt === null || Date.parse(offer.endsAt) > nowMs)) {
-      // „При всяка нова сесия“ не оставя следа на сървъра.
-      if (offer.frequency !== 'every_session') store.recordShown(viewer.profileId, offer.offerId)
+      // Последното показване се пази за ВСИЧКИ честоти: по него се решава честотата (веднъж/дневно) и
+      // автоматичното редуване. За „при всяка сесия“ не влияе на допустимостта, само на реда.
+      store.recordShown(viewer.profileId, offer.offerId)
       return { ok: true }
     }
 

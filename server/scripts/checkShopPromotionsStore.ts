@@ -817,7 +817,8 @@ await t.check('банер изглед: честота (веднъж за про
   t.assert(!('name' in view) && view.imageUrl.startsWith('/api/shop/promotions/images/offer/'), 'без вътрешно име; изображение през удостоверен маршрут')
 
   for (const o of [once, daily, session]) t.assert(service.recordOfferShown(p1, o.offerId).ok, 'отчетено показване')
-  t.assertEqual(store.getLastShownAt('p-1', [session.offerId]).size, 0, '„всяка сесия“ не оставя следа')
+  // От 2026-12-22 последното показване се пази и за „всяка сесия“ (за автоматичното редуване); допустимостта ѝ не зависи от него.
+  t.assertEqual(store.getLastShownAt('p-1', [session.offerId]).size, 1, '„всяка сесия“ пази само последното показване (за редуването)')
   t.assertEqual(service.getBannerOffersView(p1).map((o) => o.offerId), [session.offerId], 'веднъж и дневно вече са показани днес')
   t.assertEqual(service.getBannerOffersView({ profileId: 'p-2', isAdmin: false }).length, 3, 'друг профил ги вижда всички')
 

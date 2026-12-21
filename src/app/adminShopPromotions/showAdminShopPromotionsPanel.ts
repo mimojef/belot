@@ -18,6 +18,7 @@
 import { formatSofiaDisplayDateTime } from '../adminCampaigns/campaignSofiaDateTime'
 import {
   availableActions,
+  PAUSED_LABEL,
   buildDiscountPayload,
   buildOfferPayload,
   CATEGORY_LABELS,
@@ -213,9 +214,10 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
     return typeof payload?.name === 'string' ? payload.name : event.subjectId.slice(0, 8)
   }
 
-  const statusBadge = (status: PromotionStatus, archived: boolean): string => {
-    const color = STATUS_COLORS[status]
-    return `<span style="padding:3px 8px;border-radius:999px;font-size:12px;font-weight:800;border:1px solid ${color};color:${color};white-space:nowrap;">${STATUS_LABELS[status]}${archived ? ' · архив' : ''}</span>`
+  const statusBadge = (status: PromotionStatus, archived: boolean, paused = false): string => {
+    const color = paused ? '#fcd34d' : STATUS_COLORS[status]
+    const label = paused ? PAUSED_LABEL : STATUS_LABELS[status]
+    return `<span ${paused ? 'data-asp-paused="1" ' : ''}style="padding:3px 8px;border-radius:999px;font-size:12px;font-weight:800;border:1px solid ${color};color:${color};white-space:nowrap;">${label}${archived ? ' · архив' : ''}</span>`
   }
 
   // ─── Рендиране ──────────────────────────────────────────────────────────
@@ -259,6 +261,8 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       case 'image': return ''
       case 'activate': return `<button type="button" ${base} style="${BTN_PRIMARY}">Активирай…</button>`
       case 'stop': return `<button type="button" ${base} style="${BTN_DANGER}">Прекрати…</button>`
+      case 'pause': return `<button type="button" ${base} style="${BTN_SECONDARY}">Пауза</button>`
+      case 'resume': return `<button type="button" ${base} style="${BTN_PRIMARY}">Продължи</button>`
       case 'unschedule': return `<button type="button" ${base} style="${BTN_SECONDARY}">Върни в чернова…</button>`
       case 'duplicate': return `<button type="button" ${base} style="${BTN_SECONDARY}">Дублирай</button>`
       case 'delete': return `<button type="button" ${base} style="${BTN_DANGER}">Изтрий…</button>`
@@ -301,7 +305,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
   const renderOfferCard = (offer: AdminOffer): string => {
     const enabled = snapshot!.enabled
     const previewOn = snapshot!.preview.offerIds.includes(offer.offerId)
-    const actions = availableActions({ status: offer.status, startedAt: offer.startedAt, archivedAt: offer.archivedAt }, enabled)
+    const actions = availableActions({ status: offer.status, startedAt: offer.startedAt, archivedAt: offer.archivedAt, offerPause: { pausedAt: offer.pausedAt, endsAt: offer.endsAt, nowMs: Date.now() } }, enabled)
     const content = [
       offer.coinsAmount > 0 ? `${offer.coinsAmount.toLocaleString('bg-BG')} жълтици` : null,
       offer.vipDays > 0 ? `${offer.vipDays} дни VIP` : null,
@@ -313,7 +317,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
           <div style="flex:1 1 auto;min-width:0;">
             <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px;">
               <span style="font-size:15px;font-weight:800;overflow-wrap:anywhere;">${escapeHtml(offer.name)}</span>
-              ${statusBadge(offer.status, offer.archivedAt !== null)}
+              ${statusBadge(offer.status, offer.archivedAt !== null, offer.status === 'active' && offer.pausedAt !== null)}
             </div>
             <div style="font-size:13px;line-height:1.5;"><b>${escapeHtml(content)}</b> за <b>${escapeHtml(formatEuro(offer.priceCents))}</b></div>
             <div style="font-size:13px;line-height:1.5;">${escapeHtml(formatPeriod(offer.startsAt, offer.endsAt, formatDate))}</div>
@@ -581,7 +585,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       }
       case 'stop':
         title = `Прекратяване на „${name}“`
-        body = 'Промоцията спира веднага за нови покупки и не може да се възобнови (можеш да я дублираш). Вече започнали Stripe плащания остават платими по договорената цена до изтичането на сесията (до 24 ч).'
+        body = 'Промоцията спира веднага за нови покупки и не може да се възобнови (можеш да я дублираш; за временно спиране използвай „Пауза“). Вече започнали Stripe плащания остават платими по договорената цена до изтичането на сесията (до 24 ч).'
         okLabel = 'Да, прекрати'; danger = true
         break
       case 'unschedule':
@@ -888,6 +892,16 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       }
       case 'unarchive': {
         const outcome = await mutate('POST', `/${kindPath(kind)}/${id}/unarchive`, undefined, 'Върнато от архив.')
+        if (outcome.ok) render()
+        return
+      }
+      case 'pause': {
+        const outcome = await mutate('POST', `/${kindPath(kind)}/${id}/pause`, undefined, 'Офертата е на пауза.')
+        if (outcome.ok) render()
+        return
+      }
+      case 'resume': {
+        const outcome = await mutate('POST', `/${kindPath(kind)}/${id}/resume`, undefined, 'Офертата продължава.')
         if (outcome.ok) render()
         return
       }

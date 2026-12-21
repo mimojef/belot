@@ -64,8 +64,8 @@ const FAILURE_STATUS: Record<PromotionFailure['reason'], number> = {
   image_required: 422,
 }
 
-type LifecycleAction = 'activate' | 'unschedule' | 'stop' | 'duplicate' | 'archive' | 'unarchive'
-const LIFECYCLE_ACTIONS: readonly LifecycleAction[] = ['activate', 'unschedule', 'stop', 'duplicate', 'archive', 'unarchive']
+type LifecycleAction = 'activate' | 'unschedule' | 'stop' | 'pause' | 'resume' | 'duplicate' | 'archive' | 'unarchive'
+const LIFECYCLE_ACTIONS: readonly LifecycleAction[] = ['activate', 'unschedule', 'stop', 'pause', 'resume', 'duplicate', 'archive', 'unarchive']
 
 const DISABLED_MODE_ACTION_PATTERN = new RegExp(`^${SHOP_PROMOTIONS_ADMIN_BASE}/(?:discounts|offers)/${UUID_SEGMENT}/(?:stop|unschedule)$`)
 
@@ -534,6 +534,9 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
       switch (action) {
         case 'unschedule': respondWith(store.unscheduleDiscountCampaign(id, actor)); break
         case 'stop': respondWith(store.stopDiscountCampaign(id, actor)); break
+        // Пауза е само за банер оферти (кампаниите за намаление не се засягат).
+        case 'pause':
+        case 'resume': send(res, 404, { ok: false, message: 'Not found' }); break
         case 'duplicate': respondWith(store.duplicateDiscountCampaign(id, actor)); break
         case 'archive': respondWith(store.archiveDiscountCampaign(id, true, actor)); break
         case 'unarchive': respondWith(store.archiveDiscountCampaign(id, false, actor)); break
@@ -542,6 +545,8 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
       switch (action) {
         case 'unschedule': respondWith(store.unscheduleBannerOffer(id, actor)); break
         case 'stop': respondWith(store.stopBannerOffer(id, actor)); break
+        case 'pause': respondWith(store.pauseBannerOffer(id, actor)); break
+        case 'resume': respondWith(store.resumeBannerOffer(id, actor)); break
         case 'duplicate': respondWith(store.duplicateBannerOffer(id, actor)); break
         case 'archive': respondWith(store.archiveBannerOffer(id, true, actor)); break
         case 'unarchive': respondWith(store.archiveBannerOffer(id, false, actor)); break

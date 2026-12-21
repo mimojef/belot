@@ -66,6 +66,8 @@ export type AdminOffer = {
   startedAt: string | null
   finishedAt: string | null
   archivedAt: string | null
+  /** ≠ null = паузирана (status остава 'active'). */
+  pausedAt: string | null
   duplicatedFromId: string | null
   createdAt: string
   updatedAt: string
@@ -179,6 +181,9 @@ export function describeReferenceInfo(
 
 // ─── Етикети ─────────────────────────────────────────────────────────────────
 
+/** Етикет за банер оферта: активна на пауза се показва като „Паузирана“. */
+export const PAUSED_LABEL = 'Паузирана'
+
 export const STATUS_LABELS: Record<PromotionStatus, string> = {
   draft: 'Чернова',
   scheduled: 'Насрочена',
@@ -280,9 +285,15 @@ export function formatPeriod(startsAt: string | null, endsAt: string | null, for
 
 // ─── Достъпни действия по статус ─────────────────────────────────────────────
 
-export type PromotionAction = 'edit' | 'image' | 'activate' | 'delete' | 'unschedule' | 'stop' | 'duplicate' | 'archive' | 'unarchive' | 'preview'
+export type PromotionAction = 'edit' | 'image' | 'activate' | 'delete' | 'unschedule' | 'stop' | 'pause' | 'resume' | 'duplicate' | 'archive' | 'unarchive' | 'preview'
 
-export type ActionState = { status: PromotionStatus; startedAt: string | null; archivedAt: string | null }
+export type ActionState = {
+  status: PromotionStatus
+  startedAt: string | null
+  archivedAt: string | null
+  /** Само за банер оферти: pausedAt (null = не е на пауза) и крайният срок (за „Продължи“). Липсва за кампании. */
+  offerPause?: { pausedAt: string | null; endsAt: string | null; nowMs: number }
+}
 
 /**
  * Кои действия са смислени за дадено състояние. Огледало на правилата на
@@ -298,6 +309,13 @@ export function availableActions(state: ActionState, enabled: boolean): Promotio
   if (state.status === 'active') actions.push('stop')
   if (state.status === 'scheduled' && state.startedAt === null) actions.push('unschedule')
   if (!enabled) return actions
+
+  // Пауза/Продължи — само за банер оферти (нужни са им данните за паузата); не при изключен флаг.
+  if (state.status === 'active' && state.offerPause !== undefined) {
+    const pause = state.offerPause
+    if (pause.pausedAt === null) actions.unshift('pause')
+    else if (pause.endsAt === null || Date.parse(pause.endsAt) > pause.nowMs) actions.unshift('resume')
+  }
 
   if (state.status === 'draft') actions.unshift('edit', 'image', 'activate')
   if (unpublished) actions.push('preview')

@@ -100,6 +100,8 @@ export type BannerOfferSnapshot = {
   startedAt: string | null
   finishedAt: string | null
   archivedAt: string | null
+  /** ≠ null = паузирана (status остава 'active'): не се показва и не се купува; „Продължи“ го изчиства. */
+  pausedAt: string | null
   duplicatedFromId: string | null
   createdByProfileId: string | null
   createdAt: string
@@ -223,6 +225,10 @@ export type ShopPromotionStore = {
   activateBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   unscheduleBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   stopBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
+  /** Пауза на активна оферта (запазва всичко; скрива я от публичното състояние). */
+  pauseBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
+  /** Продължава паузирана оферта; не може при изтекъл краен срок. */
+  resumeBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   duplicateBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   deleteBannerOffer(offerId: string, actor: PromotionActor): StoreResult<{ offerId: string }>
   archiveBannerOffer(offerId: string, archived: boolean, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
@@ -321,6 +327,7 @@ type OfferRow = CommonRow & {
   currency: string
   priority: number
   frequency: BannerFrequency
+  paused_at: string | null
   duplicated_from_id: string | null
   created_by_profile_id: string | null
   created_at: string
@@ -580,6 +587,7 @@ export async function createShopPromotionStore(
       startedAt: row.started_at,
       finishedAt: row.finished_at,
       archivedAt: row.archived_at,
+      pausedAt: row.paused_at ?? null,
       duplicatedFromId: row.duplicated_from_id,
       createdByProfileId: row.created_by_profile_id,
       createdAt: row.created_at,
@@ -1320,6 +1328,46 @@ export async function createShopPromotionStore(
     })
   }
 
+  function pauseBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
+    return transaction<BannerOfferSnapshot>(() => {
+      const nowIso = nowFn().toISOString()
+      finishExpiredModule(OFFER_SPEC, nowIso)
+      const row = selectOfferRow(offerId)
+      if (row === undefined) return NOT_FOUND()
+      if (row.status !== 'active') {
+        return fail('invalid_state', 'На пауза може да се постави само активна оферта.')
+      }
+      if (row.paused_at !== null) {
+        return fail('invalid_state', 'Офертата вече е на пауза.')
+      }
+      run(`UPDATE shop_banner_offers SET paused_at = ?, updated_at = ? WHERE offer_id = ? AND status = 'active' AND paused_at IS NULL`, nowIso, nowIso, offerId)
+      appendEvent('banner_offer', offerId, 'paused', actor, null, nowIso)
+      return { ok: true, value: mustOffer(offerId) }
+    })
+  }
+
+  function resumeBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
+    return transaction<BannerOfferSnapshot>(() => {
+      const nowIso = nowFn().toISOString()
+      // Изтекъл краен срок → приключва се (както при всяко друго достъпване) и вече не може да се продължи.
+      finishExpiredModule(OFFER_SPEC, nowIso)
+      const row = selectOfferRow(offerId)
+      if (row === undefined) return NOT_FOUND()
+      if (row.status === 'finished' && row.ends_at !== null && row.ends_at <= nowIso) {
+        return fail('invalid_state', 'Крайният срок на офертата е изтекъл — не може да се продължи.')
+      }
+      if (row.status !== 'active' || row.paused_at === null) {
+        return fail('invalid_state', 'Продължава се само оферта, която е на пауза.')
+      }
+      if (row.ends_at !== null && row.ends_at <= nowIso) {
+        return fail('invalid_state', 'Крайният срок на офертата е изтекъл — не може да се продължи.')
+      }
+      run(`UPDATE shop_banner_offers SET paused_at = NULL, updated_at = ? WHERE offer_id = ? AND status = 'active' AND paused_at IS NOT NULL`, nowIso, offerId)
+      appendEvent('banner_offer', offerId, 'resumed', actor, { pausedAt: row.paused_at }, nowIso)
+      return { ok: true, value: mustOffer(offerId) }
+    })
+  }
+
   function duplicateBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
     return transaction<BannerOfferSnapshot>(() => {
       const source = selectOfferRow(offerId)
@@ -1369,7 +1417,7 @@ export async function createShopPromotionStore(
     advanceDueTransitions()
     const discountRow = get<DiscountRow>(`SELECT * FROM shop_discount_campaigns WHERE status = 'active' LIMIT 1`)
     const offerRows = all<OfferRow>(
-      `SELECT * FROM shop_banner_offers WHERE status = 'active' ORDER BY priority, created_at, offer_id`,
+      `SELECT * FROM shop_banner_offers WHERE status = 'active' AND paused_at IS NULL ORDER BY priority, created_at, offer_id`,
     )
     return {
       discount: discountRow === undefined ? null : toDiscountSnapshot(discountRow),
@@ -1768,6 +1816,8 @@ export async function createShopPromotionStore(
     activateBannerOffer,
     unscheduleBannerOffer,
     stopBannerOffer,
+    pauseBannerOffer,
+    resumeBannerOffer,
     duplicateBannerOffer,
     deleteBannerOffer,
     archiveBannerOffer,
