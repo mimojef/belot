@@ -216,6 +216,7 @@ import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
+import { removeSvaraMandatoryReturn, showSvaraMandatoryReturn } from '../games/svara/svaraMandatoryReturnPopup'
 import { createSvaraRecoveryDiagnostics, createSvaraRecoveryMarker, decideRecoveredFinishedOpen, type SvaraRecoveryEvent } from '../games/svara/svaraRecovery'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
@@ -4334,15 +4335,18 @@ export function createLobbyFlowController(
   function localProfileIdForSvaraRecovery(): string | null {
     return options.getAuthSession?.()?.profile.profileId ?? null
   }
-  function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
-    if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
-      const profileId = localProfileIdForSvaraRecovery()
-      if (profileId !== null) _svaraRecoveryMarker.remember(matchId, profileId)
-    }
-    if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) return
-    if (_svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId)) return
-    if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); return }
-    if (_ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)) return
+  // Задължително връщане в активна игра (като session_in_game в Белот): сървърът потвърди, че профилът има започнал
+  // мач (snapshot/маса в 'in-progress' със статус active/absent). Докато е така и играчът не е на екрана „Свара“,
+  // се показва прозорец „В момента се играе игра с този профил“ с „Върни се в играта“. Само изглед на сървърния
+  // факт — отпада при приключване/напускане (snapshot 'finished' или статус 'exited', svara_table_left) или
+  // изричен отказ на сървъра (match_not_found/not_a_participant), никога заради преходна грешка.
+  let _svaraMandatoryMatchId: string | null = null
+  let _svaraMandatoryTable: SvaraPublicTable | null = null
+  function returnToSvaraMatch(): void {
+    const matchId = _svaraMandatoryMatchId
+    removeSvaraMandatoryReturn()
+    if (matchId === null) return
+    _svaraDismissedMatches.delete(matchId)
     _svaraAutoOpenedMatches.add(matchId)
     // Кеш от друг (приключил) мач не бива да се показва вместо започналия.
     if (_svaraLastSnapshot && _svaraLastSnapshot.matchId !== matchId) {
@@ -4350,11 +4354,46 @@ export function createLobbyFlowController(
       _svaraLastTiming = null
       _svaraLastSnapshotRevision = null
     }
-    if (table) _svaraRemountMyTable = table
+    if (_svaraMandatoryTable?.matchId === matchId) _svaraRemountMyTable = _svaraMandatoryTable
+    setSvaraActiveGame(true)
     // Презареждане: snapshot-ът (при свързването) може да изпревари
     // първоначалната навигация по адреса, която иначе би го презаписала.
     if (!_navigationReady) { _loadPath = '/games/svara'; return }
     showSvaraPage()
+  }
+  function syncSvaraMandatoryReturn(): void {
+    // Излязъл профил: сървърният факт е за друг профил и не се пренася към следващия влязъл.
+    if ((options.getAuthSession?.() ?? null) === null) { clearSvaraMandatoryReturn(); return }
+    const blocked = _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
+    // Играчът вече е на екрана „Свара“ или друга игра има предимство (Белот/Човече) — няма какво да се налага.
+    if (_svaraMandatoryMatchId === null || state.currentScreen === 'svara' || blocked) {
+      removeSvaraMandatoryReturn()
+      return
+    }
+    showSvaraMandatoryReturn(returnToSvaraMatch)
+  }
+  function clearSvaraMandatoryReturn(matchId?: string): void {
+    if (matchId !== undefined && _svaraMandatoryMatchId !== matchId) return
+    _svaraMandatoryMatchId = null
+    _svaraMandatoryTable = null
+    removeSvaraMandatoryReturn()
+  }
+  function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
+    if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
+      const profileId = localProfileIdForSvaraRecovery()
+      if (profileId !== null) _svaraRecoveryMarker.remember(matchId, profileId)
+    }
+    if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) {
+      // Сървърът потвърждава, че участието в този мач е приключило (finished / exited).
+      clearSvaraMandatoryReturn(matchId)
+      return
+    }
+    // Свеж сървърен факт за започнал мач на този профил: по-старо локално „отхвърляне“ не го отменя.
+    _svaraDismissedMatches.delete(matchId)
+    _svaraMandatoryMatchId = matchId
+    if (table) _svaraMandatoryTable = table
+    if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); setSvaraActiveGame(true) }
+    syncSvaraMandatoryReturn()
   }
   /**
    * Мачът приключи, докато връзката беше прекъсната, а новата връзка (презареждане, възстановен таб/PWA) идва другаде
@@ -4546,7 +4585,32 @@ export function createLobbyFlowController(
     if (previous?.matchId === matchId && previous.phase === phase) return
     if (phase === 'in-progress' || phase === 'finished') options.onSvaraWalletRefresh?.()
   }
+  // Преходна грешка при потвърждаване на мача (unauthenticated): ограничени повторения със нарастваща пауза,
+  // без трайно отхвърляне. След изчерпването мачът остава непотвърден (нова връзка/„Върни се в играта“ започва наново).
+  let _svaraTransientRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let _svaraTransientRetryCount = 0
+  const SVARA_TRANSIENT_RETRY_DELAYS_MS = [1500, 3000, 5000, 8000] as const
+  function resetSvaraTransientRetry(): void {
+    if (_svaraTransientRetryTimer !== null) clearTimeout(_svaraTransientRetryTimer)
+    _svaraTransientRetryTimer = null
+    _svaraTransientRetryCount = 0
+  }
+  function scheduleSvaraTransientRetry(code: string): void {
+    if (_svaraReconnect === null || _svaraTransientRetryTimer !== null) return
+    const attempt = _svaraTransientRetryCount
+    _svaraRecoveryDiag.record('unresolved', { stage: `transient:${code}`, attempt })
+    if (attempt >= SVARA_TRANSIENT_RETRY_DELAYS_MS.length) { _svaraTransientRetryCount = 0; return }
+    _svaraTransientRetryCount += 1
+    _svaraTransientRetryTimer = setTimeout(() => {
+      _svaraTransientRetryTimer = null
+      const current = _svaraReconnect
+      if (current === null || _svaraDismissedMatches.has(current.matchId)) return
+      if (!current.listed) requestSvaraFullTablesList()
+      else options.onSvaraTableStateRequest?.(current.matchId)
+    }, SVARA_TRANSIENT_RETRY_DELAYS_MS[attempt])
+  }
   function finishSvaraReconnect(): void {
+    resetSvaraTransientRetry()
     if (_svaraReconnect !== null) {
       _svaraRecoveryDiag.record('resolved', {
         outageMs: _svaraReconnectStartedAt === null ? null : Math.max(0, Date.now() - _svaraReconnectStartedAt),
@@ -22457,6 +22521,8 @@ export function createLobbyFlowController(
     if (state.currentScreen === 'lobby' || _svaraWaitingCountSupported) syncSvaraTablesSubscription()
     // Известията за частната маса — изолирано от root-а (виж syncPrivateRoomNoticeHost).
     syncPrivateRoomNoticeHost()
+    // Задължително връщане в активна игра на „Свара“ (извън root-а; следва смяната на екрана).
+    syncSvaraMandatoryReturn()
     // „Теми“ — напусната нишка (назад, друга тема, друг екран, изтрит root):
     // изпраща видяното до момента и спира наблюдението.
     if (topicThreadWindow !== null && !isTopicThreadWindowShown(topicThreadWindow)) {
@@ -23992,10 +24058,13 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'svara_table_left') {
+      // Сървърът потвърждава, че участието в ТОЗИ мач е прекратено — задължителното връщане отпада.
+      clearSvaraMandatoryReturn(message.matchId)
       const currentId = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (currentId && currentId !== message.matchId) return true
       _svaraDismissedMatches.add(message.matchId)
       _svaraRecoveryMarker.clear(message.matchId)
+      clearSvaraMandatoryReturn(message.matchId)
       if (_svaraReconnect?.matchId === message.matchId) {
         _svaraRecoveryDiag.record('dismissed', { code: 'table_left' })
         finishSvaraReconnect()
@@ -24046,12 +24115,20 @@ export function createLobbyFlowController(
       // Общ отказ (напр. сървърът спира, изгубена сесия) на чакащ подарък —
       // освобождава прозореца за избор на подарък със съобщението.
       if (message.requestId && _svaraLobbyController?.failPendingGift(message.requestId, message.message)) return true
-      if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
+      // `unauthenticated` е преходно (изместена връзка, сесията още не е установена по новия socket) — не е решение
+      // на сървъра за самия мач: изгледът и мачът се пазят, потвърждаването се повтаря ограничено пъти.
+      if (_svaraReconnect && message.code === 'unauthenticated') {
+        scheduleSvaraTransientRetry(message.code)
+        return true
+      }
+      if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
         _svaraRecoveryDiag.record('dismissed', { code: message.code })
+        // Изричен отказ на сървъра: участието не е потвърдено — задължителното връщане отпада.
+        clearSvaraMandatoryReturn(_svaraReconnect.matchId)
         clearSvaraView()
         finishSvaraReconnect()
-        if (['unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
+        if (['forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
       }
       if (message.code === SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE) {
         // Собствен недостатъчен баланс (отказ или освободено място): прозорец

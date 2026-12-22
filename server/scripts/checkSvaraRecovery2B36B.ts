@@ -141,7 +141,7 @@ function sql(t: Fixture, run: (db: DatabaseSync) => void) { const db = new Datab
 
 try {
   await check('batch restore preserves the complete state/revision/IDs/deadlines without a write or new deal', async () => {
-    const t = await fixture(); t.p('b', { type: 'look' }); t.p('b', { type: 'act', action: { kind: 'bet', total: 3 } })
+    const t = await fixture(); t.p('b', { type: 'look' }); t.p('b', { type: 'act', action: { kind: 'bet', total: 5 } })
     const before = t.saved(), rt = createSvaraMatchRuntime({ persistence: t.store, now: t.clock.now }), writes = t.store.getWriteMetricsForServer().writes
     rt.restoreMatchesForServer([before]); assert.deepEqual(rt.exportStoredMatchForServer(t.matchId), before)
     assert.equal(t.store.getWriteMetricsForServer().writes, writes); before.state.stacks.a = -1

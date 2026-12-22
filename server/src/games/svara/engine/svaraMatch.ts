@@ -863,8 +863,10 @@ function requireSvaraRulesAllow(ctx: Ctx): void {
 
 /**
  * Действие на бота за точно една възможност. За ход: приема се, ако за него
- * има планиран ход — тогава и върнатият, който не е действал навреме, се поема
- * отново в същата команда (R14, R15). За прозореца за Свара: само за все още
+ * има планиран ход. Върнатият играч (вече не е в botControlled) НЕ се поема
+ * отново: ботът довършва само този ход и управлението остава у човека — така
+ * стар таймер на бота не предизвиква повторно заместване, а на следващия си
+ * ход човекът получава пълното време. За прозореца за Свара: само за все още
  * заместен — прозорците не поемат управление и връщането отменя решението (R5, R18).
  */
 function botAct(ctx: Ctx, command: Extract<SvaraMatchCommand, { type: 'bot-act' }>): void {
@@ -881,7 +883,6 @@ function botAct(ctx: Ctx, command: Extract<SvaraMatchCommand, { type: 'bot-act' 
   if (decision.kind !== 'look' && decision.kind !== 'act') fail('invalid-command', 'unknown bot decision')
   const planned = state.botTurn
   if (!planned || !isSameSvaraTurn(planned, command) || planned.botMoves !== command.botMoves) fail('not-allowed', 'stale bot move')
-  if (!state.botControlled!.includes(playerId)) state.botControlled!.push(playerId)
   if (decision.kind === 'act') return act(ctx, playerId, decision.action)
   // Повторно „поглеждане“ не е действие — иначе би отворило нов срок.
   if (requireBettingRound(ctx).betting.looked.includes(playerId)) fail('not-allowed', `${playerId} has already looked`)
@@ -933,10 +934,11 @@ export function svaraExitForfeitsReward(state: SvaraMatchState, playerId: string
  * `syncSvaraBotControl` да изчисти заместването, затова byBot е верен и при решаващ
  * ход на бота за вече върнат играч, и при победа заради напуснал противник (R50).
  */
-function settleSvaraDecidedWinner(state: SvaraMatchState): void {
+function settleSvaraDecidedWinner(state: SvaraMatchState, botMoveFor: string | null = null): void {
   if (state.rulesVersion !== 2 || state.decidedWinner) return
   const winnerId = state.phase === 'finished' ? state.winnerId : svaraDecidedWinner(state)
-  if (winnerId) state.decidedWinner = { playerId: winnerId, byBot: state.botControlled!.includes(winnerId) }
+  // Върнатият играч вече не е в botControlled, но решаващият ход е на бота (довършва само планирания си ход).
+  if (winnerId) state.decidedWinner = { playerId: winnerId, byBot: state.botControlled!.includes(winnerId) || botMoveFor === winnerId }
 }
 
 /**
@@ -1201,7 +1203,7 @@ export function applySvaraMatchCommand(state: SvaraMatchState, command: SvaraMat
   try {
     requireSvaraRulesAllow(ctx)
     dispatch(ctx)
-    settleSvaraDecidedWinner(ctx.state)
+    settleSvaraDecidedWinner(ctx.state, ctx.command.type === 'bot-act' ? ctx.command.playerId : null)
     syncSvaraBotControl(ctx.state)
   } catch (error) {
     if (error instanceof SvaraBettingError) fail(`betting:${error.code}`, error.message)
@@ -2274,7 +2276,8 @@ function requestReturn(ctx: Ctx, playerId: string): void {
   requirePhase(ctx, 'in-progress')
   requireSeated(ctx, playerId)
   if (ctx.state.rulesVersion === 2) {
-    // Веднага, идемпотентно и без ново време: botTurn не се пипа (R12–R14, R19).
+    // Веднага, идемпотентно и без ново време: botTurn не се пипа (R12–R14, R19). Ботът довършва
+    // само вече планирания ход и не поема отново — едно натискане стига; следващият ход е с пълно време.
     if (ctx.state.status[playerId] === 'exited') fail('not-allowed', `${playerId} has left the match`)
     ctx.state.botControlled = ctx.state.botControlled!.filter((id) => id !== playerId)
     return
