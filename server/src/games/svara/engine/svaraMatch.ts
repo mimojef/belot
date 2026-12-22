@@ -462,6 +462,11 @@ export type SvaraMatchEnv = {
    * динамичното анте го ползва. Без него времевите увеличения не се прилагат.
    */
   now?: number
+  /**
+   * Сървърният режим за размера на залозите (engine/svaraBetSizes.ts): runtime-ът го включва за всяка команда —
+   * недопустим размер на залог/повишаване се отхвърля независимо от изпълнителя (човек, бот, клиент).
+   */
+  strictBetSizes?: boolean
   /** Само за тестове: контролирано тесте за следващото раздаване. */
   createDeck?: () => readonly SvaraCard[]
   /**
@@ -1491,7 +1496,7 @@ function act(ctx: Ctx, playerId: string, action: SvaraBettingAction): void {
   if (ctx.state.status[playerId] !== 'active') fail('player-absent', `${playerId} is ${ctx.state.status[playerId]} and cannot act`)
   if (!action || typeof action !== 'object') fail('invalid-command', 'action required')
   const blindWasOpen = round.betting.blind.status !== 'closed'
-  const { state, added } = applySvaraBettingAction(round.betting, playerId, action, ctx.state.stacks[playerId]!)
+  const { state, added } = applySvaraBettingAction(round.betting, playerId, action, ctx.state.stacks[playerId]!, { strictBetSizes: ctx.env.strictBetSizes === true })
   round.betting = state
   // Правило 4 (16.10.2026): щом тъмната фаза приключи от обикновен залог,
   // всички останали АКТИВНИ неотказали играчи автоматично виждат собствените

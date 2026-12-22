@@ -319,7 +319,7 @@ try {
     check(`${players.length} играчи: само поглеждането не прекратява тъмното (сървър)`, round(rt, id).betting.blind.status === 'active'
       && blinders.every((p) => snap(rt, id, p).you.cards === null))
     const opts = options(rt, id, actor)
-    cmd(rt, id, actor, { type: 'act', action: final === 'call' ? { kind: 'call' } : { kind: 'bet', total: opts.bet.min } })
+    cmd(rt, id, actor, { type: 'act', action: final === 'call' ? { kind: 'call' } : { kind: 'bet', total: opts.bet.min * 5 } })
     return { blinders, actor }
   }
 

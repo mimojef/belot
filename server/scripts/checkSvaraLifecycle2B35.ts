@@ -477,16 +477,16 @@ try {
   })
   check('carried balance is awarded exactly once, without another entry', () => {
     const t = fixture()
-    t.ok('b', { type: 'look' }); t.act('b', { kind: 'bet', total: 30 }); t.ok('b', { type: 'exit' })
+    t.ok('b', { type: 'look' }); t.act('b', { kind: 'bet', total: 20 }); t.ok('b', { type: 'exit' })
     t.absent('a') // c alone; b\'s uncovered, now ownerless layer is carried
-    assert.equal(t.state().carried[0]!.amount, 30)
+    assert.equal(t.state().carried[0]!.amount, 20)
     // 2Б.3.7.1: c е единствен останал → избор; скрива, за да започне изчакването на присъствие.
     assert.equal((t.state().round as any)?.kind, 'reveal-choice')
     t.ok('c', { type: 'hide-cards' })
     const before = t.state().stacks.c!, entries = t.state().ledger.filter((e) => e.type === 'entry').length
     const stale = t.clock.live().filter((j) => j.at === t.timer('presence-wait', 'c').deadlineAt)[0]!
     t.clock.advance(15_000)
-    assert.equal(t.state().stacks.c, before + 30); assert.equal(t.state().carried.length, 0)
+    assert.equal(t.state().stacks.c, before + 20); assert.equal(t.state().carried.length, 0)
     const ended = JSON.stringify(t.state()); stale.callback(); stale.callback()
     assert.equal(JSON.stringify(t.state()), ended); assert.equal(t.state().ledger.filter((e) => e.type === 'entry').length, entries)
   })

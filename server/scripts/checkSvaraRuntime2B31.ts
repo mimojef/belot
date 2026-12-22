@@ -17,6 +17,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { performance } from 'node:perf_hooks'
+import { svaraAffordableBetTotals, svaraBetSizeLadder } from '../src/games/svara/engine/svaraBetSizes.js'
 import {
   assertSvaraMatchInvariants,
   createSeededSvaraRandomSourceForTests,
@@ -288,7 +289,9 @@ function driveStep(d: Driver): void {
     if (options.fold && pick(4) === 0) choices.push({ kind: 'fold' })
     if (options.noBet) choices.push({ kind: 'no-bet' })
     if (options.call !== null) choices.push({ kind: 'call' })
-    if (options.bet) choices.push({ kind: 'bet', total: options.bet.min + pick(Math.min(3, options.bet.max - options.bet.min + 1)) })
+    // Само допустимите размери (единният източник svaraBetSizes.ts) — runtime-ът отхвърля всички други.
+    const betTotals = svaraAffordableBetTotals(svaraBetSizeLadder(options))
+    if (options.bet && betTotals.length > 0) choices.push({ kind: 'bet', total: betTotals[pick(Math.min(3, betTotals.length))]! })
     if (options.blindBet) choices.push({ kind: 'blind-bet', total: options.blindBet.min })
     if (options.allIn !== null && !d.passive && pick(3) === 0) choices.push({ kind: 'all-in' })
     if (choices.length === 0) choices.push({ kind: 'fold' })

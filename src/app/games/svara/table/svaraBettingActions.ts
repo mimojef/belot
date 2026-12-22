@@ -19,6 +19,7 @@
 // никога извор на истина за позволеността на действието.
 
 import type { SvaraBettingOptions, SvaraParticipantCommand } from '../../../network/createGameServerClient'
+import { SVARA_BET_MULTIPLIERS, svaraBetSizeLadder } from '../../../../../server/src/games/svara/engine/svaraBetSizes'
 
 export type SvaraMultiplierKind = 'x5' | 'x10' | 'x20' | 'x50'
 export type SvaraActionButtonKind = 'look' | 'pay' | SvaraMultiplierKind | 'all-in' | 'no-bet' | 'stay-blind' | 'fold'
@@ -32,12 +33,8 @@ export type SvaraActionButton = {
   disabled: boolean
 }
 
-export const SVARA_MULTIPLIERS: ReadonlyArray<{ kind: SvaraMultiplierKind; factor: 5 | 10 | 20 | 50 }> = [
-  { kind: 'x5', factor: 5 },
-  { kind: 'x10', factor: 10 },
-  { kind: 'x20', factor: 20 },
-  { kind: 'x50', factor: 50 },
-]
+export const SVARA_MULTIPLIERS: ReadonlyArray<{ kind: SvaraMultiplierKind; factor: 5 | 10 | 20 | 50 }> =
+  SVARA_BET_MULTIPLIERS.map((factor) => ({ kind: `x${factor}` as SvaraMultiplierKind, factor }))
 
 /**
  * `betting === null` или `canAct === false` -> няма позволени действия (не е
@@ -58,8 +55,11 @@ export function deriveSvaraActionButtons(betting: SvaraBettingOptions | null, lo
   // bet/blindBet са взаимно изключващи се в SvaraBettingOptions (виж
   // describeSvaraBettingOptions) — ползваме каквото е налично, blindBet има
   // приоритет само защото никога не съвпадат едновременно.
-  const raiseOption = betting.blindBet ?? betting.bet
-  const actionKind: 'bet' | 'blind-bet' = betting.blindBet ? 'blind-bet' : 'bet'
+  // Допустимите суми идват от ЕДИНИЯ източник (server/.../svaraBetSizes.ts) — същият, по който сървърът проверява
+  // и ботовете избират: min (само когато няма „Плати“), ×5, ×10, ×20, ×50.
+  const ladder = svaraBetSizeLadder(betting)
+  const actionKind: 'bet' | 'blind-bet' = ladder?.kind ?? 'bet'
+  const minSize = ladder?.sizes.find((size) => size.factor === 1)
 
   if (betting.call !== null) {
     buttons.push({
@@ -69,32 +69,32 @@ export function deriveSvaraActionButtons(betting: SvaraBettingOptions | null, lo
       command: { type: 'act', action: { kind: 'call' } },
       disabled: false,
     })
-  } else if (raiseOption) {
+  } else if (minSize) {
     // Право на залог на тъмно (сървърната опция blindBet) — бутонът е „Тъмни“ и
     // изпълнява реалния blind-bet. Първо откриване на светло (обикновен залог с
     // минимум точно Входа — сървърът дава този минимум само при текущ залог 0,
     // т.е. без предишен залог на тъмно; виж isSvaraOpeningPay) — „Заложи“.
     // Иначе „Плати“ (напр. отговор на залог на тъмно с минимума).
-    const title = actionKind === 'blind-bet' ? 'Тъмни' : raiseOption.min === entryChips ? 'Заложи' : 'Плати'
+    const title = actionKind === 'blind-bet' ? 'Тъмни' : minSize.total === entryChips ? 'Заложи' : 'Плати'
     buttons.push({
       kind: 'pay',
-      label: `${title} ${raiseOption.min}`,
-      amount: raiseOption.min,
-      command: { type: 'act', action: { kind: actionKind, total: raiseOption.min } },
+      label: `${title} ${minSize.total}`,
+      amount: minSize.total,
+      command: { type: 'act', action: { kind: actionKind, total: minSize.total } },
       disabled: false,
     })
   }
 
-  if (raiseOption) {
-    for (const { kind, factor } of SVARA_MULTIPLIERS) {
-      const total = raiseOption.min * factor
+  if (ladder) {
+    for (const size of ladder.sizes) {
+      if (size.factor === 1) continue
       buttons.push({
-        kind,
-        label: `×${factor}`,
-        amount: total,
-        command: { type: 'act', action: { kind: actionKind, total } },
+        kind: `x${size.factor}` as SvaraMultiplierKind,
+        label: `×${size.factor}`,
+        amount: size.total,
+        command: { type: 'act', action: { kind: actionKind, total: size.total } },
         // Задание §9: недопустима сума над наличните чипове — неактивна (не скрита).
-        disabled: total > raiseOption.max,
+        disabled: !size.affordable,
       })
     }
   }

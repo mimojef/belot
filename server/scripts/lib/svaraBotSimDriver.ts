@@ -10,6 +10,7 @@
  */
 
 import * as engine from '../../src/games/svara/engine/index.js'
+import { svaraAffordableBetTotals, svaraBetSizeLadder } from '../../src/games/svara/engine/svaraBetSizes.js'
 import { planSvaraDeadlines, type SvaraDeadline } from '../../src/games/svara/runtime/svaraDeadlines.js'
 import { svaraParticipantCommandKey, svaraSystemCommandKey } from '../../src/games/svara/runtime/svaraMatchRuntime.js'
 import type { SvaraStoredMatch } from '../../src/games/svara/runtime/svaraPersistence.js'
@@ -168,7 +169,7 @@ export class Sim {
   }
 
   private env(command: Record<string, any>): engine.SvaraMatchEnv {
-    const env: engine.SvaraMatchEnv = { random: { nextInt: (max: number) => Math.floor(this.dealRandom() * max) }, now: this.now }
+    const env: engine.SvaraMatchEnv = { random: { nextInt: (max: number) => Math.floor(this.dealRandom() * max) }, now: this.now, strictBetSizes: true }
     if (this.rules === 2) { env.rulesVersion = 2; env.botSeed = this.botSeed; if (this.botStrategy) env.botStrategy = this.botStrategy }
     const order = this.dealOrder(command)
     if (order && this.deals.length > 0) {
@@ -222,13 +223,20 @@ export class Sim {
 
   legalActions(playerId: string, random: () => number): engine.SvaraBettingAction[] {
     const o = this.options(playerId)
-    const between = (range: { min: number; max: number }) => (random() < 0.8 ? range.min : range.min + Math.floor(random() * (range.max - range.min + 1)))
+    // Само допустимите размери (единният източник svaraBetSizes.ts) — сървърът отхвърля всички други.
+    const ladder = svaraBetSizeLadder(o)
+    const pickTotal = (kind: 'bet' | 'blind-bet'): number | null => {
+      const totals = ladder?.kind === kind ? svaraAffordableBetTotals(ladder) : []
+      return totals.length === 0 ? null : random() < 0.8 ? totals[0]! : totals[Math.floor(random() * totals.length)]!
+    }
     const actions: engine.SvaraBettingAction[] = []
     if (o.noBet) actions.push({ kind: 'no-bet' })
     if (o.stayBlind) actions.push({ kind: 'stay-blind' })
     if (o.call !== null) actions.push({ kind: 'call' }, { kind: 'call' })
-    if (o.bet) actions.push({ kind: 'bet', total: between(o.bet) })
-    if (o.blindBet) actions.push({ kind: 'blind-bet', total: between(o.blindBet) })
+    const betTotal = o.bet ? pickTotal('bet') : null
+    if (betTotal !== null) actions.push({ kind: 'bet', total: betTotal })
+    const blindTotal = o.blindBet ? pickTotal('blind-bet') : null
+    if (blindTotal !== null) actions.push({ kind: 'blind-bet', total: blindTotal })
     if (o.allIn !== null && random() < 0.35) actions.push({ kind: 'all-in' })
     if (o.fold && random() < 0.6) actions.push({ kind: 'fold' })
     return actions.length > 0 ? actions : [{ kind: 'fold' }]
