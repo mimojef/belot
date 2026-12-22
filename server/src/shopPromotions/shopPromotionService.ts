@@ -17,7 +17,7 @@ import type {
   ReferencePrice,
   ShopPromotionStore,
 } from './shopPromotionStore.js'
-import { HOURLY_BANNER_INTERVAL_MINUTES } from './shopPromotionStore.js'
+import { HOURLY_BANNER_INTERVAL_MINUTES, isHourlyWindowFrequency } from './shopPromotionStore.js'
 
 // Кеш + публични изгледи + режим „Преглед“ на „Празнични оферти“.
 //
@@ -111,6 +111,11 @@ export type BannerOfferView = {
   currency: 'EUR'
   frequency: BannerFrequency
   priority: number
+  /**
+   * Само „При всяка сесия и на всеки час“ (session_hourly): общият часов интервал още тече. Офертата е допустима САМО при ново
+   * зареждане на страницата (клиентът го знае; reconnect не е ново зареждане); без презареждане — едва когато интервалът изтече.
+   */
+  intervalBlocked?: boolean
 }
 
 /**
@@ -469,7 +474,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
 
   // ─── Банер оферти ───
 
-  function toBannerView(offer: BannerOfferSnapshot, isPreview: boolean): BannerOfferView | null {
+  function toBannerView(offer: BannerOfferSnapshot, isPreview: boolean, intervalBlocked = false): BannerOfferView | null {
     const imageUrl = buildImageUrl('offer', offer.offerId, offer.imageId)
     if (imageUrl === null) return null
     return {
@@ -482,6 +487,7 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
       currency: offer.currency,
       frequency: offer.frequency,
       priority: offer.priority,
+      ...(offer.frequency === 'session_hourly' ? { intervalBlocked } : {}),
     }
   }
 
@@ -510,13 +516,13 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
     if (publicOffers.length > 0) {
       const lastShown = store.getLastShownAt(viewer.profileId, publicOffers.map((offer) => offer.offerId))
       const dayStartIso = getSofiaDayStartIso(now)
-      // „На всеки час“ е ОБЩ прозорец за профила: най-много един часови банер на 60 минути, независимо коя оферта е била
+      // „На всеки час“ и „При всяка сесия и на всеки час“ са ОБЩ прозорец за профила: най-много един часови банер на 60 минути, независимо коя оферта е била
       // показана (иначе нова сесия би показала втората часова оферта 15 минути след първата). Допустими са всички часови
       // оферти едва след 60 мин от най-скорошното показване на КОЯТО И ДА Е часова оферта; редът е по редуване.
       let hourlyGateAtMs = 0
       let hasHourlyOffers = false
       for (const offer of publicOffers) {
-        if (offer.frequency !== 'hourly') continue
+        if (!isHourlyWindowFrequency(offer.frequency)) continue
         hasHourlyOffers = true
         const hourlyShownAt = lastShown.get(offer.offerId)
         if (hourlyShownAt !== undefined) {
@@ -531,8 +537,9 @@ export function createShopPromotionService(deps: ShopPromotionServiceDeps): Shop
         if (offer.frequency === 'once_per_profile') eligible = shownAt === undefined
         else if (offer.frequency === 'daily') eligible = shownAt === undefined || shownAt < dayStartIso
         else if (offer.frequency === 'hourly') eligible = hourlyGateOpen
+        // session_hourly: винаги в списъка (допустима при ново зареждане); интервалът само я маркира като „блокирана“.
         if (!eligible) continue
-        const view = toBannerView(offer, false)
+        const view = toBannerView(offer, false, offer.frequency === 'session_hourly' && !hourlyGateOpen)
         // Невиждана оферта = '' (по-малко от всеки ISO момент) → първа.
         if (view !== null) publicResult.push({ view, lastShownAt: shownAt ?? '', order: offer.priority, created: offer.createdAt, id: offer.offerId })
       }

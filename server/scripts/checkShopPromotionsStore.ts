@@ -245,12 +245,16 @@ await t.check('DB: тригери заключват конфигурацият�
 
   const offer = offerWithImage('lock-offer')
   ok(store.activateBannerOffer(offer.offerId, ADMIN), 'activate offer')
-  for (const column of ['name', 'coins_amount', 'vip_days', 'price_cents', 'priority', 'frequency', 'image_id']) {
-    const value = column === 'name' || column === 'frequency' ? "'daily'" : column === 'image_id' ? 'NULL' : '7777'
+  // Честотата (frequency/repeat_minutes) вече НЕ е в този списък: активна/насрочена оферта може да я сменя (миграция
+  // 20261224_001); приключена/прекратена — не (проверява се по-долу и в checkShopBannerOfferFrequencyEdit).
+  for (const column of ['name', 'coins_amount', 'vip_days', 'price_cents', 'priority', 'image_id']) {
+    const value = column === 'name' ? "'daily'" : column === 'image_id' ? 'NULL' : '7777'
     throws(`UPDATE shop_banner_offers SET ${column} = ${value} WHERE offer_id = ?`, 'shop_promotion_locked', [offer.offerId])
   }
   throws(`DELETE FROM shop_banner_offers WHERE offer_id = ?`, 'shop_promotion_delete_draft_only', [offer.offerId])
   ok(store.stopBannerOffer(offer.offerId, ADMIN), 'stop offer')
+  throws(`UPDATE shop_banner_offers SET frequency = 'daily' WHERE offer_id = ?`, 'shop_promotion_locked', [offer.offerId])
+  throws(`UPDATE shop_banner_offers SET repeat_minutes = NULL WHERE offer_id = ?`, 'shop_promotion_locked', [offer.offerId])
 })
 
 await t.check('DB: изображенията са неизменяеми', () => {

@@ -124,6 +124,8 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
   let tab: Tab = 'discounts'
   let showArchived = false
   let editor: Editor | null = null
+  // „Редактирай“ на застроена оферта: САМО честотата (останалото е заключено и на сървъра, и в базата).
+  let frequencyEditor: { offerId: string; value: BannerFrequency } | null = null
   let confirm: Confirm | null = null
   let busy = false
   let loadError: string | null = null
@@ -143,7 +145,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
           <h2 id="admin-shop-promotions-title" style="margin:0;font-size:20px;font-weight:900;color:#d4a520;letter-spacing:0.02em;">Празнични оферти</h2>
           <button type="button" data-asp-close="1" aria-label="Затвори" style="${BTN_SECONDARY}">Затвори</button>
         </div>
-        <p style="margin:0 0 12px;font-size:13px;line-height:1.5;${MUTED}">Намаления в магазина и банер оферти. Цените и правилата се определят само от сървъра; активирането изисква потвърждение. Активни промоции не се редактират — прекратете и дублирайте.</p>
+        <p style="margin:0 0 12px;font-size:13px;line-height:1.5;${MUTED}">Намаления в магазина и банер оферти. Цените и правилата се определят само от сървъра; активирането изисква потвърждение. Активни промоции не се редактират — прекратете и дублирайте (изключение: честотата на показване на банер оферта).</p>
         <div data-asp-banners="1"></div>
         <div data-asp-tabs="1" role="tablist" style="display:flex;gap:6px;overflow-x:auto;-webkit-overflow-scrolling:touch;margin-bottom:12px;padding-bottom:2px;"></div>
         <div data-asp-notice="1" role="status" aria-live="polite" style="display:none;margin:0 0 10px;padding:8px 10px;border-radius:8px;font-size:13px;line-height:1.45;white-space:pre-line;"></div>
@@ -258,6 +260,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
     const base = `data-asp-action="${action}" data-asp-kind="${kind}" data-asp-id="${escapeHtml(id)}"`
     switch (action) {
       case 'edit': return `<button type="button" ${base} style="${BTN_SECONDARY}">Редактирай</button>`
+      case 'edit_frequency': return `<button type="button" ${base} style="${BTN_SECONDARY}">Редактирай</button>`
       case 'image': return ''
       case 'activate': return `<button type="button" ${base} style="${BTN_PRIMARY}">Активирай…</button>`
       case 'stop': return `<button type="button" ${base} style="${BTN_DANGER}">Прекрати…</button>`
@@ -503,6 +506,26 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       </div>`
   }
 
+  /** Редактор само за честотата на застроена оферта (насрочена, активна или паузирана). */
+  const renderFrequencyEditor = (state: { offerId: string; value: BannerFrequency }): string => {
+    const offer = findOffer(state.offerId)
+    if (offer === undefined) return ''
+    const options = (Object.keys(FREQUENCY_LABELS) as BannerFrequency[])
+      .map((key) => `<option value="${key}" ${state.value === key ? 'selected' : ''}>${escapeHtml(FREQUENCY_LABELS[key])}</option>`).join('')
+    const unchanged = state.value === offer.frequency
+    return `
+      <div data-asp-editor="offer-frequency" data-asp-id="${escapeHtml(offer.offerId)}" style="${CARD_STYLE}border-color:rgba(212,165,32,0.4);">
+        <div style="font-size:16px;font-weight:900;margin-bottom:6px;">Честота на показване — „${escapeHtml(offer.name)}“</div>
+        <div style="font-size:12px;line-height:1.5;margin-bottom:10px;${MUTED}">Тази оферта вече е публикувана (${offer.status === 'scheduled' ? 'насрочена' : offer.pausedAt !== null ? 'на пауза' : 'активна'}), затова може да се променя само честотата. Съдържанието, цената, приоритетът, сроковете и изображението са заключени. Промяната влиза в сила веднага за онлайн потребителите; историята на показванията, покупките и приходите се запазват.</div>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+          ${field('Честота на показване', `<select data-asp-freq="1" style="${INPUT_STYLE}">${options}</select>`)}
+          <button type="button" data-asp-action="save-frequency" ${unchanged ? 'disabled' : ''} style="${BTN_PRIMARY}${unchanged ? 'opacity:0.4;cursor:not-allowed;' : ''}">Запази</button>
+          <button type="button" data-asp-action="cancel-frequency" style="${BTN_SECONDARY}">Отказ</button>
+        </div>
+        <div style="font-size:12px;margin-top:6px;${MUTED}">Сега: <b>${escapeHtml(FREQUENCY_LABELS[offer.frequency])}</b></div>
+      </div>`
+  }
+
   // ─── Журнал и история на цените ─────────────────────────────────────────
 
   const renderEventsTab = (): string => {
@@ -633,7 +656,9 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
     if (tab === 'discounts') {
       html = (editor?.kind === 'discount' ? renderDiscountEditor(editor) : '') + renderDiscountsTab()
     } else if (tab === 'offers') {
-      html = (editor?.kind === 'offer' ? renderOfferEditor(editor) : '') + renderOffersTab()
+      html = (editor?.kind === 'offer' ? renderOfferEditor(editor) : '')
+        + (frequencyEditor !== null ? renderFrequencyEditor(frequencyEditor) : '')
+        + renderOffersTab()
     } else if (tab === 'events') {
       html = renderEventsTab()
     } else {
@@ -673,7 +698,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
       form.priceEuro = readInput('priceEuro')
       form.priority = readInput('priority')
       const frequency = readInput('frequency')
-      if (frequency === 'once_per_profile' || frequency === 'daily' || frequency === 'every_session' || frequency === 'hourly') form.frequency = frequency
+      if (frequency === 'once_per_profile' || frequency === 'daily' || frequency === 'every_session' || frequency === 'hourly' || frequency === 'session_hourly') form.frequency = frequency
       form.startsAtLocal = readInput('startsAtLocal')
       form.endsAtLocal = readInput('endsAtLocal')
     }
@@ -859,6 +884,27 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
         }
         return
       }
+      case 'edit_frequency': {
+        const offer = findOffer(id)
+        if (offer === undefined) return
+        frequencyEditor = { offerId: id, value: offer.frequency }
+        showNotice(null)
+        render()
+        host.querySelector<HTMLElement>('[data-asp-editor="offer-frequency"]')?.scrollIntoView?.({ block: 'nearest' })
+        return
+      }
+      case 'cancel-frequency': frequencyEditor = null; render(); return
+      case 'save-frequency': {
+        if (frequencyEditor === null) return
+        const current = findOffer(frequencyEditor.offerId)
+        const value = host.querySelector<HTMLSelectElement>('[data-asp-freq="1"]')?.value ?? frequencyEditor.value
+        if (current === undefined || !(Object.keys(FREQUENCY_LABELS) as string[]).includes(value)) return
+        if (value === current.frequency) return
+        const outcome = await mutate('PUT', `/offers/${frequencyEditor.offerId}/frequency`, { frequency: value }, 'Честотата е променена и влиза в сила веднага.')
+        if (outcome.ok) frequencyEditor = null
+        render()
+        return
+      }
       case 'cancel-editor': editor = null; render(); return
       case 'save-editor': await saveEditor(); return
       case 'check-prices': {
@@ -954,6 +1000,7 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
     if (event.key !== 'Escape') return
     event.stopPropagation()
     if (confirm !== null) { confirm = null; renderConfirm(); return }
+    if (frequencyEditor !== null) { frequencyEditor = null; render(); return }
     if (editor !== null) { editor = null; render(); return }
     close()
   }
@@ -998,6 +1045,12 @@ export function showAdminShopPromotionsPanel(deps: AdminShopPromotionsPanelDeps)
     if (target.matches('[data-asp-price-product="1"]')) {
       priceProductKey = (target as HTMLSelectElement).value
       void loadPriceHistory()
+      return
+    }
+    if (target.matches('[data-asp-freq="1"]') && frequencyEditor !== null) {
+      const value = (target as HTMLSelectElement).value
+      if (value === 'once_per_profile' || value === 'daily' || value === 'every_session' || value === 'hourly' || value === 'session_hourly') frequencyEditor.value = value
+      render()
       return
     }
     // Смяна на вида правило за продукт променя полето за стойност.

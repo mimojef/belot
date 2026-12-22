@@ -42,7 +42,11 @@ export function createShopBannerOffersBroadcaster(deps: ShopBannerOffersBroadcas
   let generation = 0
   let disposed = false
 
-  /** Подпис на публичния набор оферти: промяна само на кампания за намаление не е причина за съобщение. */
+  /**
+   * Подпис на публичния набор оферти: промяна само на кампания за намаление не е причина за съобщение.
+   * Включва пълното публично състояние на офертите (вкл. `frequency`), затова смяна НА ЧЕСТОТАТА на активна оферта
+   * при непроменен набор от оферти също води до нов push (виж `updateBannerOfferFrequency`).
+   */
   function readSignature(): string {
     return JSON.stringify(deps.service.getPublicState().offers)
   }

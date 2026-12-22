@@ -268,4 +268,19 @@ await t.check('[14] обобщения: правила, период, събит
   t.assertEqual(filterByArchive(items, true).map((i) => i.n), [2], 'само архив')
 })
 
+await t.check('[15] „Редактирай“ (само честота): активна/паузирана/насрочена банер оферта; не за прекратена/чернова/кампания/изключен флаг', () => {
+  const offer = (status: Parameters<typeof availableActions>[0]['status'], pausedAt: string | null = null, startedAt: string | null = '2027-01-01T00:00:00.000Z') =>
+    availableActions({ status, startedAt, archivedAt: null, offerPause: { pausedAt, endsAt: null, nowMs: Date.parse('2027-02-01T00:00:00.000Z') } }, true)
+  t.assertEqual(offer('active'), ['pause', 'edit_frequency', 'stop', 'duplicate'], 'активна: Пауза, Редактирай, Прекрати')
+  t.assertEqual(offer('active', '2027-01-15T00:00:00.000Z'), ['resume', 'edit_frequency', 'stop', 'duplicate'], 'паузирана: Продължи, Редактирай')
+  t.assertEqual(offer('scheduled', null, null), ['edit_frequency', 'unschedule', 'preview', 'duplicate'], 'насрочена: Редактирай, Върни в чернова')
+  t.assert(!offer('stopped').includes('edit_frequency') && !offer('finished').includes('edit_frequency'), 'прекратена/приключила: няма')
+  t.assert(!offer('draft', null, null).includes('edit_frequency') && offer('draft', null, null).includes('edit'), 'чернова: само пълният редактор')
+  t.assert(!availableActions({ status: 'active', startedAt: '2027-01-01T00:00:00.000Z', archivedAt: null }, true).includes('edit_frequency'), 'кампания (без offerPause): няма')
+  t.assert(!availableActions({ status: 'active', startedAt: '2027-01-01T00:00:00.000Z', archivedAt: null, offerPause: { pausedAt: null, endsAt: null, nowMs: 0 } }, false).includes('edit_frequency'), 'изключен флаг: няма')
+  t.assertEqual(eventLabel('frequency_changed'), 'Променена честота', 'етикет в журнала')
+  t.assertEqual(describeEventPayload('frequency_changed', { from: 'every_session', to: 'hourly' }), 'При всяка сесия → На всеки час', 'стара → нова')
+  t.assertEqual(describeEventPayload('frequency_changed', { from: 'x', to: 'daily' }), 'x → Веднъж дневно (по София)', 'непозната стара стойност не чупи')
+})
+
 await t.finish()

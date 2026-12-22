@@ -39,20 +39,29 @@ type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 type SqlInput = string | number | bigint | null | Uint8Array
 
 export type PromotionStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
-export const BANNER_FREQUENCIES: readonly BannerFrequency[] = ['once_per_profile', 'daily', 'every_session', 'hourly']
+export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
+export const BANNER_FREQUENCIES: readonly BannerFrequency[] = ['once_per_profile', 'daily', 'every_session', 'hourly', 'session_hourly']
+
+/** Честоти с общ часови интервал (прозорец по last_shown_at): „На всеки час“ и „При всяка сесия и на всеки час“. */
+export function isHourlyWindowFrequency(frequency: BannerFrequency): boolean {
+  return frequency === 'hourly' || frequency === 'session_hourly'
+}
 
 /** „На всеки час“ = интервал от 60 минути след последното показване. */
 export const HOURLY_BANNER_INTERVAL_MINUTES = 60
 
-/** Кодиране в базата (виж миграция 20261223_001): hourly = 'every_session' + repeat_minutes 60. */
-function encodeFrequency(frequency: BannerFrequency): { column: 'once_per_profile' | 'daily' | 'every_session'; repeatMinutes: number | null } {
-  return frequency === 'hourly'
-    ? { column: 'every_session', repeatMinutes: HOURLY_BANNER_INTERVAL_MINUTES }
-    : { column: frequency, repeatMinutes: null }
+/**
+ * Кодиране в базата: hourly = 'every_session' + repeat_minutes 60 (миграция 20261223_001);
+ * session_hourly = 'every_session' + repeat_minutes 60 + repeat_on_session 1 (миграция 20261225_001).
+ */
+function encodeFrequency(frequency: BannerFrequency): { column: 'once_per_profile' | 'daily' | 'every_session'; repeatMinutes: number | null; repeatOnSession: number | null } {
+  if (frequency === 'hourly') return { column: 'every_session', repeatMinutes: HOURLY_BANNER_INTERVAL_MINUTES, repeatOnSession: null }
+  if (frequency === 'session_hourly') return { column: 'every_session', repeatMinutes: HOURLY_BANNER_INTERVAL_MINUTES, repeatOnSession: 1 }
+  return { column: frequency, repeatMinutes: null, repeatOnSession: null }
 }
-function decodeFrequency(column: string, repeatMinutes: number | null | undefined): BannerFrequency {
-  return column === 'every_session' && repeatMinutes === HOURLY_BANNER_INTERVAL_MINUTES ? 'hourly' : (column as BannerFrequency)
+function decodeFrequency(column: string, repeatMinutes: number | null | undefined, repeatOnSession?: number | null): BannerFrequency {
+  if (column === 'every_session' && repeatMinutes === HOURLY_BANNER_INTERVAL_MINUTES) return repeatOnSession === 1 ? 'session_hourly' : 'hourly'
+  return column as BannerFrequency
 }
 
 export type PromotionActor =
@@ -240,6 +249,12 @@ export type ShopPromotionStore = {
   stopBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   /** Пауза на активна оферта (запазва всичко; скрива я от публичното състояние). */
   pauseBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
+  /**
+   * Сменя САМО честотата на насрочена, активна или паузирана оферта (чернова се редактира с updateBannerOffer;
+   * приключена/прекратена е заключена). Запазва ID, статус, пауза, история на показванията (last_shown_at),
+   * покупки и приходи; в журнала записва старата и новата стойност.
+   */
+  updateBannerOfferFrequency(offerId: string, frequency: unknown, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   /** Продължава паузирана оферта; не може при изтекъл краен срок. */
   resumeBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
   duplicateBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot>
@@ -341,6 +356,7 @@ type OfferRow = CommonRow & {
   priority: number
   frequency: 'once_per_profile' | 'daily' | 'every_session'
   repeat_minutes: number | null
+  repeat_on_session?: number | null
   paused_at: string | null
   duplicated_from_id: string | null
   created_by_profile_id: string | null
@@ -415,6 +431,25 @@ export async function createShopPromotionStore(
   database.exec('PRAGMA busy_timeout = 5000;')
   database.exec('PRAGMA journal_mode = WAL;')
 
+  // Миграция 20261225_001 добавя repeat_on_session. Ред на разгръщане/rollback: докато колоната липсва, нищо друго не се чупи —
+  // колоната не се пише (освен за session_hourly, което се отказва с ясно съобщение).
+  const hasRepeatOnSession = (database.prepare('PRAGMA table_info(shop_banner_offers)').all() as Array<{ name: string }>).some((column) => column.name === 'repeat_on_session')
+  const SESSION_HOURLY_NEEDS_MIGRATION = (): PromotionFailure =>
+    fail('invalid_state', 'Честотата „При всяка сесия и на всеки час“ изисква миграция 20261225_001 (още не е приложена).')
+  /** Колони/стойности за честотата: repeat_on_session само ако колоната съществува. */
+  function frequencyInsertParts(frequency: BannerFrequency): { columns: string; marks: string; values: Array<string | number | null> } {
+    const encoded = encodeFrequency(frequency)
+    return hasRepeatOnSession
+      ? { columns: 'frequency, repeat_minutes, repeat_on_session', marks: '?, ?, ?', values: [encoded.column, encoded.repeatMinutes, encoded.repeatOnSession] }
+      : { columns: 'frequency, repeat_minutes', marks: '?, ?', values: [encoded.column, encoded.repeatMinutes] }
+  }
+  function frequencySetParts(frequency: BannerFrequency): { set: string; values: Array<string | number | null> } {
+    const encoded = encodeFrequency(frequency)
+    return hasRepeatOnSession
+      ? { set: 'frequency = ?, repeat_minutes = ?, repeat_on_session = ?', values: [encoded.column, encoded.repeatMinutes, encoded.repeatOnSession] }
+      : { set: 'frequency = ?, repeat_minutes = ?', values: [encoded.column, encoded.repeatMinutes] }
+  }
+
   const nowFn = deps.now ?? (() => new Date())
   const statementCache = new Map<string, ReturnType<SqliteDatabase['prepare']>>()
 
@@ -459,6 +494,9 @@ export async function createShopPromotionStore(
       const message = error instanceof Error ? error.message : String(error)
       if (message.includes('shop_promotion_locked') || message.includes('shop_promotion_delete_draft_only')) {
         return fail('locked', 'Активни и приключили промоции не могат да се променят или изтриват.')
+      }
+      if (message.includes('shop_promotion_invalid_frequency')) {
+        return fail('invalid_input', 'Невалидна честота на показване.')
       }
       throw error
     } finally {
@@ -594,7 +632,7 @@ export async function createShopPromotionStore(
       priceCents: row.price_cents,
       currency: 'EUR',
       priority: row.priority,
-      frequency: decodeFrequency(row.frequency, row.repeat_minutes),
+      frequency: decodeFrequency(row.frequency, row.repeat_minutes, row.repeat_on_session),
       startsAt: row.starts_at,
       endsAt: row.ends_at,
       imageId: row.image_id,
@@ -1242,15 +1280,17 @@ export async function createShopPromotionStore(
     const parsed = parseOfferInput(input)
     if (!parsed.ok) return parsed
     const offer = parsed.value
+    if (offer.frequency === 'session_hourly' && !hasRepeatOnSession) return SESSION_HOURLY_NEEDS_MIGRATION()
+    const createFrequency = frequencyInsertParts(offer.frequency)
     return transaction<BannerOfferSnapshot>(() => {
       const offerId = randomUUID()
       const nowIso = nowFn().toISOString()
       run(
         `INSERT INTO shop_banner_offers
-           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency, repeat_minutes,
+           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, ${createFrequency.columns},
             starts_at, ends_at, created_by_profile_id, created_at, updated_at)
-         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        offerId, offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, encodeFrequency(offer.frequency).column, encodeFrequency(offer.frequency).repeatMinutes,
+         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ${createFrequency.marks}, ?, ?, ?, ?, ?)`,
+        offerId, offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, ...createFrequency.values,
         offer.startsAt, offer.endsAt, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
       )
       appendEvent('banner_offer', offerId, 'created', actor, {
@@ -1264,6 +1304,8 @@ export async function createShopPromotionStore(
     const parsed = parseOfferInput(input)
     if (!parsed.ok) return parsed
     const offer = parsed.value
+    if (offer.frequency === 'session_hourly' && !hasRepeatOnSession) return SESSION_HOURLY_NEEDS_MIGRATION()
+    const updateFrequency = frequencySetParts(offer.frequency)
     return transaction<BannerOfferSnapshot>(() => {
       const row = lockRow(OFFER_SPEC, offerId)
       if (row === undefined) return NOT_FOUND()
@@ -1271,10 +1313,10 @@ export async function createShopPromotionStore(
       const nowIso = nowFn().toISOString()
       run(
         `UPDATE shop_banner_offers
-            SET name = ?, coins_amount = ?, vip_days = ?, price_cents = ?, priority = ?, frequency = ?, repeat_minutes = ?,
+            SET name = ?, coins_amount = ?, vip_days = ?, price_cents = ?, priority = ?, ${updateFrequency.set},
                 starts_at = ?, ends_at = ?, updated_at = ?
           WHERE offer_id = ?`,
-        offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, encodeFrequency(offer.frequency).column, encodeFrequency(offer.frequency).repeatMinutes,
+        offer.name, offer.coinsAmount, offer.vipDays, offer.priceCents, offer.priority, ...updateFrequency.values,
         offer.startsAt, offer.endsAt, nowIso, offerId,
       )
       appendEvent('banner_offer', offerId, 'updated', actor, {
@@ -1360,6 +1402,45 @@ export async function createShopPromotionStore(
     })
   }
 
+  function updateBannerOfferFrequency(offerId: string, frequencyRaw: unknown, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
+    if (typeof frequencyRaw !== 'string' || !(BANNER_FREQUENCIES as readonly string[]).includes(frequencyRaw)) {
+      return fail('invalid_input', 'Невалидна честота на показване.')
+    }
+    const next = frequencyRaw as BannerFrequency
+    if (next === 'session_hourly' && !hasRepeatOnSession) return SESSION_HOURLY_NEEDS_MIGRATION()
+    return transaction<BannerOfferSnapshot>(() => {
+      const nowIso = nowFn().toISOString()
+      // Изтекла активна оферта се приключва (както при всяко друго достъпване) и вече е заключена.
+      finishExpiredModule(OFFER_SPEC, nowIso)
+      const row = selectOfferRow(offerId)
+      if (row === undefined) return NOT_FOUND()
+      if (row.status === 'draft') {
+        return fail('invalid_state', 'Черновата се редактира с пълния редактор (Редактирай → Запази).')
+      }
+      if (row.status !== 'scheduled' && row.status !== 'active') {
+        return fail('locked', 'Честотата на приключила или прекратена оферта не може да се променя.')
+      }
+      const previous = decodeFrequency(row.frequency, row.repeat_minutes, row.repeat_on_session)
+      if (previous === next) {
+        return fail('invalid_input', 'Офертата вече е с тази честота.')
+      }
+      const updateParts = frequencySetParts(next)
+      // САМО честота (+ updated_at): last_shown_at, статус, пауза, покупки и приходи не се докосват.
+      run(
+        `UPDATE shop_banner_offers SET ${updateParts.set}, updated_at = ? WHERE offer_id = ? AND status IN ('scheduled', 'active')`,
+        ...updateParts.values, nowIso, offerId,
+      )
+      appendEvent('banner_offer', offerId, 'frequency_changed', actor, {
+        name: row.name,
+        from: previous,
+        to: next,
+        status: row.status,
+        paused: row.status === 'active' && row.paused_at !== null,
+      }, nowIso)
+      return { ok: true, value: mustOffer(offerId) }
+    })
+  }
+
   function resumeBannerOffer(offerId: string, actor: PromotionActor): StoreResult<BannerOfferSnapshot> {
     return transaction<BannerOfferSnapshot>(() => {
       const nowIso = nowFn().toISOString()
@@ -1388,13 +1469,16 @@ export async function createShopPromotionStore(
       if (source === undefined) return NOT_FOUND()
       const nowIso = nowFn().toISOString()
       const newId = randomUUID()
+      const dupFrequency = hasRepeatOnSession
+        ? { columns: 'frequency, repeat_minutes, repeat_on_session', marks: '?, ?, ?', values: [source.frequency, source.repeat_minutes, source.repeat_on_session ?? null] }
+        : { columns: 'frequency, repeat_minutes', marks: '?, ?', values: [source.frequency, source.repeat_minutes] }
       run(
         `INSERT INTO shop_banner_offers
-           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, frequency, repeat_minutes,
+           (offer_id, name, status, coins_amount, vip_days, price_cents, currency, priority, ${dupFrequency.columns},
             starts_at, ends_at, duplicated_from_id, created_by_profile_id, created_at, updated_at)
-         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ?, ?, NULL, NULL, ?, ?, ?, ?)`,
+         VALUES (?, ?, 'draft', ?, ?, ?, 'EUR', ?, ${dupFrequency.marks}, NULL, NULL, ?, ?, ?, ?)`,
         newId, truncateName(source.name, ' (копие)'), source.coins_amount, source.vip_days, source.price_cents,
-        source.priority, source.frequency, source.repeat_minutes, offerId, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
+        source.priority, ...dupFrequency.values, offerId, actor.type === 'admin' ? actor.profileId : null, nowIso, nowIso,
       )
       if (source.image_id !== null) {
         const copiedImageId = copyImage(source.image_id, nowIso)
@@ -1831,6 +1915,7 @@ export async function createShopPromotionStore(
     unscheduleBannerOffer,
     stopBannerOffer,
     pauseBannerOffer,
+    updateBannerOfferFrequency,
     resumeBannerOffer,
     duplicateBannerOffer,
     deleteBannerOffer,

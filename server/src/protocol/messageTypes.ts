@@ -1303,8 +1303,10 @@ export type ShopBannerOffersMessage = {
     vipDays: number
     priceCents: number
     currency: 'EUR'
-    frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
+    frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
     priority: number
+    /** Само session_hourly: общият часов интервал още тече (допустима е само при ново зареждане). */
+    intervalBlocked?: boolean
   }>
   /** Всички публично активни оферти (без честота) — за затваряне на показан банер при прекратяване/изтичане. */
   liveOfferIds: string[]

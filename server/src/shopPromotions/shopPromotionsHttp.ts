@@ -507,6 +507,23 @@ export function createShopPromotionsHttpHandler(deps: ShopPromotionsHttpDeps) {
       return true
     }
 
+    // Промяна САМО на честотата на показване (насрочена/активна/паузирана банер оферта). Нищо друго не се приема:
+    // от тялото се чете единствено `frequency`; останалата конфигурация остава заключена (и на ниво база).
+    if (segment === 'frequency') {
+      if (isDiscount) {
+        send(res, 404, { ok: false, message: 'Not found' })
+        return true
+      }
+      if (req.method !== 'PUT') {
+        send(res, 405, { ok: false, message: 'Method not allowed' })
+        return true
+      }
+      const body = await readBody(req, res)
+      if (body === null) return true
+      respondWith(store.updateBannerOfferFrequency(id, body.frequency, actor))
+      return true
+    }
+
     // Жизнен цикъл.
     if (!(LIFECYCLE_ACTIONS as readonly string[]).includes(segment)) {
       send(res, 404, { ok: false, message: 'Not found' })

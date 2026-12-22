@@ -14548,7 +14548,7 @@ export function createLobbyFlowController(
     state.shopPromotions = promotions
     if ((options.getAuthSession?.() ?? null) !== null && options.onShopBannerOffersLoad) {
       const pushSeqAtRequest = shopBannerPushSeq
-      state.shopBannerOffers = mergeShopBannerOffers(reconcileShopBannerOffersWithPush(await options.onShopBannerOffersLoad(), pushSeqAtRequest))
+      state.shopBannerOffers = mergeShopBannerOffers(applyShopBannerSessionGate(reconcileShopBannerOffersWithPush(await options.onShopBannerOffersLoad(), pushSeqAtRequest)))
     } else if (state.shopBannerOfferPopup.offerId === null) {
       state.shopBannerOffers = []
     }
@@ -14585,6 +14585,20 @@ export function createLobbyFlowController(
   const SHOP_BANNER_HOURLY_MS = 60 * 60_000
   const hourlyShopBannerShownAtMs = new Map<string, number>()
   const knownHourlyShopBannerOfferIds = new Set<string>()
+  // Момент на показване в тази страница (за ВСЯКА честота): ако администратор смени честотата на вече показвана оферта
+  // на „На всеки час“, интервалът се брои от реалното показване, а не от момента на промяната (без нулиране).
+  const shopBannerShownAtMsById = new Map<string, number>()
+  /** „На всеки час“ и „При всяка сесия и на всеки час“ споделят ЕДИН общ часов интервал (60 мин от последното показване на коя да е от тях). */
+  const isHourlyWindowOffer = (offer: ShopBannerOffer | undefined): boolean =>
+    offer !== undefined && !offer.isPreview && (offer.frequency === 'hourly' || offer.frequency === 'session_hourly')
+  // „При всяка сесия и на всеки час“: допустима при НОВО ЗАРЕЖДАНЕ независимо от интервала. Ново зареждане = първата оценка на
+  // офертите в тази страница, която не е „в игра“ (отложена). Reconnect и всички по-късни push-ове НЕ са ново зареждане — тогава
+  // комбинираната оферта с изтичащ интервал (intervalBlocked) не се показва.
+  let shopBannerSessionStartOpen = true
+  function applyShopBannerSessionGate(offers: ShopBannerOffer[]): ShopBannerOffer[] {
+    if (shopBannerSessionStartOpen) return offers
+    return offers.filter((offer) => !(offer.frequency === 'session_hourly' && !offer.isPreview && offer.intervalBlocked === true))
+  }
   const isShopBannerOfferPending = (offerId: string): boolean => {
     if (shownShopBannerOfferIds.has(offerId)) {
       const shownAt = hourlyShopBannerShownAtMs.get(offerId)
@@ -14596,7 +14610,8 @@ export function createLobbyFlowController(
   function markShopBannerOfferShown(offerId: string, listed: readonly ShopBannerOffer[]): void {
     shownShopBannerOfferIds.add(offerId)
     const shownOffer = listed.find((offer) => offer.offerId === offerId)
-    if (shownOffer?.frequency === 'hourly' && !shownOffer.isPreview) {
+    if (shownOffer !== undefined && !shownOffer.isPreview) shopBannerShownAtMsById.set(offerId, Date.now())
+    if (isHourlyWindowOffer(shownOffer)) {
       hourlyShopBannerShownAtMs.set(offerId, Date.now())
       armShopBannerRecheck(SHOP_BANNER_HOURLY_MS)
     }
@@ -14605,7 +14620,7 @@ export function createLobbyFlowController(
       if (!shownShopBannerOfferIds.has(offer.offerId)) {
         // Друга допустима оферта се отлага до следващия кръг (един банер на кръг).
         deferredShopBannerOfferIds.add(offer.offerId)
-      } else if (shownOffer?.frequency === 'hourly' && !shownOffer.isPreview && hourlyShopBannerShownAtMs.has(offer.offerId)) {
+      } else if (isHourlyWindowOffer(shownOffer) && hourlyShopBannerShownAtMs.has(offer.offerId)) {
         // Часов прозорец е ОБЩ: вече показвана на тази страница часова оферта пак чака цял час от ТОВА показване
         // (иначе би изскочила веднага след затваряне на новата).
         hourlyShopBannerShownAtMs.set(offer.offerId, Date.now())
@@ -14883,7 +14898,23 @@ export function createLobbyFlowController(
     shopBannerLiveIds = new Set(message.liveOfferIds)
     shopBannerStateStale = false
     shopBannerInitialChecked = true
-    for (const offer of message.offers) if (offer.frequency === 'hourly' && !offer.isPreview) knownHourlyShopBannerOfferIds.add(offer.offerId)
+    // Честотата на оферта може да е сменена от администратор по време на сесията (без промяна на набора оферти):
+    //  • стана „на всеки час“ след като е показана в тази страница → интервалът се брои от РЕАЛНОТО показване;
+    //  • спря да е „на всеки час“ → старото часово състояние се забравя (иначе би се показала пак след 60 мин).
+    // Нищо не се показва повторно заради самата промяна: показаните в тази страница остават „показани“.
+    for (const offer of message.offers) {
+      if (offer.isPreview) continue
+      if (isHourlyWindowOffer(offer)) {
+        knownHourlyShopBannerOfferIds.add(offer.offerId)
+        if (shownShopBannerOfferIds.has(offer.offerId) && !hourlyShopBannerShownAtMs.has(offer.offerId)) {
+          const shownAt = shopBannerShownAtMsById.get(offer.offerId)
+          if (shownAt !== undefined) hourlyShopBannerShownAtMs.set(offer.offerId, shownAt)
+        }
+      } else {
+        knownHourlyShopBannerOfferIds.delete(offer.offerId)
+        hourlyShopBannerShownAtMs.delete(offer.offerId)
+      }
+    }
     // Дължима часова проверка, чийто отговор е този push (напр. bootstrap след възстановена връзка): нов кръг.
     if (shopBannerRecheckDue) {
       shopBannerRecheckDue = false
@@ -14908,7 +14939,10 @@ export function createLobbyFlowController(
     // Администраторските прегледи (isPreview) идват при свързване (за администратор); по-късните push-ове не ги
     // съдържат — те се запазват от вече известното състояние.
     const previews = state.shopBannerOffers.filter((offer) => offer.isPreview && !message.offers.some((offer2) => offer2.offerId === offer.offerId))
-    state.shopBannerOffers = mergeShopBannerOffers([...message.offers, ...previews])
+    // Ново зареждане (първа оценка не в игра) допуска и комбинираните оферти с изтичащ интервал; по-късни push-ове (вкл. reconnect) — не.
+    const evaluatedOffers = applyShopBannerSessionGate(message.offers)
+    if (!message.deferred) shopBannerSessionStartOpen = false
+    state.shopBannerOffers = mergeShopBannerOffers([...evaluatedOffers, ...previews])
     // Сървърът е решил честотата и „в игра“ за ТОЗИ момент: true само докато профилът е бил в игра.
     shopBannerDeferred = message.deferred
     const hasUnshown = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
@@ -14959,9 +14993,10 @@ export function createLobbyFlowController(
     try {
       const pushSeqAtRequest = shopBannerPushSeq
       const loaded = await options.onShopBannerOffersLoad()
-      const offers = reconcileShopBannerOffersWithPush(loaded, pushSeqAtRequest)
+      const offers = applyShopBannerSessionGate(reconcileShopBannerOffersWithPush(loaded, pushSeqAtRequest))
       shopBannerInitialChecked = true
       shopBannerDeferred = false
+      shopBannerSessionStartOpen = false // първата оценка на страницата (не в игра) е направена
       state.shopBannerOffers = mergeShopBannerOffers(offers)
       // Моментът е могъл да се промени по време на заявката (игра, друг popup).
       if (!isSafeToShowShopBannerOffer()) { render(); return }

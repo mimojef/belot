@@ -5155,8 +5155,10 @@ export type ShopBannerOffer = {
   vipDays: number
   priceCents: number
   currency: 'EUR'
-  frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
+  frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
   priority: number
+  /** Само session_hourly: общият часов интервал още тече — допустима е само при ново зареждане на страницата. */
+  intervalBlocked?: boolean
 }
 
 /** WS push (сървърът → онлайн профил): персонален списък банер оферти в реално време. imageUrl е относителен до обработката в main.ts. */

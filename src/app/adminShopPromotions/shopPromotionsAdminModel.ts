@@ -13,7 +13,7 @@ import { sofiaLocalInputToUtcIso, utcIsoToSofiaLocalInput } from '../adminCampai
 export type ShopCategory = 'coins' | 'vip' | 'bundle'
 export const SHOP_CATEGORIES: readonly ShopCategory[] = ['coins', 'vip', 'bundle']
 export type PromotionStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly'
+export type BannerFrequency = 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
 
 export type ProductDiscountRule = {
   category: ShopCategory
@@ -203,6 +203,7 @@ export const FREQUENCY_LABELS: Record<BannerFrequency, string> = {
   daily: 'Веднъж дневно (по София)',
   every_session: 'При всяка сесия',
   hourly: 'На всеки час',
+  session_hourly: 'При всяка сесия и на всеки час',
 }
 
 export const SOURCE_LABELS: Record<string, string> = {
@@ -218,6 +219,7 @@ export const SOURCE_LABELS: Record<string, string> = {
 export const EVENT_LABELS: Record<string, string> = {
   created: 'Създадена',
   updated: 'Редактирана',
+  frequency_changed: 'Променена честота',
   image_set: 'Качено изображение',
   image_removed: 'Премахнато изображение',
   activated: 'Активирана',
@@ -286,7 +288,7 @@ export function formatPeriod(startsAt: string | null, endsAt: string | null, for
 
 // ─── Достъпни действия по статус ─────────────────────────────────────────────
 
-export type PromotionAction = 'edit' | 'image' | 'activate' | 'delete' | 'unschedule' | 'stop' | 'pause' | 'resume' | 'duplicate' | 'archive' | 'unarchive' | 'preview'
+export type PromotionAction = 'edit' | 'edit_frequency' | 'image' | 'activate' | 'delete' | 'unschedule' | 'stop' | 'pause' | 'resume' | 'duplicate' | 'archive' | 'unarchive' | 'preview'
 
 export type ActionState = {
   status: PromotionStatus
@@ -316,6 +318,13 @@ export function availableActions(state: ActionState, enabled: boolean): Promotio
     const pause = state.offerPause
     if (pause.pausedAt === null) actions.unshift('pause')
     else if (pause.endsAt === null || Date.parse(pause.endsAt) > pause.nowMs) actions.unshift('resume')
+  }
+
+  // „Редактирай“ на застроена банер оферта (насрочена, активна, на пауза): само честотата на показване. Останалата
+  // конфигурация е заключена (и на ниво база). Чернова се редактира с пълния редактор (action 'edit'); не при изключен флаг.
+  if ((state.status === 'active' || state.status === 'scheduled') && state.offerPause !== undefined) {
+    const afterPause = actions[0] === 'pause' || actions[0] === 'resume' ? 1 : 0
+    actions.splice(afterPause, 0, 'edit_frequency')
   }
 
   if (state.status === 'draft') actions.unshift('edit', 'image', 'activate')
@@ -581,6 +590,10 @@ export function describeEventPayload(eventType: string, payload: unknown): strin
     const mode = record.mode === 'immediate' ? 'веднага' : 'насрочена'
     const count = typeof record.discountedProducts === 'number' ? `, намалени продукти: ${record.discountedProducts}` : ''
     return `${mode}${count}`
+  }
+  if (eventType === 'frequency_changed') {
+    const label = (value: unknown): string => (typeof value === 'string' && value in FREQUENCY_LABELS ? FREQUENCY_LABELS[value as BannerFrequency] : String(value ?? '—'))
+    return `${label(record.from)} → ${label(record.to)}`
   }
   if ((eventType === 'created' || eventType === 'updated' || eventType === 'deleted') && typeof record.name === 'string') {
     return `„${record.name}“`

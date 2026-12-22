@@ -85,13 +85,13 @@ await t.check('[T1] миграция/кодиране: repeat_minutes; hourly = 
   t.assertEqual(copy.frequency, 'hourly', 'дублирането запазва „На всеки час“')
   const bad = store.createBannerOffer({ name: 'лоша', coinsAmount: 1, vipDays: 0, priceCents: 100, frequency: 'every_30_min' }, ADMIN)
   t.assert(!bad.ok && bad.reason === 'invalid_input', 'невалидна честота се отказва')
-  // заключване след активиране: и на ниво база
+  // заключване след прекратяване: и на ниво база (за активна/насрочена честотата вече се сменя — виж checkShopBannerOfferFrequencyEdit)
   ok(store.setBannerOfferImage(h, IMAGE, ADMIN), 'image')
   ok(store.activateBannerOffer(h, ADMIN), 'activate'); service.invalidate()
+  stop(h)
   let dbError = ''
   try { raw.prepare('UPDATE shop_banner_offers SET repeat_minutes = NULL WHERE offer_id = ?').run(h) } catch (error) { dbError = String(error) }
-  t.assert(/shop_promotion_locked/.test(dbError), `repeat_minutes е заключен извън чернова: ${dbError}`)
-  stop(h)
+  t.assert(/shop_promotion_locked/.test(dbError), `repeat_minutes е заключен при прекратена оферта: ${dbError}`)
 })
 
 await t.check('[T2] допустимост: 59:59 → не; 60:00 → да; история = last_shown_at (един ред, обновява се)', () => {
