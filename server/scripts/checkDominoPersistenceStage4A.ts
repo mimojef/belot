@@ -1317,6 +1317,8 @@ check('[14] реалният runtime: snapshot след всеки приет п
     let runtime: DominoRuntime | null = null
     const onNotification = (notification: DominoRuntimeNotification): void => {
       if (notification.kind === 'match-faulted') throw new Error(`faulted: ${notification.faultCode}`)
+      // Етап 4В: без трайн запис (както тук) стартът не може да се провали.
+      if (notification.kind === 'match-start-failed') throw new Error('unexpected match-start-failed without persistence')
       const revision = notification.revision
       const state = runtime!.getMatchStateCopy(notification.matchId)!
       const text = snapshotText(state, revision)
@@ -1471,6 +1473,8 @@ check('[17] изолация: чисти модули, само двигател
     if (relative.startsWith('games/domino/persistence/')) continue
     // Етап 4Б: store-ът на Домино е единственият потребител на модула (check:domino-store-stage4b проверява, че нищо друго не го ползва).
     if (relative.startsWith('games/domino/store/')) continue
+    // Етап 4В: runtime ползва само чистата функция shiftDominoMatchTime (компенсация на замразеното време при блокиран запис).
+    if (relative === 'games/domino/runtime/dominoRuntimeCore.ts') continue
     ok(!/domino\/persistence|\.\.\/persistence|serializeDominoMatchSnapshot|restoreDominoSnapshotTime/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the persistence module yet`)
   }
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }

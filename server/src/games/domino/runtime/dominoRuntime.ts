@@ -4,14 +4,18 @@
 // таймерите на Node.js и криптографските източници на случайност (разбъркване, семе на мача, подредба на местата). НЕ приема часовник,
 // scheduler, случайност, семе или стратегия на бота — тестовите настройки са само във вътрешния вход на ядрото (dominoRuntimeCore.ts).
 // Получателят на уведомленията (`onNotification`) е ЗАДЪЛЖИТЕЛЕН: без него никой не може да предаде и потвърди крайния резултат.
-// Runtime НЕ е регистриран в основния сървър в Етап 3Ж: няма WebSocket, persistence, маси, финанси и администрация.
+// Етап 4В: по избор се подава `persistence` (SQLite store на Етап 4Б) — тогава всеки преход е трайно записан ПРЕДИ да стане активен. Без него runtime е
+// само в паметта. Runtime НЕ е регистриран в основния сървър: няма WebSocket, маси, финанси, възстановяване при старт и администрация.
 
 import { DominoRuntimeError, createDominoRuntimeWithDependencies, type DominoRuntime, type DominoRuntimeOptions } from './dominoRuntimeCore.js'
 import { createDominoMonotonicClock, createNodeDominoScheduler } from './dominoRuntimeTime.js'
 
-const PRODUCT_OPTION_KEYS: readonly string[] = ['limits', 'onNotification']
+const PRODUCT_OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence']
 
-/** Runtime с продукционните зависимости. Настройки: границите (`limits`, по избор) и получателят на уведомленията (`onNotification`, задължителен). */
+/**
+ * Runtime с продукционните зависимости. Настройки: границите (`limits`, по избор), получателят на уведомленията (`onNotification`, задължителен) и трайният
+ * запис (`persistence`, по избор — Етап 4В).
+ */
 export function createDominoRuntime(options: DominoRuntimeOptions): DominoRuntime {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) throw new DominoRuntimeError('invalid-config', 'options: expected an object')
   for (const key of Object.keys(options)) {

@@ -1441,14 +1441,15 @@ check('[27] изолация: runtime ползва само двигателя; 
   for (const file of readdirSync(runtimeDir)) {
     const source = readFileSync(join(runtimeDir, file), 'utf8')
     const imports = [...source.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((match) => match[1]!)
-    ok(imports.every((specifier) => specifier === '../engine/index.js' || specifier === 'node:perf_hooks' || (specifier.startsWith('./') && specifier.endsWith('.js'))), `${file}: only the engine, node:perf_hooks and local imports (${imports.join(', ')})`)
+    ok(imports.every((specifier) => specifier === '../engine/index.js' || specifier === '../persistence/index.js' || specifier === 'node:perf_hooks' || (specifier.startsWith('./') && specifier.endsWith('.js'))), `${file}: only the engine, node:perf_hooks and local imports (${imports.join(', ')})`)
     const code = stripComments(source)
     ok(!/\b(setInterval|Math\.random|process\.env|console\.|WebSocket|sqlite|require\()/.test(code), `${file}: no interval, Math.random, environment, logging, socket or database`)
     ok(!/chooseDominoBotDecision|scoreDominoBotMoves|dominoTest|createSeeded/.test(code), `${file}: no strategy internals and no test helpers`)
     ok(!/(Belot|Svara|Ludo|belot|svara|ludo)/.test(code), `${file}: no other game`)
   }
   // Таймерите на Node.js са само в обвивката на scheduler-а; ядрото няма собствен часовник.
-  ok(!/(?<![.\w#])(setTimeout|setImmediate|setInterval)\s*\(|Date\.now|performance\./.test(stripComments(readFileSync(join(runtimeDir, 'dominoRuntimeCore.ts'), 'utf8'))), 'the core uses only the injected clock and scheduler')
+  // Етап 4В: единственото изключение е работният часовник по подразбиране `(): number => performance.now()` — реално време за измерване на трайните записи (мек бюджет), НЕ игрово време.
+  ok(!/(?<![.\w#])(setTimeout|setImmediate|setInterval)\s*\(|Date\.now|performance\./.test(stripComments(readFileSync(join(runtimeDir, 'dominoRuntimeCore.ts'), 'utf8')).replace('((): number => performance.now())', '')), 'the core uses only the injected clock and scheduler')
   // Нищо извън Домино не импортира runtime (не е регистриран в сървъра); вътрешният вход се ползва само от продукционния вход.
   const srcDir = resolve(__dirname, '../src')
   const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)]))
