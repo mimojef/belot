@@ -33,6 +33,7 @@
     "check:domino-store-stage4b": "tsx scripts/checkDominoStoreStage4B.ts",
     "check:domino-runtime-persistence-stage4v": "tsx scripts/checkDominoRuntimePersistenceStage4V.ts",
     "check:domino-recovery-stage4g": "tsx scripts/checkDominoRecoveryStage4G.ts",
+    "check:domino-shutdown-stage4d": "tsx scripts/checkDominoShutdownStage4D.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "bench:domino-runtime": "tsx scripts/benchDominoRuntime.ts",
     "bench:domino-store": "tsx scripts/benchDominoStore.ts",

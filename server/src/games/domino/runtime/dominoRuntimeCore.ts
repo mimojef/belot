@@ -321,6 +321,30 @@ export type DominoRuntimeRestoreResult =
   | { status: 'restored'; matchId: string; instance: number; revision: number }
   | { status: 'rejected'; reason: 'invalid-request' | 'duplicate-match' | 'not-in-progress' | 'runtime-stopped' | 'runtime-busy' | 'runtime-error' }
 
+/**
+ * Етап 4Д — контролирано спиране на runtime. `beginStop` затваря приема и замразява времето (приемът на мачове и команди е отказан, всички игрови
+ * таймери и планирани повторения са отменени); `settleForStop` довършва неясните записи (проверка в store-а), БЕЗ повторения и компенсации;
+ * `getStopManifest` дава на оркестратора кои мачове, към коя ревизия и от кой момент може да получат маркер `stoppedAt`.
+ */
+export type DominoRuntimeStopBegin = { status: 'stopping' | 'already-stopping'; stoppedAt: number } | { status: 'busy' }
+
+export type DominoRuntimeStopEntry = {
+  matchId: string
+  instance: number
+  /** Ревизията в паметта (равна на трайната, когато `persistence` е 'clean' или 'blocked'; при 'unconfirmed' още не е доказана). */
+  revision: number
+  /**
+   * 'clean' — трайната ревизия е равна на паметта; 'blocked' — неуспешни (сигурно незаписани) опити, игровото време е замразено от `freezeAt`;
+   * 'unconfirmed' — неясен COMMIT, който още не е доказан: маркер НЕ се слага върху такава ревизия.
+   */
+  persistence: 'clean' | 'blocked' | 'unconfirmed'
+  /** Моментът, от който игровото време е замразено по-рано от спирането (`blockedSince`); иначе null (= `stoppedAt` на спирането). */
+  freezeAt: number | null
+  lifecycle: 'active' | 'starting'
+}
+
+export type DominoRuntimeStopSettle = { written: number; notWritten: number; unknown: number; faulted: number; busy: boolean }
+
 /** Отговорът на потвърждението за предаден резултат. */
 export type DominoRuntimeAcknowledgeResult =
   | { status: 'confirmed' }
@@ -501,6 +525,19 @@ export interface DominoRuntime {
   getStats(): DominoRuntimeStats
   /** Безопасно спиране: отменя всички таймери, отказва нови команди, запазва фиксираните резултати и състояния за предаване. */
   stop(): void
+  /**
+   * Етап 4Д, стъпка 1: затваря приема на нови мачове и команди, отменя игровите таймери и планираните повторения и замразява времето в момента
+   * `stoppedAt` (довереното време). Идемпотентно: повторно извикване връща 'already-stopping' със същия момент и няма ефект. 'busy' — вика се от критична
+   * секция (напр. получател на уведомление): повторете в следващия цикъл.
+   */
+  beginStop(): DominoRuntimeStopBegin
+  /**
+   * Етап 4Д, стъпка 2: довършва започнатите операции по трайно записване — всеки мач с неясен COMMIT се проверява в store-а (ревизия + контролна сума):
+   * записан кандидат се приема точно веднъж (с уведомленията), незаписан отпада. НЕ планира повторения и компенсации; недоказан остава неясен.
+   */
+  settleForStop(): DominoRuntimeStopSettle
+  /** Етап 4Д, стъпка 3: мачовете, които могат да получат маркер `stoppedAt` (активни/стартиращи), с ревизия и момент на замразяване; без `persistence` — празен. */
+  getStopManifest(): readonly DominoRuntimeStopEntry[]
   readonly stopped: boolean
 }
 
@@ -605,6 +642,7 @@ type Pending = { entry: MatchEntry; notification: DominoRuntimeNotification }
 const PERSIST_FAILED = Object.freeze({ status: 'persist-failed' as const })
 type TransactResult = DominoRuntimeCommandResult | typeof PERSIST_FAILED
 
+const BUSY_STOP: DominoRuntimeStopBegin = Object.freeze({ status: 'busy' as const })
 const PUBLIC_AUDIENCE = 'public'
 const START_KEYS: readonly string[] = ['matchId', 'playerIds', 'turnSeconds', 'targetScore', 'table', 'effects']
 const OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence', 'admission']
@@ -780,6 +818,8 @@ class DominoMatchRuntime implements DominoRuntime {
   readonly #workClock: () => number
   /** Startup barrier (Етап 4Г): false — нови мачове и команди към непознат мач се отказват с 'module-not-ready'. */
   #admissionOpen = true
+  /** Етап 4Д: моментът, в който приемът е затворен и времето е замразено (null — не е спиран). */
+  #stopBeganAt: number | null = null
   readonly #matches = new Map<string, MatchEntry>()
   /** Броят на мачовете по категория (поддържа се при всяка промяна — без обхождане при старт). */
   readonly #counts: Record<Category, number> = { active: 0, confirmed: 0, undelivered: 0, faulted: 0 }
@@ -1298,6 +1338,7 @@ class DominoMatchRuntime implements DominoRuntime {
   stop(): void {
     if (this.#stopped) return
     this.#stopped = true
+    if (this.#stopBeganAt === null) this.#stopBeganAt = this.#lastNow // директно stop(): последният наблюдаван момент (никога по-късно от същинското спиране)
     for (const entry of this.#matches.values()) {
       this.#cancelTimer(entry)
       this.#cancelRetry(entry)
@@ -1312,6 +1353,58 @@ class DominoMatchRuntime implements DominoRuntime {
     if (reset !== null) this.#cancelSoon(reset)
     this.#turnTouched.clear()
     this.#turnActors.clear()
+  }
+
+  // ── Контролирано спиране (Етап 4Д) ──
+
+  beginStop(): DominoRuntimeStopBegin {
+    if (this.#stopBeganAt !== null) return Object.freeze({ status: 'already-stopping' as const, stoppedAt: this.#stopBeganAt })
+    if (this.#busy) {
+      this.#stats.busyRejections += 1
+      return BUSY_STOP
+    }
+    const stoppedAt = this.#takeNow(null)
+    this.#stopBeganAt = stoppedAt
+    this.stop()
+    return Object.freeze({ status: 'stopping' as const, stoppedAt })
+  }
+
+  settleForStop(): DominoRuntimeStopSettle {
+    const result = { written: 0, notWritten: 0, unknown: 0, faulted: 0, busy: false }
+    if (!this.#stopped || this.#persistence === null) return result
+    if (this.#busy) {
+      result.busy = true
+      return result
+    }
+    for (const entry of [...this.#matches.values()]) {
+      if (entry.persist.unconfirmed === null || (entry.lifecycle !== 'active' && entry.lifecycle !== 'starting')) continue
+      const pending: Pending[] = []
+      this.#busy = true
+      try {
+        // Само проверка на вече започнат запис: без планиране на повторения (runtime е спрян) и без компенсация на времето.
+        const outcome = this.#resolveUnconfirmed(entry, pending, 'system')
+        if (outcome === 'written') result.written += 1
+        else if (outcome === 'not-written') result.notWritten += 1
+        else if (outcome === 'unknown') result.unknown += 1
+        else result.faulted += 1
+      } finally {
+        this.#endCritical(pending)
+      }
+    }
+    return result
+  }
+
+  getStopManifest(): readonly DominoRuntimeStopEntry[] {
+    if (this.#persistence === null) return Object.freeze([])
+    const out: DominoRuntimeStopEntry[] = []
+    for (const entry of this.#matches.values()) {
+      if (entry.lifecycle !== 'active' && entry.lifecycle !== 'starting') continue
+      const blockedSince = entry.persist.blockedSince
+      const persistence = entry.persist.unconfirmed !== null ? 'unconfirmed' : blockedSince !== null ? 'blocked' : 'clean'
+      out.push(Object.freeze({ matchId: entry.matchId, instance: entry.instance, revision: entry.revision, persistence, freezeAt: blockedSince, lifecycle: entry.lifecycle }))
+    }
+    out.sort((a, b) => (a.matchId < b.matchId ? -1 : a.matchId > b.matchId ? 1 : 0))
+    return Object.freeze(out)
   }
 
   getStats(): DominoRuntimeStats {
