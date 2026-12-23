@@ -294,6 +294,10 @@ export function handleConnectedServerMessage(
   window.setTimeout(onServerStateResolved, 0)
 }
 
+// Лендинг страницата е извън блока, в който живее `lobby`: след затварянето ѝ (бутон „Играй Белот Сега“) контролерът
+// на лобито преценява наново задължителния прозорец за активна Свара (задава се по-долу, където `lobby` вече съществува).
+let onLandingOverlayDismissed: (() => void) | null = null
+
 if (isMatchEndedPreviewRequest()) {
   const renderPreview = (): void => {
     renderMatchEndedPreview(rootElement)
@@ -9600,6 +9604,7 @@ function showModerationForcedExitPopup(input: {
 function removeLandingOverlay(): void {
   document.getElementById('pwa-landing-overlay')?.remove()
   document.body.style.overflow = ''
+  lobby.syncSvaraMandatoryReturn()
 }
 
 function playPlayerSeatFillSound(): void {
@@ -11481,6 +11486,7 @@ const _VALID_PATHS = new Set([
   '/reset-password',
   '/verify-registration',
 ])
+onLandingOverlayDismissed = () => lobby.syncSvaraMandatoryReturn()
 if (!isStripePaymentReturn && !isRunningAsStandalone() && !_VALID_PATHS.has(_initialPath)) {
   showLandingOverlay()
 }
@@ -12945,6 +12951,8 @@ function showLandingOverlay(): void {
     setTimeout(() => {
       overlay.remove()
       history.replaceState(null, '', '/lobby')
+      // Пазеният сървърен факт за активна Свара се показва веднага след влизане в лобито (не върху лендинга).
+      onLandingOverlayDismissed?.()
     }, 360)
   }
 

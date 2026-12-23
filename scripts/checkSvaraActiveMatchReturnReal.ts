@@ -6,6 +6,9 @@
  *  [2] отваряне от друго устройство (втори таб със същата сесия) → същият прозорец → играта
  *  [3] прекъсване на връзката, докато прозорецът е показан → прозорецът остава; след връщане — играта
  *  [4] преходна грешка `unauthenticated` по време на възстановяването НЕ отхвърля мача (изгледът остава, синхронизира се)
+ *  [7] лендинг страница: прозорецът не се показва върху нея, нищо от играта не е зад нея, след „Играй Белот Сега“ се показва
+ *      веднага в лобито, а „Върни се в играта“ отваря действителния игрови изглед
+ *  [8] мачът е приключил за профила (реално напускане), докато лендингът е на екрана → след влизане в лобито няма остарял прозорец
  *  [5] заместен от бот: едно „Върни се“ стига — ботът довършва само планирания ход и не поема отново
  *  [6] на следващия си ход върнатият получава пълното време (не е веднага под бота)
  *
@@ -35,7 +38,7 @@ if (!process.argv.includes('--skip-build')) {
 }
 
 const INIT_SCRIPT = `globalThis.__name = (t) => t;
-const W = { sockets: [], injectAfterConnected: null };
+const W = { sockets: [], injectAfterConnected: null, deliverers: [] };
 globalThis.__w = W;
 const Native = WebSocket;
 globalThis.WebSocket = new Proxy(Native, { construct(target, args) {
@@ -44,6 +47,7 @@ globalThis.WebSocket = new Proxy(Native, { construct(target, args) {
   socket.addEventListener = (type, listener, options) => listen(type, type !== 'message' ? listener : (event) => {
     const deliver = (ev) => typeof listener === 'function' ? listener.call(socket, ev) : listener.handleEvent(ev);
     let frame = null; try { frame = JSON.parse(event.data); } catch {}
+    if (type === 'message') W.deliverers.push(deliver);
     deliver(event);
     if (frame && frame.type === 'connected' && W.injectAfterConnected) {
       const fake = W.injectAfterConnected; W.injectAfterConnected = null;
@@ -52,6 +56,7 @@ globalThis.WebSocket = new Proxy(Native, { construct(target, args) {
   }, options);
   return socket;
 } });
+globalThis.__deliverFake = (fake) => { const d = W.deliverers[W.deliverers.length - 1]; if (d) d(new MessageEvent('message', { data: JSON.stringify(fake) })); return !!d; };
 globalThis.__liveOpen = () => W.sockets.filter((s) => s.readyState === 1).length;
 globalThis.__closeLive = () => { for (const s of W.sockets) if (s.readyState === 1) s.close(); };
 try { localStorage.setItem('pika-consent-v2', JSON.stringify({ version: 2, necessary: true, analytics: false, marketing: false, updatedAt: new Date().toISOString() })) } catch {}`
@@ -113,6 +118,19 @@ const turnOwner = (matchId: string): string | null => {
   return (round?.kind === 'ordinary' || round?.kind === 'svara') && !round.dealing ? round.betting?.toAct ?? null : null
 }
 const visible = (p: Peer, selector: string) => p.page.evaluate((s) => { const el = document.querySelector(s); return !!el && (el as HTMLElement).getClientRects().length > 0 }, selector)
+const LANDING = '#pwa-landing-overlay'
+/** Отваря адреса „/“ (лендинг страница), изчаква свързването и сървърния snapshot на мача (без да затваря лендинга). */
+async function openLanding(p: Peer): Promise<void> {
+  await p.page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
+  await wait('landing shown', () => visible(p, LANDING), 15_000)
+  await wait('socket connected', async () => await liveOpen(p) === 1, 15_000)
+  await pause(3_000) // snapshot-ът на участника пристига при свързването
+}
+/** „Играй Белот Сега“ — лендингът се затваря и лобито остава. */
+async function enterLobby(p: Peer): Promise<void> {
+  await p.page.evaluate("document.getElementById('pwa-install-btn').click()")
+  await wait('landing gone', async () => !(await visible(p, LANDING)), 5_000)
+}
 const liveOpen = (p: Peer) => p.page.evaluate('__liveOpen()') as Promise<number>
 
 const A = await peer('a'), B = await peer('b')
@@ -129,7 +147,8 @@ try {
   await pause(6_000) // раздаването
 
   await check('[1] презареждане извън играта → задължителен прозорец → „Върни се в играта“ отваря играта', async () => {
-    await A.page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
+    await openLanding(A)
+    await enterLobby(A)
     await wait('mandatory window shown', () => visible(A, OVERLAY), 15_000)
     const text = await A.page.locator(OVERLAY).innerText()
     assert(text.includes('В момента се играе игра с този профил'), text)
@@ -142,8 +161,9 @@ try {
   await check('[2] отваряне от друго устройство (нов таб със същата сесия) → същият прозорец → играта', async () => {
     const other = await A.context.newPage()
     other.on('pageerror', (e) => A.errors.push(e.message))
-    await other.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
     const holder: Peer = { ...A, page: other }
+    await openLanding(holder)
+    await enterLobby(holder)
     await wait('mandatory window on the new device', () => visible(holder, OVERLAY), 15_000)
     await other.click('[data-svara-active-match-return="1"]')
     await wait('game opened on the new device', () => visible(holder, GAME), 15_000)
@@ -152,7 +172,8 @@ try {
   })
 
   await check('[3] прекъсване на връзката, докато прозорецът е показан → остава; връщането отваря играта', async () => {
-    await A.page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
+    await openLanding(A)
+    await enterLobby(A)
     await wait('mandatory window shown', () => visible(A, OVERLAY), 15_000)
     const before = await A.page.evaluate('__w.sockets.length') as number
     await A.page.evaluate('__closeLive()')
@@ -174,6 +195,20 @@ try {
     assert.equal(await visible(A, OVERLAY), false)
     // Реалното потвърждение от сървъра идва по същата връзка.
     await wait('client confirmed by the server', async () => /rev \d+/.test(await A.page.evaluate(`document.querySelector('${GAME}')?.textContent ?? ''`) as string), 15_000)
+  })
+
+  await check('[7] лендинг: без прозорец и без игра зад него; след „Играй Белот Сега“ — веднага в лобито; „Върни се“ отваря играта', async () => {
+    await openLanding(A)
+    assert.equal(await visible(A, OVERLAY), false, 'the mandatory window must not appear over the landing page')
+    assert.equal(await A.page.evaluate(`document.querySelector('${GAME}') === null`), true, 'no game view may be mounted behind the landing page')
+    await enterLobby(A)
+    await wait('window shown right after entering the lobby', () => visible(A, OVERLAY), 5_000)
+    assert.equal(await visible(A, GAME), false)
+    assert.equal(new URL(A.page.url()).pathname, '/lobby')
+    await A.page.click('[data-svara-active-match-return="1"]')
+    await wait('the real game view opened', async () => await visible(A, GAME) && !(await visible(A, OVERLAY)), 15_000)
+    assert.equal(await visible(A, LANDING), false)
+    assert.equal(new URL(A.page.url()).pathname, '/games/svara')
   })
 
   await check('[5][6] заместен от бот: едно „Върни се“ стига; ботът довършва само хода; на следващия си ход човекът има пълното време', async () => {
@@ -198,6 +233,15 @@ try {
     await wait('the next turn of the returned player', () => turnOwner(matchId) === X.id && !stateOf(matchId).botControlled.includes(X.id), 40_000)
     await pause(2_500)
     if (turnOwner(matchId) === X.id) assert.equal(stateOf(matchId).botControlled.includes(X.id), false, 'a returned player must have the full time on the next turn')
+  })
+
+  await check('[8] напуснат мач (потвърдено от сървъра) → след лендинга няма остарял прозорец', async () => {
+    await A.page.evaluate(`(() => { const s = __w.sockets.filter((x) => x.readyState === 1).pop(); s.send(JSON.stringify({ type: 'leave_svara_table', matchId: '${matchId}', requestId: crypto.randomUUID() })) })()`)
+    await pause(3_000) // сървърът обработва напускането
+    await openLanding(A)
+    await enterLobby(A)
+    await pause(2_000)
+    assert.equal(await visible(A, OVERLAY), false, 'no stale window after the profile left the match')
   })
 
   await check('[K0] без грешки в страниците', async () => {

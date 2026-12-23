@@ -1846,6 +1846,8 @@ export type LobbyFlowController = {
   }
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
+  /** Повторна преценка на задължителния прозорец за активна Свара (след затваряне на лендинг страницата). */
+  syncSvaraMandatoryReturn: () => void
   /** Диагностика `[svara-recovery]` на прекъсването/възстановяването (main.ts: причина за прекъсване, нов socket). */
   noteSvaraRecovery: (event: SvaraRecoveryEvent, detail?: Record<string, string | number | boolean | null>) => void
   /** Пълният списък на „Свара“ (през режима на абонамента — Етап 6Б6Б). */
@@ -4364,6 +4366,9 @@ export function createLobbyFlowController(
   function syncSvaraMandatoryReturn(): void {
     // Излязъл профил: сървърният факт е за друг профил и не се пренася към следващия влязъл.
     if ((options.getAuthSession?.() ?? null) === null) { clearSvaraMandatoryReturn(); return }
+    // Лендинг страницата (преди влизане в лобито) не е място за този прозорец: сървърният факт се пази
+    // (`_svaraMandatoryMatchId`), а прозорецът се показва веднага след затварянето ѝ — main.ts вика този метод оттам.
+    if (document.getElementById('pwa-landing-overlay') !== null) { removeSvaraMandatoryReturn(); return }
     const blocked = _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
     // Играчът вече е на екрана „Свара“ или друга игра има предимство (Белот/Човече) — няма какво да се налага.
     if (_svaraMandatoryMatchId === null || state.currentScreen === 'svara' || blocked) {
@@ -27513,6 +27518,7 @@ export function createLobbyFlowController(
     handleServerMessage,
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
+    syncSvaraMandatoryReturn,
     noteSvaraRecovery: (event, detail) => _svaraRecoveryDiag.record(event, detail),
     requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
