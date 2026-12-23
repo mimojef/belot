@@ -25,6 +25,8 @@ export {
   type DominoRuntimeOptions,
   type DominoRuntimeRejectionReason,
   type DominoRuntimeResultDelivery,
+  type DominoRuntimeRestoreRequest,
+  type DominoRuntimeRestoreResult,
   type DominoRuntimeStartRejection,
   type DominoRuntimeStartRequest,
   type DominoRuntimeStartResult,

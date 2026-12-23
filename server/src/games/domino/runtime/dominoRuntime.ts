@@ -10,11 +10,11 @@
 import { DominoRuntimeError, createDominoRuntimeWithDependencies, type DominoRuntime, type DominoRuntimeOptions } from './dominoRuntimeCore.js'
 import { createDominoMonotonicClock, createNodeDominoScheduler } from './dominoRuntimeTime.js'
 
-const PRODUCT_OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence']
+const PRODUCT_OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence', 'admission']
 
 /**
  * Runtime с продукционните зависимости. Настройки: границите (`limits`, по избор), получателят на уведомленията (`onNotification`, задължителен) и трайният
- * запис (`persistence`, по избор — Етап 4В).
+ * запис (`persistence`, по избор — Етап 4В) и startup barrier (`admission: 'closed'` — нови мачове и команди към непознат мач се отказват, докато възстановяването при старт не го отвори; Етап 4Г).
  */
 export function createDominoRuntime(options: DominoRuntimeOptions): DominoRuntime {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) throw new DominoRuntimeError('invalid-config', 'options: expected an object')

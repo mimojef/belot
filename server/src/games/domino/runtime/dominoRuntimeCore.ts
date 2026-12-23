@@ -51,6 +51,7 @@ import {
   cloneDominoMatchState,
   createCryptoDominoRandomSource,
   createDominoMatchView,
+  findDominoMatchViolations,
   getDominoNextDueAction,
   getDominoPlayerStatus,
   isDominoTurnSeconds,
@@ -176,6 +177,11 @@ export type DominoRuntimeNotification =
   /** Старт с неясен COMMIT (`startMatch` върна 'unconfirmed'), който се оказа НЕЗАПИСАН: мачът не е започнал (нищо не е записано; ефектите са върнати). */
   | { kind: 'match-start-failed'; matchId: string; instance: number }
   /**
+   * Мач, възстановен от трайното хранилище при старт (Етап 4Г): състоянието (с компенсиран престой) е вече записано с ревизия +1 и регистрирано; има
+   * точно един игрови таймер. Интеграцията взема пълния изглед с `getDelivery` (с `resync`), а не събития.
+   */
+  | { kind: 'match-recovered'; matchId: string; instance: number; revision: number; seats: readonly string[] }
+  /**
    * Окончателният изход на клиентска команда, чийто запис е имал неясен COMMIT (`submitClientCommand` върна `pending`): 'accepted' — кандидатът се оказа
    * записан и е приет ТОЧНО веднъж (преди това идва `match-updated`; изгледът е `resync`); 'rejected' — доказано е незаписан, командата НЕ се изпълнява
    * по-късно (нов опит изисква ново действие на играча). При повреда на мача (`match-faulted`) изходът е неясен до възстановяването при старт.
@@ -228,6 +234,11 @@ export type DominoRuntimeOptions = {
   onNotification?: DominoRuntimeListener
   /** Трайният запис (Етап 4В). Без него runtime е само в паметта (поведението на Етап 3Ж). */
   persistence?: DominoRuntimePersistence
+  /**
+   * Startup barrier (Етап 4Г): 'closed' — runtime не приема нови мачове (`module-not-ready`), а команда към непознат мач е отказана с
+   * `module-not-ready`, докато възстановяването при старт не го отвори (`openAdmission`). По подразбиране 'open' (поведението от Етап 4В).
+   */
+  admission?: 'open' | 'closed'
 }
 
 /** График на неблокиращите повторни опити при повторяема грешка на базата (същият като `DOMINO_STORE_RETRY_DELAYS_MS` на store-а; тестът ги сравнява). */
@@ -245,6 +256,8 @@ export type DominoRuntimeRejectionReason =
   | 'overloaded'
   /** Трайният запис не е възможен сега (BUSY, неясен COMMIT, блокиран мач): нищо не е приложено от тази команда; повторението е безопасно. */
   | 'server-unavailable'
+  /** Startup barrier (Етап 4Г): възстановяването при старт още не е приключило — команда към мач, който още не е възстановен. */
+  | 'module-not-ready'
 
 /**
  * Резултатът от клиентска команда: само статус и причина — без съобщения, грешки или вътрешно състояние.
@@ -286,6 +299,8 @@ export type DominoRuntimeStartRejection =
   | 'table-already-started'
   /** Ефект на старта (напр. удръжка) е отказан: нищо не е записано. */
   | 'start-refused'
+  /** Startup barrier (Етап 4Г): възстановяването при старт още не е приключило. */
+  | 'module-not-ready'
 
 export type DominoRuntimeStartResult =
   | { status: 'started'; matchId: string; instance: number; revision: number; seats: readonly string[] }
@@ -295,6 +310,16 @@ export type DominoRuntimeStartResult =
    */
   | { status: 'unconfirmed'; matchId: string; instance: number; seats: readonly string[] }
   | { status: 'rejected'; reason: DominoRuntimeStartRejection; profileIds?: readonly string[] }
+
+/**
+ * Заявка за регистрация на мач, възстановен от трайното хранилище (Етап 4Г). `state` е СЛЕД компенсацията на престоя и вече е записано трайно с
+ * `revision` (прочетената ревизия + 1): runtime само го регистрира — не го записва, не го променя, не тегли случайност и не разбърква наново.
+ */
+export type DominoRuntimeRestoreRequest = { matchId: string; revision: number; state: DominoMatchState }
+
+export type DominoRuntimeRestoreResult =
+  | { status: 'restored'; matchId: string; instance: number; revision: number }
+  | { status: 'rejected'; reason: 'invalid-request' | 'duplicate-match' | 'not-in-progress' | 'runtime-stopped' | 'runtime-busy' | 'runtime-error' }
 
 /** Отговорът на потвърждението за предаден резултат. */
 export type DominoRuntimeAcknowledgeResult =
@@ -424,6 +449,8 @@ export type DominoRuntimeStats = {
   staleRetryCallbacks: number
   /** Събуждания на блокирани мачове след първия доказан успешен запис (ускоряване на възстановяването — виж раздел 29). */
   persistWakeups: number
+  /** Мачове, регистрирани от възстановяването при старт (Етап 4Г). */
+  restored: number
   retryTimers: number
   blockedMatches: number
   unconfirmedMatches: number
@@ -433,6 +460,18 @@ export type DominoRuntimeStats = {
 export interface DominoRuntime {
   /** Стартира мач с реалните участници (2 или 4). Местата се разбъркват криптографски; дублиран активен `matchId` се отказва. */
   startMatch(request: unknown): DominoRuntimeStartResult
+  /**
+   * Регистрация на мач, възстановен от хранилището (Етап 4Г): валидира състоянието, регистрира мача с ТОЧНО един игрови таймер и публикува
+   * 'match-recovered'. Не записва, не променя състоянието и не тегли случайност. Позволена е и зад затворената бариера; не се отказва заради
+   * `maxMatches` (възстановеният мач е вече поето задължение), но приключил мач никога не се регистрира.
+   */
+  restoreMatch(request: unknown): DominoRuntimeRestoreResult
+  /** Startup barrier: затворена — нови мачове и команди към непознат мач се отказват с 'module-not-ready'. Идемпотентно; не засяга регистрираните мачове. */
+  closeAdmission(): void
+  openAdmission(): void
+  readonly admission: 'open' | 'closed'
+  /** Довереното монотонно време на runtime (същият часовник като на игровите срокове) — за възстановяването при старт. */
+  trustedNow(): number
   /**
    * КЛИЕНТСКИ вход: `actorId` е довереният идентификатор от автентикираната сесия (никога от данните); `command` е недоверен вход
    * (`place`, `draw`, `leave`, `resume` с `matchId`). Системни команди, време, стратегия и случайност не се приемат.
@@ -568,7 +607,7 @@ type TransactResult = DominoRuntimeCommandResult | typeof PERSIST_FAILED
 
 const PUBLIC_AUDIENCE = 'public'
 const START_KEYS: readonly string[] = ['matchId', 'playerIds', 'turnSeconds', 'targetScore', 'table', 'effects']
-const OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence']
+const OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence', 'admission']
 const DEPENDENCY_KEYS: readonly string[] = ['clock', 'scheduler', 'random', 'seedSource', 'seatRandom', 'botStrategy', 'workClock']
 const SCHEDULER_FAILURE = 'scheduler-failure'
 
@@ -664,6 +703,28 @@ function readStartRequest(request: unknown): { matchId: string; playerIds: unkno
   }
 }
 
+function restoreRejected<R extends Extract<DominoRuntimeRestoreResult, { status: 'rejected' }>['reason']>(reason: R): { status: 'rejected'; reason: R } {
+  return Object.freeze({ status: 'rejected' as const, reason })
+}
+
+/** Заявка за възстановяване: обикновен обект със състоянието на двигателя, проверено с валидатора на двигателя; иначе null. */
+function readRestoreRequest(request: unknown): DominoRuntimeRestoreRequest | null {
+  try {
+    if (typeof request !== 'object' || request === null || Array.isArray(request)) return null
+    const proto: unknown = Object.getPrototypeOf(request)
+    if (proto !== Object.prototype && proto !== null) return null
+    const record = request as Record<string, unknown>
+    if (Object.keys(record).some((key) => key !== 'matchId' && key !== 'revision' && key !== 'state')) return null
+    const { matchId, revision, state } = record
+    if (!isId(matchId) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return null
+    if (typeof state !== 'object' || state === null || (state as { matchId?: unknown }).matchId !== matchId) return null
+    if (findDominoMatchViolations(state as DominoMatchState).length > 0) return null
+    return { matchId, revision, state: cloneDominoMatchState(state as DominoMatchState) }
+  } catch {
+    return null
+  }
+}
+
 /** Данните на масата: обикновен обект с позволените полета; създателят е участник. Иначе null (store-ът проверява и всичко останало). */
 function readTableInput(table: unknown, playerIds: readonly unknown[]): DominoRuntimeTableInput | null {
   try {
@@ -717,6 +778,8 @@ class DominoMatchRuntime implements DominoRuntime {
   readonly #listener: DominoRuntimeListener | undefined
   readonly #persistence: DominoRuntimePersistence | null
   readonly #workClock: () => number
+  /** Startup barrier (Етап 4Г): false — нови мачове и команди към непознат мач се отказват с 'module-not-ready'. */
+  #admissionOpen = true
   readonly #matches = new Map<string, MatchEntry>()
   /** Броят на мачовете по категория (поддържа се при всяка промяна — без обхождане при старт). */
   readonly #counts: Record<Category, number> = { active: 0, confirmed: 0, undelivered: 0, faulted: 0 }
@@ -760,7 +823,7 @@ class DominoMatchRuntime implements DominoRuntime {
     persistWrites: 0, persistWriteMs: 0, persistMaxWriteMs: 0, persistWritesOverBudget: 0, persistCommitted: 0, persistNotWritten: 0, persistUnknown: 0,
     persistResolvedWritten: 0, persistResolvedNotWritten: 0, persistResolveUnknown: 0, persistRetries: 0, persistRetryDeferrals: 0,
     persistClientBudgetRejections: 0, persistSystemBudgetDeferrals: 0, persistMaxTurnMs: 0, persistTurnOverruns: 0, persistRefusals: 0,
-    compensations: 0, compensatedMs: 0, persistFaults: 0, staleRetryCallbacks: 0, persistWakeups: 0,
+    compensations: 0, compensatedMs: 0, persistFaults: 0, staleRetryCallbacks: 0, persistWakeups: 0, restored: 0,
   }
 
   constructor(dependencies: DominoRuntimeDependencies, options: DominoRuntimeOptions) {
@@ -776,7 +839,7 @@ class DominoMatchRuntime implements DominoRuntime {
     }
     if (dependencies.botStrategy !== undefined && typeof dependencies.botStrategy !== 'function') throw new DominoRuntimeError('invalid-config', 'dependencies.botStrategy: expected a function')
     if (dependencies.workClock !== undefined && typeof dependencies.workClock !== 'function') throw new DominoRuntimeError('invalid-config', 'dependencies.workClock: expected a function')
-    if (typeof options !== 'object' || options === null || Object.keys(options).some((key) => !OPTION_KEYS.includes(key))) throw new DominoRuntimeError('invalid-config', 'options: only limits, onNotification and persistence are accepted')
+    if (typeof options !== 'object' || options === null || Object.keys(options).some((key) => !OPTION_KEYS.includes(key))) throw new DominoRuntimeError('invalid-config', 'options: only limits, onNotification, persistence and admission are accepted')
     const persistence = options.persistence
     if (persistence !== undefined) {
       const record = persistence as unknown as Record<string, unknown>
@@ -793,12 +856,78 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#botStrategy = dependencies.botStrategy
     this.#limits = readLimits(options.limits)
     this.#listener = options.onNotification
+    if (options.admission !== undefined && options.admission !== 'open' && options.admission !== 'closed') throw new DominoRuntimeError('invalid-config', 'options.admission: expected open or closed')
+    this.#admissionOpen = options.admission !== 'closed'
     this.#persistence = options.persistence ?? null
     this.#workClock = dependencies.workClock ?? ((): number => performance.now())
   }
 
   get stopped(): boolean {
     return this.#stopped
+  }
+
+  // ── Startup barrier и възстановяване при старт (Етап 4Г) ──
+
+  get admission(): 'open' | 'closed' {
+    return this.#admissionOpen ? 'open' : 'closed'
+  }
+
+  closeAdmission(): void {
+    this.#admissionOpen = false
+  }
+
+  openAdmission(): void {
+    this.#admissionOpen = true
+  }
+
+  trustedNow(): number {
+    return this.#takeNow(null)
+  }
+
+  restoreMatch(request: unknown): DominoRuntimeRestoreResult {
+    if (this.#stopped) return restoreRejected('runtime-stopped')
+    if (this.#busy) {
+      this.#stats.busyRejections += 1
+      return restoreRejected('runtime-busy')
+    }
+    this.#recoverScheduling()
+    const parsed = readRestoreRequest(request)
+    if (parsed === null) return restoreRejected('invalid-request')
+    if (this.#matches.has(parsed.matchId)) return restoreRejected('duplicate-match')
+    const state = parsed.state
+    if (state.phase === 'finished') return restoreRejected('not-in-progress') // приключил мач никога не се стартира отново
+    const pending: Pending[] = []
+    this.#busy = true
+    try {
+      const due = getDominoNextDueAction(state)
+      if (due === null) return restoreRejected('invalid-request')
+      const instance = this.#nextInstance + 1
+      const publicDelivery = this.#buildDelivery(parsed.matchId, state, [], null, parsed.revision, parsed.revision - 1, true)
+      const entry: MatchEntry = {
+        matchId: parsed.matchId, instance, state, revision: parsed.revision, prevRevision: parsed.revision - 1, lifecycle: 'active', lastEvents: [],
+        cache: new Map([[PUBLIC_AUDIENCE, publicDelivery]]), timer: null, releaseTimer: null, result: null, finishNotified: false, delivery: null,
+        faultCode: null, turnClientCount: 0, resync: true, persist: { blockedSince: null, attempts: 0, retry: null, unconfirmed: null, replay: null },
+      }
+      const now = this.#takeNow(entry)
+      // Точно един игрови таймер, ПРЕДИ регистрацията: ако scheduler-ът откаже, в паметта не остава мач без срок.
+      try {
+        this.#armTimer(entry, due, now)
+      } catch {
+        this.#stats.schedulerErrors += 1
+        return restoreRejected('runtime-error')
+      }
+      this.#nextInstance = instance
+      this.#matches.set(entry.matchId, entry)
+      this.#counts.active += 1
+      this.#stats.restored += 1
+      const seats = Object.freeze([...state.playerOrder])
+      pending.push({ entry, notification: Object.freeze({ kind: 'match-recovered', matchId: entry.matchId, instance, revision: entry.revision, seats }) })
+      return Object.freeze({ status: 'restored' as const, matchId: entry.matchId, instance, revision: entry.revision })
+    } catch {
+      return restoreRejected('runtime-error')
+    } finally {
+      this.#endCritical(pending)
+    }
   }
 
   // ── Старт ──
@@ -810,6 +939,7 @@ class DominoMatchRuntime implements DominoRuntime {
       return rejected('runtime-busy')
     }
     this.#recoverScheduling()
+    if (!this.#admissionOpen) return rejected('module-not-ready') // startup barrier (Етап 4Г): нови мачове чакат възстановяването
     const parsed = readStartRequest(request)
     if (parsed === null) return rejected('invalid-request')
     if (this.#matches.has(parsed.matchId)) return rejected('duplicate-match')
@@ -989,7 +1119,7 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#recoverScheduling()
     if (!isId(matchId) || !isId(actorId)) return rejected('invalid-request')
     const entry = this.#matches.get(matchId)
-    if (entry === undefined) return rejected('unknown-match')
+    if (entry === undefined) return rejected(this.#admissionOpen ? 'unknown-match' : 'module-not-ready') // още невъзстановен мач (Етап 4Г)
     if (entry.lifecycle === 'faulted') return rejected('match-unavailable')
     if (entry.lifecycle === 'finished') return rejected('match-finished')
     if (entry.lifecycle === 'starting') return rejected('server-unavailable')

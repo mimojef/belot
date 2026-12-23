@@ -121,6 +121,8 @@ export type DominoMatchStore = {
   loadMatch(matchId: string): DominoLoadResult
   /** Всички незавършени мачове — по мач (повреда на един не пречи на останалите). */
   loadActiveMatches(): DominoLoadActiveResult
+  /** Само идентификаторите на незавършените мачове по ред (евтина заявка): възстановяването при старт чете мач по мач с ограничена работа на цикъл (Етап 4Г). */
+  listActiveMatchIds(): DominoStoreRead<readonly string[]>
   getTableRecord(matchId: string): DominoStoreRead<DominoTableRecord | null>
   getMatchResult(matchId: string): DominoStoreRead<DominoStoredResult | null>
   listParticipants(matchId: string): DominoStoreRead<readonly DominoStoredParticipant[]>
@@ -888,6 +890,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     markStopped,
     loadMatch,
     loadActiveMatches,
+    listActiveMatchIds: () => read(() => rows<{ match_id: string }>("SELECT match_id FROM domino_match_snapshots WHERE match_status = 'in-progress' ORDER BY match_id").map((item) => item.match_id)),
     getTableRecord,
     getMatchResult: (matchId) => read(() => {
       const item = row<Record<string, unknown>>(`SELECT ${RESULT_COLUMNS} FROM domino_match_results WHERE match_id = ?`, matchId)

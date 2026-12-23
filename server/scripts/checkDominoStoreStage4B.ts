@@ -1649,7 +1649,7 @@ const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*
 await check('[19] изолация: store-ът ползва само двигателя, snapshot модула и общите SQLite защити; не е свързан с runtime и сървъра; без production миграция; документацията', () => {
   const storeDir = resolve(__dirname, '../src/games/domino/store')
   eq(readdirSync(storeDir).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'runtime', 'store'])
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'store'])
   const allowed = new Set(['../engine/index.js', '../persistence/index.js', '../../../db/sqliteTransactionGuard.js', '../../../db/sqliteBusyTimeout.js', '../../../diagnostics/sqliteErrorDiagnostics.js', 'node:crypto', 'node:perf_hooks', 'node:sqlite'])
   for (const file of readdirSync(storeDir)) {
     const source = readFileSync(join(storeDir, file), 'utf8')
@@ -1672,6 +1672,8 @@ await check('[19] изолация: store-ът ползва само двига�
   for (const file of walk(srcDir).filter((path) => path.endsWith('.ts'))) {
     const relative = file.slice(srcDir.length + 1).replace(/\\/g, '/')
     if (relative.startsWith('games/domino/store/')) continue
+    // Етап 4Г: възстановяването при старт е единственият допустим потребител на store-а (структурни типове и чистите правила на 4Б); runtime не го ползва.
+    if (relative.startsWith('games/domino/recovery/')) continue
     ok(!/domino\/store|\.\.\/store\/|dominoMatchStore|domino_match_snapshots/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the domino store`)
   }
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
