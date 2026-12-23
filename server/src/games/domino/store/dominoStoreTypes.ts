@@ -31,6 +31,8 @@ export type DominoStoreFailureReason =
   | 'participants-mismatch'
   | 'unconfirmed-pending'
   | 'effect-failed'
+  /** `finalizeFixedResult`: мачът няма фиксиран краен резултат (нито ред за резултат, нито приключено състояние в читав snapshot). */
+  | 'no-fixed-result'
 
 export type DominoStoreCommitted = {
   status: 'committed'
@@ -127,6 +129,9 @@ export type DominoTransitionInput = {
 
 export type DominoCancelReason = 'unrecoverable'
 
+/** Участник по места от НАДЕЖНИЯ източник (snapshot с проверена контролна сума), когато редовете на участниците не са надеждни. */
+export type DominoCancelParticipant = { profileId: string; seat: number; status: string }
+
 export type DominoCancelInput = {
   matchId: string
   reason: DominoCancelReason
@@ -134,12 +139,34 @@ export type DominoCancelInput = {
   at: number
   /** По избор: кратък код на причината за диагностика (малки букви, цифри, тире). */
   detail?: string
+  /**
+   * По избор: участниците от НАДЕЖНИЯ snapshot, когато редовете на `domino_match_players` не съвпадат с него (Етап 4Г, корекция): използват се за
+   * outbox събитието и за контекста на ефектите вместо редовете на таблицата. Освобождаването на участията е винаги върху редовете на мача.
+   */
+  participants?: readonly DominoCancelParticipant[]
   effects?: readonly DominoStoreEffect[]
 }
 
 export type DominoCancelResult =
   | { status: 'cancelled'; matchId: string; participants: readonly string[]; outboxId: number; verifiedAfterUnknown: boolean }
   | { status: 'already-cancelled'; matchId: string }
+  | DominoStoreFailed
+
+/**
+ * Затваряне на мач с ВЕЧЕ ФИКСИРАН краен резултат, който още е записан като „в ход“ (Етап 4Г, корекция): резултатът и предвиденото уреждане се ЗАПАЗВАТ,
+ * мачът се приключва, участията се освобождават; НЕ се анулира и НЕ се връщат входове. Ефектите (`effects`) се изпълняват само когато приключването
+ * трябва да бъде довършено от читавия snapshot (липсва ред за резултат), в същата транзакция.
+ */
+export type DominoFinalizeInput = {
+  matchId: string
+  /** Доверено време на операцията (за `updated_at` и outbox, когато събитието липсва). */
+  at: number
+  effects?: readonly DominoStoreEffect[]
+}
+
+export type DominoFinalizeResult =
+  | { status: 'finalized'; matchId: string; source: 'result-row' | 'snapshot'; verifiedAfterUnknown: boolean }
+  | { status: 'already-finished'; matchId: string }
   | DominoStoreFailed
 
 export type DominoUnconfirmedResolution =
@@ -159,6 +186,9 @@ export type DominoStoppedEntryStatus =
   | 'unreadable'
   | 'invalid-time'
   | 'unconfirmed-pending'
+
+/** Запис за маркера на контролираното спиране: `stoppedAt` по запис е по-ранният момент на замразяване (блокиран запис), иначе общият. */
+export type DominoMarkStoppedEntry = { matchId: string; expectedRevision: number; stoppedAt?: number }
 
 export type DominoMarkStoppedResult =
   | { status: 'done'; entries: ReadonlyArray<{ matchId: string; status: DominoStoppedEntryStatus; revision: number | null; sha256: string | null }>; verifiedAfterUnknown: boolean }

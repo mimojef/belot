@@ -37,6 +37,9 @@ import { DOMINO_STORE_REQUIRED_OBJECTS } from './dominoStoreSchema.js'
 import type {
   DominoCancelInput,
   DominoCancelResult,
+  DominoFinalizeInput,
+  DominoFinalizeResult,
+  DominoMarkStoppedEntry,
   DominoCreateMatchInput,
   DominoLoadActiveResult,
   DominoLoadResult,
@@ -116,7 +119,9 @@ export type DominoMatchStore = {
   resolveUnconfirmed(matchId: string): DominoUnconfirmedResolution
   hasUnconfirmed(matchId: string): boolean
   /** Маркер `stoppedAt` на контролирано спиране — без промяна на ревизията и `savedAt`; контролната сума се обновява атомарно. Идемпотентно. */
-  markStopped(entries: readonly { matchId: string; expectedRevision: number }[], stoppedAt: number): DominoMarkStoppedResult
+  markStopped(entries: readonly DominoMarkStoppedEntry[], stoppedAt: number): DominoMarkStoppedResult
+  /** Затваря мач с вече фиксиран краен резултат (резултатът и уреждането се запазват; без анулиране и без връщане на входове). */
+  finalizeFixedResult(input: DominoFinalizeInput, options?: DominoWriteOptions): DominoFinalizeResult
 
   loadMatch(matchId: string): DominoLoadResult
   /** Всички незавършени мачове — по мач (повреда на един не пречи на останалите). */
@@ -582,6 +587,11 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     assertOpen()
     if (!isRecord(input) || !validId(input.matchId) || input.reason !== 'unrecoverable' || typeof input.at !== 'number' || !Number.isSafeInteger(input.at) || input.at < 0) throw new DominoStoreError('invalid-argument')
     if (input.detail !== undefined && (typeof input.detail !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(input.detail))) throw new DominoStoreError('invalid-argument')
+    const override = input.participants
+    if (override !== undefined) {
+      const valid = Array.isArray(override) && override.length >= 2 && override.length <= 4 && override.every((item) => isRecord(item) && validId(item.profileId) && Number.isSafeInteger(item.seat) && (item.seat as number) >= 0 && typeof item.status === 'string' && /^[a-z][a-z-]{0,31}$/.test(item.status))
+      if (!valid || new Set(override.map((item) => item.profileId)).size !== override.length) throw new DominoStoreError('invalid-argument')
+    }
     const { matchId, at } = input
     stats.writes += 1
     if (pending.has(matchId)) return failedResult({ status: 'failed', reason: 'unconfirmed-pending', outcome: 'not-written', retryable: true })
@@ -599,7 +609,9 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       if (row('SELECT 1 AS x FROM domino_match_results WHERE match_id = ?', matchId) !== undefined) throw refusal('result-fixed')
       const readable = parseDominoMatchSnapshot(current.snapshot_json, { matchId, revision: current.revision })
       if (readable.status === 'valid' && readable.snapshot.state.phase === 'finished') throw refusal('result-fixed')
-      const participants = rows<{ profile_id: string; seat: number; status: string }>('SELECT profile_id, seat, status FROM domino_match_players WHERE match_id = ? ORDER BY seat', matchId)
+      const participants = override !== undefined
+        ? override.map((item) => ({ profile_id: item.profileId, seat: item.seat, status: item.status }))
+        : rows<{ profile_id: string; seat: number; status: string }>('SELECT profile_id, seat, status FROM domino_match_players WHERE match_id = ? ORDER BY seat', matchId)
       const initial = row<{ capacity: number }>('SELECT capacity FROM domino_match_tables WHERE match_id = ?', matchId)
       if (participants.length === 0) throw refusal('participants-mismatch')
       const changes = run("UPDATE domino_match_snapshots SET match_status = 'cancelled', cancelled_at_ms = ?, updated_at_ms = ? WHERE match_id = ? AND match_status = 'in-progress'", at, clockAt, matchId)
@@ -634,6 +646,85 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     }
   }
 
+  /**
+   * Затваряне на мач с вече фиксиран краен резултат (Етап 4Г, корекция). Идемпотентно (повторението дава `already-finished`) — затова при неясен COMMIT
+   * не се пази кандидат: проверката е по състоянието на реда. Резултатът, outbox и уреждането НИКОГА не се премахват; входове не се връщат.
+   */
+  function finalizeFixedResult(input: DominoFinalizeInput, options?: DominoWriteOptions): DominoFinalizeResult {
+    assertOpen()
+    if (!isRecord(input) || !validId(input.matchId) || typeof input.at !== 'number' || !Number.isSafeInteger(input.at) || input.at < 0) throw new DominoStoreError('invalid-argument')
+    const { matchId, at } = input
+    stats.writes += 1
+    if (pending.has(matchId)) return failedResult({ status: 'failed', reason: 'unconfirmed-pending', outcome: 'not-written', retryable: true })
+    const clockAt = clock()
+    let source: 'result-row' | 'snapshot' = 'result-row'
+    let already = false
+    const exec = execute('domino.finalizeFixedResult', options, () => {
+      const current = row<StoredSnapshotRow>(SELECT_SNAPSHOT, matchId)
+      if (current === undefined) throw refusal('match-not-found')
+      if (current.match_status === 'cancelled') throw refusal('match-closed')
+      if (current.match_status === 'finished') {
+        already = true
+        return
+      }
+      const fixed = row<Record<string, unknown>>(`SELECT ${RESULT_COLUMNS} FROM domino_match_results WHERE match_id = ?`, matchId)
+      if (fixed !== undefined) {
+        // А) Редът за резултат вече е фиксиран (неизменим): само статусът и участията се довършват; събитието за уреждане се запазва (или се записва, ако липсва).
+        source = 'result-row'
+        const changes = run("UPDATE domino_match_snapshots SET match_status = 'finished', finished_at_ms = COALESCE(finished_at_ms, ?), updated_at_ms = ? WHERE match_id = ? AND match_status = 'in-progress'", Number(fixed.finished_at_ms), clockAt, matchId)
+        if (changes !== 1) throw refusal('revision-conflict')
+        run('UPDATE domino_match_players SET commitment = 0 WHERE match_id = ?', matchId)
+        if (row('SELECT 1 AS x FROM domino_outbox WHERE idempotency_key = ?', `domino:match-finished:${matchId}`) === undefined) {
+          const players = rows<Record<string, unknown>>(`SELECT ${PLAYER_COLUMNS} FROM domino_match_players WHERE match_id = ? ORDER BY seat`, matchId)
+          const payload = JSON.stringify({
+            v: 1, event: 'match-finished', matchId, revision: Number(fixed.final_revision), finishedAt: Number(fixed.finished_at_ms), winnerId: String(fixed.winner_profile_id), reason: fixed.reason,
+            winnerControlledByBot: Number(fixed.winner_controlled_by_bot) === 1, initialPlayerCount: Number(fixed.initial_player_count),
+            participants: players.map((item) => ({ profileId: String(item.profile_id), seat: Number(item.seat), status: item.status, score: item.final_score === null ? null : Number(item.final_score) })),
+          })
+          run("INSERT INTO domino_outbox (match_id, event_type, idempotency_key, payload_json, created_at_ms) VALUES (?, 'match-finished', ?, ?, ?)", matchId, `domino:match-finished:${matchId}`, payload, at)
+        }
+        return
+      }
+      // Б) Няма ред за резултат, но читавият snapshot е приключен: довършване на приключването със същия път като при обикновен край (резултат, участници, outbox, ефекти).
+      source = 'snapshot'
+      const parsed = sha256Hex(current.snapshot_json) === current.snapshot_sha256 ? parseDominoMatchSnapshot(current.snapshot_json, { matchId, revision: current.revision }) : null
+      if (parsed === null || parsed.status !== 'valid' || parsed.snapshot.state.phase !== 'finished' || parsed.snapshot.state.result === null) throw refusal('no-fixed-result')
+      const state = parsed.snapshot.state
+      const stored = rows<{ profile_id: string }>('SELECT profile_id FROM domino_match_players WHERE match_id = ?', matchId)
+      const players = playersOf(state)
+      if (stored.length !== players.length || players.some((player) => !stored.some((item) => item.profile_id === player.profileId))) throw refusal('participants-mismatch')
+      const changes = run("UPDATE domino_match_snapshots SET match_status = 'finished', finished_at_ms = ?, updated_at_ms = ? WHERE match_id = ? AND match_status = 'in-progress'", state.updatedAt, clockAt, matchId)
+      if (changes !== 1) throw refusal('revision-conflict')
+      recordFinish(state, current.revision, at)
+      runEffects(input.effects, { kind: 'finish', matchId, revision: current.revision, participants: state.playerOrder, result: state.result, at: state.updatedAt })
+    })
+    switch (exec.status) {
+      case 'committed':
+        stats.committed += 1
+        return already ? { status: 'already-finished', matchId } : { status: 'finalized', matchId, source, verifiedAfterUnknown: false }
+      case 'refused':
+      case 'failed': return failedResult(exec.failed)
+      case 'unknown': {
+        // Идемпотентна операция: проверка по състоянието на реда (приключен със запис за резултат) — иначе повторение.
+        stats.unknownCommits += 1
+        try {
+          const current = row<{ match_status: string }>('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?', matchId)
+          if (current?.match_status === 'finished' && row('SELECT 1 AS x FROM domino_match_results WHERE match_id = ?', matchId) !== undefined) {
+            stats.verifiedWritten += 1
+            stats.committed += 1
+            return { status: 'finalized', matchId, source, verifiedAfterUnknown: true }
+          }
+          if (current?.match_status === 'in-progress') {
+            stats.verifiedNotWritten += 1
+            return failedResult(failedFromError(exec.error, 'not-written'))
+          }
+        } catch { /* непроверимо */ }
+        stats.verifiedUnknown += 1
+        return failedResult(failedFromError(exec.error, 'unknown'))
+      }
+    }
+  }
+
   function resolveUnconfirmed(matchId: string): DominoUnconfirmedResolution {
     assertOpen()
     const entry = pending.get(matchId)
@@ -660,7 +751,9 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     for (const entry of entries) {
       const revision: unknown = isRecord(entry) ? entry.expectedRevision : undefined
       if (!isRecord(entry) || !validId(entry.matchId) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) throw new DominoStoreError('invalid-argument')
+      if (entry.stoppedAt !== undefined && (typeof entry.stoppedAt !== 'number' || !Number.isSafeInteger(entry.stoppedAt) || entry.stoppedAt < 0)) throw new DominoStoreError('invalid-argument')
     }
+    const atOf = (entry: DominoMarkStoppedEntry): number => entry.stoppedAt ?? stoppedAt
     stats.writes += 1
     const clockAt = clock()
     type Entry = { matchId: string; status: DominoStoppedEntryStatus; revision: number | null; sha256: string | null }
@@ -677,9 +770,10 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         if (parsed === null || parsed.status !== 'valid') { out.push({ ...base, status: 'unreadable' }); continue }
         const snapshot = parsed.snapshot
         // Идемпотентност: вече записан по-късен (или същият) маркер не се понижава и не е грешка.
-        if (snapshot.stoppedAt !== null && snapshot.stoppedAt >= stoppedAt) { out.push({ ...base, status: 'already-marked', revision: current.revision, sha256: current.snapshot_sha256 }); continue }
-        if (stoppedAt < snapshot.savedAt) { out.push({ ...base, status: 'invalid-time' }); continue }
-        const text = serializeDominoMatchSnapshot({ revision: snapshot.revision, savedAt: snapshot.savedAt, stoppedAt, state: snapshot.state })
+        const markAt = atOf(entry)
+        if (snapshot.stoppedAt !== null && snapshot.stoppedAt >= markAt) { out.push({ ...base, status: 'already-marked', revision: current.revision, sha256: current.snapshot_sha256 }); continue }
+        if (markAt < snapshot.savedAt) { out.push({ ...base, status: 'invalid-time' }); continue }
+        const text = serializeDominoMatchSnapshot({ revision: snapshot.revision, savedAt: snapshot.savedAt, stoppedAt: markAt, state: snapshot.state })
         const sha256 = sha256Hex(text)
         const changes = run(
           `UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, updated_at_ms = ?
@@ -707,7 +801,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
             if (current === undefined || current.match_status !== 'in-progress' || current.revision !== entry.expectedRevision) continue
             const parsed = sha256Hex(current.snapshot_json) === current.snapshot_sha256 ? parseDominoMatchSnapshot(current.snapshot_json, { matchId: entry.matchId, revision: current.revision }) : null
             if (parsed === null || parsed.status !== 'valid') continue
-            if (parsed.snapshot.stoppedAt === stoppedAt) { marked += 1; expectedEntries.push({ matchId: entry.matchId, status: 'marked', revision: current.revision, sha256: current.snapshot_sha256 }) }
+            if (parsed.snapshot.stoppedAt === atOf(entry)) { marked += 1; expectedEntries.push({ matchId: entry.matchId, status: 'marked', revision: current.revision, sha256: current.snapshot_sha256 }) }
             else missing += 1
           }
           verdict = marked > 0 && missing === 0 ? 'written' : marked === 0 ? 'not-written' : 'unknown'
@@ -888,6 +982,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     resolveUnconfirmed,
     hasUnconfirmed: (matchId) => pending.has(matchId),
     markStopped,
+    finalizeFixedResult,
     loadMatch,
     loadActiveMatches,
     listActiveMatchIds: () => read(() => rows<{ match_id: string }>("SELECT match_id FROM domino_match_snapshots WHERE match_status = 'in-progress' ORDER BY match_id").map((item) => item.match_id)),

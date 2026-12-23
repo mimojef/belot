@@ -5,43 +5,42 @@ import type { DominoRuntime } from '../runtime/index.js'
 /**
  * Готовността на модула (startup barrier). Докато не е `ready`, runtime не приема нови мачове (`module-not-ready`), а команда към още
  * невъзстановен мач е отказана. `failed` и `disabled` са fail-closed: бариерата остава затворена. Състоянието НЕ е „готов“, докато има мач,
- * чието възстановяване се повтаря заради временна недостъпност на базата — такъв мач не се анулира, не се пропуска и не се приема за готов.
+ * чието възстановяване се повтаря заради временна недостъпност на базата или неясен COMMIT — такъв мач не се анулира, не се пропуска и не се
+ * приема за готов. Мач, който не може да бъде прочетен от ТАЗИ версия на кода (`waiting`), не блокира модула и се повтаря автоматично.
  */
 export type DominoReadiness = 'initialization' | 'recovering' | 'ready' | 'failed' | 'disabled'
 
 /**
- * Състоянието на един мач във възстановяването:
- *  - queued / recovering — още се обработва (включително повторения при временна недостъпност или неясен COMMIT);
+ * Състоянието на един мач във възстановяването (всички са автоматични — няма решение за администратор):
+ *  - queued / recovering — още се обработва (включително повторения при временна недостъпност или неясен COMMIT); БЛОКИРА готовността;
  *  - recovered — изместеното състояние е записано трайно (ревизия +1) и мачът е регистриран в runtime;
- *  - cancelled — ДОКАЗАНО невъзстановим (повреден snapshot): анулиран автоматично, `match-cancelled` е в outbox, участниците са освободени;
- *  - held — не се стартира и не се анулира (по-нова версия, фиксиран резултат, несъответствие, повредена база, отказ на runtime …); участието на
- *    профилите остава (защитата срещу участие в друга игра се пази); нужно е внимание на оператор/по-нов код, НЕ автоматично решение;
- *  - missing — мач, който се споменава (напр. от активно участие), но няма ред в хранилището (различно от недостъпен мач);
- *  - closed — приключил или анулиран междувременно: не се стартира; резултатът, outbox и непоказаните резултати не се пипат.
+ *  - cancelled — ДОКАЗАНО невъзстановим незавършен мач: анулиран автоматично, `match-cancelled` е в outbox, участниците са освободени;
+ *  - waiting — мачът не може да бъде възстановен СЕГА (по-нова версия на формата, повредена база при четене, неуспешен ефект, конфликт …), но това не е
+ *    основание за анулиране: повтаря се автоматично във фонов режим (0,5 → 60 s) и НЕ блокира готовността; участието на профилите остава;
+ *  - missing — мач, споменат от активно участие, но без ред в хранилището (различен от недостъпен мач);
+ *  - closed — приключил или анулиран: не се стартира; вече фиксиран краен резултат се запазва (с предвиденото уреждане), входове не се връщат.
  */
-export type DominoRecoveryMatchStatus = 'queued' | 'recovering' | 'recovered' | 'cancelled' | 'held' | 'missing' | 'closed'
+export type DominoRecoveryMatchStatus = 'queued' | 'recovering' | 'recovered' | 'cancelled' | 'waiting' | 'missing' | 'closed'
 
-export type DominoRecoveryHoldReason =
+export type DominoRecoveryWaitReason =
   | 'newer-version'
-  | 'result-fixed'
-  | 'inconsistent-table'
-  | 'inconsistent-participants'
-  | 'time-out-of-range'
-  | 'revision-conflict'
-  | 'store-refused'
   | 'database-corrupt'
+  | 'store-refused'
   | 'runtime-refused'
   | 'cancel-refused'
   | 'effects-failed'
+  | 'revision-conflict'
+  | 'time-out-of-range'
   | 'internal-error'
 
 export type DominoRecoveryMatchReport = {
   matchId: string
   status: DominoRecoveryMatchStatus
-  /** Причина за `held` / `closed` / `recovering` (последната временна грешка); иначе null. */
+  /** Причина за `waiting` / `closed` / `cancelled` / `recovering` (последната временна грешка); иначе null. */
   reason: string | null
-  /** Брой временни повторения (backoff) за този мач. */
+  /** Брой временни повторения (backoff) за този мач и фонови повторения (`waiting`). */
   attempts: number
+  waits: number
   /** Ревизията СЛЕД възстановяването (прочетената + 1) за `recovered`. */
   revision: number | null
   anchor: 'stopped-at' | 'saved-at' | null
@@ -49,6 +48,8 @@ export type DominoRecoveryMatchReport = {
   downtimeMs: number | null
   shiftMs: number | null
   clockRegressionMs: number | null
+  /** Различия между snapshot-а, участниците и масата, които са сверени от надеждния snapshot (виж dominoRecoveryReconcile.ts). */
+  reconciled: readonly string[]
   /** Участниците по места (за интеграцията при Етап 5). */
   participants: readonly string[]
   /** Данните на масата (за интеграцията при Етап 5). */
@@ -68,15 +69,16 @@ export type DominoRecoveryReport = {
   recovering: number
   recovered: number
   cancelled: number
-  held: number
+  waiting: number
   missing: number
   closed: number
   turns: number
   /** Най-дългата синхронна работа на цикъл на event loop-а (ms). */
   maxTurnWorkMs: number
   totalWorkMs: number
-  /** Временни повторения (backoff), събуждания след първия успех и неясни COMMIT на записа за възстановяване. */
+  /** Временни повторения (backoff), фонови повторения на `waiting`, събуждания след първия успех и неясни COMMIT на записа за възстановяване. */
   retries: number
+  backgroundRetries: number
   wakeups: number
   unclearCommits: number
   matches: readonly DominoRecoveryMatchReport[]
@@ -96,12 +98,17 @@ export const DOMINO_RECOVERY_LIMIT_BOUNDS: Readonly<Record<keyof DominoRecoveryL
 /** Контекстът за ефектите при анулиране (Етап 6: връщане на реално удържаните входове) — изпълняват се в САМАТА транзакция на анулирането. */
 export type DominoRecoveryCancelContext = { matchId: string; detail: string }
 
+/** Контекстът за ефектите при довършване на приключване от читав snapshot (Етап 6: предвиденото уреждане) — в САМАТА транзакция. */
+export type DominoRecoveryFinishContext = { matchId: string }
+
 export type DominoRecoveryOptions = {
   limits?: Partial<DominoRecoveryLimits>
   /** false — модулът е изключен (`disabled`): бариерата остава затворена, нищо не се чете и не се променя. */
   enabled?: boolean
-  /** Ефекти в транзакцията на автоматичното анулиране (бъдещо връщане на реално удържаните входове). Изключение → мачът се задържа, не се анулира. */
+  /** Ефекти в транзакцията на автоматичното анулиране (бъдещо връщане на реално удържаните входове). Изключение → мачът чака и се повтаря, не се анулира. */
   effectsForCancel?: (context: DominoRecoveryCancelContext) => readonly DominoStoreEffect[] | undefined
+  /** Ефекти (предвиденото уреждане) при довършване на приключване от читав snapshot без ред за резултат. Не се викат, когато резултатът вече е фиксиран. */
+  effectsForFinish?: (context: DominoRecoveryFinishContext) => readonly DominoStoreEffect[] | undefined
   /** Промяна на готовността (не хвърля към модула: изключението се пренебрегва). */
   onReadinessChange?: (readiness: DominoReadiness, report: DominoRecoveryReport) => void
 }
@@ -109,7 +116,7 @@ export type DominoRecoveryOptions = {
 /** Частта от store-а, която ползва възстановяването (структурно; `DominoMatchStore` я изпълнява). */
 export type DominoRecoveryStore = Pick<
   DominoMatchStore,
-  'listActiveMatchIds' | 'listActiveCommitments' | 'loadMatch' | 'getTableRecord' | 'listParticipants' | 'saveTransition' | 'resolveUnconfirmed' | 'cancelMatch'
+  'listActiveMatchIds' | 'listActiveCommitments' | 'loadMatch' | 'getTableRecord' | 'getMatchResult' | 'listParticipants' | 'saveTransition' | 'resolveUnconfirmed' | 'cancelMatch' | 'finalizeFixedResult'
 >
 
 /** Частта от runtime, която ползва възстановяването. */
@@ -135,7 +142,6 @@ export interface DominoRecovery {
   start(): void
   getReadiness(): DominoReadiness
   getReport(): DominoRecoveryReport
-  /** Отменя таймерите. Бариерата остава както е (затворена, ако възстановяването не е приключило). */
+  /** Отменя таймерите (включително фоновите повторения). Бариерата остава както е (затворена, ако възстановяването не е приключило). */
   stop(): void
 }
-

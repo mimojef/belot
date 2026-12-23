@@ -35,7 +35,7 @@ import { shiftDominoMatchTime } from '../src/games/domino/persistence/index.js'
 import { createDominoRuntime } from '../src/games/domino/runtime/dominoRuntime.js'
 import { createDominoRuntimeWithDependencies, type DominoRuntime, type DominoRuntimeLimits, type DominoRuntimeNotification } from '../src/games/domino/runtime/dominoRuntimeCore.js'
 import { computeDominoSnapshotSha256, createDominoMatchStore, createDominoMatchStoreForDatabase, type DominoMatchStore } from '../src/games/domino/store/dominoMatchStore.js'
-import { DOMINO_STORE_RETRY_DELAYS_MS } from '../src/games/domino/store/index.js'
+import { DOMINO_STORE_RETRY_DELAYS_MS, DOMINO_STORE_SCHEMA_SQL } from '../src/games/domino/store/index.js'
 import { createDominoRecovery, createDominoRecoveryWithDependencies, dominoRecoveryRetryDelayMs, DominoRecoveryError } from '../src/games/domino/recovery/dominoRecovery.js'
 import type { DominoReadiness, DominoRecovery, DominoRecoveryOptions, DominoRecoveryReport } from '../src/games/domino/recovery/dominoRecoveryTypes.js'
 import { createIsolatedDominoTestDb, type DominoTestDb } from './dominoTestDb.js'
@@ -614,9 +614,9 @@ await check('[5] повреден snapshot → автоматично анули
       const byId = Object.fromEntries(report.matches.map((item) => [item.matchId, item]))
       eq(report.recovered, 12, 'all healthy matches were recovered')
       eq([byId['bad-sum']!.status, byId['bad-state']!.status, byId['effects']!.status], ['cancelled', 'cancelled', 'cancelled'])
-      eq([byId['newer']!.status, byId['newer']!.reason], ['held', 'newer-version'])
+      eq([byId['newer']!.status, byId['newer']!.reason], ['waiting', 'newer-version'])
       eq(report.cancelled, 3)
-      eq(report.held, 1)
+      eq(report.waiting, 1)
       // Анулираните: статус, outbox, участниците са свободни, без победител/резултат/ефект от край на мач.
       for (const id of ['bad-sum', 'bad-state', 'effects']) {
         const row = proc.raw.prepare('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?').get(id) as Loose
@@ -633,7 +633,7 @@ await check('[5] повреден snapshot → автоматично анули
         { match_id: 'bad-state', profile_id: 'bad-state-a', amount: 500 }, { match_id: 'bad-state', profile_id: 'bad-state-b', amount: 500 },
         { match_id: 'bad-sum', profile_id: 'bad-sum-a', amount: 500 }, { match_id: 'bad-sum', profile_id: 'bad-sum-b', amount: 500 },
         { match_id: 'effects', profile_id: 'eff-a', amount: 500 },
-      ]), 'only the really withheld entry fees are refunded; the unpaid one and the held match get nothing')
+      ]), 'only the really withheld entry fees are refunded; the unpaid one and the waiting match get nothing')
       // По-новата версия: не се пипа, не е анулирана; участието остава (защита срещу участие в друга игра).
       eq((proc.raw.prepare('SELECT match_status, format_version, revision FROM domino_match_snapshots WHERE match_id = ?').get('newer') as Loose).match_status, 'in-progress')
       eq(rowCount(proc.raw, 'SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = ? AND commitment = 1', 'newer'), 2)
@@ -649,7 +649,7 @@ await check('[5] повреден snapshot → автоматично анули
         eq(canon(recoveredState), canon(shiftDominoMatchTime(image.snapshot.state, byId[id]!.shiftMs!)), `${id}: the state is the stored one, shifted`)
         eq(infoOf(proc, id).revision, image.revision + 1)
       }
-      eq(proc.scheduler.pending().length, 12 + 1, 'one timer per recovered match (+ the timer of the new match)')
+      eq(proc.scheduler.pending().length, 12 + 1 + 1, 'one game timer per recovered match, the timer of the new match and the background retry of the waiting match')
       const ledgerAfter = canon(proc.raw.prepare('SELECT * FROM test_ledger ORDER BY match_id, profile_id, entry_type').all())
       const outboxAfter = rowCount(proc.raw, 'SELECT COUNT(*) AS n FROM domino_outbox')
       proc.close()
@@ -658,7 +658,7 @@ await check('[5] повреден snapshot → автоматично анули
       attachRecovery(again, { effectsForCancel: () => { throw new Error('must not be asked again') } }).start()
       eq(runRecovery(again), 'ready')
       const second = again.recovery!.getReport()
-      eq([second.cancelled, second.held, second.recovered], [0, 1, 12 + 1], 'only the held match and the live matches are listed; cancelled matches are closed for good')
+      eq([second.cancelled, second.waiting, second.recovered], [0, 1, 12 + 1], 'only the waiting match and the live matches are listed; cancelled matches are closed for good')
       eq(canon(again.raw.prepare('SELECT * FROM test_ledger ORDER BY match_id, profile_id, entry_type').all()), ledgerAfter, 'no second refund')
       eq(rowCount(again.raw, 'SELECT COUNT(*) AS n FROM domino_outbox'), outboxAfter)
       again.close()
@@ -835,7 +835,7 @@ await check('[7] startup barrier и състояния на готовност: 
   configError(() => createDominoRecoveryWithDependencies({ store: {} as never, runtime: {} as never, scheduler: {} as never }), 'invalid scheduler')
   configError(() => createDominoRecovery({ store: {} as never, runtime: {} as never, extra: 1 } as never), 'unknown dependency')
   const stubs = {
-    store: Object.fromEntries(['listActiveMatchIds', 'listActiveCommitments', 'loadMatch', 'getTableRecord', 'listParticipants', 'saveTransition', 'resolveUnconfirmed', 'cancelMatch'].map((name) => [name, () => undefined])),
+    store: Object.fromEntries(['listActiveMatchIds', 'listActiveCommitments', 'loadMatch', 'getTableRecord', 'getMatchResult', 'listParticipants', 'saveTransition', 'resolveUnconfirmed', 'cancelMatch', 'finalizeFixedResult'].map((name) => [name, () => undefined])),
     runtime: Object.fromEntries(['closeAdmission', 'openAdmission', 'restoreMatch', 'trustedNow'].map((name) => [name, () => undefined])),
   }
   ok(createDominoRecovery(stubs as never, { limits: { maxWorkMsPerTurn: 25 } }).getReadiness() === 'initialization', 'valid configuration is accepted')
@@ -890,7 +890,7 @@ await check('[8] временна недостъпност: повторения
         const clockBefore = proc.clock.value
         proc.scheduler.runImmediates()
         const report = proc.recovery!.getReport()
-        eq([report.recovered, report.cancelled, report.held, report.missing], [5, 0, 0, 0])
+        eq([report.recovered, report.cancelled, report.waiting, report.missing], [5, 0, 0, 0])
         ok(report.retries >= 3, 'three reads failed and were scheduled for a retry')
         ok(report.wakeups >= 3, 'the first success woke the retrying matches')
         eq(proc.clock.value, clockBefore, 'no backoff was waited: the whole recovery needed no time to pass')
@@ -925,8 +925,8 @@ await check('[8] временна недостъпност: повторения
         attachRecovery(second).start()
         eq(runRecovery(second), 'ready')
         const report = second.recovery!.getReport()
-        eq([report.held, report.cancelled, report.recovered], [1, 0, 4])
-        eq(report.matches.find((item) => item.status === 'held')!.reason, 'database-corrupt')
+        eq([report.waiting, report.cancelled, report.recovered], [1, 0, 4])
+        eq(report.matches.find((item) => item.status === 'waiting')!.reason, 'database-corrupt')
         eq(rowCount(second.raw, "SELECT COUNT(*) AS n FROM domino_match_snapshots WHERE match_status = 'cancelled'"), 0)
         second.close()
       }
@@ -1008,7 +1008,7 @@ await check('[9] неясен COMMIT при възстановяване; пов
         crashing.recovery.start()
         runRecovery(crashing)
         const report = crashing.recovery.getReport()
-        eq(report.matches[0]!.status, 'held', 'the unexpected failure of one match holds only that match')
+        eq(report.matches[0]!.status, 'waiting', 'the unexpected failure of one match makes only that match wait (automatic retries)')
         eq(report.matches[0]!.reason, 'internal-error')
         const persisted = crashing.store.loadMatch(id) as Loose
         eq(persisted.revision, revision + 1, 'the shifted state was written before the registration')
@@ -1244,7 +1244,7 @@ await check('[13] реални таймери на Node.js с продукцио
     try {
       eq(recovery.getReadiness(), 'ready')
       const report = recovery.getReport()
-      eq([report.recovered, report.cancelled, report.held], [count, 0, 0])
+      eq([report.recovered, report.cancelled, report.waiting], [count, 0, 0])
       eq(runtime.getStats().restored, count)
       eq(runtime.admission, 'open')
       ok(elapsed < 5000, `recovery of ${count} matches took ${elapsed.toFixed(0)} ms`)
@@ -1258,13 +1258,322 @@ await check('[13] реални таймери на Node.js с продукцио
   })
 })
 
+// ── [5в]–[5ж] Корекция: без решения на администратор ───────────────────────
+
+/** Приключен мач (целеви резултат 1): образът ПРЕДИ последния преход и образът СЛЕД него (за сценарии с вече фиксиран краен резултат). */
+function finishWithImages(origin: Proc, dir: string, id: string): { before: Image; final: Image } {
+  let before = takeImage(origin, dir, id)
+  playMatch(origin, id, POLICY, 400, () => {
+    if (stateOf(origin, id).phase !== 'finished') before = takeImage(origin, dir, id)
+  }, (state) => state.phase === 'finished')
+  eq(stateOf(origin, id).phase, 'finished', 'the reference match finished')
+  return { before, final: takeImage(origin, dir, id) }
+}
+
+/** Подправяне на копие на образа (независима връзка; симулира повреда): вика `fn` с отворена връзка и я затваря. */
+function tamper(file: string, fn: (raw: DatabaseSync) => void): void {
+  const raw = new DatabaseSync(file, { enableForeignKeyConstraints: true })
+  try {
+    // Защитите на схемата (тригерите) се махат САМО за симулацията на повреда; store-ът отказва схема без тях, затова после се прилагат наново.
+    for (const trigger of raw.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all() as Array<{ name: string }>) raw.exec(`DROP TRIGGER ${trigger.name};`)
+    fn(raw)
+    raw.exec(DOMINO_STORE_SCHEMA_SQL)
+  } finally {
+    raw.close()
+  }
+}
+
+const LEDGER = 'CREATE TABLE IF NOT EXISTS test_ledger (match_id TEXT NOT NULL, profile_id TEXT NOT NULL, entry_type TEXT NOT NULL, amount INTEGER NOT NULL, UNIQUE (match_id, profile_id, entry_type));'
+const ledgerOf = (raw: DatabaseSync): string => canon(raw.prepare('SELECT match_id, profile_id, entry_type, amount FROM test_ledger ORDER BY match_id, profile_id, entry_type').all())
+const mustNotBeAsked = (what: string) => (): never => { throw new Error(`${what} must not be asked`) }
+
+await check('[5в] по-нова версия, временна недостъпност и неясен COMMIT не анулират: автоматични фонови повторения; готовността не се блокира; мачът се възстановява сам', async () => {
+  await withDb(async (db) => {
+    const clock = new FakeClock(T0)
+    const origin = openProc(db.file, clock, { seed: 60 })
+    try {
+      startMatch(origin, 'a-newer', ['nw-1', 'nw-2'])
+      startMatch(origin, 'b-ok', ['ok-1', 'ok-2'])
+      origin.scheduler.advanceTo(origin.clock.value + 1500)
+      origin.raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run('a-newer')
+      origin.close()
+      const proc = openProc(db.file, new FakeClock(clock.value + 40_000), { admission: 'closed' })
+      const asked: string[] = []
+      attachRecovery(proc, { effectsForCancel: ({ matchId }) => { asked.push(matchId); return undefined } }).start()
+      eq(runRecovery(proc), 'ready', 'a match this version cannot read does not block the module')
+      let report = proc.recovery!.getReport()
+      eq(report.matches.map((item) => [item.matchId, item.status, item.reason]), [['a-newer', 'waiting', 'newer-version'], ['b-ok', 'recovered', null]])
+      eq(proc.runtime.admission, 'open')
+      eq(asked, [], 'never cancelled')
+      // Автоматични повторения във фонов режим (1 → 5 → 15 → 30 → 60 s), без човешко решение; мачът остава защитен.
+      // Моментите на фоновите повторения: 1 → 5 → 15 → 30 → 60 → 60 s (таван).
+      const attempts: number[] = []
+      let seen = proc.recovery!.getReport().backgroundRetries
+      for (let step = 0; step < 520 && attempts.length < 6; step += 1) {
+        proc.scheduler.advanceBy(500)
+        const now = proc.recovery!.getReport().backgroundRetries
+        if (now > seen) { attempts.push(proc.clock.value); seen = now }
+      }
+      eq(attempts.length, 6, 'six background retries were made without any human decision')
+      const gaps = attempts.map((at, index) => (index === 0 ? at - (proc.recovery!.getReport().readyAt ?? 0) : at - attempts[index - 1]!))
+      eq(gaps.slice(1).map((gap) => Math.round(gap / 500) * 500), [5000, 15_000, 30_000, 60_000, 60_000], 'the background retries back off to the 60 s ceiling')
+      report = proc.recovery!.getReport()
+      eq(report.matches[0]!.status, 'waiting')
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_snapshots WHERE match_status = 'cancelled'"), 0)
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = 'a-newer' AND commitment = 1"), 2, 'the participants stay protected')
+      const busy = proc.runtime.startMatch({ matchId: 'again', playerIds: ['nw-1', 'zed'], table: { tableId: 't-again', creatorProfileId: 'zed', entryFee: 0 } })
+      eq([busy.status, (busy as Loose).reason], ['rejected', 'participant-busy'])
+      eq(proc.runtime.getMatchInfo('a-newer'), null)
+      // Данните стават четими (напр. друга версия на кода): следващото автоматично повторение възстановява мача — точно веднъж и без администратор.
+      proc.raw.prepare('UPDATE domino_match_snapshots SET format_version = 1 WHERE match_id = ?').run('a-newer')
+      for (let step = 0; step < 130 && proc.recovery!.getReport().matches[0]!.status !== 'recovered'; step += 1) proc.scheduler.advanceBy(500)
+      report = proc.recovery!.getReport()
+      eq(report.matches[0]!.status, 'recovered', 'recovered by an automatic retry')
+      eq(infoOf(proc, 'a-newer').lifecycle, 'active')
+      eq(proc.runtime.getStats().restored, 2)
+      eq(proc.runtime.getDelivery('a-newer', 'nw-1')!.resync, true)
+      eq(asked, [])
+      proc.close()
+    } finally {
+      origin.close()
+    }
+  })
+})
+
+await check('[5г] несъответствие между snapshot, участници и маса: сверка от надеждния snapshot; анулиране само когато участниците не могат да се записват', async () => {
+  await withDb(async (db, dir) => {
+    const clock = new FakeClock(T0)
+    const origin = openProc(db.file, clock, { seed: 61 })
+    try {
+      for (const id of ['d1-table', 'd2-missing', 'd3-status', 'd4-seats', 'd5-identity']) startMatch(origin, id, [`${id}-a`, `${id}-b`])
+      origin.scheduler.advanceTo(origin.clock.value + 1500)
+      const stored = Object.fromEntries(['d1-table', 'd2-missing', 'd3-status', 'd4-seats', 'd5-identity'].map((id) => [id, origin.store.loadMatch(id) as Loose]))
+      const source = takeImage(origin, dir, 'd1-table')
+      origin.close()
+      const copy = freshCopy(source)
+      tamper(copy, (raw) => {
+        raw.exec(LEDGER)
+        for (const id of ['d5-identity']) for (const profile of [`${id}-a`, `${id}-b`]) raw.prepare("INSERT INTO test_ledger VALUES (?, ?, 'entry_debit', 500)").run(id, profile)
+        // Данните на масата са неизменими по нормалния път — подправянето е симулация на повреда.
+        raw.prepare('UPDATE domino_match_tables SET turn_seconds = 30, target_score = 99 WHERE match_id = ?').run('d1-table')
+        raw.prepare('DELETE FROM domino_match_tables WHERE match_id = ?').run('d2-missing')
+        raw.prepare('UPDATE domino_match_players SET commitment = 0 WHERE match_id = ?').run('d3-status')
+        raw.prepare('UPDATE domino_match_players SET seat = CASE seat WHEN 0 THEN 1 ELSE 0 END WHERE match_id = ?').run('d4-seats')
+        raw.prepare("UPDATE domino_match_players SET profile_id = 'intruder' WHERE match_id = ? AND seat = 1").run('d5-identity')
+      })
+      const refunds: string[] = []
+      const proc = openProc(copy, new FakeClock(clock.value + 20_000), { admission: 'closed' })
+      attachRecovery(proc, {
+        effectsForCancel: ({ matchId }) => [(transaction) => {
+          for (const debit of transaction.all("SELECT profile_id, amount FROM test_ledger WHERE match_id = ? AND entry_type = 'entry_debit'", matchId)) {
+            transaction.run("INSERT INTO test_ledger VALUES (?, ?, 'entry_refund', ?)", matchId, String(debit.profile_id), Number(debit.amount))
+          }
+          refunds.push(matchId)
+        }],
+      }).start()
+      eq(runRecovery(proc), 'ready')
+      const report = proc.recovery!.getReport()
+      const byId = Object.fromEntries(report.matches.map((item) => [item.matchId, item]))
+      // Различия в масата и в изведените полета на участниците: мачът се възстановява от надеждния snapshot.
+      for (const id of ['d1-table', 'd2-missing', 'd3-status', 'd4-seats']) {
+        eq(byId[id]!.status, 'recovered', `${id}: recovered from the reliable snapshot`)
+        const expected = shiftDominoMatchTime(stored[id].snapshot.state, byId[id]!.shiftMs!)
+        eq(canon(stateOf(proc, id)), canon(expected), `${id}: the state is exactly the snapshot's`)
+      }
+      eq(byId['d1-table']!.reconciled, ['table-config-differs'])
+      eq(byId['d2-missing']!.reconciled, ['table-missing'])
+      eq(byId['d2-missing']!.table, null)
+      eq(byId['d3-status']!.reconciled, ['participant-status-differs'])
+      eq(byId['d4-seats']!.reconciled, ['participant-seats-differ'])
+      eq((stateOf(proc, 'd1-table').config as Loose).turnSeconds, 15, 'the rules come from the snapshot, not from the damaged table row')
+      eq(rowCount(proc.raw, 'SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = ? AND commitment = 1', 'd3-status'), 2, 'the recovery write repaired the derived participation flags')
+      // Различни профили: store-ът не може да записва за мача → доказано невъзстановим → анулиране с участниците от snapshot-а (без администратор).
+      eq([byId['d5-identity']!.status, byId['d5-identity']!.reason], ['cancelled', 'participants-mismatch'])
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_snapshots WHERE match_id = 'd5-identity' AND match_status = 'cancelled'"), 1)
+      const outbox = proc.raw.prepare("SELECT payload_json FROM domino_outbox WHERE match_id = 'd5-identity' AND event_type = 'match-cancelled'").all() as Array<{ payload_json: string }>
+      eq(outbox.length, 1, 'exactly one match-cancelled event')
+      eq(JSON.parse(outbox[0]!.payload_json).participants.map((item: Loose) => item.profileId), stored['d5-identity'].snapshot.state.playerOrder, 'the event lists the participants of the reliable snapshot, not the damaged rows')
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = 'd5-identity' AND commitment = 1"), 0)
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_results WHERE match_id = 'd5-identity'"), 0, 'no winner')
+      eq(refunds, ['d5-identity'], 'the refund intention is recorded once, by the ledger of the really withheld entry fees')
+      eq(canon(proc.raw.prepare("SELECT profile_id FROM test_ledger WHERE entry_type = 'entry_refund' ORDER BY profile_id").all()), canon([{ profile_id: 'd5-identity-a' }, { profile_id: 'd5-identity-b' }]))
+      proc.close()
+      // Повторен рестарт: нищо повече не се анулира и не се връща.
+      const again = openProc(copy, new FakeClock(clock.value + 90_000), { admission: 'closed' })
+      attachRecovery(again, { effectsForCancel: mustNotBeAsked('the refund') }).start()
+      eq(runRecovery(again), 'ready')
+      eq(again.recovery!.getReport().cancelled, 0)
+      eq(rowCount(again.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'entry_refund'"), 2)
+      again.close()
+    } finally {
+      origin.close()
+    }
+  })
+})
+
+await check('[5д] вече фиксиран краен резултат: резултатът и уреждането се запазват; мачът не се анулира и не се стартира; входове не се връщат', async () => {
+  await withDb(async (db, dir) => {
+    const clock = new FakeClock(T0)
+    const origin = openProc(db.file, clock, { seed: 62 })
+    try {
+      startMatch(origin, 'fx', ['fx-a', 'fx-b'], { targetScore: 1 })
+      origin.scheduler.advanceTo(origin.clock.value + 1000)
+      const { before, final } = finishWithImages(origin, dir, 'fx')
+      const winner = ((origin.store.getMatchResult('fx') as Loose).value.winnerProfileId) as string
+      const finalRow = origin.raw.prepare('SELECT revision, snapshot_json, snapshot_sha256 FROM domino_match_snapshots WHERE match_id = ?').get('fx') as Loose
+      origin.close()
+      const economy = (raw: DatabaseSync): void => {
+        raw.exec(LEDGER)
+        for (const profile of ['fx-a', 'fx-b']) raw.prepare("INSERT INTO test_ledger VALUES ('fx', ?, 'entry_debit', 500)").run(profile)
+        raw.prepare("INSERT INTO test_ledger VALUES ('fx', ?, 'winner_payout', 1000)").run(winner)
+      }
+      const state = (raw: DatabaseSync): string => canon({
+        results: raw.prepare('SELECT * FROM domino_match_results').all(), outbox: raw.prepare('SELECT * FROM domino_outbox ORDER BY outbox_id').all(), ledger: ledgerOf(raw),
+      })
+      const closedOk = (proc: Proc, label: string): void => {
+        const report = proc.recovery!.getReport()
+        eq(report.matches.map((item) => [item.matchId, item.status, item.reason]), [['fx', 'closed', 'result-fixed']], `${label}: closed, not started, not cancelled`)
+        eq(proc.runtime.getMatchInfo('fx'), null)
+        eq((proc.raw.prepare('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?').get('fx') as Loose).match_status, 'finished')
+        eq(rowCount(proc.raw, 'SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = ? AND commitment = 1', 'fx'), 0, `${label}: the participants are released`)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = 'fx' AND event_type = 'match-cancelled'"), 0, `${label}: never a cancellation`)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = 'fx' AND event_type = 'match-finished'"), 1)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'entry_refund'"), 0, `${label}: no entry fee is refunded`)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_results WHERE match_id = 'fx'"), 1)
+      }
+      // А) Редът за резултат е фиксиран, но статусът е останал „в ход“ (счупена контролна сума или несъответствие на състоянието).
+      for (const variant of ['status-only', 'broken-checksum'] as const) {
+        const copy = freshCopy(final)
+        tamper(copy, (raw) => {
+          economy(raw)
+          raw.prepare("UPDATE domino_match_snapshots SET match_status = 'in-progress', finished_at_ms = NULL WHERE match_id = ?").run('fx')
+          if (variant === 'broken-checksum') raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ? WHERE match_id = ?').run(finalRow.snapshot_json.replace('"revision":', '"revision" :'), 'fx')
+          raw.prepare('UPDATE domino_match_players SET commitment = 1 WHERE match_id = ?').run('fx')
+        })
+        const preserved = (() => { const raw = new DatabaseSync(copy); try { return state(raw) } finally { raw.close() } })()
+        const proc = openProc(copy, new FakeClock(clock.value + 50_000), { admission: 'closed' })
+        attachRecovery(proc, { effectsForCancel: mustNotBeAsked('a cancellation'), effectsForFinish: mustNotBeAsked('the finish effects (the result is already fixed)') }).start()
+        eq(runRecovery(proc), 'ready')
+        closedOk(proc, `A/${variant}`)
+        eq(state(proc.raw), preserved, `A/${variant}: the fixed result, the outbox and the settlement are byte-identical`)
+        proc.close()
+        const again = openProc(copy, new FakeClock(clock.value + 99_000), { admission: 'closed' })
+        attachRecovery(again).start()
+        eq(runRecovery(again), 'ready')
+        eq(again.recovery!.getReport().total, 0, 'a closed match is not even listed again')
+        again.close()
+      }
+      // В) Читав „в ход“ snapshot, но резултатът е вече фиксиран: не се стартира.
+      {
+        const copy = freshCopy(before)
+        tamper(copy, (raw) => {
+          economy(raw)
+          const from = new DatabaseSync(final.file)
+          try {
+            for (const row of from.prepare('SELECT * FROM domino_match_results').all() as Loose[]) raw.prepare('INSERT INTO domino_match_results VALUES (?, ?, ?, ?, ?, ?, ?)').run(...Object.values(row) as never[])
+            for (const row of from.prepare('SELECT * FROM domino_outbox').all() as Loose[]) raw.prepare(`INSERT INTO domino_outbox (${Object.keys(row).join(', ')}) VALUES (${Object.keys(row).map(() => '?').join(', ')})`).run(...Object.values(row) as never[])
+          } finally {
+            from.close()
+          }
+        })
+        const proc = openProc(copy, new FakeClock(clock.value + 50_000), { admission: 'closed' })
+        attachRecovery(proc, { effectsForCancel: mustNotBeAsked('a cancellation'), effectsForFinish: mustNotBeAsked('the finish effects') }).start()
+        eq(runRecovery(proc), 'ready')
+        closedOk(proc, 'C')
+        proc.close()
+      }
+      // Б) Няма ред за резултат, но читавият snapshot е приключен: приключването се довършва от надеждния запис (с предвиденото уреждане, точно веднъж).
+      {
+        const copy = freshCopy(before)
+        tamper(copy, (raw) => {
+          raw.exec(LEDGER)
+          for (const profile of ['fx-a', 'fx-b']) raw.prepare("INSERT INTO test_ledger VALUES ('fx', ?, 'entry_debit', 500)").run(profile)
+          raw.prepare('UPDATE domino_match_snapshots SET revision = ?, snapshot_json = ?, snapshot_sha256 = ? WHERE match_id = ?').run(finalRow.revision, finalRow.snapshot_json, finalRow.snapshot_sha256, 'fx')
+        })
+        let finishEffects = 0
+        const proc = openProc(copy, new FakeClock(clock.value + 50_000), { admission: 'closed' })
+        attachRecovery(proc, {
+          effectsForCancel: mustNotBeAsked('a cancellation'),
+          effectsForFinish: ({ matchId }) => [(transaction) => {
+            finishEffects += 1
+            transaction.run("INSERT INTO test_ledger VALUES (?, ?, 'winner_payout', 1000)", matchId, winner)
+          }],
+        }).start()
+        eq(runRecovery(proc), 'ready')
+        eq(proc.recovery!.getReport().matches.map((item) => [item.status, item.reason]), [['closed', 'result-fixed']])
+        eq(finishEffects, 1, 'the intended settlement was written exactly once')
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'winner_payout'"), 1)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'entry_refund'"), 0)
+        eq((proc.raw.prepare('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?').get('fx') as Loose).match_status, 'finished')
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_results WHERE match_id = 'fx' AND winner_profile_id = ?", winner), 1)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = 'fx' AND event_type = 'match-finished'"), 1)
+        eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = 'fx' AND event_type = 'match-cancelled'"), 0)
+        eq(proc.runtime.getMatchInfo('fx'), null)
+        proc.close()
+      }
+    } finally {
+      origin.close()
+    }
+  })
+})
+
+await check('[5е] ефект, който не успява, не анулира и не оставя мача без решение: автоматични повторения до успешно анулиране — точно веднъж', async () => {
+  await withDb(async (db) => {
+    const clock = new FakeClock(T0)
+    const origin = openProc(db.file, clock, { seed: 63 })
+    try {
+      startMatch(origin, 'bad', ['bd-1', 'bd-2'])
+      startMatch(origin, 'ok', ['ok-1', 'ok-2'])
+      origin.scheduler.advanceTo(origin.clock.value + 1500)
+      const row = origin.raw.prepare('SELECT snapshot_json FROM domino_match_snapshots WHERE match_id = ?').get('bad') as { snapshot_json: string }
+      origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ? WHERE match_id = ?').run(row.snapshot_json.replace('"revision":', '"revision" :'), 'bad')
+      origin.raw.exec(LEDGER)
+      for (const profile of ['bd-1', 'bd-2']) origin.raw.prepare("INSERT INTO test_ledger VALUES ('bad', ?, 'entry_debit', 500)").run(profile)
+      origin.close()
+      let calls = 0
+      const proc = openProc(db.file, new FakeClock(clock.value + 30_000), { admission: 'closed' })
+      attachRecovery(proc, {
+        effectsForCancel: ({ matchId }) => {
+          calls += 1
+          if (calls <= 2) throw new Error('the finance module is not ready')
+          return [(transaction) => {
+            for (const debit of transaction.all("SELECT profile_id, amount FROM test_ledger WHERE match_id = ? AND entry_type = 'entry_debit'", matchId)) {
+              transaction.run("INSERT INTO test_ledger VALUES (?, ?, 'entry_refund', ?)", matchId, String(debit.profile_id), Number(debit.amount))
+            }
+          }]
+        },
+      }).start()
+      eq(runRecovery(proc), 'ready', 'the module is ready; the failing match waits on its own')
+      let report = proc.recovery!.getReport()
+      eq(report.matches.find((item) => item.matchId === 'bad')!.status, 'waiting')
+      eq(report.matches.find((item) => item.matchId === 'bad')!.reason, 'effects-failed')
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_match_snapshots WHERE match_id = 'bad' AND match_status = 'cancelled'"), 0, 'not cancelled without its refund effect')
+      for (let round = 0; round < 6 && proc.recovery!.getReport().matches.find((item) => item.matchId === 'bad')!.status !== 'cancelled'; round += 1) {
+        const timer = proc.scheduler.pending().filter((item) => item.delay >= 1000).sort((a, b) => a.at - b.at)[0]!
+        proc.scheduler.advanceTo(timer.at)
+        proc.scheduler.runImmediates()
+      }
+      report = proc.recovery!.getReport()
+      eq(report.matches.find((item) => item.matchId === 'bad')!.status, 'cancelled', 'cancelled automatically as soon as the refund intention can be recorded')
+      eq(calls, 3)
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = 'bad' AND event_type = 'match-cancelled'"), 1)
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'entry_refund'"), 2, 'the withheld entry fees: exactly once')
+      proc.scheduler.advanceBy(300_000)
+      eq(rowCount(proc.raw, "SELECT COUNT(*) AS n FROM test_ledger WHERE entry_type = 'entry_refund'"), 2, 'no further attempts after success')
+      proc.close()
+    } finally {
+      origin.close()
+    }
+  })
+})
+
 // ── [14] Изолация и документация ────────────────────────────────────────────
 
 const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
 
 await check('[14] изолация: възстановяването ползва store и runtime само през структурни типове; без миграции и без връзка с общия старт; документацията описва Етап 4Г', () => {
   const recoveryDir = resolve(__dirname, '../src/games/domino/recovery')
-  eq(readdirSync(recoveryDir).sort(), ['dominoRecovery.ts', 'dominoRecoveryTypes.ts', 'index.ts'])
+  eq(readdirSync(recoveryDir).sort(), ['dominoRecovery.ts', 'dominoRecoveryReconcile.ts', 'dominoRecoveryTypes.ts', 'index.ts'])
   for (const file of readdirSync(recoveryDir)) {
     const source = readFileSync(join(recoveryDir, file), 'utf8')
     const code = stripComments(source)
@@ -1275,6 +1584,7 @@ await check('[14] изолация: възстановяването ползв�
   }
   const source = stripComments(readFileSync(join(recoveryDir, 'dominoRecovery.ts'), 'utf8'))
   ok(/prepareDominoRecoveryCandidate/.test(source) && /isDominoLoadProvenUnrecoverable/.test(source), 'the pure rules of 4B are used')
+  ok(!/'held'|"held"/.test(source) && !/'held'/.test(stripComments(readFileSync(join(recoveryDir, 'dominoRecoveryTypes.ts'), 'utf8'))), 'no state that waits for an administrator exists')
   // Нищо извън recovery/ не импортира възстановяването (не е свързано с общия старт на сървъра).
   const srcRoot = resolve(__dirname, '../src')
   const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)]))
@@ -1290,7 +1600,7 @@ await check('[14] изолация: възстановяването ползв�
   for (const phrase of [
     '## 30. Етап 4Г', 'check:domino-recovery-stage4g', 'bench:domino-recovery', 'module-not-ready', 'match-recovered', 'restoreMatch', 'startup barrier', 'initialization', 'recovering', 'stoppedAt', 'savedAt',
     'ревизия +1', 'доказано невъзстановим', 'newer-version', 'липсващ мач', 'недостъпен мач', 'match-cancelled', 'effectsForCancel', 'maxWorkMsPerTurn', 'не е окончателен капацитет', 'без 4Д',
-    'command-resolved', 'не се прилага два пъти',
+    'command-resolved', 'не се прилага два пъти', 'waiting', 'reconcileDominoRecords', 'finalizeFixedResult', 'effectsForFinish', 'игровото време НЕ бива да тече', 'няма решение за администратор',
   ]) ok(doc.includes(phrase), `docs/domino-architecture.md: missing "${phrase}"`)
 })
 
