@@ -91,7 +91,7 @@ const count = (raw: DatabaseSync, name: string): number => Number((raw.prepare(`
 
 // ── Стенд: реален store върху изолирана база, runtime с изкуствен часовник и scheduler ──
 
-type NoteLog = { note: DominoRuntimeNotification; at: number; durableRevision: number | null; state: DominoMatchState | null }
+type NoteLog = { note: DominoRuntimeNotification; at: number; durableRevision: number | null; state: DominoMatchState | null; resync: boolean | null; deliveryRevision: number | null }
 type SpyCall = { kind: 'create' | 'save' | 'resolve'; matchId: string; expectedRevision: number | null; revision: number | null }
 
 type Rig = {
@@ -159,12 +159,14 @@ function openRig(options: RigOptions = {}): Rig {
   }
   const onNotification = (note: DominoRuntimeNotification): void => {
     let durableRevision: number | null = null
-    if (note.kind === 'match-updated' || note.kind === 'match-finished' || note.kind === 'match-started') {
+    if (note.kind === 'match-updated' || note.kind === 'match-finished' || note.kind === 'match-started' || note.kind === 'command-resolved') {
       const row = raw.prepare('SELECT revision FROM domino_match_snapshots WHERE match_id = ?').get(note.matchId) as { revision: number } | undefined
       durableRevision = row === undefined ? null : Number(row.revision)
     }
     const state = rig.captureStates && note.kind === 'match-updated' ? rig.runtime.getMatchStateCopy(note.matchId) : null
-    notes.push({ note, at: clock.value, durableRevision, state })
+    // Изгледът, който интеграцията ще вземе в момента на уведомлението (публичният): ревизията и флагът `resync`.
+    const delivery = (note.kind === 'match-updated' || note.kind === 'command-resolved') && rig.captureStates ? rig.runtime.getDelivery(note.matchId, null) : null
+    notes.push({ note, at: clock.value, durableRevision, state, resync: delivery === null ? null : delivery.resync === true, deliveryRevision: delivery === null ? null : delivery.revision })
   }
   const dependencies = {
     clock, scheduler, random, seedSource: seeded(seed + 1), seatRandom: seeded(seed + 2), workClock: () => work.value,
@@ -255,6 +257,12 @@ const rejectedWith = (result: { status: string; reason?: string }, reason: strin
   assertions += 1
   assert.ok(result.status === 'rejected' && result.reason === reason, `${message}: expected rejected/${reason}, got ${JSON.stringify(result)}`)
 }
+/** Неясен COMMIT на клиентска команда: НЕ е окончателен отказ — `pending` (изходът идва с `command-resolved`). */
+const pendingFor = (result: { status: string; matchId?: string }, matchId: string, message: string): void => {
+  assertions += 1
+  assert.ok(result.status === 'pending' && result.matchId === matchId, `${message}: expected pending, got ${JSON.stringify(result)}`)
+}
+const resolvedOf = (rig: Rig, id: string): NoteLog[] => notesOf(rig, id).filter((entry) => entry.note.kind === 'command-resolved')
 
 // ── [1] Редът ───────────────────────────────────────────────────────────────
 
@@ -432,7 +440,8 @@ await check('[3] неясен COMMIT: точният кандидат; блок�
     const revision = infoOf(rig, id).revision
     const move = humanMove(rig, id)
     injectUnknownCommit(rig, true, true)
-    rejectedWith(rig.runtime.submitClientCommand(id, move.actor, move.command), 'server-unavailable', 'unclear COMMIT')
+    pendingFor(rig.runtime.submitClientCommand(id, move.actor, move.command), id, 'unclear COMMIT is NOT a final refusal')
+    eq(resolvedOf(rig, id).length, 0, 'no final answer before the proof')
     eq(infoOf(rig, id).persistence.state, 'unconfirmed')
     eq(rig.store.hasUnconfirmed(id), true, 'the store keeps the exact candidate')
     eq(infoOf(rig, id).revision, revision, 'the candidate is not active before the proof')
@@ -449,6 +458,7 @@ await check('[3] неясен COMMIT: точният кандидат; блок�
     const clientNotes = updatesOf(rig, id).filter((entry) => (entry.note as Loose).trigger === 'client')
     eq(clientNotes.length, 1, 'the candidate was applied exactly once')
     eq((clientNotes[0]!.note as Loose).revision, revision + 1)
+    eq(resolvedOf(rig, id).length, 1, 'the final answer arrives exactly once')
     eq(dbRevision(rig, id), infoOf(rig, id).revision, 'memory = durable')
     eq(rig.store.hasUnconfirmed(id), false)
     const stats = rig.runtime.getStats()
@@ -462,10 +472,11 @@ await check('[3] неясен COMMIT: точният кандидат; блок�
     const revision = infoOf(rig, id).revision
     const move = humanMove(rig, id)
     injectUnknownCommit(rig, false, true)
-    rejectedWith(rig.runtime.submitClientCommand(id, move.actor, move.command), 'server-unavailable', 'unclear COMMIT, not written')
+    pendingFor(rig.runtime.submitClientCommand(id, move.actor, move.command), id, 'unclear COMMIT, not written (yet unproven)')
     rig.fault.clear()
     advanceUntilPersistence(rig, id, 'ok', 250, 80)
     ok(updatesOf(rig, id).every((entry) => (entry.note as Loose).trigger !== 'client'), 'the client candidate was NOT applied')
+    eq(resolvedOf(rig, id).map((entry) => (entry.note as Loose).outcome), ['rejected'], 'the final refusal arrives only after the proof')
     eq(rig.runtime.getStats().persistResolvedNotWritten, 1)
     accepted(rig.runtime.submitClientCommand(id, move.actor, move.command), 'the client repeats the command')
     ok(infoOf(rig, id).revision > revision)
@@ -577,7 +588,7 @@ await check('[3] неясен COMMIT: точният кандидат; блок�
     toFirstTurn(rig, 'iso-a')
     const move = humanMove(rig, 'iso-a')
     injectUnknownCommit(rig, true, true)
-    rejectedWith(rig.runtime.submitClientCommand('iso-a', move.actor, move.command), 'server-unavailable', 'a is unconfirmed')
+    pendingFor(rig.runtime.submitClientCommand('iso-a', move.actor, move.command), 'iso-a', 'a is unconfirmed')
     // Мач b продължава (повторните опити на a са отделно); четенето на ред остава недостъпно само докато е вкарано.
     rig.fault.clear()
     const readFault = rig.fault.inject(isSql(SNAPSHOT_SELECT, 'get'), sqliteError(E_IOERR_WRITE), { times: 1_000_000 })
@@ -590,6 +601,111 @@ await check('[3] неясен COMMIT: точният кандидат; блок�
     readFault.remaining = 0
     advanceUntilPersistence(rig, 'iso-a', 'ok', 1000, 60)
     eq(rig.runtime.getStats().unconfirmedMatches, 0)
+  })
+})
+
+// ── [3в] Семантика на клиентската команда при неясен COMMIT ─────────────────
+
+await check('[3в] неясен COMMIT на клиентска команда: без окончателен отказ преди доказателството; записан → точно веднъж и resync; незаписан → без по-късно изпълнение; системно → безопасно автоматично повторение', async () => {
+  // (а) Записан: `pending`, после точно един `command-resolved: accepted`; изгледът е `resync` и актуален; повторната команда не се изпълнява втори път.
+  await withRig({}, (rig) => {
+    const id = 'p-written'
+    startMatch(rig, id)
+    toFirstTurn(rig, id)
+    const revision = infoOf(rig, id).revision
+    const move = humanMove(rig, id)
+    injectUnknownCommit(rig, true, true)
+    const first = rig.runtime.submitClientCommand(id, move.actor, move.command)
+    pendingFor(first, id, 'the first answer is pending, not a refusal')
+    eq(Object.keys(first).sort(), ['matchId', 'status'], 'pending carries no reason and no revision')
+    eq(resolvedOf(rig, id).length, 0, 'no final answer before the proof')
+    eq(infoOf(rig, id).revision, revision, 'the candidate is not active before the proof')
+    // Докато проверката е невъзможна, повторената команда не е опитана → окончателен отказ САМО за нея; кандидатът остава един.
+    rejectedWith(rig.runtime.submitClientCommand(id, move.actor, move.command), 'server-unavailable', 'a repeat while unproven was never attempted')
+    eq(resolvedOf(rig, id).length, 0, 'the refusal of the repeat does not resolve the pending command')
+    eq(rig.store.hasUnconfirmed(id), true)
+    // Проверката вече е възможна; повторението пристига в същия момент (без изтичане на време → без компенсация).
+    rig.fault.clear()
+    const repeat = rig.runtime.submitClientCommand(id, move.actor, move.command)
+    ok(repeat.status === 'rejected', `the repeat after the proof is evaluated against the NEW state and is not applied twice: ${JSON.stringify(repeat)}`)
+    const clientUpdates = updatesOf(rig, id).filter((entry) => (entry.note as Loose).trigger === 'client')
+    eq(clientUpdates.length, 1, 'the candidate was applied exactly once')
+    const update = clientUpdates[0]!
+    eq((update.note as Loose).revision, revision + 1)
+    eq(update.resync, true, 'the written candidate is delivered as a resync view')
+    eq(update.deliveryRevision, revision + 1, 'the delivered view is the current one')
+    eq(update.durableRevision, revision + 1, 'durable before it was published')
+    const resolved = resolvedOf(rig, id)
+    eq(resolved.length, 1, 'the final answer arrives exactly once')
+    eq(resolved.map((entry) => entry.note), [{ kind: 'command-resolved', matchId: id, instance: (resolved[0]!.note as Loose).instance, actorId: move.actor, revision: revision + 1, outcome: 'accepted' }])
+    ok(rig.notes.indexOf(update) < rig.notes.indexOf(resolved[0]!), 'the state update precedes the final answer')
+    const view = rig.runtime.getDelivery(id, move.actor)!
+    eq([view.revision, view.resync], [revision + 1, true], 'the actor can fetch the actual state')
+    // Периодът до проверката се компенсира веднъж; повече никакви клиентски преходи.
+    advanceUntilPersistence(rig, id, 'ok', 250, 80)
+    rig.scheduler.advanceBy(1000)
+    eq(updatesOf(rig, id).filter((entry) => (entry.note as Loose).trigger === 'client').length, 1)
+    eq(resolvedOf(rig, id).length, 1)
+    eq(dbRevision(rig, id), infoOf(rig, id).revision, 'memory = durable')
+  })
+  // (б) Доказано незаписан: `pending`, после точно един `rejected`; командата НИКОГА не се изпълнява по-късно; нов опит изисква ново действие.
+  await withRig({}, (rig) => {
+    const id = 'p-not-written'
+    startMatch(rig, id)
+    const first = toFirstTurn(rig, id)
+    const revision = infoOf(rig, id).revision
+    const move = humanMove(rig, id)
+    injectUnknownCommit(rig, false, true)
+    pendingFor(rig.runtime.submitClientCommand(id, move.actor, move.command), id, 'not written, still unproven')
+    // Дълго неясно: нито отказ, нито изпълнение; игровият срок е замразен.
+    rig.scheduler.advanceBy(90_000)
+    eq(resolvedOf(rig, id).length, 0, 'still no final answer while the proof is impossible')
+    eq(canon(stateOf(rig, id)), canon(first), 'nothing changed')
+    rig.fault.clear()
+    advanceUntilPersistence(rig, id, 'ok', 250, 80)
+    eq(resolvedOf(rig, id).map((entry) => (entry.note as Loose).outcome), ['rejected'], 'exactly one final refusal, after the proof')
+    eq((resolvedOf(rig, id)[0]!.note as Loose).reason, 'server-unavailable')
+    eq((resolvedOf(rig, id)[0]!.note as Loose).actorId, move.actor)
+    // Не се изпълнява по-късно: нито при компенсацията, нито с времето.
+    rig.scheduler.advanceBy(5000)
+    rig.scheduler.runImmediates()
+    ok(updatesOf(rig, id).every((entry) => (entry.note as Loose).trigger !== 'client'), 'the refused command was NOT executed later')
+    eq(rig.runtime.getStats().clientAccepted, 0)
+    // Ново действие на играча → приема се (и само тогава).
+    const afterRevision = infoOf(rig, id).revision
+    ok(afterRevision >= revision)
+    accepted(rig.runtime.submitClientCommand(id, move.actor, move.command), 'the player acts anew')
+    eq(updatesOf(rig, id).filter((entry) => (entry.note as Loose).trigger === 'client').length, 1)
+    eq(resolvedOf(rig, id).length, 1, 'a normal accepted command has no separate final answer')
+  })
+  // (в) Сигурно незаписан (BUSY/IO преди COMMIT): окончателен отказ веднага; без `command-resolved`.
+  await withRig({}, (rig) => {
+    const id = 'p-certain'
+    startMatch(rig, id)
+    toFirstTurn(rig, id)
+    const move = humanMove(rig, id)
+    failAllWrites(rig)
+    rejectedWith(rig.runtime.submitClientCommand(id, move.actor, move.command), 'server-unavailable', 'certainly not written → final refusal at once')
+    rig.fault.clear()
+    advanceUntilPersistence(rig, id, 'ok', 250, 80)
+    eq(resolvedOf(rig, id).length, 0, 'no separate final answer for a final refusal')
+    ok(updatesOf(rig, id).every((entry) => (entry.note as Loose).trigger !== 'client'))
+  })
+  // (г) Системно действие с неясен COMMIT: безопасно автоматично повторение, без `command-resolved`.
+  await withRig({ botStrategyCounter: true }, (rig) => {
+    const id = 'p-system'
+    startMatch(rig, id)
+    const first = toFirstTurn(rig, id)
+    injectUnknownCommit(rig, false, true)
+    rig.scheduler.advanceTo(timingOf(first).deadlineAt) // изтичане на срока → системно действие с неясен COMMIT (не е записано)
+    eq(infoOf(rig, id).persistence.state, 'unconfirmed')
+    rig.fault.clear()
+    advanceUntilPersistence(rig, id, 'ok', 250, 80)
+    rig.scheduler.advanceBy(2000)
+    rig.scheduler.runImmediates()
+    eq(updatesOf(rig, id).filter((entry) => (entry.note as Loose).action === 'turn-timeout').length, 1, 'the system action was re-derived and applied exactly once')
+    eq(resolvedOf(rig, id).length, 0, 'system actions have no client answer')
+    eq(dbRevision(rig, id), infoOf(rig, id).revision)
   })
 })
 
@@ -1019,7 +1135,7 @@ await check('[8] конкурентни случаи: ход срещу timeout,
     startMatch(rig, 'm5')
     toFirstTurn(rig, 'm5')
     injectUnknownCommit(rig, true, true)
-    rejectedWith(rig.runtime.submitClientCommand('m5', 'bob', { type: 'leave', matchId: 'm5', playerId: 'bob' }), 'server-unavailable', 'the leaving command with an unclear COMMIT')
+    pendingFor(rig.runtime.submitClientCommand('m5', 'bob', { type: 'leave', matchId: 'm5', playerId: 'bob' }), 'm5', 'the leaving command with an unclear COMMIT')
     eq(stateOf(rig, 'm5').phase, 'round-active', 'the match is not finished before the proof')
     // Докато е неясно, изтичането на срока и втора команда не могат да финализират по друг път.
     rig.scheduler.advanceBy(20_000)

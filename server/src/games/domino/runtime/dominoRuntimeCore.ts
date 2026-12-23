@@ -175,6 +175,13 @@ export type DominoRuntimeNotification =
   | { kind: 'match-faulted'; matchId: string; instance: number; revision: number; faultCode: DominoRuntimeFaultCode }
   /** Старт с неясен COMMIT (`startMatch` върна 'unconfirmed'), който се оказа НЕЗАПИСАН: мачът не е започнал (нищо не е записано; ефектите са върнати). */
   | { kind: 'match-start-failed'; matchId: string; instance: number }
+  /**
+   * Окончателният изход на клиентска команда, чийто запис е имал неясен COMMIT (`submitClientCommand` върна `pending`): 'accepted' — кандидатът се оказа
+   * записан и е приет ТОЧНО веднъж (преди това идва `match-updated`; изгледът е `resync`); 'rejected' — доказано е незаписан, командата НЕ се изпълнява
+   * по-късно (нов опит изисква ново действие на играча). При повреда на мача (`match-faulted`) изходът е неясен до възстановяването при старт.
+   */
+  | { kind: 'command-resolved'; matchId: string; instance: number; actorId: string; revision: number; outcome: 'accepted' }
+  | { kind: 'command-resolved'; matchId: string; instance: number; actorId: string; revision: number; outcome: 'rejected'; reason: 'server-unavailable' }
 
 /**
  * Получателят на уведомленията. ДОГОВОР: връща `undefined` (синхронен получател) или НАТИВЕН Promise (async функция). Синхронно изключение и
@@ -239,10 +246,16 @@ export type DominoRuntimeRejectionReason =
   /** Трайният запис не е възможен сега (BUSY, неясен COMMIT, блокиран мач): нищо не е приложено от тази команда; повторението е безопасно. */
   | 'server-unavailable'
 
-/** Резултатът от клиентска команда: само статус и причина — без съобщения, грешки или вътрешно състояние. */
+/**
+ * Резултатът от клиентска команда: само статус и причина — без съобщения, грешки или вътрешно състояние.
+ * `pending` (Етап 4В, корекция) НЕ е отказ: записът на командата има неясен COMMIT. Runtime пази точния кандидат и ще го приложи ТОЧНО веднъж, ако е
+ * записан, или ще го отхвърли — окончателният изход идва с уведомлението `command-resolved`. Командата не се повтаря автоматично и не се изпълнява
+ * по-късно, ако е доказано незаписана и е получен окончателен отказ. До изхода клиентът не бива да подава същата команда отново.
+ */
 export type DominoRuntimeCommandResult =
   | { status: 'accepted'; matchId: string; revision: number }
   | { status: 'rejected'; reason: DominoRuntimeRejectionReason }
+  | { status: 'pending'; matchId: string }
 
 export type DominoRuntimeStartRequest = {
   matchId: string
@@ -476,6 +489,8 @@ type Prepared = {
   finalResult: Readonly<DominoMatchResult> | null
   trigger: 'client' | 'system'
   action: DominoRuntimeAction
+  /** Подателят на клиентската команда (за `command-resolved` след неясен COMMIT); null при системно действие и старт. */
+  actorId: string | null
   now: number
   /** Времената са променени без игрови събития (компенсация): клиентът взема пълния изглед. */
   resync: boolean
@@ -862,7 +877,7 @@ class DominoMatchRuntime implements DominoRuntime {
       if (unconfirmed) {
         // Неясен COMMIT на старта: мачът се ЗАДЪРЖА (без изглед, срокове и команди) и точният кандидат се проверява автоматично.
         entry.lifecycle = 'starting'
-        entry.persist.unconfirmed = { prepared: { next: state, events: [], due, publicDelivery, finalResult: null, trigger: 'system', action: 'deal-end', now, resync: false, compensation: false }, create: true }
+        entry.persist.unconfirmed = { prepared: { next: state, events: [], due, publicDelivery, finalResult: null, trigger: 'system', action: 'deal-end', actorId: null, now, resync: false, compensation: false }, create: true }
         entry.persist.blockedSince = now
         this.#nextInstance = instance
         this.#matches.set(entry.matchId, entry)
@@ -1014,7 +1029,7 @@ class DominoMatchRuntime implements DominoRuntime {
       }
     }
     const now = this.#takeNow(entry)
-    const outcome = this.#transact(entry, 'client', 'client-command', now, () => applyDominoClientCommand(entry.state, command, { actorId, now }))
+    const outcome = this.#transact(entry, 'client', 'client-command', now, () => applyDominoClientCommand(entry.state, command, { actorId, now }), actorId)
     return outcome.status === 'persist-failed' ? rejected('server-unavailable') : outcome
   }
 
@@ -1227,7 +1242,7 @@ class DominoMatchRuntime implements DominoRuntime {
    * ТРАЕН ЗАПИС (при подаден store; Етап 4В) → атомарна подмяна (състояние, ревизия +1, събития, кеш) → таймер → уведомления (след подмяната;
    * грешка в получател не отменя прехода). При неуспешен запис кандидатът НЕ става активно състояние (PERSIST_FAILED; повтарянето е на #resume).
    */
-  #transact(entry: MatchEntry, trigger: 'client' | 'system', action: DominoRuntimeAction, now: number, attempt: () => DominoMatchCommandResult): TransactResult {
+  #transact(entry: MatchEntry, trigger: 'client' | 'system', action: DominoRuntimeAction, now: number, attempt: () => DominoMatchCommandResult, actorId: string | null = null): TransactResult {
     const pending: Pending[] = []
     this.#busy = true
     try {
@@ -1244,7 +1259,7 @@ class DominoMatchRuntime implements DominoRuntime {
       }
       let prepared: Prepared
       try {
-        prepared = this.#prepare(entry, result.state, result.events, now, trigger, action, false)
+        prepared = this.#prepare(entry, result.state, result.events, now, trigger, action, false, actorId)
       } catch (error) {
         this.#fault(entry, faultCodeOf(error), pending)
         return rejected('match-unavailable')
@@ -1252,6 +1267,9 @@ class DominoMatchRuntime implements DominoRuntime {
       if (this.#persistence !== null) {
         const outcome = this.#persistTransition(entry, prepared, pending, trigger === 'client' ? 'client' : 'system')
         if (outcome === 'faulted') return rejected('match-unavailable')
+        // Неясен COMMIT на КЛИЕНТСКА команда: още не е установено дали е записана → НЕ е окончателен отказ ('pending'; изходът идва с `command-resolved`).
+        // Доказано незаписан запис ('not-written') е окончателен отказ: нищо не е приложено, повторението е безопасно.
+        if (outcome === 'unknown' && trigger === 'client') return Object.freeze({ status: 'pending' as const, matchId: entry.matchId })
         if (outcome !== 'committed') return PERSIST_FAILED
       }
       this.#commitPrepared(entry, prepared, pending, true)
@@ -1262,14 +1280,14 @@ class DominoMatchRuntime implements DominoRuntime {
   }
 
   /** Подготовка на прехода: проверки на runtime, дължимото действие, публичният изглед и замразеният краен резултат. Хвърля при несъответствие. */
-  #prepare(entry: MatchEntry, next: DominoMatchState, events: readonly DominoMatchEvent[], now: number, trigger: 'client' | 'system', action: DominoRuntimeAction, compensation: boolean): Prepared {
+  #prepare(entry: MatchEntry, next: DominoMatchState, events: readonly DominoMatchEvent[], now: number, trigger: 'client' | 'system', action: DominoRuntimeAction, compensation: boolean, actorId: string | null = null): Prepared {
     this.#checkTransition(entry, next, now)
     const due = next.phase === 'finished' ? null : getDominoNextDueAction(next)
     if (next.phase !== 'finished' && due === null) throw new RuntimeInconsistency('an active match has no due action')
     const publicDelivery = this.#buildDelivery(entry.matchId, next, events, null, entry.revision + 1, entry.revision, compensation)
     // Крайният резултат се копира и замразява ПРЕДИ подмяната (копие на резултата на двигателя, не се преизчислява).
     const finalResult = next.phase === 'finished' ? deepFreeze(cloneDominoMatchResult(next.result!)) : null
-    return { next, events, due, publicDelivery, finalResult, trigger, action, now, resync: compensation, compensation }
+    return { next, events, due, publicDelivery, finalResult, trigger, action, actorId, now, resync: compensation, compensation }
   }
 
   /**
@@ -1565,8 +1583,12 @@ class DominoMatchRuntime implements DominoRuntime {
         entry.persist.unconfirmed = null
         if (unconfirmed.create) {
           this.#abortStart(entry, pending)
+        } else if (unconfirmed.prepared.trigger === 'client' && unconfirmed.prepared.actorId !== null) {
+          // Едва сега е ДОКАЗАНО, че командата не е записана: окончателният отказ (до този момент клиентът имаше само `pending`). Кандидатът е
+          // отхвърлен и никога не се изпълнява по-късно — нов опит изисква ново действие на играча.
+          pending.push({ entry, notification: Object.freeze({ kind: 'command-resolved', matchId: entry.matchId, instance: entry.instance, actorId: unconfirmed.prepared.actorId, revision: entry.revision, outcome: 'rejected', reason: 'server-unavailable' }) })
         }
-        // Нетрайният кандидат се отхвърля: клиентската команда е отказана ('server-unavailable'), системното действие се извежда отново от състоянието.
+        // Нетрайният кандидат се отхвърля: системното действие се извежда отново от състоянието (безопасно автоматично повторение).
         return 'not-written'
       case 'written': {
         this.#stats.persistResolvedWritten += 1
@@ -1581,8 +1603,23 @@ class DominoMatchRuntime implements DominoRuntime {
           return 'faulted'
         }
         // Точният кандидат се приема ТОЧНО веднъж (без нов двигател, стратегия и случайност). Периодът до проверката още не е компенсиран.
-        this.#commitPrepared(entry, unconfirmed.prepared, pending, false)
-        if (entry.lifecycle === 'active') entry.persist.blockedSince = unconfirmed.prepared.compensation ? unconfirmed.prepared.now : (entry.persist.blockedSince ?? unconfirmed.prepared.now)
+        // Изгледът е `resync`: клиентът, чиято команда е била `pending`, и всеки, който не е видял нищо през блокирането, взема пълното актуално състояние.
+        let accepted = unconfirmed.prepared
+        if (!accepted.resync) {
+          try {
+            accepted = { ...accepted, resync: true, publicDelivery: this.#buildDelivery(entry.matchId, accepted.next, accepted.events, null, entry.revision + 1, entry.revision, true) }
+          } catch {
+            this.#stats.viewErrors += 1
+            this.#stats.persistFaults += 1
+            this.#fault(entry, 'persistence-resync-view', pending)
+            return 'faulted'
+          }
+        }
+        this.#commitPrepared(entry, accepted, pending, false)
+        if (entry.lifecycle === 'active') entry.persist.blockedSince = accepted.compensation ? accepted.now : (entry.persist.blockedSince ?? accepted.now)
+        if (accepted.trigger === 'client' && accepted.actorId !== null) {
+          pending.push({ entry, notification: Object.freeze({ kind: 'command-resolved', matchId: entry.matchId, instance: entry.instance, actorId: accepted.actorId, revision: entry.revision, outcome: 'accepted' }) })
+        }
         return 'written'
       }
     }
