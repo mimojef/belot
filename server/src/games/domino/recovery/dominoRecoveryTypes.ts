@@ -35,6 +35,11 @@ export type DominoRecoveryWaitReason =
 
 export type DominoRecoveryMatchReport = {
   matchId: string
+  /** 'startup' — мач от трайното хранилище при старт; 'runtime' — повреден в работещ процес и предаден за автоматично възстановяване (Етап 4Ж, D1). */
+  source: 'startup' | 'runtime'
+  /** Кодът на последната повреда в работещия процес (за 'runtime'), иначе null; общ брой такива повреди на мача. */
+  faultCode: string | null
+  faults: number
   status: DominoRecoveryMatchStatus
   /** Причина за `waiting` / `closed` / `cancelled` / `recovering` (последната временна грешка); иначе null. */
   reason: string | null
@@ -81,6 +86,8 @@ export type DominoRecoveryReport = {
   backgroundRetries: number
   wakeups: number
   unclearCommits: number
+  /** Повреди на мачове в работещия процес, предадени от runtime (Етап 4Ж, D1). */
+  runtimeFaults: number
   matches: readonly DominoRecoveryMatchReport[]
 }
 
@@ -116,11 +123,14 @@ export type DominoRecoveryOptions = {
 /** Частта от store-а, която ползва възстановяването (структурно; `DominoMatchStore` я изпълнява). */
 export type DominoRecoveryStore = Pick<
   DominoMatchStore,
-  'listActiveMatchIds' | 'listActiveCommitments' | 'loadMatch' | 'getTableRecord' | 'getMatchResult' | 'listParticipants' | 'saveTransition' | 'resolveUnconfirmed' | 'cancelMatch' | 'finalizeFixedResult'
+  'listActiveMatchIds' | 'listActiveCommitments' | 'loadMatch' | 'getTableRecord' | 'getMatchResult' | 'listParticipants' | 'saveTransition' | 'resolveUnconfirmed' | 'cancelMatch' | 'finalizeFixedResult' | 'releaseClosedParticipations'
 >
 
 /** Частта от runtime, която ползва възстановяването. */
-export type DominoRecoveryRuntime = Pick<DominoRuntime, 'closeAdmission' | 'openAdmission' | 'restoreMatch' | 'trustedNow'>
+export type DominoRecoveryRuntime = Pick<
+  DominoRuntime,
+  'closeAdmission' | 'openAdmission' | 'restoreMatch' | 'trustedNow' | 'getMatchInfo' | 'releaseMatch' | 'setFaultHandler' | 'listFaultedMatches' | 'stopped'
+>
 
 export interface DominoRecoveryScheduler {
   setTimer(callback: () => void, delayMs: number): unknown

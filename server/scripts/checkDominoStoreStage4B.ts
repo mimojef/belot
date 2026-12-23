@@ -603,8 +603,12 @@ await check('[4] контролна сума: SHA-256 на точния текс
     ok(silentForValidator > 5, `${silentForValidator} of them are valid snapshots the validator alone would accept — the checksum catches them`)
     console.log(`        ${mutations} единични промени на знак: всички открити от контролната сума; ${silentForValidator} от тях биха минали валидатора (валидно друго състояние)`)
 
-    // По-нова версия: колоната и текстът.
+    // Етап 4Ж, D3: колоната `format_version` е ИЗВЪН контролната сума — при ВАЛИДНА сума версията е тази от самия запис (колоната само се отбелязва за поправка).
     ctx.raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run(matchId)
+    result = ctx.store.loadMatch(matchId)
+    eq([result.status, (result as Loose).versionColumnMismatch], ['loaded', true], 'a valid checksum: the version of the record itself is used, the column is only flagged')
+    // Невалидна сума при колона > 1 е неразличима от запис на по-нов код: по-нова версия (не повреда, не се анулира).
+    ctx.raw.prepare('UPDATE domino_match_snapshots SET snapshot_sha256 = ? WHERE match_id = ?').run('f'.repeat(64), matchId)
     result = ctx.store.loadMatch(matchId)
     eq([result.status, (result as Loose).category, (result as Loose).reason], ['rejected', 'newer-version', 'unsupported-version'])
     ok(!isDominoLoadProvenUnrecoverable(result), 'a newer version is not a ground for cancellation')
@@ -1219,7 +1223,11 @@ await check('[12] възстановяване по мач: повреда на 
     ctx.raw.exec('PRAGMA ignore_check_constraints = ON')
     // rm-1: повреден текст; rm-2: по-нова версия; rm-3: четим, но с грешна сума; rm-4: недостъпен при четене.
     ctx.raw.prepare("UPDATE domino_match_snapshots SET snapshot_json = '{}' WHERE match_id = 'rm-1'").run()
-    ctx.raw.prepare("UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = 'rm-2'").run()
+    { // истински запис от по-нова версия: текстът е версия 2 със сума, която му съвпада, и колоната е 2
+      const row = ctx.raw.prepare("SELECT snapshot_json FROM domino_match_snapshots WHERE match_id = 'rm-2'").get() as { snapshot_json: string }
+      const newer = row.snapshot_json.replace('"version":1', '"version":2')
+      ctx.raw.prepare("UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = 'rm-2'").run(newer, sha256(newer))
+    }
     ctx.raw.prepare("UPDATE domino_match_snapshots SET snapshot_sha256 = ? WHERE match_id = 'rm-3'").run('f'.repeat(64))
     ctx.reopen()
     // Редът на четене е по match_id: петото четене е на rm-4.

@@ -10,6 +10,7 @@ export {
   type DominoRuntimeAction,
   type DominoRuntimeCommandResult,
   type DominoRuntimeDelivery,
+  type DominoRuntimeFault,
   type DominoRuntimeFaultCode,
   type DominoRuntimeLifecycle,
   type DominoPersistenceResolution,

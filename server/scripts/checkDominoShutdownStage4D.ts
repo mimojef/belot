@@ -139,8 +139,10 @@ function openProc(file: string, clock: FakeClock, options: ProcOptions = {}): Pr
   }
 }
 
+const NO_RECOVERY = { stop(): void { /* няма възстановяване в този сценарий */ } }
+
 function attachShutdown(proc: Proc, options: DominoShutdownOptions = {}): DominoShutdown {
-  proc.shutdown = createDominoShutdownWithDependencies({ runtime: proc.runtime, store: proc.counted as never, scheduler: proc.scheduler, now: () => proc.clock.value }, options)
+  proc.shutdown = createDominoShutdownWithDependencies({ runtime: proc.runtime, store: proc.counted as never, recovery: proc.recovery ?? NO_RECOVERY, scheduler: proc.scheduler, now: () => proc.clock.value }, options)
   return proc.shutdown
 }
 
@@ -1017,14 +1019,14 @@ await check('[11] runtime: beginStop, settleForStop, getStopManifest; конфи
   eq(scheduler.pending().length, 0)
   eq(plain.getStopManifest(), [])
   // Отказани входове.
-  assert.throws(() => createDominoShutdown({ runtime: {} as never, store: {} as never }), (error) => error instanceof DominoShutdownError)
-  assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never, extra: 1 } as never), (error) => error instanceof DominoShutdownError)
+  assert.throws(() => createDominoShutdown({ runtime: {} as never, store: {} as never, recovery: NO_RECOVERY }), (error) => error instanceof DominoShutdownError)
+  assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never, recovery: NO_RECOVERY, extra: 1 } as never), (error) => error instanceof DominoShutdownError)
   for (const limits of [{ maxStopMs: 10 }, { maxStopMs: 500_000 }, { maxStopMs: Number.NaN }, { unknown: 1 }] as unknown[]) {
-    assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never }, { limits } as never), (error) => error instanceof DominoShutdownError, JSON.stringify(limits))
+    assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never, recovery: NO_RECOVERY }, { limits } as never), (error) => error instanceof DominoShutdownError, JSON.stringify(limits))
   }
-  assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never }, { stopFirst: [{}] } as never), (error) => error instanceof DominoShutdownError)
+  assert.throws(() => createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never, recovery: NO_RECOVERY }, { stopFirst: [{}] } as never), (error) => error instanceof DominoShutdownError)
   assertions += 6
-  ok(createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never }, { limits: { maxStopMs: 1000 } }).getState() === 'running')
+  ok(createDominoShutdown({ runtime: plain, store: { markStopped: () => undefined } as never, recovery: NO_RECOVERY }, { limits: { maxStopMs: 1000 } }).getState() === 'running')
   // „Зает“ runtime: beginStop се повтаря в следващия цикъл (вика се от получател на уведомление).
   await withDb(async (db) => {
     const proc = openProc(db.file, new FakeClock(T0), { seed: 24 })
@@ -1071,7 +1073,7 @@ await check('[12] реални таймери на Node.js с продукцио
       for (let wait = 0; wait < 600 && recovery.getReadiness() === 'recovering'; wait += 1) await sleep(5)
       eq(recovery.getReadiness(), 'ready')
       eq(runtime.getStats().restored, count)
-      const shutdown = createDominoShutdown({ runtime, store: store as never }, { stopFirst: [recovery] })
+      const shutdown = createDominoShutdown({ runtime, store: store as never, recovery })
       const histogram = monitorEventLoopDelay({ resolution: 1 })
       histogram.enable()
       const began = performance.now()

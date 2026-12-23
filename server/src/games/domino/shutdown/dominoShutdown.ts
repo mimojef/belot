@@ -29,6 +29,7 @@ import {
   type DominoShutdownMatchOutcome,
   type DominoShutdownMatchReport,
   type DominoShutdownOptions,
+  type DominoShutdownRecovery,
   type DominoShutdownReport,
   type DominoShutdownRuntime,
   type DominoShutdownScheduler,
@@ -44,7 +45,7 @@ export class DominoShutdownError extends Error {
 }
 
 const OPTION_KEYS: readonly string[] = ['limits', 'stopFirst']
-const DEPENDENCY_KEYS: readonly string[] = ['runtime', 'store', 'scheduler', 'now']
+const DEPENDENCY_KEYS: readonly string[] = ['runtime', 'store', 'recovery', 'scheduler', 'now']
 const RUNTIME_METHODS = ['beginStop', 'settleForStop', 'getStopManifest', 'stop', 'listUndeliveredResults'] as const
 /** Колко пъти ревизията в хранилището може да се окаже различна от тази в паметта (напр. неясен кандидат, записан междувременно), преди мачът да остане без маркер. */
 const MAX_CONFLICTS = 3
@@ -53,6 +54,7 @@ class DominoShutdownController implements DominoShutdown {
   readonly #runtime: DominoShutdownRuntime
   readonly #store: DominoShutdownStore
   readonly #scheduler: DominoShutdownScheduler
+  readonly #recovery: DominoShutdownRecovery
   readonly #now: () => number
   readonly #limits: DominoShutdownLimits
   readonly #stopFirst: ReadonlyArray<{ stop(): void }>
@@ -70,6 +72,10 @@ class DominoShutdownController implements DominoShutdown {
   #final = new Map<string, DominoShutdownMatchReport>()
   #settled = { written: 0, notWritten: 0, unknown: 0, faulted: 0 }
   #lastManifest: readonly DominoRuntimeStopEntry[] = []
+  /** Манифестът се обновява само докато има неясни кандидати (само те могат да се променят след затварянето на приема) — без O(n) работа на всяка порция. */
+  #needsRefresh = true
+  /** Мачовете, опитани в текущия проход по порции: незавършил мач (конфликт, неясен кандидат) не блокира останалите — минава в края на реда (R6). */
+  #tried = new Set<string>()
   #error: string | null = null
 
   constructor(dependencies: DominoShutdownDependencies, options: DominoShutdownOptions) {
@@ -79,6 +85,8 @@ class DominoShutdownController implements DominoShutdown {
     if (typeof runtime !== 'object' || runtime === null || RUNTIME_METHODS.some((name) => typeof runtime[name] !== 'function')) throw new DominoShutdownError('invalid-config', 'dependencies.runtime: missing runtime methods')
     const store = dependencies.store as unknown as Record<string, unknown> | undefined
     if (typeof store !== 'object' || store === null || typeof store.markStopped !== 'function') throw new DominoShutdownError('invalid-config', 'dependencies.store: missing markStopped')
+    const recovery = dependencies.recovery as unknown as Record<string, unknown> | undefined
+    if (typeof recovery !== 'object' || recovery === null || typeof recovery.stop !== 'function') throw new DominoShutdownError('invalid-config', 'dependencies.recovery: the recovery module (with stop()) is mandatory')
     const scheduler = dependencies.scheduler as unknown as Record<string, unknown> | undefined
     if (typeof scheduler !== 'object' || scheduler === null || ['setTimer', 'clearTimer', 'setImmediate', 'clearImmediate'].some((name) => typeof scheduler[name] !== 'function')) throw new DominoShutdownError('invalid-config', 'dependencies.scheduler: missing scheduler methods')
     if (dependencies.now !== undefined && typeof dependencies.now !== 'function') throw new DominoShutdownError('invalid-config', 'dependencies.now: expected a function')
@@ -87,6 +95,7 @@ class DominoShutdownController implements DominoShutdown {
     this.#runtime = dependencies.runtime
     this.#store = dependencies.store
     this.#scheduler = dependencies.scheduler
+    this.#recovery = dependencies.recovery
     this.#now = dependencies.now ?? ((): number => performance.now())
     this.#limits = readLimits(options.limits)
     this.#stopFirst = options.stopFirst ?? []
@@ -160,10 +169,10 @@ class DominoShutdownController implements DominoShutdown {
     try {
       if (!this.#began && !this.#begin()) return
       const expired = this.#elapsed() >= this.#limits.maxStopMs
-      this.#writeMarkers()
+      const outcome = this.#writeMarkers()
       if (this.#pending().length === 0) return this.#finish(null)
       if (expired) return this.#finish(null, true)
-      this.#schedule(false)
+      this.#schedule(outcome === 'more') // още неопитани порции → веднага (следващия цикъл); иначе кратка пауза (недостъпна база, неясен кандидат, конфликт)
     } catch (error) {
       // Спирането никога не хвърля: каквото не е записано, се възстановява по `savedAt` при следващия старт (без анулиране).
       this.#finish(error instanceof Error ? error.name : 'unexpected-error')
@@ -172,6 +181,7 @@ class DominoShutdownController implements DominoShutdown {
 
   /** Затваря приема и замразява времето. false — runtime е зает (вика се от критична секция): нова стъпка в следващия цикъл. */
   #begin(): boolean {
+    this.#stopRecovery() // R5: ЗАДЪЛЖИТЕЛНО и първо — след затварянето на приема и финалния маркер възстановяването не може да записва
     for (const module of this.#stopFirst) {
       try {
         module.stop()
@@ -190,28 +200,51 @@ class DominoShutdownController implements DominoShutdown {
     return true
   }
 
+  #stopRecovery(): void {
+    try {
+      this.#recovery.stop()
+    } catch {
+      /* възстановяването не може да попречи на спирането */
+    }
+  }
+
   #pending(): DominoRuntimeStopEntry[] {
     return this.#lastManifest.filter((entry) => !this.#final.has(entry.matchId))
   }
 
   /** Довършва неясните записи и записва маркерите на всички мачове, които още нямат окончателен изход, в ЕДНА транзакция на store-а. */
-  #writeMarkers(): void {
-    const settle = this.#runtime.settleForStop()
-    this.#settled.written += settle.written
-    this.#settled.notWritten += settle.notWritten
-    this.#settled.unknown += settle.unknown
-    this.#settled.faulted += settle.faulted
-    this.#lastManifest = this.#runtime.getStopManifest()
+  #writeMarkers(): 'more' | 'wait' {
+    if (this.#needsRefresh) {
+      const settle = this.#runtime.settleForStop()
+      this.#settled.written += settle.written
+      this.#settled.notWritten += settle.notWritten
+      this.#settled.unknown += settle.unknown
+      this.#settled.faulted += settle.faulted
+      this.#lastManifest = this.#runtime.getStopManifest()
+      this.#needsRefresh = this.#lastManifest.some((entry) => entry.persistence === 'unconfirmed')
+    }
     const markable = this.#pending().filter((entry) => entry.persistence !== 'unconfirmed')
-    if (markable.length === 0) return
+    if (markable.length === 0) return 'wait'
+    // Порция (R6): най-много `maxMarkersPerTransaction` мача в една транзакция; всеки мач се опитва веднъж на проход, незавършилите минават в края на реда.
+    let fresh = markable.filter((entry) => !this.#tried.has(entry.matchId))
+    if (fresh.length === 0) {
+      this.#tried.clear()
+      fresh = markable
+    }
+    const batch = fresh.slice(0, this.#limits.maxMarkersPerTransaction)
+    for (const entry of batch) this.#tried.add(entry.matchId)
+    const more = fresh.length > batch.length
     this.#attempts += 1
     const result = this.#store.markStopped(
-      markable.map((entry) => ({ matchId: entry.matchId, expectedRevision: entry.revision, stoppedAt: entry.freezeAt ?? this.#stoppedAt })),
+      batch.map((entry) => ({ matchId: entry.matchId, expectedRevision: entry.revision, stoppedAt: entry.freezeAt ?? this.#stoppedAt })),
       this.#stoppedAt,
     )
-    if (result.status === 'failed') return // недостъпна база / неясен COMMIT на маркера: повторение (операцията е идемпотентна) в ограниченото време
+    if (result.status === 'failed') {
+      for (const entry of batch) this.#tried.delete(entry.matchId) // недостъпна база / неясен COMMIT на маркера: порцията се повтаря (операцията е идемпотентна) в ограниченото време
+      return 'wait'
+    }
     for (const item of result.entries) {
-      const entry = markable.find((candidate) => candidate.matchId === item.matchId)
+      const entry = batch.find((candidate) => candidate.matchId === item.matchId)
       if (entry === undefined) continue
       const frozenEarlier = entry.freezeAt !== null && entry.freezeAt < this.#stoppedAt
       const at = entry.freezeAt ?? this.#stoppedAt
@@ -232,6 +265,7 @@ class DominoShutdownController implements DominoShutdown {
         case 'unconfirmed-pending': break // store-ът още пази неясен кандидат: нова проверка в следващата стъпка
       }
     }
+    return more ? 'more' : 'wait'
   }
 
   #settleMatch(entry: DominoRuntimeStopEntry, outcome: DominoShutdownMatchOutcome, stoppedAt: number | null, revision: number | null, frozenEarlier: boolean): void {
@@ -241,6 +275,7 @@ class DominoShutdownController implements DominoShutdown {
   #finish(error: string | null, timedOut = false): void {
     if (this.#state === 'stopped') return
     this.#cancelWake()
+    this.#stopRecovery() // идемпотентно: дори спирането да е приключило преди `beginStop` (напр. грешка на scheduler-а), възстановяването е спряно
     try {
       this.#runtime.stop() // идемпотентно: окончателно — нищо не може да пише след финалния маркер
     } catch {
@@ -287,6 +322,7 @@ function readLimits(input: Partial<DominoShutdownLimits> | undefined): DominoShu
     const bounds = (DOMINO_SHUTDOWN_LIMIT_BOUNDS as Record<string, readonly [number, number]>)[key]
     if (bounds === undefined) throw new DominoShutdownError('invalid-config', `options.limits.${key}: unknown limit`)
     if (typeof value !== 'number' || !Number.isFinite(value) || value < bounds[0] || value > bounds[1]) throw new DominoShutdownError('invalid-config', `options.limits.${key}: out of range`)
+    if (key === 'maxMarkersPerTransaction' && !Number.isInteger(value)) throw new DominoShutdownError('invalid-config', `options.limits.${key}: expected an integer`)
     ;(limits as Record<string, number>)[key] = value
   }
   return limits
@@ -298,13 +334,13 @@ export function createDominoShutdownWithDependencies(dependencies: DominoShutdow
 }
 
 /** Продукционният вход: реални таймери на Node.js. Не е свързан със SIGTERM и общото спиране на сървъра (Етап 4Д е изолиран). */
-export function createDominoShutdown(dependencies: { runtime: DominoShutdownRuntime; store: DominoShutdownStore }, options: DominoShutdownOptions = {}): DominoShutdown {
-  if (typeof dependencies !== 'object' || dependencies === null || Object.keys(dependencies).some((key) => key !== 'runtime' && key !== 'store')) throw new DominoShutdownError('invalid-config', 'dependencies: only runtime and store are accepted')
+export function createDominoShutdown(dependencies: { runtime: DominoShutdownRuntime; store: DominoShutdownStore; recovery: DominoShutdownRecovery }, options: DominoShutdownOptions = {}): DominoShutdown {
+  if (typeof dependencies !== 'object' || dependencies === null || Object.keys(dependencies).some((key) => key !== 'runtime' && key !== 'store' && key !== 'recovery')) throw new DominoShutdownError('invalid-config', 'dependencies: only runtime, store and recovery are accepted')
   const scheduler: DominoShutdownScheduler = {
     setTimer: (callback, delayMs) => setTimeout(callback, delayMs),
     clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     setImmediate: (callback) => setImmediate(callback),
     clearImmediate: (handle) => clearImmediate(handle as ReturnType<typeof setImmediate>),
   }
-  return new DominoShutdownController({ runtime: dependencies.runtime, store: dependencies.store, scheduler }, options)
+  return new DominoShutdownController({ runtime: dependencies.runtime, store: dependencies.store, recovery: dependencies.recovery, scheduler }, options)
 }

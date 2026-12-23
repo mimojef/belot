@@ -12,6 +12,7 @@ export {
   type DominoShutdownMatchOutcome,
   type DominoShutdownMatchReport,
   type DominoShutdownOptions,
+  type DominoShutdownRecovery,
   type DominoShutdownReport,
   type DominoShutdownRuntime,
   type DominoShutdownScheduler,

@@ -201,7 +201,8 @@ export type DominoStoreUnavailable = { status: 'unavailable'; reason: DominoStor
 export type DominoLoadRejectionReason = 'unsupported-version' | 'checksum-mismatch' | 'status-mismatch' | DominoSnapshotRejection['reason']
 
 export type DominoLoadResult =
-  | { status: 'loaded'; matchId: string; matchStatus: DominoStoreMatchStatus; revision: number; sha256: string; text: string; snapshot: DominoMatchSnapshot }
+  /** `versionColumnMismatch` (Етап 4Ж, D3): колоната `format_version` (извън контролната сума) се различава от версията в самия запис; записът е валиден, а колоната се поправя при следващия запис. */
+  | { status: 'loaded'; matchId: string; matchStatus: DominoStoreMatchStatus; revision: number; sha256: string; text: string; snapshot: DominoMatchSnapshot; versionColumnMismatch?: boolean }
   | { status: 'rejected'; matchId: string; category: DominoSnapshotRejectionCategory; reason: DominoLoadRejectionReason; rejection: DominoSnapshotRejection | null }
   | { status: 'not-found'; matchId: string }
   | ({ matchId: string } & DominoStoreUnavailable)
@@ -249,6 +250,14 @@ export type DominoOutboxEvent = {
   deliveredAt: number | null
   deliveryAttempts: number
 }
+
+/** Етап 4Ж, D2: освобождаване на осиротели участия на приключил/анулиран мач (идемпотентно). */
+export type DominoReleaseResult =
+  | { status: 'released'; matchId: string; released: number }
+  | { status: 'nothing'; matchId: string }
+  | { status: 'in-progress'; matchId: string }
+  | { status: 'not-found'; matchId: string }
+  | DominoStoreFailed
 
 export type DominoMarkResultSeen = 'marked' | 'already-seen' | 'not-due' | 'not-found'
 export type DominoMarkOutboxDelivered = 'delivered' | 'already-delivered' | 'not-found'

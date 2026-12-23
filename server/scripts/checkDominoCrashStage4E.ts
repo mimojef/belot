@@ -28,6 +28,7 @@ import { strict as assert } from 'node:assert'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { findDominoMatchViolations, type DominoMatchState } from '../src/games/domino/engine/index.js'
 import { shiftDominoMatchTime } from '../src/games/domino/persistence/index.js'
@@ -961,7 +962,11 @@ await check('[13] няма „задържан“ мач, който чака а
     first.kill()
     await first.waitExit()
     const raw = new DatabaseSync(db.file)
-    raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run('w-newer')
+    // истински запис от по-нова версия (Етап 4Ж, D3): текстът е версия 2 със съвпадаща сума; колоната е 2
+    const newerOriginal = (raw.prepare('SELECT snapshot_json FROM domino_match_snapshots WHERE match_id = ?').get('w-newer') as { snapshot_json: string }).snapshot_json
+    const newerText = newerOriginal.replace('"version":1', '"version":2')
+    const sha = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')
+    raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = ?').run(newerText, sha(newerText), 'w-newer')
     raw.close()
     const second = await boot(db.file, workers, { admission: 'closed' })
     const recovered = await second.call('recover', { timeoutMs: 20_000 })
@@ -972,7 +977,7 @@ await check('[13] няма „задържан“ мач, който чака а
     eq(inspectDb(db.file).matches['w-newer']!.status, 'in-progress', 'not cancelled')
     // Данните стават четими: следващото автоматично фоново повторение (1 s) го възстановява — без администратор и без рестарт.
     const fix = new DatabaseSync(db.file)
-    fix.prepare('UPDATE domino_match_snapshots SET format_version = 1 WHERE match_id = ?').run('w-newer')
+    fix.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 1 WHERE match_id = ?').run(newerOriginal, sha(newerOriginal), 'w-newer')
     fix.close()
     let report: Loose = null
     for (let attempt = 0; attempt < 80; attempt += 1) {

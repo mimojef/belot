@@ -588,7 +588,11 @@ await check('[5] повреден snapshot → автоматично анули
       origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ? WHERE match_id = ?').run(sumRow.snapshot_json.replace('"revision":', '"revision" :'), 'bad-sum')
       const nonsense = '{"format":"domino-match","version":1,"revision":1,"savedAt":1,"stoppedAt":null,"state":{"matchId":"bad-state"}}'
       origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ? WHERE match_id = ?').run(nonsense, computeDominoSnapshotSha256(nonsense), 'bad-state')
-      origin.raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run('newer')
+      { // истински запис от по-нова версия (Етап 4Ж, D3: само колоната извън контролната сума вече не е доказателство)
+        const newerRow = origin.raw.prepare('SELECT snapshot_json FROM domino_match_snapshots WHERE match_id = ?').get('newer') as { snapshot_json: string }
+        const newerText = newerRow.snapshot_json.replace('"version":1', '"version":2')
+        origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = ?').run(newerText, computeDominoSnapshotSha256(newerText), 'newer')
+      }
       origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ? WHERE match_id = ?').run('{"corrupted":true}', 'effects')
       const outboxBefore = rowCount(origin.raw, 'SELECT COUNT(*) AS n FROM domino_outbox')
       // Модел на икономиката (Етап 6): удържаните входове са в същата база; в мача „effects“ единият участник реално НЕ е платил.
@@ -835,8 +839,8 @@ await check('[7] startup barrier и състояния на готовност: 
   configError(() => createDominoRecoveryWithDependencies({ store: {} as never, runtime: {} as never, scheduler: {} as never }), 'invalid scheduler')
   configError(() => createDominoRecovery({ store: {} as never, runtime: {} as never, extra: 1 } as never), 'unknown dependency')
   const stubs = {
-    store: Object.fromEntries(['listActiveMatchIds', 'listActiveCommitments', 'loadMatch', 'getTableRecord', 'getMatchResult', 'listParticipants', 'saveTransition', 'resolveUnconfirmed', 'cancelMatch', 'finalizeFixedResult'].map((name) => [name, () => undefined])),
-    runtime: Object.fromEntries(['closeAdmission', 'openAdmission', 'restoreMatch', 'trustedNow'].map((name) => [name, () => undefined])),
+    store: Object.fromEntries(['listActiveMatchIds', 'listActiveCommitments', 'loadMatch', 'getTableRecord', 'getMatchResult', 'listParticipants', 'saveTransition', 'resolveUnconfirmed', 'cancelMatch', 'finalizeFixedResult', 'releaseClosedParticipations'].map((name) => [name, () => undefined])),
+    runtime: Object.fromEntries(['closeAdmission', 'openAdmission', 'restoreMatch', 'trustedNow', 'getMatchInfo', 'releaseMatch', 'setFaultHandler', 'listFaultedMatches'].map((name) => [name, () => undefined])),
   }
   ok(createDominoRecovery(stubs as never, { limits: { maxWorkMsPerTurn: 25 } }).getReadiness() === 'initialization', 'valid configuration is accepted')
   const refusal = (limits: unknown): void => configError(() => createDominoRecovery(stubs as never, { limits } as never), 'invalid limits')
@@ -1003,7 +1007,7 @@ await check('[9] неясен COMMIT при възстановяване; пов
         const crashAt = at + 3000
         const crashing = openProc(file, new FakeClock(crashAt), { admission: 'closed' })
         const real = crashing.runtime
-        const wrapped = { ...real, closeAdmission: () => real.closeAdmission(), openAdmission: () => real.openAdmission(), trustedNow: () => real.trustedNow(), restoreMatch: () => { throw new Error('crash before the registration') } }
+        const wrapped = { ...real, closeAdmission: () => real.closeAdmission(), openAdmission: () => real.openAdmission(), trustedNow: () => real.trustedNow(), getMatchInfo: (id: unknown) => real.getMatchInfo(id), releaseMatch: (id: unknown) => real.releaseMatch(id), setFaultHandler: (handler: never) => real.setFaultHandler(handler), listFaultedMatches: () => real.listFaultedMatches(), stopped: false, restoreMatch: () => { throw new Error('crash before the registration') } }
         crashing.recovery = createDominoRecoveryWithDependencies({ store: crashing.costed as never, runtime: wrapped as never, scheduler: crashing.scheduler, workClock: () => crashing.work.value })
         crashing.recovery.start()
         runRecovery(crashing)
@@ -1295,7 +1299,9 @@ await check('[5в] по-нова версия, временна недостъп
       startMatch(origin, 'a-newer', ['nw-1', 'nw-2'])
       startMatch(origin, 'b-ok', ['ok-1', 'ok-2'])
       origin.scheduler.advanceTo(origin.clock.value + 1500)
-      origin.raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run('a-newer')
+      const newerOriginal = (origin.raw.prepare('SELECT snapshot_json FROM domino_match_snapshots WHERE match_id = ?').get('a-newer') as { snapshot_json: string }).snapshot_json
+      const newerText = newerOriginal.replace('"version":1', '"version":2')
+      origin.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = ?').run(newerText, computeDominoSnapshotSha256(newerText), 'a-newer')
       origin.close()
       const proc = openProc(db.file, new FakeClock(clock.value + 40_000), { admission: 'closed' })
       const asked: string[] = []
@@ -1325,7 +1331,7 @@ await check('[5в] по-нова версия, временна недостъп
       eq([busy.status, (busy as Loose).reason], ['rejected', 'participant-busy'])
       eq(proc.runtime.getMatchInfo('a-newer'), null)
       // Данните стават четими (напр. друга версия на кода): следващото автоматично повторение възстановява мача — точно веднъж и без администратор.
-      proc.raw.prepare('UPDATE domino_match_snapshots SET format_version = 1 WHERE match_id = ?').run('a-newer')
+      proc.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 1 WHERE match_id = ?').run(newerOriginal, computeDominoSnapshotSha256(newerOriginal), 'a-newer')
       for (let step = 0; step < 130 && proc.recovery!.getReport().matches[0]!.status !== 'recovered'; step += 1) proc.scheduler.advanceBy(500)
       report = proc.recovery!.getReport()
       eq(report.matches[0]!.status, 'recovered', 'recovered by an automatic retry')

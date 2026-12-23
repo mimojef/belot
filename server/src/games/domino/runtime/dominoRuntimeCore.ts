@@ -103,6 +103,11 @@ export type DominoRuntimeLimits = {
   maxPersistedWorkMsPerTurn: number
   /** Делът от бюджета за клиентски команди (≤ общия): системните срокове винаги имат резерв и не се гладуват от клиентски поток. */
   maxPersistedClientWorkMsPerTurn: number
+  /**
+   * Етап 4Ж (R1): най-много ОТЛОЖЕНИ клиентски команди едновременно (най-много една на мач). Валидна команда, получена навреме, когато мекият бюджет на трайните
+   * записи е изчерпан, се отлага за следващия цикъл със сървърния момент на получаване (вместо 'overloaded'); над този таван — 'overloaded' както преди.
+   */
+  maxDeferredClientCommands: number
 }
 
 export const DOMINO_RUNTIME_DEFAULT_LIMITS: Readonly<DominoRuntimeLimits> = Object.freeze({
@@ -115,6 +120,7 @@ export const DOMINO_RUNTIME_DEFAULT_LIMITS: Readonly<DominoRuntimeLimits> = Obje
   finishedRetentionMs: 600_000,
   maxPersistedWorkMsPerTurn: 20,
   maxPersistedClientWorkMsPerTurn: 12,
+  maxDeferredClientCommands: 128,
 })
 
 /** Допустимите стойности на границите (включително). */
@@ -128,6 +134,7 @@ export const DOMINO_RUNTIME_LIMIT_BOUNDS: Readonly<Record<keyof DominoRuntimeLim
   finishedRetentionMs: [1000, 86_400_000] as const,
   maxPersistedWorkMsPerTurn: [1, 1000] as const,
   maxPersistedClientWorkMsPerTurn: [1, 1000] as const,
+  maxDeferredClientCommands: [1, 100_000] as const,
 })
 
 /** Грешка в конфигурацията на runtime (сървърна грешка, не отказ на команда). */
@@ -184,10 +191,12 @@ export type DominoRuntimeNotification =
   /**
    * Окончателният изход на клиентска команда, чийто запис е имал неясен COMMIT (`submitClientCommand` върна `pending`): 'accepted' — кандидатът се оказа
    * записан и е приет ТОЧНО веднъж (преди това идва `match-updated`; изгледът е `resync`); 'rejected' — доказано е незаписан, командата НЕ се изпълнява
-   * по-късно (нов опит изисква ново действие на играча). При повреда на мача (`match-faulted`) изходът е неясен до възстановяването при старт.
+   * по-късно (нов опит изисква ново действие на играча). Същото важи за ОТЛОЖЕНА команда (Етап 4Ж, R1): `pending` до следващия цикъл, после 'accepted' или
+   * 'rejected' с причината на двигателя/runtime (без автоматично повторение). При повреда на мача (`match-faulted`) изходът на чакаща команда е 'rejected'
+   * (отложена) или се установява от пълния изглед след автоматичното възстановяване (`match-recovered`, `resync`).
    */
   | { kind: 'command-resolved'; matchId: string; instance: number; actorId: string; revision: number; outcome: 'accepted' }
-  | { kind: 'command-resolved'; matchId: string; instance: number; actorId: string; revision: number; outcome: 'rejected'; reason: 'server-unavailable' }
+  | { kind: 'command-resolved'; matchId: string; instance: number; actorId: string; revision: number; outcome: 'rejected'; reason: DominoRuntimeRejectionReason }
 
 /**
  * Получателят на уведомленията. ДОГОВОР: връща `undefined` (синхронен получател) или НАТИВЕН Promise (async функция). Синхронно изключение и
@@ -315,7 +324,17 @@ export type DominoRuntimeStartResult =
  * Заявка за регистрация на мач, възстановен от трайното хранилище (Етап 4Г). `state` е СЛЕД компенсацията на престоя и вече е записано трайно с
  * `revision` (прочетената ревизия + 1): runtime само го регистрира — не го записва, не го променя, не тегли случайност и не разбърква наново.
  */
-export type DominoRuntimeRestoreRequest = { matchId: string; revision: number; state: DominoMatchState }
+export type DominoRuntimeRestoreRequest = {
+  matchId: string
+  revision: number
+  state: DominoMatchState
+  /**
+   * Етап 4Ж (D1): екземплярът (`instance`) на ПОВРЕДЕНИЯ мач в паметта, който това възстановяване заменя. Подмяната е атомарна в една критична секция (старият екземпляр
+   * се освобождава, таймерите му се отменят, новият се регистрира с точно един срок) — никога два екземпляра за един мач. Без него (или при друг екземпляр / мач, който не е
+   * повреден) съществуващ `matchId` е `duplicate-match`.
+   */
+  replacesInstance?: number
+}
 
 export type DominoRuntimeRestoreResult =
   | { status: 'restored'; matchId: string; instance: number; revision: number }
@@ -344,6 +363,9 @@ export type DominoRuntimeStopEntry = {
 }
 
 export type DominoRuntimeStopSettle = { written: number; notWritten: number; unknown: number; faulted: number; busy: boolean }
+
+/** Повреден мач (Етап 4Ж, D1): предава се на получателя на повреди (възстановяването), за да започне автоматичен опит за възстановяване от трайното състояние. */
+export type DominoRuntimeFault = { matchId: string; instance: number; faultCode: DominoRuntimeFaultCode }
 
 /** Отговорът на потвърждението за предаден резултат. */
 export type DominoRuntimeAcknowledgeResult =
@@ -478,6 +500,15 @@ export type DominoRuntimeStats = {
   retryTimers: number
   blockedMatches: number
   unconfirmedMatches: number
+  // Етап 4Ж: отложени клиентски команди (R1) и автоматично възстановяване на повредени мачове (D1).
+  persistClientDeferred: number
+  persistDeferredExecuted: number
+  persistDeferredRejected: number
+  persistDeferralRefusals: number
+  deferredQueue: number
+  maxDeferredQueue: number
+  faultHandoffs: number
+  faultReplacements: number
 }
 
 /** Runtime на Домино в паметта. */
@@ -490,6 +521,13 @@ export interface DominoRuntime {
    * `maxMatches` (възстановеният мач е вече поето задължение), но приключил мач никога не се регистрира.
    */
   restoreMatch(request: unknown): DominoRuntimeRestoreResult
+  /**
+   * Етап 4Ж (D1): получател на повредени мачове (единствен; `null` го премахва). Вика се синхронно при всяко преминаване на мач в `faulted` и НЕ бива да вика runtime
+   * наново (само да планира работа за по-късно). Възстановяването го регистрира при `start()`; изключение на получателя се брои и не пречи на runtime.
+   */
+  setFaultHandler(handler: ((fault: DominoRuntimeFault) => void) | null): void
+  /** Етап 4Ж (D1): мачовете в паметта, които в момента са `faulted` (за получател, регистриран по-късно). */
+  listFaultedMatches(): readonly DominoRuntimeFault[]
   /** Startup barrier: затворена — нови мачове и команди към непознат мач се отказват с 'module-not-ready'. Идемпотентно; не засяга регистрираните мачове. */
   closeAdmission(): void
   openAdmission(): void
@@ -550,6 +588,8 @@ type LifecycleTimer = { handle: DominoTimerHandle; generation: number }
 type SoonCall = { handle: DominoTimerHandle; viaTimer: boolean }
 type DrainCall = SoonCall & { generation: number }
 type Category = 'active' | 'confirmed' | 'undelivered' | 'faulted'
+/** Отложена клиентска команда (Етап 4Ж, R1): копие на ВАЛИДНАТА команда и сървърният момент на получаване (доверено време, не времето на изпълнение). */
+type DeferredCommand = { actorId: string; command: unknown; receivedAt: number }
 /** Таймерът на повторните опити за трайния запис на мача (отделен от игровия срок; най-много един). */
 type RetryTimer = { handle: DominoTimerHandle; generation: number }
 
@@ -631,6 +671,8 @@ type MatchEntry = {
   delivery: DominoRuntimeResultDelivery | null
   faultCode: DominoRuntimeFaultCode | null
   turnClientCount: number
+  /** Най-много една отложена команда на мач (Етап 4Ж, R1); изпълнява се ПРЕДИ срока на мача, ако е получена по-рано от него. */
+  deferred: DeferredCommand | null
   /** Ревизията е без игрови събития, но с променени времена (компенсация): изгледите отиват с `resync`. */
   resync: boolean
   persist: PersistState
@@ -752,12 +794,13 @@ function readRestoreRequest(request: unknown): DominoRuntimeRestoreRequest | nul
     const proto: unknown = Object.getPrototypeOf(request)
     if (proto !== Object.prototype && proto !== null) return null
     const record = request as Record<string, unknown>
-    if (Object.keys(record).some((key) => key !== 'matchId' && key !== 'revision' && key !== 'state')) return null
-    const { matchId, revision, state } = record
+    if (Object.keys(record).some((key) => key !== 'matchId' && key !== 'revision' && key !== 'state' && key !== 'replacesInstance')) return null
+    const { matchId, revision, state, replacesInstance } = record
     if (!isId(matchId) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return null
+    if (replacesInstance !== undefined && (typeof replacesInstance !== 'number' || !Number.isSafeInteger(replacesInstance) || replacesInstance < 1)) return null
     if (typeof state !== 'object' || state === null || (state as { matchId?: unknown }).matchId !== matchId) return null
     if (findDominoMatchViolations(state as DominoMatchState).length > 0) return null
-    return { matchId, revision, state: cloneDominoMatchState(state as DominoMatchState) }
+    return { matchId, revision, state: cloneDominoMatchState(state as DominoMatchState), ...(replacesInstance === undefined ? {} : { replacesInstance }) }
   } catch {
     return null
   }
@@ -828,6 +871,10 @@ class DominoMatchRuntime implements DominoRuntime {
   /** Подредената опашка на просрочените срокове (по срок, после по реда на постъпване); всеки мач — най-много веднъж. */
   readonly #overdue: MatchEntry[] = []
   #drainTimer: DrainCall | null = null
+  /** Отложените клиентски команди по реда на получаване (Етап 4Ж, R1); всеки мач — най-много веднъж. Ограничена от `maxDeferredClientCommands`. */
+  readonly #deferred: MatchEntry[] = []
+  /** Получателят на повредени мачове (Етап 4Ж, D1). */
+  #faultHandler: ((fault: DominoRuntimeFault) => void) | null = null
   #stopped = false
   /** Вътре в преход или в уведомяването: всяко повторно влизане е отказано / отложено. */
   #busy = false
@@ -864,6 +911,7 @@ class DominoMatchRuntime implements DominoRuntime {
     persistResolvedWritten: 0, persistResolvedNotWritten: 0, persistResolveUnknown: 0, persistRetries: 0, persistRetryDeferrals: 0,
     persistClientBudgetRejections: 0, persistSystemBudgetDeferrals: 0, persistMaxTurnMs: 0, persistTurnOverruns: 0, persistRefusals: 0,
     compensations: 0, compensatedMs: 0, persistFaults: 0, staleRetryCallbacks: 0, persistWakeups: 0, restored: 0,
+    persistClientDeferred: 0, persistDeferredExecuted: 0, persistDeferredRejected: 0, persistDeferralRefusals: 0, maxDeferredQueue: 0, faultHandoffs: 0, faultReplacements: 0,
   }
 
   constructor(dependencies: DominoRuntimeDependencies, options: DominoRuntimeOptions) {
@@ -912,6 +960,19 @@ class DominoMatchRuntime implements DominoRuntime {
     return this.#admissionOpen ? 'open' : 'closed'
   }
 
+  setFaultHandler(handler: ((fault: DominoRuntimeFault) => void) | null): void {
+    if (handler !== null && typeof handler !== 'function') throw new DominoRuntimeError('invalid-config', 'setFaultHandler: expected a function or null')
+    this.#faultHandler = handler
+  }
+
+  listFaultedMatches(): readonly DominoRuntimeFault[] {
+    const list: DominoRuntimeFault[] = []
+    for (const entry of this.#matches.values()) {
+      if (entry.lifecycle === 'faulted') list.push(Object.freeze({ matchId: entry.matchId, instance: entry.instance, faultCode: entry.faultCode ?? 'unexpected-error' }))
+    }
+    return Object.freeze(list)
+  }
+
   closeAdmission(): void {
     this.#admissionOpen = false
   }
@@ -933,7 +994,9 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#recoverScheduling()
     const parsed = readRestoreRequest(request)
     if (parsed === null) return restoreRejected('invalid-request')
-    if (this.#matches.has(parsed.matchId)) return restoreRejected('duplicate-match')
+    // Съществуващ мач може да се замени САМО ако е повреден и заявката изрично назовава ТОЗИ екземпляр (Етап 4Ж, D1): така в паметта никога няма два екземпляра.
+    const existing = this.#matches.get(parsed.matchId)
+    if (existing !== undefined && !(existing.lifecycle === 'faulted' && parsed.replacesInstance === existing.instance)) return restoreRejected('duplicate-match')
     const state = parsed.state
     if (state.phase === 'finished') return restoreRejected('not-in-progress') // приключил мач никога не се стартира отново
     const pending: Pending[] = []
@@ -946,7 +1009,7 @@ class DominoMatchRuntime implements DominoRuntime {
       const entry: MatchEntry = {
         matchId: parsed.matchId, instance, state, revision: parsed.revision, prevRevision: parsed.revision - 1, lifecycle: 'active', lastEvents: [],
         cache: new Map([[PUBLIC_AUDIENCE, publicDelivery]]), timer: null, releaseTimer: null, result: null, finishNotified: false, delivery: null,
-        faultCode: null, turnClientCount: 0, resync: true, persist: { blockedSince: null, attempts: 0, retry: null, unconfirmed: null, replay: null },
+        faultCode: null, turnClientCount: 0, deferred: null, resync: true, persist: { blockedSince: null, attempts: 0, retry: null, unconfirmed: null, replay: null },
       }
       const now = this.#takeNow(entry)
       // Точно един игрови таймер, ПРЕДИ регистрацията: ако scheduler-ът откаже, в паметта не остава мач без срок.
@@ -955,6 +1018,11 @@ class DominoMatchRuntime implements DominoRuntime {
       } catch {
         this.#stats.schedulerErrors += 1
         return restoreRejected('runtime-error')
+      }
+      // Подмяната е в същата критична секция: повреденият екземпляр се освобождава (таймери, повторения, кеш) и новият го заема — без прозорец и без дублиране.
+      if (existing !== undefined) {
+        this.#remove(existing)
+        this.#stats.faultReplacements += 1
       }
       this.#nextInstance = instance
       this.#matches.set(entry.matchId, entry)
@@ -1034,7 +1102,7 @@ class DominoMatchRuntime implements DominoRuntime {
       const entry: MatchEntry = {
         matchId: parsed.matchId, instance, state, revision: 1, prevRevision: 0, lifecycle: 'active', lastEvents: [],
         cache: new Map([[PUBLIC_AUDIENCE, publicDelivery]]), timer: null, releaseTimer: null, result: null, finishNotified: false, delivery: null,
-        faultCode: null, turnClientCount: 0, resync: false, persist: { blockedSince: null, attempts: 0, retry: null, unconfirmed: null, replay: null },
+        faultCode: null, turnClientCount: 0, deferred: null, resync: false, persist: { blockedSince: null, attempts: 0, retry: null, unconfirmed: null, replay: null },
       }
       const frozenSeats = Object.freeze([...seats])
       // ТРАЙНИЯТ запис е ПРЕДИ регистрацията, срока и уведомлението (Етап 4В): неуспешният старт не оставя нищо в паметта.
@@ -1183,10 +1251,16 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#turnActors.set(actorId, actorCount + 1)
     if (this.#turnClientCount > this.#stats.maxTurnClientLoad) this.#stats.maxTurnClientLoad = this.#turnClientCount
     if (this.#persistence !== null) {
-      // Мекият бюджет на трайните записи (преди двигателя): след изчерпването на клиентския дял нов траен запис не започва в този цикъл.
+      // Етап 4Ж, R1: вече чакаща команда на този мач запазва реда си — нова не я изпреварва (ограничено: най-много една на мач).
+      if (entry.deferred !== null) {
+        this.#stats.persistDeferralRefusals += 1
+        return rejected('overloaded')
+      }
+      // Мекият бюджет на трайните записи (преди двигателя): след изчерпването на клиентския дял нов траен запис не започва в този цикъл. Валидна команда се ОТЛАГА
+      // за следващия цикъл със сървърния момент на получаване (ограничено; без автоматично повторение); невалидната се отказва с причината на двигателя.
       if (!this.#clientWriteAllowed()) {
         this.#stats.persistClientBudgetRejections += 1
-        return rejected('overloaded')
+        return this.#deferClientCommand(entry, actorId, command)
       }
       if (entry.persist.blockedSince !== null || entry.persist.unconfirmed !== null) {
         // Блокиран запис или неясен COMMIT: първо проверка/компенсация на времето; само при успех командата се обработва (със замразено време).
@@ -1201,6 +1275,119 @@ class DominoMatchRuntime implements DominoRuntime {
     const now = this.#takeNow(entry)
     const outcome = this.#transact(entry, 'client', 'client-command', now, () => applyDominoClientCommand(entry.state, command, { actorId, now }), actorId)
     return outcome.status === 'persist-failed' ? rejected('server-unavailable') : outcome
+  }
+
+  // ── Отложени клиентски команди (Етап 4Ж, R1) ──
+
+  /**
+   * Мекият бюджет на трайните записи е изчерпан от други записи в този цикъл. Команда на здрав мач се проверява с двигателя СЕГА (невалидната получава причината си веднага и
+   * никога не заема опашката) и валидната се отлага със сървърния момент на получаване. Всичко извън границите (блокиран мач, чакаща команда, пълна опашка, команда,
+   * която не може да се копира) е 'overloaded' както преди. Не заобикаля защитите: опашката е ограничена, а изпълнението минава през същия мек бюджет.
+   */
+  #deferClientCommand(entry: MatchEntry, actorId: string, command: unknown): DominoRuntimeCommandResult {
+    if (entry.persist.blockedSince !== null || entry.persist.unconfirmed !== null || this.#deferred.length >= this.#limits.maxDeferredClientCommands) {
+      this.#stats.persistDeferralRefusals += 1
+      return rejected('overloaded')
+    }
+    // Копие: недоверена команда може да се промени след връщането на отговора.
+    let copy: unknown = command
+    let cloned = false
+    try {
+      const text = JSON.stringify(command)
+      if (typeof text === 'string') {
+        copy = JSON.parse(text) as unknown
+        cloned = true
+      }
+    } catch {
+      copy = command
+    }
+    const now = this.#takeNow(entry)
+    let verdict: DominoMatchCommandResult
+    try {
+      verdict = applyDominoClientCommand(entry.state, copy, { actorId, now })
+    } catch {
+      this.#stats.persistDeferralRefusals += 1
+      return rejected('overloaded')
+    }
+    if (verdict.status === 'rejected') {
+      this.#stats.clientRejected += 1
+      return rejected(verdict.reason)
+    }
+    if (!cloned) {
+      this.#stats.persistDeferralRefusals += 1
+      return rejected('overloaded')
+    }
+    entry.deferred = { actorId, command: copy, receivedAt: now }
+    this.#deferred.push(entry)
+    this.#stats.persistClientDeferred += 1
+    if (this.#deferred.length > this.#stats.maxDeferredQueue) this.#stats.maxDeferredQueue = this.#deferred.length
+    this.#armDrain()
+    return Object.freeze({ status: 'pending' as const, matchId: entry.matchId })
+  }
+
+  /** Изважда отложената команда на мача от опашката (или null). Не хвърля. */
+  #takeDeferred(entry: MatchEntry): DeferredCommand | null {
+    const index = this.#deferred.indexOf(entry)
+    if (index >= 0) this.#deferred.splice(index, 1)
+    const deferred = entry.deferred
+    entry.deferred = null
+    return deferred
+  }
+
+  /** Мачът се повреди/приключи/освободи, докато командата чака: тя се отхвърля окончателно (без изпълнение и без повторение). */
+  #dropDeferred(entry: MatchEntry, pending: Pending[], reason: DominoRuntimeRejectionReason): void {
+    const deferred = this.#takeDeferred(entry)
+    if (deferred === null) return
+    this.#stats.persistDeferredRejected += 1
+    pending.push({ entry, notification: Object.freeze({ kind: 'command-resolved', matchId: entry.matchId, instance: entry.instance, actorId: deferred.actorId, revision: entry.revision, outcome: 'rejected' as const, reason }) })
+  }
+
+  /**
+   * Изпълнява отложената команда ТОЧНО веднъж (само в критична секция, която не е заета): двигателят се вика със сървърния момент на получаване (не по-рано от последния
+   * преход на мача), записът минава през обичайния мек бюджет и през трайния запис. Окончателният изход е `command-resolved` (изключение: неясен COMMIT — изходът идва от
+   * обичайната проверка). Нищо не се повтаря автоматично.
+   */
+  #executeDeferred(entry: MatchEntry, deferred: DeferredCommand): void {
+    if (this.#stopped) return
+    const resolved = (outcome: 'accepted' | 'rejected', reason?: DominoRuntimeRejectionReason): DominoRuntimeNotification =>
+      Object.freeze(outcome === 'accepted'
+        ? { kind: 'command-resolved' as const, matchId: entry.matchId, instance: entry.instance, actorId: deferred.actorId, revision: entry.revision, outcome: 'accepted' as const }
+        : { kind: 'command-resolved' as const, matchId: entry.matchId, instance: entry.instance, actorId: deferred.actorId, revision: entry.revision, outcome: 'rejected' as const, reason: reason! })
+    let notification: DominoRuntimeNotification | null = null
+    const lifecycle = lifecycleOf(entry)
+    if (lifecycle !== 'active') {
+      this.#stats.persistDeferredRejected += 1
+      notification = resolved('rejected', lifecycle === 'finished' ? 'match-finished' : 'match-unavailable')
+    } else if (entry.persist.blockedSince !== null || entry.persist.unconfirmed !== null) {
+      this.#stats.persistDeferredRejected += 1
+      notification = resolved('rejected', 'server-unavailable')
+    } else {
+      const now = Math.max(deferred.receivedAt, entry.state.updatedAt)
+      const outcome = this.#transact(entry, 'client', 'client-command', now, () => applyDominoClientCommand(entry.state, deferred.command, { actorId: deferred.actorId, now }), deferred.actorId)
+      if (outcome.status === 'accepted') {
+        this.#stats.persistDeferredExecuted += 1
+        notification = resolved('accepted')
+      } else if (outcome.status === 'rejected') {
+        this.#stats.persistDeferredRejected += 1
+        notification = resolved('rejected', outcome.reason as DominoRuntimeRejectionReason)
+      } else if (outcome.status === 'persist-failed') {
+        this.#stats.persistDeferredRejected += 1
+        notification = resolved('rejected', 'server-unavailable')
+      }
+      // 'pending' (неясен COMMIT): изходът идва с `command-resolved` от проверката на кандидата.
+    }
+    if (notification !== null) this.#deliverOutside(entry, notification)
+  }
+
+  /** Уведомление извън критична секция (флагът на заетостта се запазва). Не хвърля. */
+  #deliverOutside(entry: MatchEntry, notification: DominoRuntimeNotification): void {
+    const wasBusy = this.#busy
+    this.#busy = true
+    try {
+      this.#deliver([{ entry, notification }])
+    } finally {
+      this.#busy = wasBusy
+    }
   }
 
   // ── Изгледи ──
@@ -1328,6 +1515,7 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#cancelRelease(entry)
     entry.cache.clear()
     entry.lastEvents = []
+    this.#takeDeferred(entry)
     this.#matches.delete(entry.matchId)
     this.#counts[this.#categoryOf(entry)] -= 1
     this.#confirmed.delete(entry)
@@ -1347,6 +1535,9 @@ class DominoMatchRuntime implements DominoRuntime {
       entry.lastEvents = []
     }
     this.#overdue.length = 0
+    // Отложените команди не се изпълняват след спиране (нямат трайна следа; клиентите вече нямат връзка) — Етап 4Ж, R1.
+    for (const entry of this.#deferred) entry.deferred = null
+    this.#deferred.length = 0
     this.#cancelDrain()
     const reset = this.#turnReset
     this.#turnReset = null
@@ -1433,6 +1624,7 @@ class DominoMatchRuntime implements DominoRuntime {
       retryTimers: this.#retryTimers,
       blockedMatches: blocked,
       unconfirmedMatches: unconfirmed,
+      deferredQueue: this.#deferred.length,
       ...this.#stats,
     })
   }
@@ -1940,6 +2132,7 @@ class DominoMatchRuntime implements DominoRuntime {
   /** Край на мача: таймерът се спира, резултатът се фиксира, уведомлението за края — точно веднъж; предаването чака потвърждение. */
   #finish(entry: MatchEntry, result: Readonly<DominoMatchResult>, pending: Pending[]): void {
     this.#cancelTimer(entry)
+    this.#dropDeferred(entry, pending, 'match-finished')
     this.#setCategory(entry, () => {
       entry.lifecycle = 'finished'
       entry.result = result
@@ -1957,6 +2150,7 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#cancelTimer(entry)
     this.#cancelRetry(entry)
     entry.persist.unconfirmed = null
+    this.#dropDeferred(entry, pending, 'match-unavailable')
     this.#setCategory(entry, () => {
       entry.lifecycle = 'faulted'
       entry.faultCode = faultCode
@@ -1965,6 +2159,22 @@ class DominoMatchRuntime implements DominoRuntime {
     entry.lastEvents = []
     this.#stats.faults += 1
     pending.push({ entry, notification: Object.freeze({ kind: 'match-faulted', matchId: entry.matchId, instance: entry.instance, revision: entry.revision, faultCode }) })
+    this.#handOffFault(entry, faultCode)
+  }
+
+  /**
+   * Етап 4Ж (D1): повреденият мач се предава на получателя (възстановяването), който го връща от трайното състояние с неблокиращ backoff. Синхронно, но получателят само
+   * планира работа; изключение се брои и не пречи на runtime. След спиране не се предава (нищо не може да се записва след финалния маркер).
+   */
+  #handOffFault(entry: MatchEntry, faultCode: DominoRuntimeFaultCode): void {
+    const handler = this.#faultHandler
+    if (handler === null || this.#stopped) return
+    this.#stats.faultHandoffs += 1
+    try {
+      handler(Object.freeze({ matchId: entry.matchId, instance: entry.instance, faultCode }))
+    } catch {
+      this.#stats.callbackErrors += 1
+    }
   }
 
   /** Повреда извън преход (callback на таймер). Запазва флага на критичната секция на извикващия (ако има такъв). Не хвърля. */
@@ -2103,7 +2313,7 @@ class DominoMatchRuntime implements DominoRuntime {
    * (команда, старт, потвърждение, callback на таймер, подновяване на бюджета). O(1), не хвърля.
    */
   #recoverScheduling(): void {
-    if (!this.#stopped && this.#drainTimer === null && this.#overdue.length > 0) this.#armDrain()
+    if (!this.#stopped && this.#drainTimer === null && (this.#overdue.length > 0 || this.#deferred.length > 0)) this.#armDrain()
   }
 
   // ── Таймери ──
@@ -2191,6 +2401,13 @@ class DominoMatchRuntime implements DominoRuntime {
 
   /** Изпълнение на дължимото действие (срокът е изтекъл и е взет от таймера или от опашката). */
   #runDue(entry: MatchEntry, fired: GameTimer): void {
+    // Етап 4Ж, R1: командата, получена ПРЕДИ срока (сървърният момент на получаване е ≤ срока), се изпълнява първа — изчерпаният бюджет не води до заместване от бот.
+    // Ако преходът е сменил срока, новият таймер вече е планиран; ако командата е отказана, срокът продължава.
+    if (entry.deferred !== null && entry.deferred.receivedAt <= fired.dueAt) {
+      const deferred = this.#takeDeferred(entry)
+      if (deferred !== null) this.#executeDeferred(entry, deferred)
+      if (lifecycleOf(entry) !== 'active' || entry.timer !== null) return
+    }
     let due: DominoDueAction | null
     try {
       due = getDominoNextDueAction(entry.state)
@@ -2255,7 +2472,7 @@ class DominoMatchRuntime implements DominoRuntime {
 
   /** Общият извикващ механизъм на опашката: setTimer(0), резервно setImmediate. */
   #armDrain(): void {
-    if (this.#drainTimer !== null || this.#stopped || this.#overdue.length === 0) return
+    if (this.#drainTimer !== null || this.#stopped || (this.#overdue.length === 0 && this.#deferred.length === 0)) return
     this.#generation += 1
     const generation = this.#generation
     const call = this.#scheduleSoon(() => this.#onDrain(generation), 'timer-first')
@@ -2266,7 +2483,7 @@ class DominoMatchRuntime implements DominoRuntime {
     // И двата механизма отказаха. Сроковете остават в опашката (без загуба и без дублиране) и се обработват при следващата активност, ако
     // има вътрешен повод за нов опит (зареден Node таймер на runtime). Без такъв повод изпълнението не може да бъде гарантирано →
     // явен fail-closed на чакащите мачове ('scheduler-failure').
-    if (!this.#hasInternalTrigger()) this.#faultAndNotify([...this.#overdue], SCHEDULER_FAILURE)
+    if (!this.#hasInternalTrigger()) this.#faultAndNotify([...new Set([...this.#overdue, ...this.#deferred])], SCHEDULER_FAILURE)
   }
 
   /** Има ли зареден таймер на runtime, чийто callback ще опита отново (игрови Node таймер, таймер за освобождаване, подновяване на бюджета). */
@@ -2288,6 +2505,17 @@ class DominoMatchRuntime implements DominoRuntime {
       this.#drainTimer = null
       if (this.#stopped) return
       if (!this.#busy) {
+        // Отложените клиентски команди — първи и по реда на получаване (в рамките на клиентския дял на мекия бюджет; системните срокове имат резерв).
+        while (this.#deferred.length > 0 && this.#clientWriteAllowed() && !this.#stopped) {
+          const queued = this.#deferred[0]!
+          const deferred = this.#takeDeferred(queued)
+          if (deferred === null) continue
+          try {
+            this.#executeDeferred(queued, deferred)
+          } catch {
+            this.#onCallbackError(queued.matchId)
+          }
+        }
         while (this.#overdue.length > 0 && this.#turnSystemCount < this.#limits.maxSystemActionsPerTurn && this.#systemWriteAllowed() && !this.#stopped) {
           const entry = this.#overdue.shift()!
           const marker = entry.timer

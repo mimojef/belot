@@ -61,17 +61,22 @@ export type DominoShutdownReport = {
 export type DominoShutdownLimits = {
   /** Ограниченото максимално време на цялото контролирано спиране (ms): без безкрайно чакане за недостъпна база. */
   maxStopMs: number
+  /**
+   * Етап 4Ж (R6): най-много маркери `stoppedAt` в ЕДНА транзакция. По-голям брой активни мачове се записва на порции (всяка е една транзакция, една след друга в рамките на `maxStopMs`)
+   * — няма горна граница на едновременните мачове. Горната граница на опция (5000) е максималният пакет на store-а (`DOMINO_STORE_MAX_MARK_BATCH`).
+   */
+  maxMarkersPerTransaction: number
 }
 
-export const DOMINO_SHUTDOWN_DEFAULT_LIMITS: Readonly<DominoShutdownLimits> = Object.freeze({ maxStopMs: 5000 })
-export const DOMINO_SHUTDOWN_LIMIT_BOUNDS: Readonly<Record<keyof DominoShutdownLimits, readonly [number, number]>> = Object.freeze({ maxStopMs: [50, 120_000] as const })
+export const DOMINO_SHUTDOWN_DEFAULT_LIMITS: Readonly<DominoShutdownLimits> = Object.freeze({ maxStopMs: 5000, maxMarkersPerTransaction: 250 })
+export const DOMINO_SHUTDOWN_LIMIT_BOUNDS: Readonly<Record<keyof DominoShutdownLimits, readonly [number, number]>> = Object.freeze({ maxStopMs: [50, 120_000] as const, maxMarkersPerTransaction: [1, 5000] as const })
 
 /** График на повторенията при недостъпна база по време на спирането (кратък — спирането е ограничено по време). */
 export const DOMINO_SHUTDOWN_RETRY_DELAYS_MS: readonly number[] = Object.freeze([50, 100, 250, 500, 1000, 2000])
 
 export type DominoShutdownOptions = {
   limits?: Partial<DominoShutdownLimits>
-  /** Модули, които се спират ПЪРВИ (напр. фоновите повторения на възстановяването), преди затварянето на приема. */
+  /** Допълнителни модули, които се спират ПЪРВИ, преди затварянето на приема (възстановяването е ЗАДЪЛЖИТЕЛНА зависимост `recovery`, не се подава тук). */
   stopFirst?: ReadonlyArray<{ stop(): void }>
 }
 
@@ -88,9 +93,14 @@ export interface DominoShutdownScheduler {
   clearImmediate(handle: unknown): void
 }
 
+/** Възстановяването при старт (Етап 4Ж, R5): спирането го спира ПЪРВО и изрично — след финалния маркер не може да има нов запис от него. */
+export type DominoShutdownRecovery = { stop(): void }
+
 export type DominoShutdownDependencies = {
   runtime: DominoShutdownRuntime
   store: DominoShutdownStore
+  /** ЗАДЪЛЖИТЕЛНА (R5): интеграторът не може да забрави да я спре — отсъствието е грешка в конфигурацията. */
+  recovery: DominoShutdownRecovery
   scheduler: DominoShutdownScheduler
   /** Монотонно реално време (ms) за ограниченото време на спирането (по подразбиране performance.now) — НЕ е игрово време. */
   now?: () => number

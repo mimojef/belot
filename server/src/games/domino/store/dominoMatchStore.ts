@@ -48,6 +48,7 @@ import type {
   DominoMarkStoppedResult,
   DominoOutboxEvent,
   DominoOutboxEventType,
+  DominoReleaseResult,
   DominoStoreAudit,
   DominoStoreCommitted,
   DominoStoreEffect,
@@ -74,11 +75,111 @@ import type {
 /** Най-дългото допустимо СИНХРОННО изчакване за чужд lock (по изричен параметър). Решение: без блокиране на event loop за секунди. */
 export const DOMINO_STORE_MAX_WAIT_MS = 50
 
+/** Най-много маркери `stoppedAt` в една транзакция на `markStopped` (по-големият пакет се подава на порции — оркестраторът на спирането, Етап 4Ж). */
+export const DOMINO_STORE_MAX_MARK_BATCH = 5000
+
 export class DominoStoreError extends Error {
-  constructor(readonly code: 'invalid-argument' | 'invalid-candidate' | 'store-closed' | 'reentrant-call' | 'schema-missing' | 'configuration') {
+  constructor(readonly code: 'invalid-argument' | 'invalid-candidate' | 'store-closed' | 'reentrant-call' | 'schema-missing' | 'configuration' | 'transaction-violation') {
     super(`domino store: ${code}`) // без SQL, snapshot, плочки или идентификатори
     this.name = 'DominoStoreError'
   }
+}
+
+/**
+ * Нарушена транзакция (Етап 4Ж, D4): след ефект или преди COMMIT управляваната от store-а транзакция вече не е отворена — ефект я е приключил (напр. с
+ * COMMIT/ROLLBACK, скрит в коментар или съставна команда). Резултатът на записа НЕ може да се претендира като „не е записано“: частта до приключването може
+ * да е трайна. Затова store-ът проверява трайното състояние (`durable`), спира да приема записи и изпълнява fail-stop. Никога не носи SQL, snapshot или идентификатори.
+ */
+export class DominoStoreTransactionViolation extends Error {
+  constructor(readonly context: string, readonly durable: 'written' | 'not-written' | 'unknown') {
+    super(`domino store: the managed transaction was closed or broken by an effect (${context}; durable state: ${durable})`)
+    this.name = 'DominoStoreTransactionViolation'
+  }
+}
+
+/** Вътрешен сигнал от `runEffects`/`executeUnscoped`: транзакцията не е отворена, когато трябва. */
+class TxViolation extends Error {
+  constructor(readonly context: string) {
+    super('domino store: transaction violation')
+  }
+}
+
+// ── Защита на ефектите от управление на транзакцията (Етап 4Ж, D4) ─────────
+
+/** Единствените допустими първи думи на SQL от ефект: само операции върху данни. Всичко друго (BEGIN, COMMIT, END, ROLLBACK, SAVEPOINT, RELEASE, ATTACH, DETACH, PRAGMA, CREATE, DROP …) се отказва. */
+const EFFECT_SQL_VERBS: ReadonlySet<string> = new Set(['select', 'insert', 'update', 'delete', 'replace', 'with'])
+const MAX_EFFECT_SQL_CHARS = 65_536
+
+export type DominoEffectSqlVerdict = { ok: true } | { ok: false; reason: 'invalid' | 'empty' | 'multiple-statements' | 'not-data-statement' | 'unterminated' }
+
+/**
+ * Проверка на SQL от ефект: ТОЧНО един оператор, чиято първа дума (след празни места и КОМЕНТАРИ — редови и блокови) е SELECT/INSERT/UPDATE/DELETE/REPLACE/WITH.
+ * Коментарите, низовете и цитираните идентификатори се прескачат; `;` извън тях разделя оператори — повече от един се отказва. Така коментар пред COMMIT,
+ * съставна команда с COMMIT и всяка команда за управление на транзакцията са отказани преди изпълнение.
+ */
+export function inspectDominoEffectSql(sql: unknown): DominoEffectSqlVerdict {
+  if (typeof sql !== 'string' || sql.length > MAX_EFFECT_SQL_CHARS || sql.includes('\u0000')) return { ok: false, reason: 'invalid' }
+  const length = sql.length
+  const verbs: string[] = []
+  let verb = ''
+  let verbDone = false
+  let hasContent = false
+  const finish = (): void => {
+    if (hasContent) verbs.push(verb)
+    verb = ''
+    verbDone = false
+    hasContent = false
+  }
+  let index = 0
+  while (index < length) {
+    const char = sql[index]!
+    const next = index + 1 < length ? sql[index + 1] : ''
+    if (char === '-' && next === '-') {
+      const end = sql.indexOf('\n', index + 2)
+      index = end === -1 ? length : end + 1
+      verbDone = verbDone || verb !== ''
+      continue
+    }
+    if (char === '/' && next === '*') {
+      const end = sql.indexOf('*/', index + 2)
+      if (end === -1) return { ok: false, reason: 'unterminated' }
+      index = end + 2
+      verbDone = verbDone || verb !== ''
+      continue
+    }
+    if (char === "'" || char === '"' || char === '`' || char === '[') {
+      const closing = char === '[' ? ']' : char
+      let cursor = index + 1
+      for (;;) {
+        const end = sql.indexOf(closing, cursor)
+        if (end === -1) return { ok: false, reason: 'unterminated' }
+        if (closing !== ']' && sql[end + 1] === closing) { cursor = end + 2; continue } // удвоен ограждащ знак = екраниран
+        index = end + 1
+        break
+      }
+      hasContent = true
+      verbDone = true
+      continue
+    }
+    if (char === ';') {
+      finish()
+      index += 1
+      continue
+    }
+    if (char === ' ' || char === '\t' || char === '\n' || char === '\r' || char === '\f' || char === '\v') {
+      verbDone = verbDone || verb !== ''
+      index += 1
+      continue
+    }
+    hasContent = true
+    if (!verbDone && /[A-Za-z_]/.test(char)) verb += char.toLowerCase()
+    else verbDone = true
+    index += 1
+  }
+  finish()
+  if (verbs.length === 0) return { ok: false, reason: 'empty' }
+  if (verbs.length > 1) return { ok: false, reason: 'multiple-statements' }
+  return EFFECT_SQL_VERBS.has(verbs[0]!) ? { ok: true } : { ok: false, reason: 'not-data-statement' }
 }
 
 /** Минималният интерфейс на връзката — на него отговаря `DatabaseSync`; тестовете подават обвивка за инжектиране на грешки. */
@@ -122,6 +223,8 @@ export type DominoMatchStore = {
   markStopped(entries: readonly DominoMarkStoppedEntry[], stoppedAt: number): DominoMarkStoppedResult
   /** Затваря мач с вече фиксиран краен резултат (резултатът и уреждането се запазват; без анулиране и без връщане на входове). */
   finalizeFixedResult(input: DominoFinalizeInput, options?: DominoWriteOptions): DominoFinalizeResult
+  /** Етап 4Ж, D2: идемпотентно освобождаване на осиротели активни участия на приключил/анулиран мач (само `commitment`; не пипа резултата, outbox и финансите). */
+  releaseClosedParticipations(matchId: string, options?: DominoWriteOptions): DominoReleaseResult
 
   loadMatch(matchId: string): DominoLoadResult
   /** Всички незавършени мачове — по мач (повреда на един не пречи на останалите). */
@@ -193,7 +296,6 @@ function failedFromError(error: unknown, outcome: 'not-written' | 'unknown'): Do
   return { status: 'failed', reason: info?.reason ?? 'database-error', outcome, retryable: info?.retryable ?? false }
 }
 
-const CONTROL_SQL = /^\s*(begin|commit|end|rollback|savepoint|release|attach|detach|pragma)\b/i
 
 // ── Валидация на данните на масата ─────────────────────────────────────────
 
@@ -278,6 +380,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
 
   let closed = false
   let inside = false
+  /** След нарушена транзакция (Етап 4Ж, D4) store-ът не приема нови записи: състоянието на базата се установява при рестарт. */
+  let violated = false
   const pending = new Map<string, PendingWrite>()
   const stats: DominoStoreStats = {
     writes: 0, committed: 0, failed: 0, unknownCommits: 0, verifiedWritten: 0, verifiedNotWritten: 0, verifiedUnknown: 0,
@@ -307,6 +411,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     | { status: 'refused'; failed: DominoStoreFailed }
     | { status: 'failed'; failed: DominoStoreFailed }
     | { status: 'unknown'; error: unknown }
+    | { status: 'violation'; context: string }
+  type ExecResult<T> = Exclude<Exec<T>, { status: 'violation' }>
 
   function executeUnscoped<T>(context: string, body: () => T): Exec<T> {
     try {
@@ -321,46 +427,76 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       value = body()
     } catch (error) {
       rollbackAfterFailure(database, context, failStop)
+      if (error instanceof TxViolation) return { status: 'violation', context }
       if (error instanceof TxRefusal) return { status: 'refused', failed: error.failed }
       if (infraReason(error) === null) throw error // дефект на кода: не се маскира като отказ
       return { status: 'failed', failed: failedFromError(error, 'not-written') }
     }
+    // Преди COMMIT транзакцията ТРЯБВА още да е отворена (Етап 4Ж, D4): иначе COMMIT би хвърлил „няма активна транзакция“, а викащият би взел това за „не е записано“.
+    if (!database.isTransaction) return { status: 'violation', context }
     const commit = commitTransaction(database, context, failStop)
     if (commit.status === 'committed') return { status: 'committed', value }
     if (commit.status === 'not_committed') return { status: 'failed', failed: failedFromError(commit.error, 'not-written') }
     return { status: 'unknown', error: commit.error }
   }
 
-  function execute<T>(context: string, options: DominoWriteOptions | undefined, body: () => T): Exec<T> {
+  function execute<T>(context: string, options: DominoWriteOptions | undefined, body: () => T, candidate: PendingWrite | null = null): ExecResult<T> {
     assertOpen()
+    if (violated) throw new DominoStoreError('transaction-violation')
     if (inside) throw new DominoStoreError('reentrant-call')
     const waitMs = options?.maxWaitMs ?? 0
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > DOMINO_STORE_MAX_WAIT_MS) throw new DominoStoreError('invalid-argument')
     inside = true
     const started = performance.now()
+    let result: Exec<T>
     try {
-      return waitMs > 0 ? withBusyTimeout(database, waitMs, busyTimeoutMs, context, failStop, () => executeUnscoped(context, body)) : executeUnscoped(context, body)
+      result = waitMs > 0 ? withBusyTimeout(database, waitMs, busyTimeoutMs, context, failStop, () => executeUnscoped(context, body)) : executeUnscoped(context, body)
     } finally {
       inside = false
       const elapsed = performance.now() - started
       stats.sqliteMs += elapsed
       stats.maxSqliteMs = Math.max(stats.maxSqliteMs, elapsed)
     }
+    if (result.status === 'violation') return violation(result.context, candidate)
+    return result
+  }
+
+  /**
+   * Нарушена транзакция (D4): никога „не е записано“. Трайното състояние се проверява (за кандидат — ревизия + контролна сума, както след неясен COMMIT;
+   * кандидатът остава в store-а, докато проверката не е категорична), store-ът спира да приема записи и се изпълнява fail-stop (по подразбиране — спира процеса;
+   * при рестарт възстановяването чете трайното състояние от базата). Не връща.
+   */
+  function violation(context: string, candidate: PendingWrite | null): never {
+    violated = true
+    stats.failed += 1
+    let durable: 'written' | 'not-written' | 'unknown' = 'unknown'
+    if (candidate !== null) {
+      pending.set(candidate.matchId, candidate)
+      durable = verifyPending(candidate)
+      if (durable !== 'unknown') pending.delete(candidate.matchId)
+    }
+    const error = new DominoStoreTransactionViolation(context, durable)
+    failStop(error)
+    throw error
   }
 
   // Достъп на ефектите до текущата транзакция.
+  // Само един оператор за данни (SELECT/INSERT/UPDATE/DELETE/REPLACE/WITH) — коментари, съставни команди и управление на транзакцията са отказани (Етап 4Ж, D4).
+  const assertEffectSql = (sql: string): void => {
+    if (!inspectDominoEffectSql(sql).ok) throw new Error('an effect may run only one data statement; transaction control is owned by the domino store')
+  }
   const transactionHandle: DominoStoreTransaction = {
     run: (sql, ...params) => {
-      if (CONTROL_SQL.test(sql)) throw new Error('transaction control is owned by the domino store')
+      assertEffectSql(sql)
       const result = database.prepare(sql).run(...params)
       return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) }
     },
     get: (sql, ...params) => {
-      if (CONTROL_SQL.test(sql)) throw new Error('transaction control is owned by the domino store')
+      assertEffectSql(sql)
       return database.prepare(sql).get(...params) as DominoStoreRow | undefined
     },
     all: (sql, ...params) => {
-      if (CONTROL_SQL.test(sql)) throw new Error('transaction control is owned by the domino store')
+      assertEffectSql(sql)
       return database.prepare(sql).all(...params) as DominoStoreRow[]
     },
   }
@@ -371,10 +507,13 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       try {
         effect(transactionHandle, context)
       } catch (error) {
+        // Ефект, който е приключил транзакцията и после е хвърлил, НЕ е „отказан ефект с пълно връщане“: състоянието е неясно (D4).
+        if (!database.isTransaction) throw new TxViolation('effect')
         const classified = classifySqliteError(error)
         if (classified !== null && INFRA_KINDS.has(classified.kind)) throw error
         throw refusal('effect-failed')
       }
+      if (!database.isTransaction) throw new TxViolation('effect')
     }
   }
 
@@ -492,11 +631,24 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     const at = clock()
     const players = playersOf(state)
     const context: DominoStoreEffectContext = { kind: 'create', matchId, revision: 1, participants: state.playerOrder, result: null, at: state.updatedAt }
+    const candidate: PendingWrite = { kind: 'create', matchId, expectedRevision: 0, revision: 1, sha256, text, finished: false }
     const exec = execute('domino.create', options, () => {
       if (row('SELECT 1 AS x FROM domino_match_snapshots WHERE match_id = ?', matchId) !== undefined) throw refusal('match-exists')
       if (row('SELECT 1 AS x FROM domino_match_tables WHERE table_id = ?', table.record.tableId) !== undefined) throw refusal('table-already-started')
-      const conflicts = players.filter((player) => row('SELECT 1 AS x FROM domino_match_players WHERE profile_id = ? AND commitment = 1', player.profileId) !== undefined).map((player) => player.profileId)
-      if (conflicts.length > 0) throw refusal('participant-active-elsewhere', { profileIds: conflicts })
+      // Активно участие в друг мач блокира старта. Осиротяло участие на ПРИКЛЮЧИЛ или АНУЛИРАН мач (терминалният статус е непроменяем — тригер) не е активно:
+      // освобождава се в същата транзакция (идемпотентно; не пипа резултата, outbox и финансите) — Етап 4Ж, D2.
+      const conflicts: string[] = []
+      for (const player of players) {
+        const held = rows<{ match_id: string; match_status: string }>(
+          'SELECT p.match_id AS match_id, s.match_status AS match_status FROM domino_match_players p JOIN domino_match_snapshots s ON s.match_id = p.match_id WHERE p.profile_id = ? AND p.commitment = 1',
+          player.profileId,
+        )
+        for (const item of held) {
+          if (item.match_status === 'in-progress') conflicts.push(player.profileId)
+          else run('UPDATE domino_match_players SET commitment = 0 WHERE match_id = ? AND profile_id = ? AND commitment = 1', item.match_id, player.profileId)
+        }
+      }
+      if (conflicts.length > 0) throw refusal('participant-active-elsewhere', { profileIds: [...new Set(conflicts)] })
       run(
         `INSERT INTO domino_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256, created_at_ms, updated_at_ms)
          VALUES (?, ?, 1, 'in-progress', ?, ?, ?, ?)`,
@@ -515,13 +667,13 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         )
       }
       runEffects(input.effects, context)
-    })
+    }, candidate)
     switch (exec.status) {
       case 'committed': return committed(matchId, 1, sha256, false)
       case 'refused':
       case 'failed': return failedResult(exec.failed)
       case 'unknown': {
-        const settled = settleUnknown({ kind: 'create', matchId, expectedRevision: 0, revision: 1, sha256, text, finished: false }, exec.error)
+        const settled = settleUnknown(candidate, exec.error)
         return settled.verdict === 'written' ? committed(matchId, 1, sha256, true) : failedResult(settled.failed)
       }
     }
@@ -546,6 +698,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     const context: DominoStoreEffectContext = {
       kind: finished ? 'finish' : 'transition', matchId, revision, participants: state.playerOrder, result: finished ? state.result : null, at: state.updatedAt,
     }
+    const candidate: PendingWrite = { kind: 'transition', matchId, expectedRevision, revision, sha256, text, finished }
     const exec = execute('domino.transition', options, () => {
       const current = row<{ revision: number; match_status: DominoStoreMatchStatus }>('SELECT revision, match_status FROM domino_match_snapshots WHERE match_id = ?', matchId)
       if (current === undefined) throw refusal('match-not-found')
@@ -571,13 +724,13 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         }
       }
       runEffects(input.effects, context)
-    })
+    }, candidate)
     switch (exec.status) {
       case 'committed': return committed(matchId, revision, sha256, false)
       case 'refused':
       case 'failed': return failedResult(exec.failed)
       case 'unknown': {
-        const settled = settleUnknown({ kind: 'transition', matchId, expectedRevision, revision, sha256, text, finished }, exec.error)
+        const settled = settleUnknown(candidate, exec.error)
         return settled.verdict === 'written' ? committed(matchId, revision, sha256, true) : failedResult(settled.failed)
       }
     }
@@ -597,6 +750,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     if (pending.has(matchId)) return failedResult({ status: 'failed', reason: 'unconfirmed-pending', outcome: 'not-written', retryable: true })
     const clockAt = clock()
     let alreadyCancelled = false
+    const cancelCandidate: PendingWrite = { kind: 'cancel', matchId }
     const exec = execute('domino.cancel', options, () => {
       const current = row<StoredSnapshotRow>(SELECT_SNAPSHOT, matchId)
       if (current === undefined) throw refusal('match-not-found')
@@ -627,7 +781,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       const ids = participants.map((item) => item.profile_id)
       runEffects(input.effects, { kind: 'cancel', matchId, revision: current.revision, participants: ids, result: null, at })
       return { participants: ids, outboxId }
-    })
+    }, cancelCandidate)
     switch (exec.status) {
       case 'committed':
         if (alreadyCancelled) return { status: 'already-cancelled', matchId }
@@ -636,7 +790,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       case 'refused':
       case 'failed': return failedResult(exec.failed)
       case 'unknown': {
-        const settled = settleUnknown({ kind: 'cancel', matchId }, exec.error)
+        const settled = settleUnknown(cancelCandidate, exec.error)
         if (settled.verdict !== 'written') return failedResult(settled.failed)
         stats.committed += 1
         const written = rows<{ profile_id: string }>('SELECT profile_id FROM domino_match_players WHERE match_id = ? ORDER BY seat', matchId).map((item) => item.profile_id)
@@ -725,6 +879,30 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     }
   }
 
+  /**
+   * Етап 4Ж, D2: освобождава осиротелите активни участия (`commitment = 1`) на ПРИКЛЮЧИЛ или АНУЛИРАН мач (терминалният статус е непроменяем — тригер). Идемпотентно;
+   * засяга само редовете на ТОЗИ мач и само колоната `commitment` — не пипа крайния резултат, `result_due`/`result_seen_at`, outbox и финансите; мач в ход се отказва.
+   * Неясен COMMIT: повторението е безвредно.
+   */
+  function releaseClosedParticipations(matchId: string, options?: DominoWriteOptions): DominoReleaseResult {
+    assertOpen()
+    if (!validId(matchId)) throw new DominoStoreError('invalid-argument')
+    stats.writes += 1
+    const exec = execute('domino.releaseClosed', options, (): DominoReleaseResult => {
+      const current = row<{ match_status: DominoStoreMatchStatus }>('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?', matchId)
+      if (current === undefined) return { status: 'not-found', matchId }
+      if (current.match_status === 'in-progress') return { status: 'in-progress', matchId }
+      const released = run('UPDATE domino_match_players SET commitment = 0 WHERE match_id = ? AND commitment = 1', matchId)
+      return released > 0 ? { status: 'released', matchId, released } : { status: 'nothing', matchId }
+    })
+    switch (exec.status) {
+      case 'committed': stats.committed += 1; return exec.value
+      case 'refused':
+      case 'failed': return failedResult(exec.failed)
+      case 'unknown': stats.unknownCommits += 1; return failedResult(failedFromError(exec.error, 'unknown')) // идемпотентно: повторението дава 'nothing'
+    }
+  }
+
   function resolveUnconfirmed(matchId: string): DominoUnconfirmedResolution {
     assertOpen()
     const entry = pending.get(matchId)
@@ -747,7 +925,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
 
   function markStopped(entries: readonly { matchId: string; expectedRevision: number }[], stoppedAt: number): DominoMarkStoppedResult {
     assertOpen()
-    if (!Array.isArray(entries) || entries.length > 5000 || typeof stoppedAt !== 'number' || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0) throw new DominoStoreError('invalid-argument')
+    if (!Array.isArray(entries) || entries.length > DOMINO_STORE_MAX_MARK_BATCH || typeof stoppedAt !== 'number' || !Number.isSafeInteger(stoppedAt) || stoppedAt < 0) throw new DominoStoreError('invalid-argument')
     for (const entry of entries) {
       const revision: unknown = isRecord(entry) ? entry.expectedRevision : undefined
       if (!isRecord(entry) || !validId(entry.matchId) || typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) throw new DominoStoreError('invalid-argument')
@@ -844,16 +1022,24 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       return { matchId, ...unavailable(error) }
     }
     if (stored === undefined) return { status: 'not-found', matchId }
-    if (stored.format_version > DOMINO_SNAPSHOT_VERSION) return { status: 'rejected', matchId, category: 'newer-version', reason: 'unsupported-version', rejection: null }
+    // Етап 4Ж, D3: колоната `format_version` е ИЗВЪН контролната сума и не е доверена, докато целостта на текста не е доказана. Валидна сума → версията е тази
+    // от самия запис (колоната се поправя при следващия запис; `versionColumnMismatch`); невалидна сума при колона > 1 е неразличима от запис на по-нов код →
+    // по-нова версия (не се анулира); невалидна сума иначе → повреда.
     const sha256 = sha256Hex(stored.snapshot_json)
-    if (sha256 !== stored.snapshot_sha256) return { status: 'rejected', matchId, category: 'corrupted', reason: 'checksum-mismatch', rejection: null }
+    if (sha256 !== stored.snapshot_sha256) {
+      if (stored.format_version > DOMINO_SNAPSHOT_VERSION) return { status: 'rejected', matchId, category: 'newer-version', reason: 'unsupported-version', rejection: null }
+      return { status: 'rejected', matchId, category: 'corrupted', reason: 'checksum-mismatch', rejection: null }
+    }
     const parsed = parseDominoMatchSnapshot(stored.snapshot_json, { matchId, revision: stored.revision })
     if (parsed.status === 'rejected') return { status: 'rejected', matchId, category: parsed.category, reason: parsed.reason, rejection: parsed }
     const phaseFinished = parsed.snapshot.state.phase === 'finished'
     if ((stored.match_status === 'finished') !== phaseFinished || (stored.match_status === 'cancelled' && phaseFinished)) {
       return { status: 'rejected', matchId, category: 'corrupted', reason: 'status-mismatch', rejection: null }
     }
-    return { status: 'loaded', matchId, matchStatus: stored.match_status, revision: stored.revision, sha256, text: stored.snapshot_json, snapshot: parsed.snapshot }
+    return {
+      status: 'loaded', matchId, matchStatus: stored.match_status, revision: stored.revision, sha256, text: stored.snapshot_json, snapshot: parsed.snapshot,
+      versionColumnMismatch: stored.format_version !== parsed.snapshot.version,
+    }
   }
 
   function loadActiveMatches(): DominoLoadActiveResult {
@@ -956,6 +1142,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         const parsed = parseDominoMatchSnapshot(match.snapshot_json, { matchId: id, revision: match.revision })
         if (parsed.status !== 'valid') problems.push(`snapshot:${id}`)
         else if ((match.match_status === 'finished') !== (parsed.snapshot.state.phase === 'finished')) problems.push(`status:${id}`)
+        else if (match.format_version !== parsed.snapshot.version) problems.push(`format-version-column:${id}`)
         const players = rows<{ status: string; commitment: number; result_due: number }>('SELECT status, commitment, result_due FROM domino_match_players WHERE match_id = ?', id)
         const table = row<{ capacity: number }>('SELECT capacity FROM domino_match_tables WHERE match_id = ?', id)
         if (table === undefined || players.length !== table.capacity) problems.push(`participants:${id}`)
@@ -983,6 +1170,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     hasUnconfirmed: (matchId) => pending.has(matchId),
     markStopped,
     finalizeFixedResult,
+    releaseClosedParticipations,
     loadMatch,
     loadActiveMatches,
     listActiveMatchIds: () => read(() => rows<{ match_id: string }>("SELECT match_id FROM domino_match_snapshots WHERE match_status = 'in-progress' ORDER BY match_id").map((item) => item.match_id)),

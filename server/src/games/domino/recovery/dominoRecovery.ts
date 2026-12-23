@@ -54,17 +54,31 @@ export class DominoRecoveryError extends Error {
 const WAKE_MIN_INTERVAL_MS = 250
 /** График на фоновите повторения на мач, който не може да се възстанови СЕГА (`waiting`): 1 → 5 → 15 → 30 → 60 s (таван). Не блокира готовността. */
 export const DOMINO_RECOVERY_WAIT_DELAYS_MS: readonly number[] = Object.freeze([1000, 5000, 15_000, 30_000, 60_000])
+/** Колко време след възстановяване мачът се смята за стабилен: при нова повреда по-рано нарастващата пауза (1 → 5 → 15 → 30 → 60 s) пази от плътен цикъл повреда → възстановяване. */
+const STABLE_AFTER_MS = 300_000
 const OPTION_KEYS: readonly string[] = ['limits', 'enabled', 'effectsForCancel', 'effectsForFinish', 'onReadinessChange']
 const DEPENDENCY_KEYS: readonly string[] = ['store', 'runtime', 'scheduler', 'workClock']
 const STORE_METHODS = [
   'listActiveMatchIds', 'listActiveCommitments', 'loadMatch', 'getTableRecord', 'getMatchResult', 'listParticipants', 'saveTransition', 'resolveUnconfirmed', 'cancelMatch', 'finalizeFixedResult',
+  'releaseClosedParticipations',
 ] as const
-const RUNTIME_METHODS = ['closeAdmission', 'openAdmission', 'restoreMatch', 'trustedNow'] as const
+const RUNTIME_METHODS = ['closeAdmission', 'openAdmission', 'restoreMatch', 'trustedNow', 'getMatchInfo', 'releaseMatch', 'setFaultHandler', 'listFaultedMatches'] as const
 
 type Candidate = Extract<DominoRecoveryCandidate, { status: 'ready' }>
 
 type Rec = {
   readonly matchId: string
+  /** 'runtime' — мач, повреден в работещия процес (Етап 4Ж, D1): преди възстановяването се разрешава евентуален неясен COMMIT; замества повредения екземпляр в runtime. */
+  source: 'startup' | 'runtime'
+  /** Екземплярът на повредения мач в runtime (за атомарната подмяна), кодът на повредата и броят повреди. */
+  instance: number | null
+  faultCode: string | null
+  faults: number
+  /** Поредни повреди без стабилен период между тях (определя паузата преди следващото възстановяване) и моментът на последното успешно възстановяване. */
+  faultStreak: number
+  lastRecoveredAt: number | null
+  /** Неясен кандидат на store-а за този мач, който runtime е изгубил с повредата: проверява се ПРЕДИ всяко четене или запис. */
+  resolvePending: boolean
   status: DominoRecoveryMatchStatus
   reason: string | null
   attempts: number
@@ -92,6 +106,14 @@ type Unavailable = { reason: string; retryable: boolean }
 /** Състоянията, които БЛОКИРАТ готовността (временна недостъпност / неясен COMMIT / още необработен мач). */
 const isBlocking = (rec: Rec): boolean => rec.status === 'queued' || rec.status === 'recovering'
 
+function newRec(matchId: string, source: Rec['source']): Rec {
+  return {
+    matchId, source, instance: null, faultCode: null, faults: 0, faultStreak: 0, lastRecoveredAt: null, resolvePending: false,
+    status: 'queued', reason: null, attempts: 0, waits: 0, nextAt: 0, candidate: null, cancelDetail: null, conflicts: 0, revision: null, anchor: null, downtimeMs: null,
+    shiftMs: null, clockRegressionMs: null, reconciled: [], participants: [], table: null, workMs: 0,
+  }
+}
+
 class DominoRecoveryController implements DominoRecovery {
   readonly #store: DominoRecoveryStore
   readonly #runtime: DominoRecoveryRuntime
@@ -103,6 +125,8 @@ class DominoRecoveryController implements DominoRecovery {
   readonly #effectsForFinish: DominoRecoveryOptions['effectsForFinish']
   readonly #listener: DominoRecoveryOptions['onReadinessChange']
   readonly #order: Rec[] = []
+  readonly #byId = new Map<string, Rec>()
+  #runtimeFaults = 0
   #readiness: DominoReadiness = 'initialization'
   #failureCode: string | null = null
   #stopped = false
@@ -159,6 +183,9 @@ class DominoRecoveryController implements DominoRecovery {
       }
       this.#startedAt = this.#runtime.trustedNow()
       this.#setReadiness('recovering')
+      // Етап 4Ж (D1): повреда в работещия процес се предава на възстановяването САМО от runtime — интеграторът не трябва да свързва нищо ръчно.
+      this.#runtime.setFaultHandler((fault) => this.#onRuntimeFault(fault.matchId, fault.instance, fault.faultCode))
+      for (const fault of this.#runtime.listFaultedMatches()) this.#onRuntimeFault(fault.matchId, fault.instance, fault.faultCode)
       this.#plan()
     } catch {
       this.#fail('start-failed')
@@ -172,6 +199,11 @@ class DominoRecoveryController implements DominoRecovery {
   stop(): void {
     this.#stopped = true
     this.#cancelWake()
+    try {
+      this.#runtime.setFaultHandler(null) // след края няма нови предавания (R5: нищо не се записва след финалния маркер)
+    } catch {
+      /* runtime е спрян/затворен */
+    }
   }
 
   getReport(): DominoRecoveryReport {
@@ -180,14 +212,14 @@ class DominoRecoveryController implements DominoRecovery {
     for (const rec of this.#order) {
       counts[rec.status] += 1
       matches.push(Object.freeze({
-        matchId: rec.matchId, status: rec.status, reason: rec.reason, attempts: rec.attempts, waits: rec.waits, revision: rec.revision, anchor: rec.anchor, downtimeMs: rec.downtimeMs,
+        matchId: rec.matchId, source: rec.source, faultCode: rec.faultCode, faults: rec.faults, status: rec.status, reason: rec.reason, attempts: rec.attempts, waits: rec.waits, revision: rec.revision, anchor: rec.anchor, downtimeMs: rec.downtimeMs,
         shiftMs: rec.shiftMs, clockRegressionMs: rec.clockRegressionMs, reconciled: rec.reconciled, participants: rec.participants, table: rec.table, workMs: rec.workMs,
       }))
     }
     return Object.freeze({
       readiness: this.#readiness, failureCode: this.#failureCode, startedAt: this.#startedAt, readyAt: this.#readyAt, total: this.#order.length, ...counts,
       turns: this.#turns, maxTurnWorkMs: this.#maxTurnWorkMs, totalWorkMs: this.#totalWorkMs, retries: this.#retries, backgroundRetries: this.#backgroundRetries, wakeups: this.#wakeups,
-      unclearCommits: this.#unclearCommits, matches: Object.freeze(matches),
+      unclearCommits: this.#unclearCommits, runtimeFaults: this.#runtimeFaults, matches: Object.freeze(matches),
     })
   }
 
@@ -248,6 +280,7 @@ class DominoRecoveryController implements DominoRecovery {
   #tick(): void {
     this.#wake = null
     if (!this.#active()) return
+    if (this.#runtimeIsStopped()) return this.stop() // Етап 4Ж (R5): спрян runtime (контролирано спиране) — нито запис, нито регистрация
     const turnStart = this.#workNow()
     this.#turns += 1
     try {
@@ -276,6 +309,15 @@ class DominoRecoveryController implements DominoRecovery {
     if (!this.#active()) return
     if (this.#readiness === 'recovering' && this.#enumerated && !this.#order.some(isBlocking)) this.#becomeReady()
     this.#plan()
+  }
+
+  /** Спрян runtime: след началото на контролираното спиране възстановяването не бива да записва нищо (защита в дълбочина — спирането го спира и изрично). */
+  #runtimeIsStopped(): boolean {
+    try {
+      return this.#runtime.stopped === true
+    } catch {
+      return false
+    }
   }
 
   #nextDue(): Rec | null {
@@ -331,12 +373,44 @@ class DominoRecoveryController implements DominoRecovery {
       if (!known.has(matchId)) order.push(matchId)
     }
     for (const matchId of order) {
-      this.#order.push({
-        matchId, status: 'queued', reason: null, attempts: 0, waits: 0, nextAt: 0, candidate: null, cancelDetail: null, conflicts: 0, revision: null, anchor: null, downtimeMs: null,
-        shiftMs: null, clockRegressionMs: null, reconciled: [], participants: [], table: null, workMs: 0,
-      })
+      if (this.#byId.has(matchId)) continue // вече предаден от runtime като повреден
+      const rec = newRec(matchId, 'startup')
+      this.#order.push(rec)
+      this.#byId.set(matchId, rec)
     }
     this.#enumerated = true
+  }
+
+  // ── Повреда в работещия процес (Етап 4Ж, D1) ──
+
+  /**
+   * Повреден мач в работещия процес: автоматично възстановяване от ТРАЙНОТО състояние по мач, с неблокиращ backoff. Нищо не се записва и нищо не се освобождава тук:
+   * участието остава (`commitment`), докато не се докаже невъзстановимост. Поредни повреди без стабилен период (5 min) удължават паузата преди следващия опит
+   * (1 → 5 → 15 → 30 → 60 s) — детерминирана повреда не води до плътен цикъл, но и никога не анулира мача (броят на повторенията не е доказателство за невъзстановимост).
+   * Вика се синхронно от runtime: само планира работа.
+   */
+  #onRuntimeFault(matchId: string, instance: number, faultCode: string): void {
+    if (!this.#active() || this.#runtimeIsStopped()) return
+    this.#runtimeFaults += 1
+    const now = this.#now()
+    let rec = this.#byId.get(matchId)
+    if (rec === undefined) {
+      rec = newRec(matchId, 'runtime')
+      this.#order.push(rec)
+      this.#byId.set(matchId, rec)
+    } else {
+      const recentlyRecovered = rec.lastRecoveredAt !== null && now - rec.lastRecoveredAt < STABLE_AFTER_MS
+      const fresh = newRec(matchId, 'runtime')
+      Object.assign(rec, fresh, { faults: rec.faults, faultStreak: recentlyRecovered ? rec.faultStreak + 1 : 0, lastRecoveredAt: rec.lastRecoveredAt, workMs: rec.workMs })
+    }
+    rec.source = 'runtime'
+    rec.instance = instance
+    rec.faultCode = faultCode
+    rec.faults += 1
+    rec.resolvePending = true
+    rec.reason = 'runtime-fault'
+    rec.nextAt = rec.faultStreak === 0 ? now : now + waitDelayMs(rec.faultStreak - 1)
+    this.#plan()
   }
 
   #enumerationUnavailable(result: Unavailable): void {
@@ -352,6 +426,7 @@ class DominoRecoveryController implements DominoRecovery {
   // ── Един мач ──
 
   #recoverOne(rec: Rec): void {
+    if (this.#runtimeIsStopped()) return this.stop() // R5: нищо не се записва след началото на спирането
     const started = this.#workNow()
     try {
       if (rec.status === 'waiting') this.#backgroundRetries += 1
@@ -368,6 +443,21 @@ class DominoRecoveryController implements DominoRecovery {
 
   #recoverMatch(rec: Rec): void {
     if (rec.cancelDetail !== null) return this.#continueCancel(rec)
+    if (rec.source === 'runtime' && rec.candidate === null) {
+      // Етап 4Ж (D1): никога два екземпляра. Ако мачът в runtime вече не е повреден (друг път го е върнал), нищо не се записва.
+      const info = this.#runtime.getMatchInfo(rec.matchId)
+      if (info !== null && info.lifecycle !== 'faulted') {
+        rec.resolvePending = false
+        return this.#settle(rec, 'recovered', 'already-active')
+      }
+      // Runtime е изгубил (с повредата) кандидата след неясен COMMIT, но store-ът още го пази: проверява се ПРЕДИ четене и запис — иначе всеки запис би получавал
+      // `unconfirmed-pending`, а записан кандидат би бил пропуснат. Записан → истината е в базата (точно веднъж); незаписан → отпада.
+      if (rec.resolvePending) {
+        const resolution = this.#store.resolveUnconfirmed(rec.matchId)
+        if (resolution.status === 'unknown') return this.#transient(rec, 'unclear-commit')
+        rec.resolvePending = false
+      }
+    }
     if (rec.candidate !== null) {
       const candidate = rec.candidate
       const resolution = this.#store.resolveUnconfirmed(rec.matchId)
@@ -400,7 +490,8 @@ class DominoRecoveryController implements DominoRecovery {
       // По-нова версия на формата или друга причина да не се чете сега: НЕ е основание за анулиране — автоматични повторения.
       return this.#wait(rec, loaded.category === 'newer-version' ? 'newer-version' : 'store-refused')
     }
-    if (loaded.matchStatus !== 'in-progress' || loaded.snapshot.state.phase === 'finished') return this.#settle(rec, 'closed', loaded.matchStatus === 'in-progress' ? 'finished' : loaded.matchStatus)
+    if (loaded.matchStatus !== 'in-progress') return this.#closeWithRelease(rec, 'closed', loaded.matchStatus) // Етап 4Ж, D2: осиротелите участия се освобождават
+    if (loaded.snapshot.state.phase === 'finished') return this.#settle(rec, 'closed', 'finished')
     // Фиксиран краен резултат при мач, записан като „в ход“: резултатът и уреждането се запазват; мачът не се стартира и не се анулира.
     const fixed = this.#store.getMatchResult(rec.matchId)
     if (fixed.status === 'unavailable') return this.#unavailable(rec, fixed)
@@ -417,7 +508,8 @@ class DominoRecoveryController implements DominoRecovery {
       // с участниците от snapshot-а (връщането на входовете е по ledger).
       return this.#cancel(rec, 'participants-mismatch', snapshotParticipants(state))
     }
-    rec.reconciled = verdict.verdict === 'recoverable' ? verdict.notes : []
+    // D3: колоната `format_version` не съвпада с версията в самия (целия) запис — записът е валиден; колоната се поправя от записа за възстановяване.
+    rec.reconciled = [...(verdict.verdict === 'recoverable' ? verdict.notes : []), ...(loaded.versionColumnMismatch === true ? ['format-version-column-differs'] : [])]
     rec.table = table.value
     rec.participants = Object.freeze([...state.playerOrder])
     const candidate = prepareDominoRecoveryCandidate(loaded, this.#now())
@@ -463,9 +555,11 @@ class DominoRecoveryController implements DominoRecovery {
 
   /** Регистрация в runtime СЛЕД трайния запис (ревизия +1). */
   #register(rec: Rec, revision: number, state: DominoMatchState): void {
-    const result = this.#runtime.restoreMatch({ matchId: rec.matchId, revision, state })
+    const result = this.#runtime.restoreMatch({ matchId: rec.matchId, revision, state, ...(rec.source === 'runtime' && rec.instance !== null ? { replacesInstance: rec.instance } : {}) })
     if (result.status === 'restored') {
       rec.revision = revision
+      rec.instance = result.instance
+      rec.lastRecoveredAt = this.#now()
       this.#settle(rec, 'recovered', null)
       return
     }
@@ -502,10 +596,11 @@ class DominoRecoveryController implements DominoRecovery {
   }
 
   #cancelOutcome(rec: Rec, detail: string, result: DominoCancelResult): void {
-    if (result.status === 'cancelled' || result.status === 'already-cancelled') {
+    if (result.status === 'cancelled') {
       this.#success(rec)
       return this.#settle(rec, 'cancelled', detail)
     }
+    if (result.status === 'already-cancelled') return this.#closeWithRelease(rec, 'cancelled', detail) // D2: анулиран по-рано; осиротели участия се освобождават
     if (result.outcome === 'unknown' || result.reason === 'unconfirmed-pending') {
       rec.cancelDetail = detail
       return this.#transient(rec, 'unclear-cancel')
@@ -553,16 +648,33 @@ class DominoRecoveryController implements DominoRecovery {
       }
     }
     const result: DominoFinalizeResult = this.#store.finalizeFixedResult({ matchId: rec.matchId, at: this.#now(), ...(effects === undefined ? {} : { effects }) })
-    if (result.status === 'finalized' || result.status === 'already-finished') {
+    if (result.status === 'finalized') {
       this.#success(rec)
       return this.#settle(rec, 'closed', 'result-fixed')
     }
+    if (result.status === 'already-finished') return this.#closeWithRelease(rec, 'closed', 'result-fixed')
     if (result.outcome === 'unknown' || result.retryable) return this.#transient(rec, result.reason)
     switch (result.reason) {
-      case 'match-closed': return this.#settle(rec, 'closed', 'closed')
+      case 'match-closed': return this.#closeWithRelease(rec, 'closed', 'closed')
       case 'match-not-found': return this.#settle(rec, 'missing', 'not-found')
       default: return this.#wait(rec, result.reason === 'database-corrupt' ? 'database-corrupt' : 'store-refused', result.reason === 'database-corrupt' ? undefined : result.reason)
     }
+  }
+
+  /**
+   * Етап 4Ж, D2: приключен или анулиран мач — идемпотентно освобождаване на останали активни участия на ТОЗИ мач (само `commitment`; резултатът, outbox и финансите не се
+   * пипат). Временна грешка → автоматично повторение; мачът не се обявява за затворен, докато участията не са освободени.
+   */
+  #closeWithRelease(rec: Rec, status: 'closed' | 'cancelled', reason: string): void {
+    const released = this.#store.releaseClosedParticipations(rec.matchId)
+    if (released.status === 'failed') {
+      if (released.retryable) return this.#transient(rec, released.reason)
+      return this.#wait(rec, released.reason === 'database-corrupt' ? 'database-corrupt' : 'store-refused', released.reason === 'database-corrupt' ? undefined : released.reason)
+    }
+    if (released.status === 'in-progress') return this.#wait(rec, 'store-refused', 'in-progress') // не е терминален (противоречие със статуса, който току-що е прочетен): не се пипа
+    this.#success(rec)
+    if (released.status === 'released') rec.reconciled = [...rec.reconciled, 'orphaned-participations-released']
+    this.#settle(rec, status, reason)
   }
 
   // ── Резултати на мача ──
@@ -616,6 +728,14 @@ class DominoRecoveryController implements DominoRecovery {
     rec.reason = reason
     rec.candidate = null
     rec.cancelDetail = null
+    if (rec.source === 'runtime' && (status === 'closed' || status === 'cancelled' || status === 'missing')) {
+      // Мачът вече не е в ход (приключен/анулиран/без запис): повреденият екземпляр не се връща — освобождава се от паметта (резултатът и outbox са в базата).
+      try {
+        this.#runtime.releaseMatch(rec.matchId)
+      } catch {
+        /* runtime е спрян */
+      }
+    }
   }
 }
 

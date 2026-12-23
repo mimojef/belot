@@ -306,7 +306,7 @@ function serverMain(): void {
       return { readiness: recovery.getReadiness(), report: recovery.getReport(), recoverMs: performance.now() - began, clockNow: runtime.trustedNow() }
     },
     shutdown: async (message) => {
-      const shutdown = createDominoShutdown({ runtime, store: wrapped as never }, { ...(recovery === null ? {} : { stopFirst: [recovery] }), ...(message?.maxStopMs === undefined ? {} : { limits: { maxStopMs: message.maxStopMs } }) })
+      const shutdown = createDominoShutdown({ runtime, store: wrapped as never, recovery: recovery ?? { stop(): void { /* възстановяване не е стартирано */ } } }, { ...(message?.maxStopMs === undefined ? {} : { limits: { maxStopMs: message.maxStopMs } }) })
       const began = performance.now()
       const report = await shutdown.stop()
       return { report, stopMs: performance.now() - began }
