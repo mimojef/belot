@@ -1647,7 +1647,7 @@ check('[10] двигателят има само вътрешни зависим
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   // Етап 3Ж добавя отделната папка runtime (проверява се от check:domino-engine-stage3g); двигателят остава в engine.
   // Етап 4А добавя отделната папка persistence (проверява се от check:domino-persistence-stage4a).
-  eq(readdirSync(dominoRoot).sort(), ['engine', 'persistence', 'runtime'], 'src/games/domino contains the engine, persistence and runtime folders')
+  eq(readdirSync(dominoRoot).sort(), ['engine', 'persistence', 'runtime', 'store'], 'src/games/domino contains the engine, persistence, runtime and store folders')
   const engineDir = join(dominoRoot, 'engine')
   eq(readdirSync(engineDir).sort(), [...expectedFiles].sort(), 'exactly the approved engine files')
   const allowedBuiltins = new Set(['node:crypto'])

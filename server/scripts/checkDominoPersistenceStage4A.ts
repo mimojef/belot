@@ -1454,7 +1454,7 @@ const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*
 check('[17] изолация: чисти модули, само двигателят; не са свързани с runtime и сървъра; документацията описва Етап 4А и решенията на собственика', () => {
   const persistenceDir = resolve(__dirname, '../src/games/domino/persistence')
   eq(readdirSync(persistenceDir).sort(), ['dominoSnapshot.ts', 'dominoSnapshotTime.ts', 'index.ts'])
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'runtime'])
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'runtime', 'store'])
   for (const file of readdirSync(persistenceDir)) {
     const source = readFileSync(join(persistenceDir, file), 'utf8')
     const imports = [...source.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((match) => match[1]!)
@@ -1469,6 +1469,8 @@ check('[17] изолация: чисти модули, само двигател
   for (const file of walkFiles(srcDir).filter((path) => path.endsWith('.ts'))) {
     const relative = file.slice(srcDir.length + 1).replace(/\\/g, '/')
     if (relative.startsWith('games/domino/persistence/')) continue
+    // Етап 4Б: store-ът на Домино е единственият потребител на модула (check:domino-store-stage4b проверява, че нищо друго не го ползва).
+    if (relative.startsWith('games/domino/store/')) continue
     ok(!/domino\/persistence|\.\.\/persistence|serializeDominoMatchSnapshot|restoreDominoSnapshotTime/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the persistence module yet`)
   }
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
