@@ -1457,6 +1457,8 @@ const voiceChatService = createVoiceChatService({
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
   sendToConnection: (connectionId, message) => safeSendToConnection(connectionId, message),
   isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
+  // „VIP ограничения за общуване“ изключени → регистриран без VIP говори (временно право, не се записва като придобито).
+  isCommunicationOpen: (profileId) => isVipCommunicationOpenForProfile(profileId),
   isBanned: (profileId) => profileBanStore.getActiveBan(profileId) !== null,
   // Единният административен mute (Лафче/Общи/чатът в чакалнята) забранява и
   // говоренето — същият източник на истина, без втори mute статус.
@@ -16737,6 +16739,48 @@ async function handleVipCheckoutRequest(
   return true
 }
 
+// ─── „VIP ограничения за общуване“ ─────────────────────────────────────────
+// Админ превключвател (Настройки): изключен → всички РЕГИСТРИРАНИ профили без VIP пишат в Лафче/Теми (публикация,
+// отговор, нова тема) и говорят в гласови маси. Гостите, „Гледай“, създаването на гласова маса, мутовете, баните,
+// модерацията и защитите от спам не се променят. Липсващ/невалиден ред → ограниченията действат. Ефективното
+// състояние се изчислява при всяко четене (изтекла дата = ограниченията отново действат, без таймер/deploy).
+function isVipCommunicationOpenForProfile(profileId: string): boolean {
+  try {
+    if (!adminSettingsStore.getVipCommunicationPolicy().open) return false
+    return !playerProgressStore.isTemporaryProfile(profileId)
+  } catch {
+    return false
+  }
+}
+
+/** Писане в „Теми“/Лафче: активен VIP ИЛИ временно отворено общуване за регистриран профил. */
+function canWriteInTopicsSection(profileId: string): boolean {
+  return vipStore.getStatus(profileId).isActive || isVipCommunicationOpenForProfile(profileId)
+}
+
+// Последното ЗНАЕНО от тази инстанция ефективно състояние; при промяна (ръчна тук, ръчна през друга инстанция или
+// изтичане на датата) — известие към свързаните клиенти и прилагане към гласа. Тихо при старт (без известия).
+let lastKnownVipCommunicationOpen: boolean = (() => {
+  try { return adminSettingsStore.getVipCommunicationPolicy().open } catch { return false }
+})()
+
+function syncVipCommunicationPolicy(source: 'admin' | 'watcher'): void {
+  if (isServerShuttingDown) return
+  const policy = adminSettingsStore.getVipCommunicationPolicy()
+  if (policy.open === lastKnownVipCommunicationOpen) return
+  lastKnownVipCommunicationOpen = policy.open
+  console.log(`[vip-communication] effective state changed source=${source} restrictions=${policy.restrictionsEnabled ? 'ON' : 'OFF'} restoreAt=${policy.restoreAt ?? 'none'}`)
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.profileId === null) continue
+    safeSendToConnection(conn.id, { type: 'vip_communication_policy_updated', open: policy.open })
+  }
+  try {
+    voiceChatService.onCommunicationPolicyChanged()
+  } catch (error) {
+    console.error('[vip-communication] voice apply failed', error instanceof Error ? error.message : String(error))
+  }
+}
+
 // ─── VIP: launch gift + status ─────────────────────────────────────────────
 
 async function handleVipStatusRequest(
@@ -16769,6 +16813,9 @@ async function handleVipStatusRequest(
     // (adminSettingsStore.getSettings() няма кеш) — popup-ът в "Теми" е
     // изцяло динамичен по тази стойност, никакъв frontend hardcode.
     launchGiftDays: adminSettingsStore.getSettings().freeTopicsVipDays,
+    // „VIP ограничения за общуване“ изключени (за ТОЗИ профил): писането в Лафче/Теми и говоренето не изискват VIP.
+    // Отделно поле — status.isActive остава истинският VIP статус (ползва се и от „Гледай“).
+    communicationOpen: isVipCommunicationOpenForProfile(session.profile.profileId),
   })
   return true
 }
@@ -23106,8 +23153,31 @@ async function handleAdminSettingsRequest(
       nextSvaraPublicAccessEnabled = body.svaraPublicAccessEnabled
     }
 
+    // „VIP ограничения за общуване“: превключвател (boolean) + незадължителна дата на автоматично възстановяване
+    // (UTC ISO или null). Двойка — датата без превключвателя се отказва; store-ът валидира срока (бъдеще, ≤365 дни).
+    let nextVipCommunicationRestrictionsEnabled: boolean | undefined
+    let nextVipCommunicationRestoreAt: string | null | undefined
+    if ('vipCommunicationRestrictionsEnabled' in body) {
+      if (typeof body.vipCommunicationRestrictionsEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "vipCommunicationRestrictionsEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextVipCommunicationRestrictionsEnabled = body.vipCommunicationRestrictionsEnabled
+    }
+    if ('vipCommunicationRestoreAt' in body) {
+      const rawRestoreAt = body.vipCommunicationRestoreAt
+      if (rawRestoreAt !== null && typeof rawRestoreAt !== 'string') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "vipCommunicationRestoreAt" трябва да е дата (UTC ISO) или null.' })
+        return true
+      }
+      nextVipCommunicationRestoreAt = rawRestoreAt
+    }
+
     const previousAntiBadLuckConfig = antiBadLuckRuntimeConfig
+    const previousVipCommunicationPolicy = adminSettingsStore.getVipCommunicationPolicy()
     const result = adminSettingsStore.updateSettings({
+      vipCommunicationRestrictionsEnabled: nextVipCommunicationRestrictionsEnabled,
+      vipCommunicationRestoreAt: nextVipCommunicationRestoreAt,
       svaraPublicAccessEnabled: nextSvaraPublicAccessEnabled,
       svaraBotStrategy: nextSvaraBotStrategy,
       svaraBotRulesEnabled: nextSvaraBotRulesEnabled,
@@ -23140,6 +23210,16 @@ async function handleAdminSettingsRequest(
       // Етап 6Б6Б: възстановен достъп → актуалното състояние към абонатите, получили го
       // току-що (без привилегирована роля). Изключване → нищо (доставките спират сами).
       if (svaraPublicAccessEnabled) svaraLobby.resyncSubscribers({ gainedByPublicAccess: true })
+    }
+
+    if (nextVipCommunicationRestrictionsEnabled !== undefined) {
+      // Административният лог (формат като останалите настройки): кой и какво промени — стойността ПРЕди/СЛЕД.
+      const nextVipCommunicationPolicy = adminSettingsStore.getVipCommunicationPolicy()
+      console.log(
+        `[vip-communication] admin profile=${session.profile.profileId} set restrictions ${previousVipCommunicationPolicy.restrictionsEnabled ? 'ON' : 'OFF'} -> ${nextVipCommunicationPolicy.restrictionsEnabled ? 'ON' : 'OFF'} restoreAt=${previousVipCommunicationPolicy.restoreAt ?? 'none'} -> ${nextVipCommunicationPolicy.restoreAt ?? 'none'}`,
+      )
+      // Веднага (не чака 5-секундния watcher): известие към свързаните клиенти и прилагане към гласа.
+      syncVipCommunicationPolicy('admin')
     }
 
     if (nextAntiBadLuckThreshold !== undefined || nextPhysicalShuffleMode !== undefined) {
@@ -33899,7 +33979,7 @@ function handleWsConnectionAuthenticated(
         // и send-а, клиентът получава 'vip_required' тук и re-fetch-ва
         // canonical статус (виж controller-а, т.5 от корекциите). Снимка е
         // писане, значи СЪЩИЯТ VIP guard важи за нея (Attachment брифа т.3).
-        if (!vipStore.getStatus(latestConnection.profileId).isActive) {
+        if (!canWriteInTopicsSection(latestConnection.profileId)) {
           sendTopicMessageError('vip_required', 'Писането в „Теми“ изисква активен VIP.')
           return
         }
@@ -34108,7 +34188,7 @@ function handleWsConnectionAuthenticated(
         // брифа: "Reply е писане в Topics" → "Server-side VIP guard е
         // задължителен и остава security boundary"). Снимка към reply е
         // писане, значи СЪЩИЯТ guard важи (Attachment брифа т.3).
-        if (!vipStore.getStatus(senderProfileId).isActive) {
+        if (!canWriteInTopicsSection(senderProfileId)) {
           sendTopicReplyError('vip_required', 'Писането в „Теми“ изисква активен VIP.')
           return
         }
@@ -34388,7 +34468,7 @@ function handleWsConnectionAuthenticated(
         // guard като send_topic_message/send_topic_reply (виж CLAUDE.md /
         // Топикс брифовете) — server е source of truth, "+" клик на клиента е
         // само UX, не security boundary.
-        if (!vipStore.getStatus(creatorProfileId).isActive) {
+        if (!canWriteInTopicsSection(creatorProfileId)) {
           sendTopicCreateError('vip_required', 'Създаването на теми изисква активен VIP.')
           return
         }
@@ -35837,6 +35917,15 @@ setInterval(() => {
     console.error('[spectator-vip] revalidate failed', error instanceof Error ? error.message : String(error))
   }
 }, SPECTATOR_VIP_REVALIDATE_INTERVAL_MS).unref()
+// „VIP ограничения за общуване“: автоматичното възстановяване (и промяна от друга инстанция) се засича на 5 s; самото
+// решение за писане/говорене се изчислява при всяко четене, затова закъснението засяга само известията и спирането
+// на микрофоните на вече говорещите.
+const VIP_COMMUNICATION_POLICY_WATCH_INTERVAL_MS = 5_000
+setInterval(() => {
+  try { syncVipCommunicationPolicy('watcher') } catch (error) {
+    console.error('[vip-communication] watcher failed', error instanceof Error ? error.message : String(error))
+  }
+}, VIP_COMMUNICATION_POLICY_WATCH_INTERVAL_MS).unref()
 // "Визия на Белот" — изчиства неизползвани файлове ПРЕДИ първата заявка
 // (никакъв паралелен upload не може да е започнал).
 try {

@@ -7362,7 +7362,7 @@ async function reviewTopicReport(
 // composer gating в "Теми" се нуждае и от hasClaimedLaunchGift, за да избере
 // правилния VIP popup текст ("Вземи 30 дни безплатно" vs "Виж VIP плановете").
 async function loadTopicsVipGateStatus(): Promise<
-  | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number }
+  | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number; communicationOpen: boolean }
   | { ok: false }
 > {
   try {
@@ -7375,6 +7375,7 @@ async function loadTopicsVipGateStatus(): Promise<
       status?: { isActive?: boolean }
       hasClaimedLaunchGift?: boolean
       launchGiftDays?: number
+      communicationOpen?: boolean
     }
     if (!response.ok || !data.ok) {
       return { ok: false }
@@ -7384,6 +7385,8 @@ async function loadTopicsVipGateStatus(): Promise<
       isActive: data.status?.isActive ?? false,
       hasClaimedLaunchGift: data.hasClaimedLaunchGift ?? false,
       launchGiftDays: data.launchGiftDays ?? 0,
+      // „VIP ограничения за общуване“ изключени за този профил (отделно от isActive — то остава за „Гледай“).
+      communicationOpen: data.communicationOpen === true,
     }
   } catch {
     return { ok: false }
@@ -8563,6 +8566,8 @@ lobby = createLobbyFlowController({
   onTopicReportsLoad: (status) => loadTopicReports(status),
   onTopicReportReview: (reportId, status) => reviewTopicReport(reportId, status),
   onGetTopicsVipGateStatus: () => loadTopicsVipGateStatus(),
+  // „VIP ограничения за общуване“ сменени (WS) → свеж статус за подкана/панела на гласа без презареждане.
+  onVipCommunicationPolicyUpdated: () => voiceOwnVipStatus?.refresh(),
   onClaimTopicsLaunchGift: () => claimTopicsLaunchGiftRequest(),
   onTournamentCreate: (input) => createTournamentRequest(input),
   onTournamentDetailLoad: (tournamentId) => loadTournamentDetail(tournamentId),
@@ -10828,6 +10833,14 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       return
     }
 
+    // „VIP ограничения за общуване“: смяната се отразява и по време на игра (лобито иначе не получава съобщения при
+    // активна стая) — контролерът обновява състоянието без render в игра и известява гласовия интерфейс (подканата за
+    // микрофона е за текущото състояние), така че след излизане от играта няма остаряло „отворено/затворено“.
+    if (message.type === 'vip_communication_policy_updated') {
+      lobby.handleServerMessage(message)
+      return
+    }
+
     // „Празнични оферти“: банер оферти в реално време. Подава се на лобито и при активна стая —
     // контролерът сам решава (не показва по време на игра, показва при връщане в лобито).
     if (message.type === 'shop_banner_offers') {
@@ -12817,9 +12830,11 @@ async function loadVoiceOwnVipStatus(): Promise<VoiceOwnVipLoadResult> {
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/vip/status`, { method: 'GET', credentials: 'include', cache: 'no-store' })
     if (!response.ok) return { ok: false }
-    const data = (await response.json().catch(() => null)) as { ok?: unknown; status?: { isActive?: unknown } } | null
+    const data = (await response.json().catch(() => null)) as { ok?: unknown; status?: { isActive?: unknown }; communicationOpen?: unknown } | null
     if (data?.ok !== true || typeof data.status?.isActive !== 'boolean') return { ok: false }
-    return { ok: true, isActive: data.status.isActive }
+    // „VIP ограничения за общуване“ изключени → сървърното правило за говорене е като за VIP (подкана „Включи
+    // микрофона“); истинският VIP статус и създаването на гласова маса не се променят. Сървърът пак решава при включване.
+    return { ok: true, isActive: data.status.isActive || data.communicationOpen === true }
   } catch {
     return { ok: false }
   }

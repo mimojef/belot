@@ -1562,9 +1562,11 @@ export type CreateLobbyFlowControllerOptions = {
   >
   /** GET VIP gate статус (isActive + hasClaimedLaunchGift + launchGiftDays) за composer gating в "Теми" — отделно от onGetOwnVipStatus (profile popup use case). */
   onGetTopicsVipGateStatus?: () => Promise<
-    | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number }
+    | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number; communicationOpen: boolean }
     | { ok: false }
   >
+  /** „VIP ограничения за общуване“ — сменено ефективно състояние (WS) → гласовият интерфейс да обнови подкана/статуса. */
+  onVipCommunicationPolicyUpdated?: (open: boolean) => void
   onClaimTopicsLaunchGift?: () => Promise<
     | { ok: true; isActive: boolean; activeUntil?: string | null }
     | { ok: false; alreadyClaimed: boolean; giftDisabled: boolean }
@@ -2035,6 +2037,12 @@ type InternalLobbyFlowState = {
    * reuse-ната, не дублирана.
    */
   topicsVipGate: { isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number } | null
+  /**
+   * „VIP ограничения за общуване“ са изключени за този профил (сървърно решение от /api/vip/status и от WS
+   * vip_communication_policy_updated). Отделно от topicsVipGate.isActive, защото същият gate служи и за „Гледай“,
+   * което остава VIP привилегия. Само за писане в Лафче/Теми — сървърът остава авторитет.
+   */
+  vipCommunicationOpen: boolean
   topicsVipGateLoading: boolean
   topicsVipPopupOpen: boolean
   topicsVipClaimSubmitting: boolean
@@ -3022,6 +3030,7 @@ function createInitialState(): InternalLobbyFlowState {
     topicMessageViewerHasLikedById: {},
     topicMessageLikePendingRequestIdById: {},
     topicsVipGate: null,
+    vipCommunicationOpen: false,
     topicsVipGateLoading: false,
     topicsVipPopupOpen: false,
     topicsVipClaimSubmitting: false,
@@ -7131,6 +7140,7 @@ export function createLobbyFlowController(
       topicMessageViewerHasLikedById: state.topicMessageViewerHasLikedById,
       topicMessageLikePendingRequestIdById: state.topicMessageLikePendingRequestIdById,
       topicsVipGate: state.topicsVipGate,
+      vipCommunicationOpen: state.vipCommunicationOpen,
       topicsVipGateLoading: state.topicsVipGateLoading,
       topicsVipPopupOpen: state.topicsVipPopupOpen,
       topicsVipClaimSubmitting: state.topicsVipClaimSubmitting,
@@ -12342,7 +12352,7 @@ export function createLobbyFlowController(
     if (trimmed.length === 0 && pendingImage === null) return
     if (state.topicReplyComposerPendingRequestIdByRootId[rootMessageId]) return
 
-    if (!(state.topicsVipGate?.isActive ?? false)) {
+    if (!canWriteInTopicsSection()) {
       openTopicsVipPopup()
       return
     }
@@ -12581,6 +12591,7 @@ export function createLobbyFlowController(
       }
       if (result.ok) {
         state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+        state.vipCommunicationOpen = result.communicationOpen === true
       }
       render()
     })().finally(() => {
@@ -12595,6 +12606,7 @@ export function createLobbyFlowController(
     const result = await options.onGetTopicsVipGateStatus()
     if (result.ok) {
       state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+      state.vipCommunicationOpen = result.communicationOpen === true
     }
     render()
   }
@@ -12713,6 +12725,7 @@ export function createLobbyFlowController(
     const result = await options.onGetTopicsVipGateStatus().catch(() => null)
     if (result === null || !result.ok) return null
     state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+    state.vipCommunicationOpen = result.communicationOpen === true
     return result.isActive
   }
 
@@ -12995,7 +13008,7 @@ export function createLobbyFlowController(
     // Reuse на established composer non-VIP tap логиката (виж
     // handleTopicComposerNonVipTap) — server е source of truth, "+" клик е
     // само UX gating, не security boundary.
-    if (!(state.topicsVipGate?.isActive ?? false)) {
+    if (!canWriteInTopicsSection()) {
       openTopicsVipPopup()
       return
     }
@@ -13149,6 +13162,11 @@ export function createLobbyFlowController(
     openTopicsVipPopup()
   }
 
+  /** Писане в Лафче/Теми: активен VIP ИЛИ изключени „VIP ограничения за общуване“. Само UX — сървърът решава. */
+  function canWriteInTopicsSection(): boolean {
+    return (state.topicsVipGate?.isActive ?? false) || state.vipCommunicationOpen
+  }
+
   function isCurrentViewerVipForPersonalComposer(): boolean {
     if (state.topicsVipGate !== null) return state.topicsVipGate.isActive
     return options.getAuthSession?.()?.profile.isVip === true
@@ -13242,7 +13260,7 @@ export function createLobbyFlowController(
     // Client-side gate е само UX (избягва излишен round-trip) — реалният
     // guard е server-side (Етап 2 брифа: "Frontend скриването НЕ е security boundary").
     // Снимка е писане (Attachment брифа т.3) — СЪЩИЯТ VIP gate важи за нея.
-    if (!(state.topicsVipGate?.isActive ?? false)) {
+    if (!canWriteInTopicsSection()) {
       openTopicsVipPopup()
       return
     }
@@ -24420,6 +24438,15 @@ export function createLobbyFlowController(
       return true
     }
 
+    if (message.type === 'vip_communication_policy_updated') {
+      // „VIP ограничения за общуване“ — промяна на ефективното състояние при вече свързан клиент (без презареждане).
+      // Решението за писане/говорене остава на сървъра; тук само отключваме/заключваме UX и известяваме гласа.
+      state.vipCommunicationOpen = message.open === true
+      options.onVipCommunicationPolicyUpdated?.(state.vipCommunicationOpen)
+      render()
+      return true
+    }
+
     if (message.type === 'admin_aggregate_data_changed') {
       // Admin Information/Registered Profiles aggregate refresh fix
       // (production follow-up report) — reuse-ва СЪЩАТА функция като
@@ -25475,6 +25502,8 @@ export function createLobbyFlowController(
         if (state.topicsVipGate) {
           state.topicsVipGate = { ...state.topicsVipGate, isActive: false }
         }
+        // Сървърът току-що отказа: временното право (ако клиентът го е кеширал) вече не важи.
+        state.vipCommunicationOpen = false
         void refreshTopicsVipGateStatus()
         state.topicsVipPopupOpen = true
       }
@@ -25672,6 +25701,8 @@ export function createLobbyFlowController(
         if (state.topicsVipGate) {
           state.topicsVipGate = { ...state.topicsVipGate, isActive: false }
         }
+        // Сървърът току-що отказа: временното право (ако клиентът го е кеширал) вече не важи.
+        state.vipCommunicationOpen = false
         void refreshTopicsVipGateStatus()
         state.topicsVipPopupOpen = true
       }

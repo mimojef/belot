@@ -398,6 +398,37 @@ try {
     assert(adminNoVip.canListen && !adminNoVip.canSpeak, 'admin играч без VIP — слуша, без bypass за говорене')
   })
 
+  await check('[E3o] „VIP ограничения за общуване“ изключени: non-VIP говори с основание open (не се записва); създаването остава VIP; мют/бан/зрител/гост не се променят', () => {
+    const openRequester = (over: { vip?: boolean; muted?: boolean; banned?: boolean; profileId?: string | null } = {}) => ({
+      profileId: over.profileId === undefined ? 'p1' : over.profileId,
+      isFullAdmin: false,
+      isVipActive: over.vip ?? false,
+      isBanned: over.banned ?? false,
+      isChatMuted: over.muted ?? false,
+      isCommunicationOpen: true,
+    })
+    const plain = evaluateVoiceAccess(accessInput({ requester: openRequester() }))
+    assert(plain.canListen && plain.canSpeak && plain.speakBasis === 'open', 'non-VIP говори с основание open')
+    assertEqual(shouldPersistSpeakingEntitlement(plain, false), false, 'open НЕ се записва като придобито право')
+    const vip = evaluateVoiceAccess(accessInput({ requester: openRequester({ vip: true }) }))
+    assert(vip.canListen && vip.canSpeak && vip.speakBasis === 'vip', 'VIP пази основание vip (и се записва)')
+    assertEqual(shouldPersistSpeakingEntitlement(vip, false), true, 'VIP придобива право както досега')
+    const entitled = evaluateVoiceAccess(accessInput({ requester: openRequester(), hasSpeakingEntitlement: true }))
+    assert(entitled.canListen && entitled.canSpeak && entitled.speakBasis === 'membership', 'придобитото право има приоритет пред open')
+    const muted = evaluateVoiceAccess(accessInput({ requester: openRequester({ muted: true }) }))
+    assert(muted.canListen && !muted.canSpeak && muted.speakDenialCode === 'muted', 'мутът има приоритет')
+    assertEqual(shouldPersistSpeakingEntitlement(muted, false), false, 'мют + open: нищо не се записва')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester({ banned: true }) }))), 'banned', 'банът отказва')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester({ profileId: null }) }))), 'not_authenticated', 'без профил/гост — отказ')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester(), relation: 'spectator' }))), 'spectator', 'зрител — отказ')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester(), relation: 'bot' }))), 'bot', 'бот — отказ')
+    const closed = evaluateVoiceAccess(accessInput({ requester: { ...openRequester(), isCommunicationOpen: false } }))
+    assert(closed.canListen && !closed.canSpeak && closed.speakDenialCode === 'vip_required', 'ограниченията действат -> vip_required')
+    // Създаването на гласова маса НЕ е засегнато от временното право.
+    const creation = evaluateVoiceTableCreation({ mode: { storedMode: 'public', emergencyStop: false }, requester: { profileId: 'p1', isFullAdmin: false, isVipActive: false, isBanned: false, isCommunicationOpen: true } })
+    assert(!creation.ok && creation.code === 'vip_required', 'създаването остава VIP привилегия')
+  })
+
   await check('[E4] Пълна матрица на достъпа (3×2 режима × 4 отношения × маса × напуснал × бан × сесия × VIP × право × admin × 3 статуса = 9216)', () => {
     let combos = 0
     const tableStates: Array<VoiceTableFacts | null> = [

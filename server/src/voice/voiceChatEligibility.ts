@@ -51,6 +51,14 @@ export type VoiceRequesterFacts = {
    * Липсващо = false (създаването не го ползва).
    */
   isChatMuted?: boolean
+  /**
+   * „VIP ограничения за общуване“ са изключени от администратора И профилът е
+   * регистриран (не гост) — говоренето не изисква VIP (основание 'open').
+   * ВРЕМЕННО право: никога не се записва като придобито в участието и не
+   * засяга създаването на гласова маса (то остава VIP привилегия).
+   * Липсващо = false.
+   */
+  isCommunicationOpen?: boolean
 }
 
 // ─── Създаване ────────────────────────────────────────────────────────────
@@ -133,8 +141,12 @@ export type VoiceListenDenialCode =
  * 'membership' — правото е придобито по-рано в ТЕКУЩОТО непрекъснато
  *                участие (VIP при сядането или придобит по време на
  *                участието) и се пази до края му, дори VIP да е изтекъл.
+ * 'open'       — ВРЕМЕННО: администраторът е изключил „VIP ограниченията за
+ *                общуване“. Важи само докато са изключени; не се записва
+ *                (shouldPersistSpeakingEntitlement го игнорира), затова
+ *                при възстановяване на ограниченията изчезва без остатък.
  */
-export type VoiceSpeakBasis = 'vip' | 'membership'
+export type VoiceSpeakBasis = 'vip' | 'membership' | 'open'
 
 export type VoiceAccessDecision =
   | { canListen: false; canSpeak: false; denialCode: VoiceListenDenialCode }
@@ -216,7 +228,9 @@ export function evaluateVoiceAccess(input: VoiceAccessInput): VoiceAccessDecisio
     ? 'vip'
     : input.hasSpeakingEntitlement
       ? 'membership'
-      : null
+      : input.requester.isCommunicationOpen === true
+        ? 'open'
+        : null
   // Mute наказанието има приоритет пред VIP и придобитото право (бан и
   // окончателно напускане вече са отказали и слушането по-горе).
   if (input.requester.isChatMuted === true) return { canListen: true, canSpeak: false, speakDenialCode: 'muted', speakBasis }

@@ -195,6 +195,12 @@ export type VoiceChatServiceDeps = {
   isConnectionOpen: (connectionId: string) => boolean
   sendToConnection: (connectionId: string, message: VoiceServerMessage) => void
   isVipActive: (profileId: string) => boolean
+  /**
+   * „VIP ограничения за общуване“ са изключени И профилът е регистриран: говоренето не изисква VIP (основание
+   * 'open'). ВРЕМЕННО право — не се записва като придобито и не засяга създаването на гласова маса. Липсва или
+   * хвърли грешка → false (ограниченията действат).
+   */
+  isCommunicationOpen?: (profileId: string) => boolean
   isBanned: (profileId: string) => boolean
   /**
    * Съществуващият единен mute (topicModerationStore.getSectionMuteSnapshot).
@@ -336,6 +342,13 @@ export type VoiceChatService = {
   onProfileRevoked: (profileId: string, reason: 'banned' | 'profile_revoked') => void
   /** Наложено, изтекло или премахнато mute наказание (вика се от единната точка за известяване). */
   onChatMuteChanged: (profileId: string) => void
+  /**
+   * Смяна на политиката „VIP ограничения за общуване“ (ръчна или по дата). Вика се САМО при реална промяна на
+   * ефективното състояние. При ВЪЗСТАНОВЯВАНЕ на ограниченията отнема правото за публикуване (микрофонът спира,
+   * слушането остава) на всеки без VIP/придобито право/мют-освобождение; при отваряне само известява. Не изважда
+   * никого от масата или играта и не пипа придобитите права.
+   */
+  onCommunicationPolicyChanged: () => void
   onGameConnectionDisplaced: (connectionId: string) => void
   onGameConnectionClosed: (connectionId: string) => void
   handlePresence: (connectionId: string, profileId: string | null, message: VoicePresenceClientMessage) => void
@@ -493,6 +506,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     disconnectTimeouts: 0,
     createRoomFailures: 0,
     muteRevocations: 0,
+    policyRevocations: 0,
   }
   const tokensDeniedByCode: Record<string, number> = {}
   const rotationsByReason: Record<string, number> = {}
@@ -616,13 +630,23 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     }
   }
 
+  /** Временното общо право за говорене (администраторът е изключил „VIP ограниченията“). Грешка → false (fail-closed). */
+  function readCommunicationOpen(profileId: string): boolean {
+    if (deps.isCommunicationOpen === undefined) return false
+    try {
+      return deps.isCommunicationOpen(profileId) === true
+    } catch {
+      return false
+    }
+  }
+
   /** Състоянието на говорене за играч на масата (за presence/известия), без да създава участие. */
   function currentSpeakState(voiceTableId: VoiceTableId, profileId: string): VoiceSpeakState {
     const mute = readMute(profileId)
     const entitled = memberships.get(key(voiceTableId, profileId))?.entitled === true
     if (mute.isMuted) return { canSpeak: false, blockedReason: 'muted', hasSpeakingEntitlement: entitled, mutedUntil: mute.mutedUntil }
-    // Същото решение (VIP || придобито право); VIP се чете само без придобито право.
-    if (entitled || deps.isVipActive(profileId)) return { canSpeak: true, blockedReason: null, hasSpeakingEntitlement: entitled, mutedUntil: null }
+    // Същото решение (VIP || придобито право || временно отворено общуване); `entitled` НЕ включва временното право.
+    if (entitled || deps.isVipActive(profileId) || readCommunicationOpen(profileId)) return { canSpeak: true, blockedReason: null, hasSpeakingEntitlement: entitled, mutedUntil: null }
     return { canSpeak: false, blockedReason: 'vip_required', hasSpeakingEntitlement: false, mutedUntil: null }
   }
 
@@ -944,6 +968,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
         isVipActive: deps.isVipActive(claim.profileId),
         isBanned,
         isChatMuted: mute.isMuted,
+        isCommunicationOpen: readCommunicationOpen(claim.profileId),
       },
       requestedVoiceTableId: claim.voiceTableId,
       table: { voiceTableId: table.voiceTableId, status: table.status, phase: table.phase },
@@ -1219,6 +1244,40 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
           type: 'voice_speak_access_updated',
           voiceTableId: membership.voiceTableId,
           speak: currentSpeakState(membership.voiceTableId, profileId),
+        })
+      }
+    },
+
+    onCommunicationPolicyChanged() {
+      // Всички участници на активни маси се преоценяват с ТЕКУЩОТО решение (мют > VIP/придобито право > временно
+      // отворено общуване). Никой не се изважда: отнема се само publish правото; слушането, мястото и придобитите
+      // права се пазят. Ротацията е най-много една на маса (старите токени с canPublish:true остават невалидни).
+      const rotate = new Set<VoiceTableId>()
+      for (const binding of [...bindings.values()]) {
+        const speak = currentSpeakState(binding.voiceTableId, binding.profileId)
+        if (!speak.canSpeak) {
+          const live = liveRoomName(binding.voiceTableId)
+          if (live !== null && binding.issuedRoomName === live && binding.issuedCanPublish) {
+            revokePublish(live, binding.identity)
+            counters.policyRevocations! += 1
+            rotate.add(binding.voiceTableId)
+          }
+        }
+        send(binding.connectionId, { type: 'voice_speak_access_updated', voiceTableId: binding.voiceTableId, speak })
+      }
+      for (const voiceTableId of rotate) rotateTable(voiceTableId, 'speak_revoked', [])
+      // Играч на масата, който още не е включен в гласа (без binding): същото известие до връзката, която държи
+      // мястото — прозорецът/панелът преди включване показват актуалното решение без нова заявка.
+      for (const membership of memberships.values()) {
+        if (bindings.has(key(membership.voiceTableId, membership.profileId))) continue
+        const table = store.getVoiceTable(membership.voiceTableId)
+        if (table === null || table.status !== 'active') continue
+        const seat = resolveSeat(membership.profileId, table)
+        if (seat.relation !== 'player' || seat.permanentlyLeft || seat.seatConnectionId === null) continue
+        send(seat.seatConnectionId, {
+          type: 'voice_speak_access_updated',
+          voiceTableId: membership.voiceTableId,
+          speak: currentSpeakState(membership.voiceTableId, membership.profileId),
         })
       }
     },

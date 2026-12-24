@@ -568,6 +568,10 @@ export type AdminSettingsSnapshot = {
   svaraBotStrategy: 'cautious' | 'normal' | 'aggressive'
   /** „Свара — нови правила със заместващи ботове“ — изключвател, default false. SERVER-AUTHORITATIVE; важи само за НОВОзапочнати мачове (започнатите пазят правилата си). */
   svaraBotRulesEnabled: boolean
+  /** „VIP ограничения за общуване“ — ЕФЕКТИВНА стойност, default true. false = регистрираните без VIP пишат в Лафче/Теми и говорят в гласови маси (създаването на гласова маса и „Гледай“ остават VIP). SERVER-AUTHORITATIVE; важи веднага. */
+  vipCommunicationRestrictionsEnabled: boolean
+  /** UTC ISO на автоматичното възстановяване (само при изключени ограничения); null = до ръчно включване. SERVER-AUTHORITATIVE (бъдеще, най-много 365 дни напред). */
+  vipCommunicationRestoreAt: string | null
 }
 
 export type AdminPaymentPeriodStats = {
@@ -4052,6 +4056,7 @@ export type ServerMessage =
   | AdCampaignManagementDispatchedMessage
   | AdCampaignManagementDeletedMessage
   | AdminAggregateDataChangedMessage
+  | VipCommunicationPolicyUpdatedMessage
   | SupportMessageDeletedMessage
 
 // --- "Рекламни кампании" (ad campaigns) — delivery push + management realtime sync ---
@@ -4118,6 +4123,17 @@ export type AdCampaignManagementDeletedMessage = {
  */
 export type AdminAggregateDataChangedMessage = {
   type: 'admin_aggregate_data_changed'
+}
+
+/**
+ * „VIP ограничения за общуване“ — сменено е ефективното състояние (ръчно от администратор или по дата).
+ * open=true: регистрираните без VIP пишат в Лафче/Теми и говорят в гласови маси; open=false: ограниченията
+ * действат. Само сигнал към вече свързани клиенти (без презареждане) — сървърът остава авторитет при всяко
+ * писане/говорене (виж vip_communication_policy_updated в server/src/index.ts, syncVipCommunicationPolicy).
+ */
+export type VipCommunicationPolicyUpdatedMessage = {
+  type: 'vip_communication_policy_updated'
+  open: boolean
 }
 
 /**

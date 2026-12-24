@@ -10,6 +10,7 @@ import {
   type HumanTurnTimeoutMs,
 } from '../../../server/src/shared/humanTurnTimeoutOptions'
 import { isTopicsPersonalEnabled } from '../../../server/src/shared/topicsPersonalFeatureFlag'
+import { formatSofiaDisplayDateTime, sofiaLocalInputToUtcIso, utcIsoToSofiaLocalInput } from '../adminCampaigns/campaignSofiaDateTime'
 import type {
   AdminSettingsSnapshot,
   AdminStatsSnapshot,
@@ -596,6 +597,8 @@ export type LobbyScreenState = {
   topicMessageViewerHasLikedById: Record<string, boolean>
   topicMessageLikePendingRequestIdById: Record<string, string | null>
   topicsVipGate: { isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number } | null
+  /** „VIP ограничения за общуване“ изключени за този профил (сървърно решение) — отключва писането в Лафче/Теми; не засяга „Гледай“. */
+  vipCommunicationOpen: boolean
   topicsVipGateLoading: boolean
   topicsVipPopupOpen: boolean
   topicsVipClaimSubmitting: boolean
@@ -13080,6 +13083,9 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
     // Fallback, консистентен със server DEFAULT_SETTINGS (агресивна).
     svaraBotStrategy: 'aggressive',
     svaraBotRulesEnabled: false,
+    // Fallback, консистентен със server DEFAULT_SETTINGS (ограниченията действат, без дата).
+    vipCommunicationRestrictionsEnabled: true,
+    vipCommunicationRestoreAt: null,
   }
   const adminPackages = state.adminCoinPackages
   const adminBundlePackages = state.adminBundlePackages
@@ -13307,6 +13313,28 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
             </label>
           </div>
           <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Изключвател: важи само за мачове, които започват след промяната — започнатите продължават по правилата, по които са започнали (и след рестарт). Масите с тестови ботове винаги са по старите правила.</div>
+        </div>
+        <div style="border-top:1px solid rgba(212,165,32,0.22);padding-top:14px;display:grid;gap:14px;" data-admin-vip-communication-section="1">
+          <div style="font-size:15px;font-weight:900;color:#f8fafc;">VIP ограничения за общуване</div>
+          <div style="${settingsGridStyle}">
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              VIP ограничения за общуване
+              <select name="vipCommunicationRestrictionsEnabled" data-admin-vip-communication="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="1" ${settings.vipCommunicationRestrictionsEnabled ? 'selected' : ''}>ВКЛ. (по подразбиране)</option>
+                <option value="0" ${settings.vipCommunicationRestrictionsEnabled ? '' : 'selected'}>ИЗКЛ. — регистрираните без VIP пишат и говорят</option>
+              </select>
+            </label>
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Автоматично възстановяване (по желание, часова зона Europe/Sofia)
+              <input name="vipCommunicationRestoreAt" data-admin-vip-communication-restore-at="1" type="datetime-local" value="${settings.vipCommunicationRestrictionsEnabled || settings.vipCommunicationRestoreAt === null ? '' : escapeHtml(utcIsoToSofiaLocalInput(settings.vipCommunicationRestoreAt))}" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;" />
+            </label>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">${settings.vipCommunicationRestrictionsEnabled
+            ? 'Сега: ограниченията ДЕЙСТВАТ — писането в Лафче и Теми и говоренето в гласови маси изискват VIP.'
+            : settings.vipCommunicationRestoreAt === null
+              ? 'Сега: ограниченията са ИЗКЛЮЧЕНИ до ръчно включване.'
+              : `Сега: ограниченията са ИЗКЛЮЧЕНИ до ${escapeHtml(formatSofiaDisplayDateTime(settings.vipCommunicationRestoreAt))} (Europe/Sofia), след което се възстановяват автоматично.`}
+            При изключени ограничения всички регистрирани без VIP пишат в Лафче, публикуват, отговарят и създават теми в Теми и говорят в гласови маси. Създаването на гласова маса, „Гледай“ и останалите VIP привилегии остават само за VIP; мутовете, баните, гостите и защитите от спам не се променят. Датата е по желание (до 365 дни напред); без дата ограниченията остават изключени до ръчно включване. Важи веднага и за вече свързаните потребители; при възстановяване обикновените потребители губят временното право да говорят, но остават в играта и продължават да слушат.</div>
         </div>
 
         ${state.adminSettingsErrorText ? `
@@ -20349,6 +20377,19 @@ export function renderLobbyScreen(
       }
       const svaraBotStrategy: AdminSettingsSnapshot['svaraBotStrategy'] = svaraBotStrategyRaw
 
+      // „VIP ограничения за общуване“: превключвател + незадължителна дата (Europe/Sofia → UTC ISO). Включени
+      // ограничения винаги носят null дата; изключени без дата = до ръчно включване. Сървърът валидира срока
+      // (бъдеще, най-много 365 дни) и връща ясно съобщение — клиентът не налага собствени граници.
+      const vipCommunicationRestrictionsEnabled = String(data.get('vipCommunicationRestrictionsEnabled') ?? '1') !== '0'
+      const vipCommunicationRestoreAtRaw = String(data.get('vipCommunicationRestoreAt') ?? '').trim()
+      let vipCommunicationRestoreAt: string | null = null
+      if (!vipCommunicationRestrictionsEnabled && vipCommunicationRestoreAtRaw !== '') {
+        vipCommunicationRestoreAt = sofiaLocalInputToUtcIso(vipCommunicationRestoreAtRaw)
+        if (vipCommunicationRestoreAt === null) {
+          return
+        }
+      }
+
       options.onAdminSettingsSubmit({
         signupBonusYellowCoins,
         profileNameChangePrice,
@@ -20366,6 +20407,8 @@ export function renderLobbyScreen(
         svaraPublicAccessEnabled: String(data.get('svaraPublicAccessEnabled') ?? '0') === '1',
         svaraBotStrategy,
         svaraBotRulesEnabled: String(data.get('svaraBotRulesEnabled') ?? '0') === '1',
+        vipCommunicationRestrictionsEnabled: vipCommunicationRestrictionsEnabled,
+        vipCommunicationRestoreAt,
       })
     })
 
