@@ -526,7 +526,8 @@ await check('[8] общите регистри: идентификаторът �
 // ── [9] Изолация и документация ─────────────────────────────────────────────
 
 await check('[9] изолация и документация: само чисти модули в tables/; без база, WebSocket, runtime, store; без миграции; раздел 39', () => {
-  eq(readdirSync(tablesDir).sort(), ['dominoAccess.ts', 'dominoEntryCatalog.ts', 'dominoFeatureFlag.ts', 'dominoPaidMatchGate.ts', 'dominoTableConfig.ts', 'index.ts'])
+  // 5А добавя първите шест файла; 5Б добавя още три (dominoParticipation, dominoWaitingRoomViews, dominoWaitingRoomsStore) — всички подлежат на същите правила по-долу.
+  eq(readdirSync(tablesDir).sort(), ['dominoAccess.ts', 'dominoEntryCatalog.ts', 'dominoFeatureFlag.ts', 'dominoPaidMatchGate.ts', 'dominoParticipation.ts', 'dominoTableConfig.ts', 'dominoWaitingRoomViews.ts', 'dominoWaitingRoomsStore.ts', 'index.ts'])
   eq(readdirSync(resolve(srcDir, 'games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   const allowedImports = new Set([
     'node:util', '../../../economy/entryLevelCatalog.js', '../../../economy/entryLevelCatalogReader.js', '../../../economy/privateRoomStakeEligibility.js',

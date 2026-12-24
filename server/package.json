@@ -38,6 +38,8 @@
     "check:domino-audit-fixes-stage4zh": "tsx scripts/checkDominoAuditFixesStage4Zh.ts",
     "check:domino-audit-fixes-stage4zh2": "tsx scripts/checkDominoAuditFixesStage4Zh2.ts",
     "check:domino-tables-stage5a": "tsx scripts/checkDominoTablesStage5A.ts",
+    "check:domino-tables-stage5b": "tsx scripts/checkDominoTablesStage5B.ts",
+    "check:domino-table-invites-stage5b": "tsx scripts/checkTableInviteAdapterStage5B.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "bench:domino-runtime": "tsx scripts/benchDominoRuntime.ts",
     "bench:domino-store": "tsx scripts/benchDominoStore.ts",
