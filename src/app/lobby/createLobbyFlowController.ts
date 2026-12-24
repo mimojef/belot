@@ -4148,6 +4148,8 @@ export function createLobbyFlowController(
     requestExit: () => void
     refreshInvites: () => void
     focusInvitedRoom: (roomId: string) => void
+    /** Опресняване на „Гласов чат“ във „Нова маса“ (само при отворен прозорец). */
+    refreshVoiceCreateOption: () => void
     /** Собствената чакаща стая е отворена (чакалнята), не списъкът „Чакащи“. */
     isOwnRoomOpen: () => boolean
   } | null = null
@@ -4186,6 +4188,8 @@ export function createLobbyFlowController(
     onPlayerLooked: (event: SvaraPlayerLookedMessage) => void
     requestExit: () => void
     refreshInvites: () => void
+    /** Опресняване на „Гласов чат“ във „Нова маса“ (само при отворен прозорец). */
+    refreshVoiceCreateOption: () => void
     focusInvitedTable: (matchId: string) => void
     // Наблюдение („Гледай“).
     setSpectatorUpdate: (table: SvaraPublicTable, snapshot: import('../network/createGameServerClient').SvaraSpectatorSnapshot) => void
@@ -12540,6 +12544,13 @@ export function createLobbyFlowController(
     }
     const before = state.privateRoomVoiceCreateOption
     state.privateRoomVoiceCreateOption = option
+    // Без право (напр. ограниченията са включени отново) изборът „Гласов чат“ в отворения прозорец се сваля —
+    // редът е заключен и сървърът така или иначе би отказал.
+    if (option?.canCreate !== true && state.privateRoomCreateDraft?.voiceEnabled === true) {
+      state.privateRoomCreateDraft = { ...state.privateRoomCreateDraft, voiceEnabled: false }
+    }
+    // Право за създаване вече има — VIP прозорецът „Гласов чат“ (подаръкът/магазинът) вече не е нужен.
+    if (option?.canCreate === true) state.privateRoomVoiceVipPopupOpen = false
     if (state.privateRoomsCreatePopupOpen && JSON.stringify(before) !== JSON.stringify(option)) render()
   }
 
@@ -24444,6 +24455,11 @@ export function createLobbyFlowController(
       // Решението за писане/говорене остава на сървъра; тук само отключваме/заключваме UX и известяваме гласа.
       state.vipCommunicationOpen = message.open === true
       options.onVipCommunicationPolicyUpdated?.(state.vipCommunicationOpen)
+      // „Гласов чат“ във „Нова маса“ (Белот/„Свара“/„Човече“): правото за създаване следва същата политика — опцията се
+      // обновява на живо, само ако прозорецът е отворен (иначе се зарежда наново при следващото отваряне).
+      if (state.privateRoomsCreatePopupOpen) void refreshPrivateRoomVoiceCreateOption()
+      _svaraLobbyController?.refreshVoiceCreateOption()
+      _ludoLobbyController?.refreshVoiceCreateOption()
       render()
       return true
     }

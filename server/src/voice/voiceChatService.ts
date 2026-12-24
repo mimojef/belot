@@ -196,9 +196,9 @@ export type VoiceChatServiceDeps = {
   sendToConnection: (connectionId: string, message: VoiceServerMessage) => void
   isVipActive: (profileId: string) => boolean
   /**
-   * „VIP ограничения за общуване“ са изключени И профилът е регистриран: говоренето не изисква VIP (основание
-   * 'open'). ВРЕМЕННО право — не се записва като придобито и не засяга създаването на гласова маса. Липсва или
-   * хвърли грешка → false (ограниченията действат).
+   * „VIP ограничения за общуване“ са изключени И профилът е регистриран: говоренето и създаването на гласова маса
+   * не изискват VIP (основание 'open' за говорене). ВРЕМЕННО право — не се записва като придобито; лимитът на слотовете,
+   * режимът и баненът важат непроменени. Липсва или хвърли грешка → false (ограниченията действат).
    */
   isCommunicationOpen?: (profileId: string) => boolean
   isBanned: (profileId: string) => boolean
@@ -1069,7 +1069,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
     describeCreationOption({ profileId, isFullAdmin }) {
       return describeVoiceTableCreationOption({
         mode: { storedMode: store.getSettings().mode, emergencyStop: isVoiceChatEmergencyStopActive(env) },
-        requester: { profileId, isFullAdmin, isVipActive: deps.isVipActive(profileId), isBanned: deps.isBanned(profileId) },
+        requester: { profileId, isFullAdmin, isVipActive: deps.isVipActive(profileId), isBanned: deps.isBanned(profileId), isCommunicationOpen: readCommunicationOpen(profileId) },
       })
     },
 
@@ -1095,7 +1095,7 @@ export function createVoiceChatService(deps: VoiceChatServiceDeps): VoiceChatSer
       const emergencyStop = isVoiceChatEmergencyStopActive(env)
       const decision = evaluateVoiceTableCreation({
         mode: { storedMode: settings.mode, emergencyStop },
-        requester: { profileId, isFullAdmin, isVipActive: deps.isVipActive(profileId), isBanned: deps.isBanned(profileId) },
+        requester: { profileId, isFullAdmin, isVipActive: deps.isVipActive(profileId), isBanned: deps.isBanned(profileId), isCommunicationOpen: readCommunicationOpen(profileId) },
       })
       if (!decision.ok) {
         switch (decision.code) {

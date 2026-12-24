@@ -2107,16 +2107,66 @@ try {
     assertEqual((await h.token(guest, table, 'inst_plain_0000000001')).body.canSpeak, false, 'след затваряне токенът е само за слушане')
   })
 
-  await check('[VC2] Създаването на гласова маса остава VIP привилегия и при изключени ограничения', async () => {
+  await check('[VC2] Създаване на гласова маса: при изключени ограничения — регистриран без VIP може (опцията е като за VIP), при включени — отказ; лимитът и бан не се променят', async () => {
     fake.reset()
     const h = await createHarness({ fake })
     const plain = h.seedProfile('PlainUser')
+    const other = h.seedProfile('OtherPlain')
+    const vipUser = h.seedProfile('VipUser')
+    h.vip.add(vipUser)
+    // Ограниченията действат.
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false })), JSON.stringify({ visible: true, canCreate: false, reason: 'vip_required' }), 'опция: заключена')
+    const refused = h.service.reserveVoiceTableForPrivateRoom({ profileId: plain, isFullAdmin: false })
+    assert(!refused.ok && refused.code === 'voice_chat_vip_required', `резервацията е отказана: ${JSON.stringify(refused)}`)
+    // Изключени ограничения: същата опция като за VIP; създаването минава през общата резервация (всички игри).
     h.communicationOpen.add(plain)
-    const option = h.service.describeCreationOption({ profileId: plain, isFullAdmin: false })
-    assertEqual(option.canCreate, false, 'не може да създава')
-    assertEqual(option.reason, 'vip_required', 'причина vip_required')
-    const reserved = h.service.reserveVoiceTableForPrivateRoom({ profileId: plain, isFullAdmin: false })
-    assert(!reserved.ok && reserved.code === 'voice_chat_vip_required', `резервацията е отказана: ${JSON.stringify(reserved)}`)
+    h.communicationOpen.add(other)
+    const vipOption = h.service.describeCreationOption({ profileId: vipUser, isFullAdmin: false })
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false })), JSON.stringify(vipOption), 'опцията е като за VIP')
+    assertEqual(JSON.stringify(vipOption), JSON.stringify({ visible: true, canCreate: true, reason: null }), 'отключена, без причина')
+    const created = h.service.reserveVoiceTableForPrivateRoom({ profileId: plain, isFullAdmin: false })
+    assert(created.ok, `създаването минава: ${JSON.stringify(created)}`)
+    // Лимитът на слотовете не се заобикаля.
+    assert(h.store.setMaxTables(1, { profileId: null }).ok, 'лимит 1')
+    const capped = h.service.reserveVoiceTableForPrivateRoom({ profileId: other, isFullAdmin: false })
+    assert(!capped.ok && capped.code === 'voice_chat_capacity_reached', `лимитът важи: ${JSON.stringify(capped)}`)
+    // Банът не се заобикаля.
+    h.banned.add(other)
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: other, isFullAdmin: false })), JSON.stringify({ visible: false, canCreate: false, reason: null }), 'баннат: без опция')
+    // Грешка при четене на политиката -> заключено.
+    h.failCommunicationLookup.value = true
+    assertEqual(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false }).canCreate, false, 'fail-closed')
+    h.failCommunicationLookup.value = false
+  })
+
+  await check('[VC2в] Създадена от обикновен профил маса: временното право за говорене не се записва; при възстановяване масата продължава, създателят слуша; нови маси се отказват', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const creator = h.seedProfile('PlainCreator')
+    const newcomer = h.seedProfile('PlainNewcomer')
+    h.communicationOpen.add(creator)
+    h.communicationOpen.add(newcomer)
+    const reserved = h.service.reserveVoiceTableForPrivateRoom({ profileId: creator, isFullAdmin: false })
+    assert(reserved.ok, `резервация: ${JSON.stringify(reserved)}`)
+    const table = (reserved as { ok: true; voiceTableId: string }).voiceTableId
+    h.service.attachPrivateRoom(table, `private-${randomUUID()}`, creator)
+    h.seats.set(`${table}|${creator}`, { relation: 'player', permanentlyLeft: false, seatConnectionId: 'c1' })
+    h.open.add('c1')
+    const joined = await joinWithToken(h, table, creator, 'c1', 'inst_creator_0000000001', fake)
+    assert((decodeJwt(joined.token).video as Record<string, unknown>).canPublish === true, 'докато е отворено, създателят говори')
+    assertEqual(h.service.debug.getMembership(table, creator)?.entitled, false, 'в паметта: без придобито право')
+    assertEqual(h.store.getActiveMembership(table, creator)?.speakingEntitledAt ?? null, null, 'в базата: без придобито право')
+    // Възстановяване.
+    h.communicationOpen.clear()
+    h.service.onCommunicationPolicyChanged()
+    await sleep(100)
+    assertEqual(h.store.getVoiceTable(table)?.status, 'active', 'масата не е прекратена')
+    assert(h.service.debug.getMembership(table, creator) !== null && h.service.debug.getBinding(table, creator) !== null, 'създателят остава на масата')
+    assertEqual(h.service.describeSpeakPreview(table, creator)?.canSpeak, false, 'временното право е отнето')
+    assertEqual(h.store.getActiveMembership(table, creator)?.speakingEntitledAt ?? null, null, 'и след възстановяването няма трайно право')
+    const refused = h.service.reserveVoiceTableForPrivateRoom({ profileId: newcomer, isFullAdmin: false })
+    assert(!refused.ok && refused.code === 'voice_chat_vip_required', `нова маса се отказва: ${JSON.stringify(refused)}`)
+    assertEqual(h.service.describeCreationOption({ profileId: newcomer, isFullAdmin: false }).canCreate, false, 'опцията се заключва')
   })
 
   await check('[VC3] Възстановяване: говорещият non-VIP губи publish (микрофонът спира, слуша), не е изваден; VIP и придобитите права не се пипат; точно една ротация', async () => {

@@ -54,9 +54,10 @@ export type VoiceRequesterFacts = {
   /**
    * „VIP ограничения за общуване“ са изключени от администратора И профилът е
    * регистриран (не гост) — говоренето не изисква VIP (основание 'open').
-   * ВРЕМЕННО право: никога не се записва като придобито в участието и не
-   * засяга създаването на гласова маса (то остава VIP привилегия).
-   * Липсващо = false.
+   * ВРЕМЕННО право: никога не се записва като придобито в участието; при
+   * изключени ограничения заменя VIP и за СЪЗДАВАНЕ на гласова маса
+   * (evaluateVoiceTableCreation) — режимът, баненът, админ-режимът и лимитът
+   * на слотовете/LiveKit важат непроменени. Липсващо = false.
    */
   isCommunicationOpen?: boolean
 }
@@ -75,8 +76,9 @@ export type VoiceTableCreationDecision =
   | { ok: false; code: VoiceTableCreationDenialCode }
 
 /**
- * 'public'     -> VIP.
- * 'admin_only' -> пълен admin И VIP (без VIP bypass за администратора).
+ * 'public'     -> VIP (или регистриран профил при изключени „VIP ограничения за общуване“).
+ * 'admin_only' -> пълен admin И VIP (без VIP bypass за администратора; при изключени ограничения — вместо VIP е достатъчен
+ *                 регистриран профил, но пак само пълен admin).
  * 'off'/авариен стоп -> никой.
  */
 export function evaluateVoiceTableCreation(input: {
@@ -88,7 +90,7 @@ export function evaluateVoiceTableCreation(input: {
   if (input.requester.profileId === null) return { ok: false, code: 'not_authenticated' }
   if (input.requester.isBanned) return { ok: false, code: 'banned' }
   if (effectiveMode === 'admin_only' && !input.requester.isFullAdmin) return { ok: false, code: 'admin_only_mode' }
-  if (!input.requester.isVipActive) return { ok: false, code: 'vip_required' }
+  if (!input.requester.isVipActive && input.requester.isCommunicationOpen !== true) return { ok: false, code: 'vip_required' }
   return { ok: true }
 }
 

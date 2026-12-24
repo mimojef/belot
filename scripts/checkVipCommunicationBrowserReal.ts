@@ -14,9 +14,18 @@
  *  [B6] реалните WS команди от интерфейса: send_topic_message ×2 (общи, лафче) и send_topic_reply; БЕЗ create_topic;
  *       няма отказ vip_required; профилът остава без VIP
  *  [B7] свежо зареждане на страницата при ИЗКЛ.: полето е отключено още от началото
+ *
+ * Нова маса — опцията „Гласов чат“ (Белот, „Свара“, „Не се сърди човече“; реален клиент + fake LiveKit):
+ *  [B8]  Белот: ВКЛ. — заключен ред с текст „VIP привилегия“; ИЗКЛ. — отключен ред, ИДЕНТИЧЕН на този за VIP потребител
+ *        (без текст за VIP привилегия); превключването ВКЛ./ИЗКЛ. работи НА ЖИВО при отворен попъп (без презареждане);
+ *        създаване с глас от обикновен профил
+ *  [B9]  „Свара“: същото (заключване/отключване на живо) и създаване с глас
+ *  [B10] „Човече“: същото и създаване с глас
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { createHmac, randomUUID } from 'node:crypto'
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -84,12 +93,48 @@ async function createIsolated(): Promise<{ serverDir: string; dbFile: string; cl
     },
   }
 }
+// ─── Fake LiveKit (само за резервацията/създаването на гласови маси; Authorization се проверява) ─────────────────────
+const LK_API_KEY = `APIbr${randomUUID().slice(0, 8)}`
+const LK_API_SECRET = randomUUID() + randomUUID()
+const fakeRooms = new Map<string, Set<string>>()
+const fakeLiveKit = createHttpServer((req: IncomingMessage, res: ServerResponse) => {
+  let raw = ''
+  req.on('data', (c: Buffer) => { raw += c.toString('utf8') })
+  req.on('end', () => {
+    const reply = (status: number, payload: unknown): void => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)) }
+    const header = req.headers.authorization
+    const [h, pl, sig] = header?.startsWith('Bearer ') ? header.slice(7).split('.') : []
+    if (!h || !pl || !sig || createHmac('sha256', LK_API_SECRET).update(`${h}.${pl}`).digest('base64url') !== sig) return reply(401, { code: 'unauthenticated', msg: 'bad' })
+    const method = (req.url ?? '').split('/').pop() ?? ''
+    const body = (raw === '' ? {} : JSON.parse(raw)) as Record<string, unknown>
+    const room = String(body.room ?? body.name ?? '')
+    if (method === 'CreateRoom') { if (!fakeRooms.has(room)) fakeRooms.set(room, new Set()); return reply(200, { name: room, sid: 'RM_x', maxParticipants: body.maxParticipants }) }
+    if (method === 'DeleteRoom') return fakeRooms.delete(room) ? reply(200, {}) : reply(404, { code: 'not_found', msg: 'nf' })
+    if (method === 'ListRooms') return reply(200, { rooms: [...fakeRooms.keys()].map((name) => ({ name, sid: 'RM_x' })) })
+    return reply(404, { code: 'not_found', msg: 'nf' })
+  })
+})
+
 type Srv = { child: ChildProcessWithoutNullStreams; output: () => string }
-function startServer(serverDir: string, port: number): Srv {
+function startServer(serverDir: string, port: number, fakeLiveKitPort: number): Srv {
   const chunks: string[] = []
   const child = spawn(process.execPath, [join('node_modules', 'tsx', 'dist', 'cli.mjs'), join('src', 'index.ts')], {
     cwd: serverDir,
-    env: { ...process.env, PORT: String(port), PASSWORD_RESET_RATE_LIMIT_SECRET: TEST_REGISTRATION_SECRET, BELOT_GAME_WORKER_TICK_MODE: 'worker-candidate', BELOT_GAME_WORKER_COUNT: '1' },
+    env: {
+      ...process.env,
+      PORT: String(port),
+      PASSWORD_RESET_RATE_LIMIT_SECRET: TEST_REGISTRATION_SECRET,
+      BELOT_GAME_WORKER_TICK_MODE: 'worker-candidate',
+      BELOT_GAME_WORKER_COUNT: '1',
+      LIVEKIT_API_URL: `http://127.0.0.1:${fakeLiveKitPort}`,
+      LIVEKIT_WS_URL: `ws://127.0.0.1:${fakeLiveKitPort}`,
+      LIVEKIT_API_KEY: LK_API_KEY,
+      LIVEKIT_API_SECRET: LK_API_SECRET,
+      VOICE_ROOM_NAMESPACE: 'brit',
+      VOICE_CHAT_ENABLED: '',
+      SVARA_TEST_ENABLED: '1',
+      SVARA_PAID_MATCHES_ENABLED: '1',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.stdout.setEncoding('utf8')
@@ -176,7 +221,7 @@ async function seedRootPost(browser: Browser, backendOrigin: string, user: User,
 
 // ─── Браузър ─────────────────────────────────────────────────────────────────────────────────────────────────────
 type Trace = { sent: Array<Record<string, any>>; received: Array<Record<string, any>> }
-async function openApp(browser: Browser, appOrigin: string, backendOrigin: string, user: User): Promise<{ page: Page; context: BrowserContext; trace: Trace }> {
+async function openApp(browser: Browser, appOrigin: string, backendOrigin: string, user: User, startPath = '/lobby'): Promise<{ page: Page; context: BrowserContext; trace: Trace }> {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
   const [name, ...rest] = user.cookie.split('=')
   await context.addCookies([{ name: name!, value: rest.join('='), url: backendOrigin }])
@@ -189,7 +234,7 @@ async function openApp(browser: Browser, appOrigin: string, backendOrigin: strin
     ws.on('framesent', (frame) => { const m = decode(frame.payload); if (m) trace.sent.push(m) })
     ws.on('framereceived', (frame) => { const m = decode(frame.payload); if (m) trace.received.push(m) })
   })
-  await page.goto(`${appOrigin}/lobby`)
+  await page.goto(`${appOrigin}${startPath}`)
   const consent = page.locator('[data-consent-accept-all="1"]')
   if (await consent.isVisible().catch(() => false)) await consent.click()
   return { page, context, trace }
@@ -237,7 +282,9 @@ let vite: Awaited<ReturnType<typeof createViteServer>> | null = null
 let browser: Browser | null = null
 try {
   const backendPort = await freePort()
-  server = startServer(isolated.serverDir, backendPort)
+  await new Promise<void>((r) => fakeLiveKit.listen(0, '127.0.0.1', () => r()))
+  const fakeLiveKitPort = (fakeLiveKit.address() as { port: number }).port
+  server = startServer(isolated.serverDir, backendPort, fakeLiveKitPort)
   console.log(`  Чакам сървъра на порт ${backendPort}…`)
   await waitForHealth(backendPort)
   configureDirectRegistrationForTest(isolated.dbFile)
@@ -273,6 +320,8 @@ try {
   const admin = await loginUser(backendPort, owner.email)
   const patch = (body: unknown) => http(backendPort, 'PATCH', '/api/admin/settings', admin.cookie, body)
   assert((await patch({ freeTopicsVipDays: GIFT_DAYS })).status === 200, 'подаръкът е настроен на 5 дни')
+  assert((await patch({ svaraPublicAccessEnabled: true })).status === 200, '„Свара“ е достъпна за всички (за теста)')
+  assert((await http(backendPort, 'POST', '/api/admin/voice-chat/mode', admin.cookie, { mode: 'public', confirm: true })).status === 200, 'гласов режим public')
   assert((await http(backendPort, 'POST', '/api/vip/claim-launch-gift', vipUser.cookie, {})).status === 200, 'VIP потребителят взема подаръка си')
   const generalRoot = await seedRootPost(browser, backendOrigin, vipUser, 'topic-general', 'Корен публикация от VIP за отговори')
   const lafcheRoot = await seedRootPost(browser, backendOrigin, vipUser, 'topic-lafche', 'Корен публикация в Лафче от VIP')
@@ -385,6 +434,124 @@ try {
     await tapComposer(second.page)
     assert(!(await popupVisible(second.page)), 'без VIP попъп след презареждане')
   })
+
+  // ═══ Нова маса: опцията „Гласов чат“ (Белот, „Свара“, „Човече“) ═══════════════════════════════════════════════════
+  type Game = 'belot' | 'svara' | 'ludo'
+  const ROWS: Record<Game, { unlocked: string; locked: string; form: string; startPath: string }> = {
+    belot: { unlocked: '[data-private-room-voice-checkbox="1"]', locked: '[data-private-room-voice-vip="1"]', form: '[data-private-room-create-form="1"]', startPath: '/lobby' },
+    svara: { unlocked: '[data-table-create-voice="available"]', locked: '[data-table-create-voice="vip-required"]', form: '[data-svara-create-form="1"]', startPath: '/games/svara' },
+    ludo: { unlocked: '[data-table-create-voice="available"]', locked: '[data-table-create-voice="vip-required"]', form: '[data-ludo-create-form="1"]', startPath: '/games/ludo' },
+  }
+  const LOCK_TEXT = 'Създаването на гласова маса е VIP привилегия.'
+  /** open=true — общуването е ОТВОРЕНО (ограниченията са изключени); open=false — ограниченията ДЕЙСТВАТ. */
+  const setOpen = async (open: boolean): Promise<void> => {
+    const result = await patch({ vipCommunicationRestrictionsEnabled: !open, vipCommunicationRestoreAt: null })
+    assert(result.status === 200, `PATCH ${result.status}`)
+  }
+  const fundWallet = (profileId: string): void => {
+    const wallet = new DatabaseSync(isolated.dbFile)
+    wallet.exec('PRAGMA journal_mode = WAL;')
+    const changed = wallet.prepare('UPDATE profile_wallets SET yellow_coins_balance = 100000 WHERE profile_id = ?').run(profileId)
+    if (Number(changed.changes) === 0) wallet.prepare('INSERT INTO profile_wallets (profile_id, yellow_coins_balance) VALUES (?, 100000)').run(profileId)
+    wallet.close()
+  }
+  const openCreatePopup = async (page: Page, game: Game): Promise<void> => {
+    const click = (selector: string) => page.evaluate((s) => { (document.querySelector(s) as HTMLElement).click() }, selector)
+    if (game === 'belot') {
+      await page.locator('[data-lobby-private-rooms-card="1"]').first().waitFor({ state: 'attached', timeout: 20_000 })
+      await click('[data-lobby-private-rooms-card="1"]')
+      await page.locator('[data-private-rooms-create-open="1"]').first().waitFor({ state: 'attached', timeout: 15_000 })
+      await click('[data-private-rooms-create-open="1"]')
+    } else {
+      const opener = game === 'svara' ? '[data-svara-create-open]' : '[data-ludo-create-open="1"]'
+      await page.locator(opener).first().waitFor({ state: 'attached', timeout: 25_000 })
+      await click(opener)
+    }
+    await page.locator(ROWS[game].form).waitFor({ state: 'attached', timeout: 10_000 })
+  }
+  const rowState = async (page: Page, game: Game): Promise<'unlocked' | 'locked' | 'absent'> => {
+    if ((await page.locator(ROWS[game].unlocked).count()) > 0) return 'unlocked'
+    if ((await page.locator(ROWS[game].locked).count()) > 0) return 'locked'
+    return 'absent'
+  }
+  const waitRow = async (page: Page, game: Game, want: 'unlocked' | 'locked'): Promise<void> => {
+    const deadline = Date.now() + 9000
+    while (Date.now() < deadline && (await rowState(page, game)) !== want) await sleep(80)
+    assert((await rowState(page, game)) === want, `${game}: очаквах ред „${want}“, получих „${await rowState(page, game)}“`)
+  }
+  const formText = async (page: Page, game: Game): Promise<string> => (await page.locator(ROWS[game].form).textContent()) ?? ''
+  const unlockedRowHtml = async (page: Page, game: Game): Promise<string> =>
+    page.locator(ROWS[game].unlocked).first().evaluate((el) => ((el.closest('.mcf-row') ?? el.parentElement) as HTMLElement).outerHTML.replace(/\s+/g, ' ').replace(/ checked=""/g, ''))
+
+  async function exerciseCreatePopup(game: Game, label: string): Promise<void> {
+    const user = await registerUser(backendPort, label)
+    fundWallet(user.profileId)
+    await setOpen(false) // ограниченията ДЕЙСТВАТ
+    const app = await openApp(browser!, appOrigin, backendOrigin, user, ROWS[game].startPath)
+    await app.page.evaluate(() => { (window as any).__vcNoReload = 1 })
+    await openCreatePopup(app.page, game)
+    // ВКЛ. ограничения -> заключен ред с текста за VIP.
+    await waitRow(app.page, game, 'locked')
+    assert((await formText(app.page, game)).includes(LOCK_TEXT), `${game}: заключеният ред показва текста за VIP привилегия`)
+    // ИЗКЛ. НА ЖИВО при отворен попъп (без презареждане): отключен ред, без текст и заключване.
+    await setOpen(true)
+    await waitRow(app.page, game, 'unlocked')
+    assert(!(await formText(app.page, game)).includes(LOCK_TEXT), `${game}: без текст „VIP привилегия“ при отворено общуване`)
+    assert((await app.page.locator(ROWS[game].locked).count()) === 0, `${game}: без заключен ред`)
+    // ВКЛ. НА ЖИВО: опцията се заключва отново.
+    await setOpen(false)
+    await waitRow(app.page, game, 'locked')
+    assert((await formText(app.page, game)).includes(LOCK_TEXT), `${game}: пак заключен`)
+    // ИЗКЛ. и създаване с глас.
+    await setOpen(true)
+    await waitRow(app.page, game, 'unlocked')
+    assert((await app.page.evaluate(() => (window as any).__vcNoReload)) === 1, `${game}: страницата не е презареждана`)
+    assert((await app.page.locator(ROWS[game].form).count()) > 0, `${game}: попъпът е същият (не е затварян)`)
+    await app.page.evaluate((selector) => { const input = document.querySelector(selector) as HTMLInputElement; if (!input.checked) input.click() }, ROWS[game].unlocked)
+    assert(await app.page.locator(ROWS[game].unlocked).first().isChecked(), `${game}: „Гласов чат“ е избран`)
+    const submit = game === 'belot' ? `${ROWS.belot.form} button[type="submit"]` : '[data-table-create-submit="1"]:not([disabled])'
+    await app.page.locator(submit).first().waitFor({ state: 'attached', timeout: 15_000 })
+    await app.page.evaluate((selector) => { (document.querySelector(selector) as HTMLElement).click() }, submit)
+    const command = game === 'belot' ? 'create_private_room' : game === 'svara' ? 'create_svara_table' : 'create_ludo_room'
+    const deadline = Date.now() + 12_000
+    const hasVoiceTable = (): boolean => app.trace.received.some((m) => /"voiceTableId":"[0-9a-f-]{36}"/.test(JSON.stringify(m)))
+    while (Date.now() < deadline && !hasVoiceTable()) await sleep(100)
+    const sentCreate = app.trace.sent.filter((m) => m.type === command)
+    console.log(`        ${game}: команда ${command} -> ${JSON.stringify(sentCreate.map((m) => ({ voiceEnabled: m.voiceEnabled })))}`)
+    assert(sentCreate.length === 1 && sentCreate[0]!.voiceEnabled === true, `${game}: ${command} с voiceEnabled=true`)
+    assert(hasVoiceTable(), `${game}: сървърът създаде масата с гласова маса; грешки: ${JSON.stringify(app.trace.received.filter((m) => /error/.test(String(m.type)) || typeof m.code === 'string').slice(0, 3))}`)
+    const vipRows = new DatabaseSync(isolated.dbFile)
+    const count = (vipRows.prepare('SELECT COUNT(*) AS c FROM vip_status WHERE profile_id = ?').get(user.profileId) as { c: number }).c
+    vipRows.close()
+    assert(count === 0, `${game}: създателят остава без VIP статус`)
+  }
+
+  await check('[B8] Белот „Нова маса“: ВКЛ. — заключен ред; ИЗКЛ. — отключен ред ИДЕНТИЧЕН на този за VIP, без текст за VIP; превключване на живо; създаване с глас', async () => {
+    // Еталон: как изглежда редът за VIP потребител.
+    const vipApp = await openApp(browser!, appOrigin, backendOrigin, vipUser, '/lobby')
+    await openCreatePopup(vipApp.page, 'belot')
+    await waitRow(vipApp.page, 'belot', 'unlocked')
+    const vipHtml = await unlockedRowHtml(vipApp.page, 'belot')
+    await vipApp.context.close()
+    // Обикновен профил при изключени ограничения: същият ред.
+    await setOpen(true)
+    const probeUser = await registerUser(backendPort, 'b8probe')
+    const probe = await openApp(browser!, appOrigin, backendOrigin, probeUser, '/lobby')
+    await openCreatePopup(probe.page, 'belot')
+    await waitRow(probe.page, 'belot', 'unlocked')
+    const plainHtml = await unlockedRowHtml(probe.page, 'belot')
+    assert(plainHtml === vipHtml, `редът не е идентичен с този за VIP:\nVIP:   ${vipHtml.slice(0, 400)}\nPlain: ${plainHtml.slice(0, 400)}`)
+    await probe.context.close()
+    await exerciseCreatePopup('belot', 'b8belot')
+  })
+
+  await check('[B9] „Свара“ „Нова маса“: ВКЛ. — заключен ред; ИЗКЛ. — отключен, без текст за VIP; превключване на живо; създаване с глас', async () => {
+    await exerciseCreatePopup('svara', 'b9svara')
+  })
+
+  await check('[B10] „Човече“ „Нова маса“: ВКЛ. — заключен ред; ИЗКЛ. — отключен, без текст за VIP; превключване на живо; създаване с глас', async () => {
+    await exerciseCreatePopup('ludo', 'b10ludo')
+  })
 } catch (error) {
   failed += 1
   console.error('  Неочаквана грешка в теста:', error)
@@ -393,6 +560,7 @@ try {
   if (browser) await browser.close().catch(() => undefined)
   if (vite) await vite.close().catch(() => undefined)
   await stopServer(server)
+  await new Promise<void>((r) => fakeLiveKit.close(() => r()))
   await isolated.cleanup()
 }
 

@@ -14,6 +14,17 @@
  * [G3] временен профил: публикация, отговор и нова тема -> guest_not_allowed (дори при отворено общуване)
  * [G4] анонимен гост: публикация, отговор, нова тема -> not_authenticated; presence -> not_authenticated; токен 401; статус 401
  * [G5] анонимен гост в пробна игра: същото (профилът остава null)
+ *
+ * Създаване на гласова маса (Белот, „Свара“, „Не се сърди човече“) от обикновен профил:
+ * [V0] ВКЛ. (по подразбиране): опцията е заключена (vip_required) за обикновен профил, отключена за VIP; създаване с глас -> отказ
+ * [V1] ИЗКЛ.: опцията е като за VIP (видима, отключена, без причина); временен профил и анонимен — не; HTTP 401 без сесия
+ * [V2] ИЗКЛ.: Белот — обикновен профил създава маса с глас; говори, но трайно право/VIP няма
+ * [V3] ИЗКЛ.: „Свара“ — обикновен профил създава маса с глас
+ * [V4] ИЗКЛ.: „Човече“ — обикновен профил създава стая с глас
+ * [V5] ИЗКЛ.: временен профил и анонимен гост не могат да създават гласова маса
+ * [V6] ИЗКЛ.: лимитът на гласовите маси (LiveKit слотове) важи — отказ voice_chat_capacity_reached
+ * [V7] възстановяване: WS известие; опцията се заключва; нови маси се отказват и в трите игри; създадените продължават;
+ *      създателят слуша (без право за говорене), без VIP и без трайно право
  */
 
 import { spawn } from 'node:child_process'
@@ -151,6 +162,9 @@ function startServer(serverDir: string, port: number, fakePort: number): Running
       LIVEKIT_API_SECRET: API_SECRET,
       VOICE_ROOM_NAMESPACE: NAMESPACE,
       VOICE_CHAT_ENABLED: '',
+      // „Свара“ (както в production): функцията и платените маси са включени — иначе create_svara_table връща feature_disabled.
+      SVARA_TEST_ENABLED: '1',
+      SVARA_PAID_MATCHES_ENABLED: '1',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -250,6 +264,40 @@ async function tryWrite(client: Client, kind: 'message' | 'reply' | 'topic'): Pr
   return frame.type.endsWith('_error') ? String(frame.code) : 'ok'
 }
 
+async function fundWallet(client: Client): Promise<void> {
+  withDb((db) => {
+    const changed = db.prepare('UPDATE profile_wallets SET yellow_coins_balance = 100000 WHERE profile_id = ?').run(client.profileId)
+    if (Number(changed.changes) === 0) db.prepare('INSERT INTO profile_wallets (profile_id, yellow_coins_balance) VALUES (?, 100000)').run(client.profileId)
+  })
+}
+/** voiceTableId от кадрите след индекс `from` (private_room_updated / svara_table_updated / ludo_room_updated…). */
+function voiceTableIdIn(client: Client, from: number): string | null {
+  for (const frame of client.frames.slice(from)) {
+    const match = JSON.stringify(frame).match(/"voiceTableId":"([0-9a-f-]{36})"/)
+    if (match) return match[1]!
+  }
+  return null
+}
+type CreateOutcome = { voiceTableId: string | null; errors: any[] }
+async function createWithVoice(client: Client, game: 'belot' | 'svara' | 'ludo'): Promise<CreateOutcome> {
+  const from = client.frames.length
+  if (game === 'belot') send(client, { type: 'create_private_room', stake: 5000, isLocked: false, waitMinutes: 15, voiceEnabled: true })
+  else if (game === 'svara') send(client, { type: 'create_svara_table', requestId: `sv-${randomUUID().slice(0, 8)}`, capacity: 2, entryFee: 5000, entryPercent: 1, startMode: 'manual', voiceEnabled: true })
+  else send(client, { type: 'create_ludo_room', stake: 5000, playerCount: 2, manualStart: true, voiceEnabled: true })
+  const isError = (f: any): boolean => /error/.test(String(f.type)) || typeof f.code === 'string'
+  const deadline = Date.now() + 10_000
+  while (Date.now() < deadline) {
+    const id = voiceTableIdIn(client, from)
+    if (id !== null) return { voiceTableId: id, errors: [] }
+    const errors = client.frames.slice(from).filter(isError)
+    if (errors.length > 0) { await sleep(300); return { voiceTableId: voiceTableIdIn(client, from), errors } }
+    await sleep(50)
+  }
+  return { voiceTableId: voiceTableIdIn(client, from), errors: client.frames.slice(from).filter(isError) }
+}
+const createOption = (port: number, client: Client | null) => httpJson(port, 'GET', '/api/voice/create-option', client?.cookie ?? null)
+const sameJson = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b)
+
 console.log('\ncheckVipCommunicationGuestsReal\n')
 
 let server: RunningServer | null = null
@@ -299,6 +347,20 @@ try {
     send(client, { type: 'join_private_room', privateRoomId, team: 'B', slotIndex })
     await frameAfter(client, from, (f) => f.type === 'private_room_updated' && f.room.id === privateRoomId, `join ${client.tag}`)
   }
+  assert((await httpJson(port, 'PATCH', '/api/admin/settings', admin.cookie, { svaraPublicAccessEnabled: true })).status === 200, '„Свара“ е достъпна за всички (за теста)')
+
+  await check('[V0] ВКЛ. (по подразбиране): опцията „Гласов чат“ е заключена за обикновен профил и отключена за VIP; създаване с глас -> отказ', async () => {
+    const plainOption = await createOption(port, plain)
+    assert(plainOption.status === 200 && sameJson({ v: plainOption.body.visible, c: plainOption.body.canCreate, r: plainOption.body.reason }, { v: true, c: false, r: 'vip_required' }), JSON.stringify(plainOption.body))
+    const vipOption = await createOption(port, host)
+    assert(vipOption.body.visible === true && vipOption.body.canCreate === true && vipOption.body.reason === null, JSON.stringify(vipOption.body))
+    const user = await connect(port, 'v0')
+    clients.push(user)
+    await fundWallet(user)
+    const outcome = await createWithVoice(user, 'belot')
+    assert(outcome.voiceTableId === null && outcome.errors.some((e) => e.code === 'voice_chat_vip_required'), JSON.stringify({ id: outcome.voiceTableId, errors: outcome.errors }))
+  })
+
   const open = await httpJson(port, 'PATCH', '/api/admin/settings', admin.cookie, { vipCommunicationRestrictionsEnabled: false, vipCommunicationRestoreAt: null })
   assert(open.status === 200 && open.body.settings.vipCommunicationRestrictionsEnabled === false, `PATCH ${open.status} ${JSON.stringify(open.body)}`)
 
@@ -366,6 +428,119 @@ try {
     send(guest, { type: 'voice_presence', voiceTableId, clientInstanceId: guest.instance, onTableScreen: true })
     const ack = await frameAfter(guest, voiceFrom, (f) => f.type === 'voice_presence_result', 'presence trial')
     assert(ack.ok === false && ack.code === 'not_authenticated', JSON.stringify(ack))
+  })
+
+  // ═══ Създаване на гласова маса при ИЗКЛЮЧЕНИ ограничения ═══════════════════════════════════════════════════════════
+  const creators: Record<'belot' | 'svara' | 'ludo', { client: Client; voiceTableId: string } | null> = { belot: null, svara: null, ludo: null }
+
+  await check('[V1] ИЗКЛ.: опцията е като за VIP (видима, отключена, без причина); временен профил и анонимен — не; без сесия 401', async () => {
+    const vipOption = await createOption(port, host)
+    const plainOption = await createOption(port, plain)
+    assert(plainOption.status === 200 && sameJson(plainOption.body, vipOption.body), `обикновен: ${JSON.stringify(plainOption.body)} / VIP: ${JSON.stringify(vipOption.body)}`)
+    assert(plainOption.body.visible === true && plainOption.body.canCreate === true && plainOption.body.reason === null, 'отключена, без причина (няма текст „VIP привилегия“)')
+    const tempOption = await createOption(port, temp)
+    assert(tempOption.body.visible === true && tempOption.body.canCreate === false && tempOption.body.reason === 'vip_required', `временен профил: ${JSON.stringify(tempOption.body)}`)
+    const anonymousOption = await createOption(port, null)
+    assert(anonymousOption.status === 401, `без сесия: ${anonymousOption.status}`)
+  })
+
+  await check('[V2] ИЗКЛ.: Белот — обикновен профил създава маса с глас; говори, но няма VIP и трайно право', async () => {
+    const creator = await connect(port, 'v2belot')
+    clients.push(creator)
+    await fundWallet(creator)
+    const outcome = await createWithVoice(creator, 'belot')
+    assert(outcome.voiceTableId !== null, `няма гласова маса: ${JSON.stringify(outcome.errors)}`)
+    creators.belot = { client: creator, voiceTableId: outcome.voiceTableId! }
+    const ack = await presence(creator, outcome.voiceTableId!)
+    assert(ack.ok === true && ack.speak.canSpeak === true, JSON.stringify(ack))
+    const token = await voiceTokenReady(port, creator, outcome.voiceTableId!)
+    assert(token.status === 200 && decodeVideo(token.body.token).canPublish === true, 'говори, докато е отворено')
+    const vipRows = withDb((db) => (db.prepare('SELECT COUNT(*) AS c FROM vip_status WHERE profile_id = ?').get(creator.profileId) as { c: number }).c)
+    assert(vipRows === 0, 'без VIP статус')
+    const entitled = withDb((db) => db.prepare('SELECT speaking_entitled_at AS at FROM voice_table_memberships WHERE voice_table_id = ? AND profile_id = ?').get(outcome.voiceTableId!, creator.profileId) as { at: string | null } | undefined)
+    assert(entitled !== undefined && entitled.at === null, 'без трайно право за говорене')
+  })
+
+  await check('[V3] ИЗКЛ.: „Свара“ — обикновен профил създава маса с глас', async () => {
+    const creator = await connect(port, 'v3svara')
+    clients.push(creator)
+    await fundWallet(creator)
+    const outcome = await createWithVoice(creator, 'svara')
+    assert(outcome.voiceTableId !== null, `няма гласова маса: ${JSON.stringify(outcome.errors).slice(0, 400)}`)
+    creators.svara = { client: creator, voiceTableId: outcome.voiceTableId! }
+    assert(withDb((db) => (db.prepare('SELECT COUNT(*) AS c FROM vip_status WHERE profile_id = ?').get(creator.profileId) as { c: number }).c) === 0, 'без VIP статус')
+  })
+
+  await check('[V4] ИЗКЛ.: „Не се сърди човече“ — обикновен профил създава стая с глас', async () => {
+    const creator = await connect(port, 'v4ludo')
+    clients.push(creator)
+    await fundWallet(creator)
+    const outcome = await createWithVoice(creator, 'ludo')
+    assert(outcome.voiceTableId !== null, `няма гласова маса: ${JSON.stringify(outcome.errors).slice(0, 400)}`)
+    creators.ludo = { client: creator, voiceTableId: outcome.voiceTableId! }
+    assert(withDb((db) => (db.prepare('SELECT COUNT(*) AS c FROM vip_status WHERE profile_id = ?').get(creator.profileId) as { c: number }).c) === 0, 'без VIP статус')
+  })
+
+  await check('[V5] ИЗКЛ.: временен профил и анонимен гост не могат да създават гласова маса', async () => {
+    const tempCreator = await connect(port, 'v5temp')
+    clients.push(tempCreator)
+    await fundWallet(tempCreator)
+    withDb((db) => { db.prepare('UPDATE profiles SET is_temporary = 1 WHERE profile_id = ?').run(tempCreator.profileId) })
+    const outcome = await createWithVoice(tempCreator, 'belot')
+    assert(outcome.voiceTableId === null && outcome.errors.some((e) => e.code === 'voice_chat_vip_required'), `временен профил: ${JSON.stringify(outcome.errors).slice(0, 300)}`)
+    const anon = await openWs(port, null)
+    anonymous.push(anon)
+    const guest: Client = { tag: 'v5anon', profileId: '', cookie: null, ws: anon.ws, frames: anon.frames, instance: 'inst_v5anon' }
+    const anonymousOutcome = await createWithVoice(guest, 'belot')
+    assert(anonymousOutcome.voiceTableId === null, 'анонимен гост без маса')
+  })
+
+  await check('[V6] ИЗКЛ.: лимитът на гласовите маси (LiveKit слотове) важи и за обикновените профили', async () => {
+    const active = withDb((db) => (db.prepare("SELECT COUNT(*) AS c FROM voice_tables WHERE status = 'active'").get() as { c: number }).c)
+    const limit = await httpJson(port, 'POST', '/api/admin/voice-chat/limit', admin.cookie, { maxTables: active })
+    assert(limit.status === 200, `лимит ${active}: ${limit.status} ${JSON.stringify(limit.body)}`)
+    const capped = await connect(port, 'v6cap')
+    clients.push(capped)
+    await fundWallet(capped)
+    const outcome = await createWithVoice(capped, 'belot')
+    assert(outcome.voiceTableId === null && outcome.errors.some((e) => e.code === 'voice_chat_capacity_reached'), `очаквах capacity_reached: ${JSON.stringify(outcome.errors).slice(0, 300)}`)
+    assert((await httpJson(port, 'POST', '/api/admin/voice-chat/limit', admin.cookie, { maxTables: 50 })).status === 200, 'лимитът е върнат')
+  })
+
+  await check('[V7] ВКЛ. отново: известие; опцията се заключва; нови маси се отказват в трите игри; създадените продължават; създателят слуша, без VIP и трайно право', async () => {
+    const watcher = creators.belot!.client
+    const from = watcher.frames.length
+    const restore = await httpJson(port, 'PATCH', '/api/admin/settings', admin.cookie, { vipCommunicationRestrictionsEnabled: true, vipCommunicationRestoreAt: null })
+    assert(restore.status === 200 && restore.body.settings.vipCommunicationRestrictionsEnabled === true, `PATCH ${restore.status}`)
+    await frameAfter(watcher, from, (f) => f.type === 'vip_communication_policy_updated' && f.open === false, 'известие за възстановяването')
+    const plainOption = await createOption(port, plain)
+    assert(plainOption.body.visible === true && plainOption.body.canCreate === false && plainOption.body.reason === 'vip_required', `заключена: ${JSON.stringify(plainOption.body)}`)
+    assert((await createOption(port, host)).body.canCreate === true, 'VIP остава с право')
+    // Нови маси от профили без VIP — отказ във всички игри.
+    for (const game of ['belot', 'svara', 'ludo'] as const) {
+      const user = await connect(port, `v7${game}`)
+      clients.push(user)
+      await fundWallet(user)
+      const outcome = await createWithVoice(user, game)
+      assert(outcome.voiceTableId === null, `${game}: гласова маса не бива да се създава`)
+      if (game === 'belot') assert(outcome.errors.some((e) => e.code === 'voice_chat_vip_required'), `belot: ${JSON.stringify(outcome.errors).slice(0, 300)}`)
+      else assert(outcome.errors.length > 0, `${game}: очаквах изричен отказ от сървъра`)
+    }
+    // Вече създадените маси продължават.
+    for (const game of ['belot', 'svara', 'ludo'] as const) {
+      const created = creators[game]!
+      const row = withDb((db) => db.prepare('SELECT status FROM voice_tables WHERE voice_table_id = ?').get(created.voiceTableId) as { status: string } | undefined)
+      assert(row?.status === 'active', `${game}: масата не е прекратена`)
+      assert(withDb((db) => (db.prepare('SELECT COUNT(*) AS c FROM vip_status WHERE profile_id = ?').get(created.client.profileId) as { c: number }).c) === 0, `${game}: без VIP статус`)
+    }
+    // Създателят в Белот: остава на масата, слуша, без право за говорене; без трайно право.
+    const creator = creators.belot!
+    const ack = await presence(creator.client, creator.voiceTableId)
+    assert(ack.ok === true && ack.speak.canSpeak === false && ack.speak.blockedReason === 'vip_required', JSON.stringify(ack))
+    const token = await voiceTokenReady(port, creator.client, creator.voiceTableId)
+    assert(token.status === 200 && decodeVideo(token.body.token).canPublish === false && decodeVideo(token.body.token).canSubscribe === true, 'слуша без publish')
+    const entitled = withDb((db) => db.prepare('SELECT speaking_entitled_at AS at FROM voice_table_memberships WHERE voice_table_id = ? AND profile_id = ?').get(creator.voiceTableId, creator.client.profileId) as { at: string | null } | undefined)
+    assert(entitled !== undefined && entitled.at === null, 'без трайно право за говорене и след възстановяването')
   })
 } catch (error) {
   failed += 1
