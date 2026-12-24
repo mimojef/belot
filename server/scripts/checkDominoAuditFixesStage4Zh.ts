@@ -913,7 +913,7 @@ await check('[7] R6: маркерите се записват на порции 
 
 await check('[8] изолация и документация: без нови файлове и миграции; R2, R3 и R4 са записани като изисквания; поправките са описани', () => {
   const domino = resolve(__dirname, '../src/games/domino')
-  eq(readdirSync(domino).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store'])
+  eq(readdirSync(domino).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   eq(readdirSync(join(domino, 'store')).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
   eq(readdirSync(join(domino, 'recovery')).sort(), ['dominoRecovery.ts', 'dominoRecoveryReconcile.ts', 'dominoRecoveryTypes.ts', 'index.ts'])
   eq(readdirSync(join(domino, 'shutdown')).sort(), ['dominoShutdown.ts', 'dominoShutdownTypes.ts', 'index.ts'])

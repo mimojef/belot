@@ -1437,7 +1437,7 @@ check('[27] изолация: runtime ползва само двигателя; 
   const runtimeDir = resolve(__dirname, '../src/games/domino/runtime')
   eq(readdirSync(runtimeDir).sort(), ['dominoRuntime.ts', 'dominoRuntimeCore.ts', 'dominoRuntimeTime.ts', 'index.ts'])
   // Етап 4А добавя отделната папка persistence (проверява се от check:domino-persistence-stage4a), Етап 4Б — папката store (check:domino-store-stage4b).
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store'])
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   for (const file of readdirSync(runtimeDir)) {
     const source = readFileSync(join(runtimeDir, file), 'utf8')
     const imports = [...source.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((match) => match[1]!)

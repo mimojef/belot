@@ -379,6 +379,7 @@ import { createLudoSettlementScanner } from './game/ludoSettlementScan.js'
 import { createLudoTableCommunication, type LudoCommunicationMatch } from './game/ludoTableCommunication.js'
 import { createMatchRoomsStore } from './db/matchRoomsStore.js'
 import { createEntryLevelCatalogReader, tryBuildPublicEntryCatalogPayload } from './economy/entryLevelCatalogReader.js'
+import { evaluatePrivateRoomStakeEligibility, type PrivateRoomStakeEligibilityResult } from './economy/privateRoomStakeEligibility.js'
 import { pinLegacyBelotFinancialTerms, withPinnedBelotFinancialTerms } from './economy/belotFinancialTerms.js'
 import { createHeldPayoutRegistrationGuard } from './economy/heldPayoutRegistrationGuard.js'
 import { createHeldPayoutJournal } from './economy/heldPayoutJournal.js'
@@ -6799,49 +6800,25 @@ function recordPrivateGameFinishedIfApplicable(room: ServerRoom): void {
   broadcastPrivateGamesListToLobbyConnections()
 }
 
-type PrivateRoomStakeEligibilityResult =
-  | { ok: true }
-  | {
-      ok: false
-      code: 'private_room_stake_unavailable' | 'private_room_insufficient_balance' | 'private_room_level_required'
-      message: string
-    }
-
 // Преизползва същите проверки като join_matchmaking (stake config
 // активна/съществуваща, минимално ниво, достатъчен баланс), за да не се
 // стигне до "счупена" частна маса, която никога не може да потегли.
+// Логиката е в economy/privateRoomStakeEligibility.ts (общ модул — ползва я и „Домино“);
+// тук е само обвивката към хранилищата на сървъра. Поведението е непроменено.
 function checkPrivateRoomStakeEligibility(
   profileId: string,
   playerLevel: number | null,
   stake: number,
 ): PrivateRoomStakeEligibilityResult {
-  const room = matchRoomsStore.getRoom(stake)
-  if (!room || !room.isEnabled) {
-    return {
-      ok: false,
-      code: 'private_room_stake_unavailable',
-      message: 'Този залог вече не е наличен. Изберете друг залог.',
-    }
-  }
-
-  const currentLevel = playerLevel ?? 1
-  if (currentLevel < room.minLevel) {
-    return {
-      ok: false,
-      code: 'private_room_level_required',
-      message: `За залог ${room.stakeAmount} се изисква ниво ${room.minLevel}. Вашето ниво е ${currentLevel}.`,
-    }
-  }
-
-  if (!matchEconomyStore.hasEnoughBalance(profileId, stake)) {
-    return {
-      ok: false,
-      code: 'private_room_insufficient_balance',
-      message: `Недостатъчен баланс за маса със залог ${room.stakeAmount} жълтици.`,
-    }
-  }
-
-  return { ok: true }
+  return evaluatePrivateRoomStakeEligibility(
+    {
+      getRoom: (value) => matchRoomsStore.getRoom(value),
+      hasEnoughBalance: (id, value) => matchEconomyStore.hasEnoughBalance(id, value),
+    },
+    profileId,
+    playerLevel,
+    stake,
+  )
 }
 
 // Общото известие „[Никнейм] създаде маса за [Игра]“ за всички игри

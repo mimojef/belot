@@ -743,7 +743,7 @@ await check('[4б] N4: команда с неразрешен COMMIT не пол
 
 await check('[5] изолация и документация: без нови файлове в src и без миграции; N1–N4 са описани; R2, R3 и R4 остават записани', () => {
   const domino = resolve(__dirname, '../src/games/domino')
-  eq(readdirSync(domino).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store'])
+  eq(readdirSync(domino).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   eq(readdirSync(join(domino, 'store')).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
