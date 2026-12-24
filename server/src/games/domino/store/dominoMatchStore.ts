@@ -554,13 +554,20 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     return { handle, close: () => { open = false } }
   }
 
-  /** Асинхронен ефект (върнал обещание): продължението му би писало след края на транзакцията. Грешката на обещанието се поглъща, за да не излезе като необработена. */
+  /**
+   * Асинхронен ефект (върнал обещание): продължението му би писало след края на транзакцията. Грешката на обещанието се поглъща, за да не излезе като необработена.
+   *
+   * ВНИМАНИЕ (Етап 4Ж3, N2a): проверката на чужд `thenable` ИЗПЪЛНЯВА ЧУЖД КОД — геттерът `then` при четенето и самият метод при извикването. Затова викащият ТРЯБВА да я
+   * изпълни ПРЕДИ проверките на транзакцията и на преградата, иначе такъв код би приключил или подменил транзакцията СЛЕД проверките и отказът би докладвал невярно
+   * „не е записано“. `then` се чете точно веднъж (без повторно четене между проверката на типа и извикването) и се вика точно веднъж.
+   */
   function isThenable(value: unknown): boolean {
     try {
       if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
-      if (typeof (value as { then?: unknown }).then !== 'function') return false
+      const then = (value as { then?: unknown }).then
+      if (typeof then !== 'function') return false
       try {
-        ;(value as PromiseLike<unknown>).then(undefined, () => { /* продължението е отказано от манипулатора */ })
+        then.call(value, undefined, () => { /* продължението е отказано от манипулатора */ })
       } catch { /* необичайно обещание */ }
       return true
     } catch {
@@ -601,9 +608,12 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         throw refusal('effect-failed')
       }
       scoped.close()
+      // N2a: инспекцията на върнатата стойност може да изпълни чужд код (геттер/метод `then`) — тя е ПРЕДИ проверките на транзакцията и преградата, за да бъде
+      // всяка подмяна или приключване на транзакцията от този код открита като нарушение (а не докладвана като отказан ефект с „не е записано“).
+      const asynchronous = isThenable(returned)
       if (!database.isTransaction || !fenceHolds(index + 1 < effects.length)) throw new TxViolation('effect')
       // Асинхронен ефект е отказан (пълно връщане): синхронната му част е във валидна транзакция, а продължението му няма как да е в нея.
-      if (isThenable(returned)) throw refusal('effect-failed')
+      if (asynchronous) throw refusal('effect-failed')
     }
   }
 
