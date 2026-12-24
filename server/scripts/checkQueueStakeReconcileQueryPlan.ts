@@ -131,12 +131,12 @@ async function main(): Promise<void> {
     const reasons = (reason: string) => r1.ambiguous.filter((i) => i.reason === reason).length
     check(`consumed = ${PROFILES * 10}`, r1.consumedByCompletedMatch.length === PROFILES * 10, r1.consumedByCompletedMatch.length)
     check(`inActiveRoom = ${PROFILES}`, r1.inActiveRoom.length === PROFILES, r1.inActiveRoom.length)
-    check(`pre-tracking = ${PROFILES * 21}`, reasons('pre-tracking-debit') === PROFILES * 21, reasons('pre-tracking-debit'))
+    check(`pre-tracking = ${PROFILES * 21} (точен брояч; без поединични елементи в бързия път)`, r1.counts.preTracking === PROFILES * 21 && reasons('pre-tracking-debit') === 0, r1.counts)
     check(`bound-room-missing = ${PROFILES * 3}`, reasons('bound-room-missing-without-completion') === PROFILES * 3, reasons('bound-room-missing-without-completion'))
     check('deleted-profile = 15', reasons('deleted-profile') === 15, reasons('deleted-profile'))
     check(`refunded = ${PROFILES * 2} (orph + xp, доказано осиротели), refundFailed = 0`, r1.refunded.length === PROFILES * 2 && r1.refundFailed.length === 0, { refunded: r1.refunded.length, failed: r1.refundFailed.length })
     const r2 = economy.reconcileOrphanedQueueStakes({ activeRooms })
-    check('втори старт: нищо не се връща повторно; същите ambiguous/consumed', r2.refunded.length === 0 && r2.ambiguous.length === r1.ambiguous.length && r2.consumedByCompletedMatch.length === r1.consumedByCompletedMatch.length)
+    check('втори старт: нищо не се връща повторно; същите ambiguous/consumed', r2.refunded.length === 0 && r2.counts.ambiguous === r1.counts.ambiguous && r2.consumedByCompletedMatch.length === r1.consumedByCompletedMatch.length)
 
     console.log('\n[4] SQL в explainQueueStakeReconcileQuery.mjs = кода')
     check('НОВАТА в скрипта съвпада с QUEUE_STAKE_RECONCILE_SELECT_SQL', normalize(NEW_SQL_IN_SCRIPT) === normalize(QUEUE_STAKE_RECONCILE_SELECT_SQL))

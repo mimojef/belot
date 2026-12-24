@@ -27,22 +27,35 @@ export type SocketCloseDecision =
   | 'active-room-reconnect'
   /** Lobby: established reload-on-reconnect. */
   | 'lobby-reconnect'
+  /**
+   * Net-recovery S1Б: участник в мач на „Човече“ при ефективен флаг `ludoCtx` — НИКОГА reload: бордът остава
+   * монтиран, входът е заключен, неблокираща лента; възстановяване по нов `connected` + авторитетно състояние.
+   */
+  | 'ludo-reconnect'
 
 export function decideSocketCloseAction(input: {
   isBelotSpectatorSessionActive: boolean
   hasActiveRoom: boolean
   hasActiveSvaraMatch?: boolean
   isZombieBidReconnectInFlight?: boolean
+  /** S1Б: само при ефективен `ludoCtx` и участник в мач; липсва/false → досегашното поведение. */
+  hasActiveLudoMatch?: boolean
 }): SocketCloseDecision {
   if (input.isBelotSpectatorSessionActive) return 'belot-spectator-reconnect'
   if (input.hasActiveRoom && input.isZombieBidReconnectInFlight === true) return 'active-room-silent-reconnect'
   if (input.hasActiveRoom) return 'active-room-reconnect'
+  if (input.hasActiveLudoMatch === true) return 'ludo-reconnect'
   if (input.hasActiveSvaraMatch) return 'svara-reconnect'
   return 'lobby-reconnect'
 }
 
 export type SocketOpenDecision =
   | 'svara-resync'
+  /**
+   * Net-recovery S1Б: Ludo мач при ефективен `ludoCtx` — без reload (дори shouldReloadLobbyOnReconnect да е вдигнат);
+   * състоянието се потвърждава от `connected` + `ludo_game_state`, входът остава заключен до тогава.
+   */
+  | 'ludo-resync'
   /** Explicit bid-recovery reconnect: тих resume_room в същата стая (непроменено). */
   | 'zombie-bid-resume'
   /** Spectator: re-watch на същата маса (watch_belot_room), НИКОГА resume_room/reload. */
@@ -62,11 +75,14 @@ export function decideSocketOpenAction(input: {
   shouldReloadLobbyOnReconnect: boolean
   hasActiveRoom: boolean
   hasActiveSvaraMatch?: boolean
+  /** S1Б: само при ефективен `ludoCtx` и участник в мач; липсва/false → досегашното поведение. */
+  hasActiveLudoMatch?: boolean
 }): SocketOpenDecision {
   if (input.isZombieBidReconnectInFlight && input.hasActiveRoom) return 'zombie-bid-resume'
   if (input.isBelotSpectatorReconnectInFlight) {
     return input.spectatingBelotRoomId !== null ? 'belot-spectator-rewatch' : 'belot-spectator-session-lost'
   }
+  if (input.hasActiveLudoMatch === true && !input.hasActiveRoom) return 'ludo-resync'
   if (input.hasActiveSvaraMatch && !input.hasActiveRoom) return 'svara-resync'
   if (input.shouldReloadLobbyOnReconnect) return 'forced-lobby-reload'
   if (input.hasActiveRoom) return 'active-room-resume'
@@ -81,8 +97,8 @@ export function decideSocketOpenAction(input: {
  * timing; нейният retry възстановява WS. Останалите retry пътища остават
  * user-driven hard reload.
  */
-export function shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive: boolean, hasActiveSvaraMatch = false): boolean {
-  return !isBelotSpectatorSessionActive && !hasActiveSvaraMatch
+export function shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive: boolean, hasActiveSvaraMatch = false, hasActiveLudoMatch = false): boolean {
+  return !isBelotSpectatorSessionActive && !hasActiveSvaraMatch && !hasActiveLudoMatch
 }
 
 // ─── Тихо възстановяване в лобито/чакалнята (без презареждане) ─────────────
@@ -114,6 +130,12 @@ export type OfflineReloadVia =
   | 'session' // сесията е изтекла/сменена по време на прекъсването
   | 'sync' // неуспешна или просрочена синхронизация
   | 'offline_page' // public/offline.html (SW fallback) — там стойността е записана директно
+  // net-recovery S2А: изричното натискане на „Презареди страницата“ (потребителят сам избира reload).
+  // Различно от `retry` (досегашният бутон „Опитай отново“, който презарежда без да пита) — тази причина не е автоматична.
+  | 'user_confirmed'
+  // net-recovery S2В (флаг `pwaSafe`): презареждане на ТЕКУЩИЯ адрес (не /lobby?offlineReload=…), защото страницата остава на място.
+  | 'pwa_update' // новият Service Worker пое контрола (`controlling` на vite-plugin-pwa)
+  | 'chunk_failure' // недостъпен JS chunk (`vite:preloadError`) — страницата е на остарял build
 
 /**
  * Етап 0 (диагностика): конкретната причина за неуспешно тихо възстановяване.
@@ -254,8 +276,10 @@ export function decideSoftReconnectAfterConnected(input: {
   now: number
   knownServerInstanceId: string | null
   serverInstanceId: string | null | undefined
+  /** S1В-2 (lobbyReconcile, само лоби): дългото прекъсване не е основание за reload — вместо това reconcile. Default false. */
+  skipStale?: boolean
 }): SoftReconnectAfterConnected {
-  if (input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
+  if (input.skipStale !== true && input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
   if (
     typeof input.serverInstanceId !== 'string' || input.serverInstanceId.length === 0
     || input.knownServerInstanceId === null || input.serverInstanceId !== input.knownServerInstanceId
@@ -279,11 +303,29 @@ export function decideSoftReconnectOutcome(input: {
   now: number
   session: 'same' | 'changed' | 'error'
   lobbySynced: boolean
+  /** S1В-2 (lobbyReconcile, само лоби): без reload при продължително прекъсване. Default false. */
+  skipStale?: boolean
 }): { kind: 'recovered' } | { kind: 'reload'; via: Extract<OfflineReloadVia, 'session' | 'sync' | 'stale'> } {
   if (input.session === 'changed') return { kind: 'reload', via: 'session' }
   if (input.session === 'error' || !input.lobbySynced) return { kind: 'reload', via: 'sync' }
-  if (input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
+  if (input.skipStale !== true && input.now - input.outageStartedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) return { kind: 'reload', via: 'stale' }
   return { kind: 'recovered' }
+}
+
+// ─── S1В-2: reconcile вместо stale (ARCHITECTURE A§9.1) ──────────────────────
+//
+// Дълбочина на синхронизацията според отсъствието (изминало време от последното доказателство за свежи данни:
+// мълчанието на стария сокет + продължителността на прекъсването). Начални стойности по A§9.1 („~2–5 мин“, „~30 мин“).
+/** Над толкова отсъствие към основната синхронизация се добавят REST данни (профил/баланс, броячи, отворен личен чат). */
+export const LOBBY_RECONCILE_REST_AFTER_MS = 120_000
+/** Над толкова отсъствие се проверява и за нов build (registration.update(), само искане — без reload). */
+export const LOBBY_RECONCILE_BUILD_CHECK_AFTER_MS = 30 * 60_000
+
+export type LobbyReconcileDepth = 'basic' | 'rest' | 'build'
+
+export function decideLobbyReconcileDepth(absenceMs: number): LobbyReconcileDepth {
+  if (!Number.isFinite(absenceMs) || absenceMs < LOBBY_RECONCILE_REST_AFTER_MS) return 'basic'
+  return absenceMs >= LOBBY_RECONCILE_BUILD_CHECK_AFTER_MS ? 'build' : 'rest'
 }
 
 /**

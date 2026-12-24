@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { catalogLockedFailure, isCatalogLockedError } from '../shopPromotions/catalogLock.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -361,19 +362,25 @@ export async function createCoinPackageStore(
       }
     }
 
-    upsertPackageStatement.run(
-      packageId,
-      packageKey,
-      title,
-      description,
-      yellowCoinsAmount,
-      priceCents,
-      currency,
-      status,
-      sortOrder,
-      input.showInLobby ? 1 : 0,
-      input.isTopOffer ? 1 : 0,
-    )
+    try {
+      upsertPackageStatement.run(
+        packageId,
+        packageKey,
+        title,
+        description,
+        yellowCoinsAmount,
+        priceCents,
+        currency,
+        status,
+        sortOrder,
+        input.showInLobby ? 1 : 0,
+        input.isTopOffer ? 1 : 0,
+      )
+    } catch (error) {
+      // Активна промоция обхваща продукта: цена/съдържание/наличност са заключени.
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
+      throw error
+    }
 
     const savedPackage =
       listAdminPackages().find((coinPackage) => coinPackage.packageKey === packageKey) ??
@@ -406,7 +413,12 @@ export async function createCoinPackageStore(
       }
     }
 
-    updateStatusStatement.run(normalizedStatus, normalizedPackageId)
+    try {
+      updateStatusStatement.run(normalizedStatus, normalizedPackageId)
+    } catch (error) {
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
+      throw error
+    }
 
     const updatedPackage = getPackageById(normalizedPackageId)
 

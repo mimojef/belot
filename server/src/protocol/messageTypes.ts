@@ -22,6 +22,7 @@ import type { NameHighlightRole } from '../core/nameHighlightRole.js'
 import type { VoiceSpeakPreview } from '../voice/voiceChatProtocol.js'
 import type { ProfileCustomizationDisplay } from '../profileCustomization/profileCustomizationStore.js'
 import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/voiceChatProtocol.js'
+import type { LudoLeaveSource } from '../diagnostics/ludoLifecycleDiagnostics.js'
 import type { LudoEngineEvent } from '../game/ludoEngine/ludoEngineEvents.js'
 import type { LudoColor, LudoGameState, LudoPieceSlot } from '../game/ludoEngine/ludoEngineTypes.js'
 import type { TableWaitMinutes } from '../tables/tableWaitTimeout.js'
@@ -347,7 +348,12 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
-  | { type: 'leave_ludo_match'; matchId: string }
+  // B3 (net-recovery S1Б; A§8.2) — САМО четене: авторитетно състояние на мач по matchId за участник в него.
+  // Не е reconnect/leave и няма странични ефекти; отговор: LudoMatchStatusMessage.
+  | { type: 'ludo_match_status_request'; matchId: string }
+  // source (net-recovery 1А-1) — САМО диагностика какъв поток е довел до напускането; сървърът го логва и
+  // никога не го ползва за решение. Липсва при стар клиент (парсерът не добавя ключа).
+  | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
   | { type: 'ludo_roll_request'; matchId: string; expectedRevision: number }
   | { type: 'ludo_move_request'; matchId: string; expectedRevision: number; slot: LudoPieceSlot }
   | { type: 'ludo_reclaim_request'; matchId: string; expectedRevision: number }
@@ -545,6 +551,13 @@ export type ClientMessage =
   | {
       /** Изпраща се от клиента при реален Lobby entry (switchToLobby hook) — виж delivery state machine брифа. */
       type: 'request_pending_ad_campaigns'
+    }
+  | {
+      /**
+       * „Празнични оферти“: клиентът пита сървъра дали има допустима банер оферта (часов интервал изтекъл, връщане от игра,
+       * връщане на преден план). Отговорът е обичайното `shop_banner_offers`; допустимостта е изцяло на сървъра.
+       */
+      type: 'request_shop_banner_offers'
     }
   | {
       /** OK на popup "Заглушението изтече/е премахнато" — важи за профила на всички устройства. */
@@ -996,6 +1009,23 @@ export type ConnectedMessage = {
    * сървър → клиентът запазва стария абонамент за пълния списък.
    */
   svaraWaitingTablesCount?: true
+  /**
+   * net-recovery S1Φ (A§10.2): текущото състояние на netFlags (rev + флаговете със стойност > 0).
+   * Пропуска се, когато няма нищо включено (rev 0) — липсата значи „всичко изключено“. Стар клиент го игнорира.
+   */
+  netFlags?: NetFlagsPayload
+}
+
+export type NetFlagsPayload = {
+  rev: number
+  flags: Record<string, number>
+}
+
+/** net-recovery S1Φ: live broadcast при реална промяна на ефективните флагове. Стар клиент го игнорира. */
+export type NetFlagsMessage = {
+  type: 'net_flags'
+  rev: number
+  flags: Record<string, number>
 }
 
 export type PongMessage = {
@@ -1260,6 +1290,33 @@ export type ActiveCampaignThemeMessage = {
   // null (стандартна визия). Клиентът ползва това вместо theme.* за масата
   // и гърба на картите; theme остава за кампанията (иконка/бонуси).
   belotVisual: BelotVisualAssets
+}
+
+/** „Празнични оферти“: персонални банер оферти в реално време (виж shopBannerOffersBroadcaster.ts). */
+export type ShopBannerOffersMessage = {
+  type: 'shop_banner_offers'
+  offers: Array<{
+    offerId: string
+    isPreview: boolean
+    imageUrl: string
+    coinsAmount: number
+    vipDays: number
+    priceCents: number
+    currency: 'EUR'
+    frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
+    priority: number
+    /** Само session_hourly: общият часов интервал още тече (допустима е само при ново зареждане). */
+    intervalBlocked?: boolean
+  }>
+  /** Всички публично активни оферти (без честота) — за затваряне на показан банер при прекратяване/изтичане. */
+  liveOfferIds: string[]
+  /** Има активни оферти, но профилът е в игра — клиентът ги иска при връщане в лобито. */
+  deferred: boolean
+  /**
+   * „На всеки час“: след колко ms най-рано някоя часова оферта, която още не е допустима по интервал, става допустима
+   * (null = няма такава). Клиентът пуска ЕДНО еднократно запитване (без периодичност) след това време.
+   */
+  recheckInMs: number | null
 }
 
 export type BelotVisualAssets = {
@@ -1687,6 +1744,15 @@ export type LudoMatchSpectatorsMessage = {
   spectators: LudoMatchSpectatorSnapshot[]
 }
 export type LudoMatchLeftMessage = { type: 'ludo_match_left'; matchId: string }
+// B3 (net-recovery S1Б; A§8.2). `unknown` е ЕДИНСТВЕНИЯТ отговор за липсващ мач, липса на профил, не-участник,
+// превишен лимит и грешка в БД (без оракул за изброяване). winnerProfileId/finishedAt — само при `ended`.
+export type LudoMatchStatusMessage = {
+  type: 'ludo_match_status'
+  matchId: string
+  state: 'active' | 'left' | 'ended' | 'pending' | 'unknown'
+  winnerProfileId?: string | null
+  finishedAt?: number | null
+}
 // Realtime social reaction — transient presentation only, НИКОГА не се
 // персистира в LudoGameState/snapshot (виж ludoMatchRuntime.ts handler-а —
 // broadcast-ва се директно, не минава през reduceLudoGame/commit). color е
@@ -2218,6 +2284,7 @@ export type ServerMessage =
   | SvaraLobbyServerMessage
   | VoiceServerMessage
   | ConnectedMessage
+  | NetFlagsMessage
   | PongMessage
   | ErrorMessage
   | GuestTrialErrorMessage
@@ -2268,6 +2335,7 @@ export type ServerMessage =
   | BelotSpectateEndedMessage
   | BelotRoomSpectatorsMessage
   | LudoMatchLeftMessage
+  | LudoMatchStatusMessage
   | LudoEmojiReactionMessage
   | LudoPhraseReactionMessage
   | LudoGiftSentMessage

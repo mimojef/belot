@@ -925,6 +925,8 @@ export function createLudoLobbyController(options: Options) {
     },
     /** Етап 5: броят висящи покани се е променил — обновява значката в чакалнята. */
     refreshInvites() { render() },
+    /** „VIP ограничения за общуване“ са сменени: опресняване на „Гласов чат“ във „Нова маса“, само при отворен прозорец (без презареждане). */
+    refreshVoiceCreateOption() { if (createOpen) void loadVoiceVisibility() },
     /** Етап 5: приета покана — отбелязва стаята в „Чакащи“, за да заеме място. */
     focusInvitedRoom(roomId: string) {
       if (myRoom !== null) return

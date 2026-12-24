@@ -2063,6 +2063,8 @@ export function createSvaraLobbyController(options: Options) {
     isOwnTableOpen(): boolean { return showsOwnWaitingRoom() },
     /** Етап 5: броят висящи покани се е променил — обновява значката в чакалнята. */
     refreshInvites() { if (myTable === null || myTable.phase === 'lobby') render() },
+    /** „VIP ограничения за общуване“ са сменени: опресняване на „Гласов чат“ във „Нова маса“, само при отворен прозорец (без презареждане). */
+    refreshVoiceCreateOption() { if (createOpen) void loadVoiceVisibility() },
     /** Етап 5: приета покана — отбелязва масата в „Чакащи“, за да избере свободно място. */
     focusInvitedTable(matchId: string) {
       if (myTable !== null) return

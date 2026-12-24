@@ -91,6 +91,22 @@ export type LobbySoftReconnectDeps = {
   onTransientFailure?: (info: { reason: SoftReconnectFailureReason; code?: string; attempt: number; retry: number; delayMs: number }) => void
   /** Етап 3 (тестове): източник на случайност за jitter-а на паузата. */
   random?: () => number
+  /**
+   * S1В-2 (флаг lobbyReconcile; само контекст 'lobby'): вика се ВЕДНЪЖ при начало на прекъсването и се латчва за него.
+   * true → продължителното прекъсване (над 120 s) не е основание за reload, а неуспешна синхронизация (сесия по HTTP,
+   * лоби, просрочване) се повтаря тихо (onTransientFailure) вместо reload. Непроменени: смяна на процеса (restart) и
+   * смяна на сесията (session) → reload. Без зависимостта / false — досегашното поведение, без промяна.
+   */
+  isReconcileEnabled?: () => boolean
+  /**
+   * S1В-2 (само reconcile-латчнато прекъсване в 'lobby'): вярно, докато потребителят още е в лоби контекст. Щом стане
+   * невярно (игра/зрител е поела, напр. mount по време на синхронизацията), прекъсването на лобито се ОТКАЗВА тихо:
+   * без reload, без нов опит за свързване, без recovered и без намеса в играта — собственият път на играта
+   * (Белот/Свара/Човече) поема непроменен. Без зависимостта — не се проверява.
+   */
+  isLobbyContext?: () => boolean
+  /** S1В-2: прекъсването е отказано, защото контекстът вече не е лоби (лобито прибира лентата/пилюлата/екрана си). */
+  onAbandoned?: () => void
   /** detail — Етап 0: причина, номер на опита и продължителност (само диагностика). */
   onReload: (via: OfflineReloadVia, detail?: OfflineReloadDetail) => void
 }
@@ -107,6 +123,24 @@ export type LobbySoftReconnect = {
   getOutageContext: () => SoftReconnectContext | null
   /** Етап 3: паузата преди следващото свързване след временен неуспех (еднократно). */
   consumeRetryDelayMs: () => number | null
+  /**
+   * S1В-2: reconcile-латчнато лоби прекъсване, чийто контекст вече не е лоби (игра е поела) → тих отказ (onAbandoned).
+   * true — прекъсването е отказано; false — нищо не е променено (вкл. legacy прекъсване и active_room).
+   */
+  abandonIfContextLeft: () => boolean
+  /**
+   * S2А: прекъсването е в състояние „reloading“, но решението за reload е взето СЛЕД успешна синхронизация — сесията е
+   * потвърдена същата (session 'same') и лобито е синхронизирано (единствената причина за reload остава продължителността
+   * над 120 s). Само състоянието „reloading“ НЕ е основание за reload: при такова решение, спряно от политиката, няма
+   * какво да се презарежда. Невярно при reload преди синхронизация (отваряне/connected), неуспешна синхронизация и смяна
+   * на сесията/процеса.
+   */
+  isReloadHeldAfterConfirmedSync: () => boolean
+  /**
+   * S2А: завършва прекъсването като възстановено (onRecovered), без reload — само ако `isReloadHeldAfterConfirmedSync()`.
+   * true — възстановено; false — нищо не е променено.
+   */
+  recoverHeldReload: () => boolean
 }
 
 type Outage = {
@@ -121,6 +155,10 @@ type Outage = {
   retries: number
   /** Етап 3: паузата преди следващото свързване (взима се веднъж). */
   pendingRetryDelayMs: number | null
+  /** S1В-2: латчнат режим reconcile (само 'lobby'); false → досегашното поведение. */
+  reconcile: boolean
+  /** S2А: решението за reload е взето след успешна синхронизация (сесия 'same' + лоби/стая синхронизирани). */
+  reloadSyncConfirmed: boolean
 }
 
 export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySoftReconnect {
@@ -140,9 +178,26 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
     syncTimer = null
   }
 
-  function reload(via: OfflineReloadVia, reason: SoftReconnectFailureReason, code?: string): void {
+  function abandonIfContextLeft(): boolean {
+    if (outage === null || !outage.reconcile || outage.context !== 'lobby' || outage.phase === 'reloading') return false
+    let stillLobby = true
+    try {
+      stillLobby = deps.isLobbyContext?.() !== false
+    } catch {
+      stillLobby = true // неуспешна проверка не е основание да се изоставя прекъсването
+    }
+    if (stillLobby) return false
+    outage = null
+    generation += 1 // закъснели резултати от текущия опит се игнорират
+    clearTimers()
+    deps.onAbandoned?.()
+    return true
+  }
+
+  function reload(via: OfflineReloadVia, reason: SoftReconnectFailureReason, code?: string, syncConfirmed = false): void {
     if (outage === null || outage.phase === 'reloading') return
     outage.phase = 'reloading'
+    outage.reloadSyncConfirmed = syncConfirmed
     generation += 1
     clearTimers()
     const detail: OfflineReloadDetail = { reason, attempt: outage.attempt, outageMs: deps.now() - outage.startedAt }
@@ -170,11 +225,13 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
     generation += 1
     const syncGeneration = generation
     const startedAt = outage.startedAt
+    const reconcile = outage.reconcile
     let session: SoftReconnectSessionCheck | null = null
     let lobbySynced: boolean | null = null
 
     const settle = (timedOut: boolean): void => {
       if (syncGeneration !== generation || outage === null || outage.phase !== 'syncing') return
+      if (abandonIfContextLeft()) return // S1В-2: играта е поела — без recovered/reload/нов опит
       // Ранен неуспех — без да чакаме другата половина.
       const failedEarly = session === 'changed' || session === 'error' || lobbySynced === false
       if (!timedOut && !failedEarly && (session === null || lobbySynced === null)) return
@@ -183,6 +240,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
         now: deps.now(),
         session: session ?? 'error',
         lobbySynced: lobbySynced === true,
+        skipStale: reconcile,
       })
       if (outcome.kind === 'reload') {
         // Етап 0: само причината за лога; outcome (via) е непроменен.
@@ -192,7 +250,13 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
               : lobbySynced === false ? 'lobby_sync_failed'
                 : session === null ? 'auth_timeout'
                   : 'lobby_sync_timeout'
-        reload(outcome.via, reason)
+        // S1В-2: reconcile — неуспешна синхронизация (не смяна на сесията) се повтаря тихо с нова връзка, без reload.
+        if (reconcile && outcome.via === 'sync' && deps.onTransientFailure !== undefined && outage !== null) {
+          scheduleTransientRetry(reason, undefined, outage.attempt)
+          return
+        }
+        // S2А: stale след успешна синхронизация (сесия 'same' + лоби синхронизирано) е потвърдено възстановяване.
+        reload(outcome.via, reason, undefined, outcome.via === 'stale' && session === 'same' && lobbySynced === true)
         return
       }
       recovered()
@@ -261,7 +325,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
           scheduleTransientRetry(reason, code, attempt)
           return
         }
-        reload(outcome.via, reason, code)
+        reload(outcome.via, reason, code, outcome.via === 'stale' && session === 'same' && synced)
         return
       }
       recovered()
@@ -313,8 +377,13 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
 
   return {
     beginOutage(context = 'lobby') {
+      abandonIfContextLeft() // S1В-2: остатъчно лоби прекъсване не бива да засенчва нов контекст
       if (outage === null) {
-        outage = { startedAt: deps.now(), context, phase: 'down', attempt: 0, retries: 0, pendingRetryDelayMs: null }
+        outage = {
+          startedAt: deps.now(), context, phase: 'down', attempt: 0, retries: 0, pendingRetryDelayMs: null,
+          reconcile: context === 'lobby' && deps.isReconcileEnabled?.() === true,
+          reloadSyncConfirmed: false,
+        }
         generation += 1
         if (context === 'active_room') {
           deps.onShowActiveRoomOutage?.()
@@ -329,6 +398,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
         deps.onShowBanner()
         fullScreenTimer = deps.setTimeout(() => {
           fullScreenTimer = null
+          if (abandonIfContextLeft()) return // S1В-2: без цял екран върху играта
           if (outage !== null && outage.phase !== 'reloading') deps.onShowFullScreen()
         }, OFFLINE_FULL_SCREEN_DELAY_MS)
         return
@@ -342,9 +412,10 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
       syncTimer = null
     },
     handleOpen() {
+      if (abandonIfContextLeft()) return false // S1В-2: обичайният onOpen път на играта продължава непроменен
       if (outage === null) return false
       if (outage.phase === 'reloading') return true
-      if (deps.now() - outage.startedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) {
+      if (!outage.reconcile && deps.now() - outage.startedAt > SOFT_RECONNECT_MAX_OUTAGE_MS) {
         reload('stale', 'stale')
         return true
       }
@@ -352,6 +423,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
       return true
     },
     noteConnected(serverInstanceId, identity) {
+      abandonIfContextLeft() // S1В-2: след отказ това е обикновено свързване (нова отправна точка)
       if (outage === null) {
         // Обикновено свързване (първо, след login, извън тихото възстановяване):
         // текущият процес става отправна точка.
@@ -365,6 +437,7 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
         now: deps.now(),
         knownServerInstanceId,
         serverInstanceId,
+        skipStale: outage.reconcile,
       })
       if (decision.kind === 'reload') {
         reload(decision.via, decision.via)
@@ -390,6 +463,15 @@ export function createLobbySoftReconnect(deps: LobbySoftReconnectDeps): LobbySof
       const delayMs = outage.pendingRetryDelayMs
       outage.pendingRetryDelayMs = null
       return delayMs
+    },
+    abandonIfContextLeft,
+    isReloadHeldAfterConfirmedSync() {
+      return outage !== null && outage.phase === 'reloading' && outage.reloadSyncConfirmed
+    },
+    recoverHeldReload() {
+      if (outage === null || outage.phase !== 'reloading' || !outage.reloadSyncConfirmed) return false
+      recovered()
+      return true
     },
   }
 }

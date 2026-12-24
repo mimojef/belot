@@ -22,8 +22,19 @@ import { classifyStoredRoomRow, mergeConfirmedRoomCandidate, type RoomVerifyOutc
 import { createBelotSettlementScanner } from './game/belotSettlementScan.js'
 import { createPrivateRoomMatchStore, type PrivateRoomMatchOccupant, type PrivateRoomMatchRecord } from './db/privateRoomMatchStore.js'
 import { createLudoRoomMatchStore, type LudoRoomMatchOccupant, type LudoRoomMatchRecord } from './db/ludoRoomMatchStore.js'
+import { createLudoMatchStatusRateLimiter, resolveLudoMatchStatus, type LudoMatchStatusRecordView, type LudoMatchStatusState } from './game/ludoMatchStatus.js'
 import { logLudoDiagnosticEvent } from './diagnostics/ludoDiagnosticsLog.js'
+import {
+  classifyLudoLeaveResult,
+  createLudoLifecycleDiagnostics,
+  decideLudoDisconnectLink,
+  decideLudoReconnectLink,
+  readLudoLeavePreState,
+  readLudoPlayerLinkState,
+} from './diagnostics/ludoLifecycleDiagnostics.js'
 import { BELOT_LAG_API_BASE_PATH, createBelotLagHttpHandler, createBelotLagSwitch, getBelotLagDiagnosticsOffFile } from './diagnostics/belotLagDiagnostics.js'
+import { createNetFlagsService, getNetFlagsDirectory, type NetFlagsState } from './diagnostics/netFlags.js'
+import { NET_DIAG_API_BASE_PATH, createNetDiagHttpHandler, createNetDiagSwitch, getNetDiagClientKey, getNetDiagOffFile } from './diagnostics/netDiagSummary.js'
 import {
   createRateLimitedLogWriter,
   formatResumeRoomLogLine,
@@ -150,6 +161,12 @@ import {
 } from './uploads/campaignThemeAssets.js'
 import { createCampaignScheduler } from './campaigns/campaignScheduler.js'
 import { isCampaignsFeatureEnabled } from './campaigns/campaignsFeatureFlag.js'
+import { createShopPromotionStore } from './shopPromotions/shopPromotionStore.js'
+import { createShopPromotionService } from './shopPromotions/shopPromotionService.js'
+import { createShopPromotionsHttpHandler } from './shopPromotions/shopPromotionsHttp.js'
+import { createShopBannerOffersBroadcaster } from './shopPromotions/shopBannerOffersBroadcaster.js'
+import { isShopPromotionsEnabled } from './shopPromotions/shopPromotionsFeatureFlag.js'
+import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
@@ -648,13 +665,19 @@ import { createGcMetrics, type GcMetrics } from './monitoring/gcMetrics.js'
 import { setSendJsonMessageMonitoringHook } from './core/sendJsonMessage.js'
 import { resumeCoinPurchaseCheckout } from './shop/resumeCoinPurchaseCheckout.js'
 import { obtainBuyCheckoutSession } from './shop/obtainPendingPurchaseCheckoutSession.js'
+import { createStripeClient } from './shop/createStripeClient.js'
+import { settleGuardedCheckoutAttach } from './shop/guardedCheckoutAttach.js'
 import {
   buildBundleCheckoutSessionParams,
   buildCoinCheckoutSessionParams,
   buildProfileCustomizationCheckoutSessionParams,
   buildProfileCustomizationReturnUrls,
+  buildShopOfferCheckoutSessionParams,
   buildVipCheckoutSessionParams,
 } from './shop/checkoutSessionParams.js'
+import { createShopOfferPurchaseStore, type ShopOfferTerms } from './shopPromotions/shopOfferPurchaseStore.js'
+import { parseExpectedPriceCents, type CreatePendingPurchaseOptions } from './shopPromotions/purchasePricing.js'
+import type { BannerOfferSnapshot } from './shopPromotions/shopPromotionStore.js'
 import { runFulfillment, settleCreditedPaidCheckout, settleUncreditedPaidCheckout } from './shop/recordUncreditedPaidCheckout.js'
 import { createPaymentReviewIssueStore } from './db/paymentReviewIssueStore.js'
 import type { PaymentReviewIssuePurchaseType } from './db/paymentReviewIssueStore.js'
@@ -1001,6 +1024,8 @@ setServerSweepEligibilityObserver((observation) => {
 // Startup timeline diagnostics — само startup, in-memory, един log ред на
 // първия реален event-loop turn след seedRestoredActiveRooms().
 const startupTimeline: StartupTimeline = createStartupTimeline()
+// Време от старта на процеса до тук = Node bootstrap + зареждане на всички импортирани модули.
+startupTimeline.recordSince('moduleLoadAndImports', 0)
 
 // Периодичен main-thread job: синхронната част → 'job', а ако callback-ът
 // върне Promise — wall времето до settle → 'jobAsync'. Същият timer handle и
@@ -1185,6 +1210,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'kick_from_ludo_room':
     case 'start_ludo_room':
     case 'ludo_game_state_request':
+    case 'ludo_match_status_request': // B3 (S1Б): само четене
     case 'leave_ludo_match':
     case 'ludo_roll_request':
     case 'ludo_move_request':
@@ -1235,6 +1261,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'subscribe_ad_campaign_management':
     case 'unsubscribe_ad_campaign_management':
     case 'request_pending_ad_campaigns':
+    case 'request_shop_banner_offers':
     case 'ad_campaign_mark_shown':
     case 'ad_campaign_dismiss':
     case 'ad_campaign_click':
@@ -1258,6 +1285,7 @@ if (isLocalTournamentTestModeEnabled()) {
 // Етап 9Д.7: координационно заключване ПРЕДИ миграциите и първия достъп до
 // основната база. Държи се до излизането на процеса (ОС го освобождава при
 // срив); при BUSY чака до 20 s, при друга грешка старт не се позволява.
+const acquireDatabaseCoordinationLockStartedAt = startupTimeline.now()
 const serverDatabaseCoordinationLock: DatabaseCoordinationLockHandle = await (async () => {
   try {
     const handle = await acquireServerDatabaseCoordinationLock(getServerDatabaseFilePath())
@@ -1269,8 +1297,13 @@ const serverDatabaseCoordinationLock: DatabaseCoordinationLockHandle = await (as
   }
 })()
 void serverDatabaseCoordinationLock
+startupTimeline.recordSince('acquireDatabaseCoordinationLock', acquireDatabaseCoordinationLockStartedAt)
 
+const ensureServerDatabaseReadyStartedAt = startupTimeline.now()
 const databaseBootstrap = await ensureServerDatabaseReady()
+startupTimeline.recordSince('ensureServerDatabaseReady', ensureServerDatabaseReadyStartedAt)
+// Започва тук: каталог ботове, всички store-ове и охранителни проверки до първата boot reconcile стъпка.
+const initializeStoresAndGuardsStartedAt = startupTimeline.now()
 if (isLocalTournamentTestModeEnabled()) {
   console.log(`[local-tournament-test] database file: ${databaseBootstrap.databaseFilePath}`)
 }
@@ -1424,6 +1457,8 @@ const voiceChatService = createVoiceChatService({
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
   sendToConnection: (connectionId, message) => safeSendToConnection(connectionId, message),
   isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
+  // „VIP ограничения за общуване“ изключени → регистриран без VIP говори (временно право, не се записва като придобито).
+  isCommunicationOpen: (profileId) => isVipCommunicationOpenForProfile(profileId),
   isBanned: (profileId) => profileBanStore.getActiveBan(profileId) !== null,
   // Единният административен mute (Лафче/Общи/чатът в чакалнята) забранява и
   // говоренето — същият източник на истина, без втори mute статус.
@@ -1480,6 +1515,12 @@ const shopBundlePackageStore = await createShopBundlePackageStore(
   databaseBootstrap.databaseFilePath,
 )
 const bundlePurchaseStore = await createBundlePurchaseStore(
+  databaseBootstrap.databaseFilePath,
+)
+// „Празнични оферти“ (Етап 2): покупки на банер оферти. Създава се винаги —
+// webhook-ът трябва да може да кредитира вече започнати покупки и при
+// изключен SHOP_PROMOTIONS_ENABLED.
+const shopOfferPurchaseStore = await createShopOfferPurchaseStore(
   databaseBootstrap.databaseFilePath,
 )
 const paidGiftNotificationStore = await createPaidGiftNotificationStore(
@@ -2235,6 +2276,7 @@ initializeProfileDeletionHistory()
 // блокирани профили е надеждна — блокът се прилага и стартът продължава без
 // забавяне. При ненадеждна оценка: асинхронно повторение с ограничен backoff, до
 // 20 s (PROFILE_DELETION_HISTORY_STARTUP_WAIT_MS — само за тестове, ≤ 20 s), после отказ.
+const profileDeletionHistoryStartupGateStartedAt = startupTimeline.now()
 try {
   await awaitReliableProfileDeletionHistoryAssessment({
     assess: refreshProfileDeletionHistory,
@@ -2252,6 +2294,7 @@ try {
   console.error(`[profile-deletion-history] СТАРТЪТ СЕ ОТКАЗВА: ${error.message}. Защитата на регистъра на изтриванията не може да се провери — профил, доказан като изтрит, не бива да получава достъп. Провери регистъра (${PROFILE_DELETION_LEDGER_PATH}) и базата; при restore изпълни reconcile преди старт.`)
   process.exit(1)
 }
+startupTimeline.recordSince('profileDeletionHistoryStartupGate', profileDeletionHistoryStartupGateStartedAt)
 
 let profileDeletionHistoryInterval: ReturnType<typeof setInterval> | null = timedSetInterval(
   'profileDeletionHistoryGuard',
@@ -4455,6 +4498,102 @@ const campaignsStore = isCampaignsFeatureEnabled()
 const campaignAdminStore = isCampaignsFeatureEnabled()
   ? await createCampaignAdminStore(databaseBootstrap.databaseFilePath)
   : null
+// „Празнични оферти“ (Етап 1): store + кеш + HTTP. Създават се винаги (евтино,
+// без таймер и без DB заявки при изключен флаг SHOP_PROMOTIONS_ENABLED); в
+// Етап 1 НЕ са свързани с checkout/webhook — магазинът и плащанията са
+// непроменени. Каталогът идва от СЪЩИТЕ store-ове, които ползва checkout-ът.
+function readShopPromotionCatalog(): ShopCatalogProduct[] {
+  const products: ShopCatalogProduct[] = []
+  for (const coinPackage of coinPackageStore.listAdminPackages()) {
+    if (coinPackage.status !== 'active') continue
+    products.push({
+      category: 'coins',
+      productId: coinPackage.packageId,
+      title: coinPackage.title,
+      regularPriceCents: coinPackage.priceCents,
+      currency: coinPackage.currency.toUpperCase(),
+      coinsAmount: coinPackage.yellowCoinsAmount,
+      vipDays: 0,
+    })
+  }
+  for (const packageId of Object.keys(VIP_PACKAGE_CATALOG) as VipPackageId[]) {
+    products.push({
+      category: 'vip',
+      productId: packageId,
+      title: VIP_PACKAGE_CATALOG[packageId].title,
+      regularPriceCents: getVipPackagePriceCents(packageId),
+      currency: 'EUR',
+      coinsAmount: 0,
+      vipDays: VIP_PACKAGE_CATALOG[packageId].days,
+    })
+  }
+  for (const bundlePackage of shopBundlePackageStore.listPublicPackages()) {
+    products.push({
+      category: 'bundle',
+      productId: bundlePackage.packageId,
+      title: bundlePackage.title,
+      regularPriceCents: bundlePackage.priceCents,
+      currency: bundlePackage.currency.toUpperCase(),
+      coinsAmount: bundlePackage.yellowCoinsAmount,
+      vipDays: bundlePackage.vipDays,
+    })
+  }
+  return products
+}
+const shopPromotionStore = await createShopPromotionStore(databaseBootstrap.databaseFilePath, {
+  getCatalog: readShopPromotionCatalog,
+})
+const shopPromotionService = createShopPromotionService({
+  store: shopPromotionStore,
+  getCatalog: readShopPromotionCatalog,
+  // Сървърна проверка в паметта: профил на маса / в игра / с ангажимент не получава банери.
+  hasActiveGameCommitment: (profileId) => hasProfileActiveGameCommitment(profileId),
+})
+const handleShopPromotionsRequest = createShopPromotionsHttpHandler({
+  service: shopPromotionService,
+  store: shopPromotionStore,
+  getCatalog: readShopPromotionCatalog,
+  getSession: (request) => {
+    const promotionSession = authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie))
+    if (promotionSession === null) return null
+    return {
+      profileId: promotionSession.profile.profileId,
+      isAdmin: isFullAdminSession(promotionSession),
+      displayName: promotionSession.profile.displayName,
+    }
+  },
+  readJsonBody: (request, maxBytes) => readJsonRequestBody(request, maxBytes),
+  sendJson: (response, status, payload, headers) => sendJsonResponse(response, status, payload, headers),
+})
+// Етап 2: единното ценово ядро. Всички checkout пътища (монети, VIP, пакети,
+// подаръци) получават крайната цена САМО оттук. При изключен флаг resolver-ът
+// връща редовната цена (поведение преди „Празнични оферти“).
+coinPurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
+bundlePurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
+// Само при включен флаг: първо зареждане + един таймер до най-близката граница.
+if (isShopPromotionsEnabled()) {
+  shopPromotionService.getPublicState()
+} else {
+  // Изключен флаг: само приключване на изтекли активни промоции (освобождава
+  // каталога) + таймер, ако има активна с краен час. Нищо публично.
+  shopPromotionService.settleWhileDisabled()
+}
+// Банер оферти в реално време: промяна на набора публични оферти (активиране, насрочен старт, прекратяване,
+// изтичане) се изпраща на онлайн профилите през съществуващия WebSocket (виж shopBannerOffersBroadcaster.ts).
+// Използва вече наличния onChange на услугата — без нов таймер и без периодични заявки.
+// (serverState/safeSendToConnection се четат лениво — деклариране по-надолу във файла.)
+createShopBannerOffersBroadcaster({
+  service: shopPromotionService,
+  listConnections: () => {
+    const targets: Array<{ connectionId: string; profileId: string }> = []
+    for (const conn of Object.values(serverState.connections)) {
+      if (conn.status !== 'connected' || conn.profileId === null) continue
+      targets.push({ connectionId: conn.id, profileId: conn.profileId })
+    }
+    return targets
+  },
+  send: (connectionId, message) => safeSendToConnection(connectionId, message),
+})
 const campaignScheduler = campaignsStore !== null
   ? createCampaignScheduler({
       store: campaignsStore,
@@ -4560,6 +4699,8 @@ if (campaignArchiveStore !== null) {
 }
 const vipStore = await createVipStore(databaseBootstrap.databaseFilePath)
 const vipPurchaseStore = await createVipPurchaseStore(databaseBootstrap.databaseFilePath)
+// „Празнични оферти“ (Етап 2): единното ценово ядро и за VIP (виж блока при shopPromotionService).
+vipPurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
 const paymentReviewIssueStore = await createPaymentReviewIssueStore(databaseBootstrap.databaseFilePath)
 const missionStore = await createMissionStore(databaseBootstrap.databaseFilePath)
 const supportStore = await createSupportStore(databaseBootstrap.databaseFilePath, {
@@ -5409,20 +5550,27 @@ function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
   const startedAtMs = performance.now()
   try {
     const activeRooms = Object.values(state.rooms).map((room) => ({ roomId: room.id, queueStakes: getQueueStakesOfRoom(room) }))
+    const bindStartedAtMs = performance.now()
     for (const room of activeRooms) {
       const bindResult = matchEconomyStore.bindQueueStakesToRoom(room.roomId, room.queueStakes)
       if (!bindResult.ok) console.error(`[queue-stake-reconcile] binding backfill failed room=${room.roomId}: ${bindResult.message}`)
     }
+    const bindBackfillMs = performance.now() - bindStartedAtMs
 
     const report = matchEconomyStore.reconcileOrphanedQueueStakes({ activeRooms })
-    const countBy = (reason: string) => report.ambiguous.filter((item) => item.reason === reason).length
+    // Броячите са точни и при бързия път (историческите pre-tracking не се изброяват поотделно).
+    const counts = report.counts
     console.log(
-      `[queue-stake-reconcile] epoch=${report.trackingEpoch ?? 'none'} refunded=${report.refunded.length}`
-        + ` inActiveRoom=${report.inActiveRoom.length} consumed=${report.consumedByCompletedMatch.length}`
-        + ` refundFailed=${report.refundFailed.length} ambiguous=${report.ambiguous.length}`
-        + ` (preTracking=${countBy('pre-tracking-debit')} noEpoch=${countBy('no-tracking-epoch')}`
-        + ` boundRoomMissing=${countBy('bound-room-missing-without-completion')} deletedProfile=${countBy('deleted-profile')})`
-        + ` durationMs=${Math.round(performance.now() - startedAtMs)}`,
+      `[queue-stake-reconcile] epoch=${report.trackingEpoch ?? 'none'} refunded=${counts.refunded}`
+        + ` inActiveRoom=${counts.inActiveRoom} consumed=${counts.consumed}`
+        + ` refundFailed=${counts.refundFailed} ambiguous=${counts.ambiguous}`
+        + ` (preTracking=${counts.preTracking} noEpoch=${counts.noEpoch}`
+        + ` boundRoomMissing=${counts.boundRoomMissing} deletedProfile=${counts.deletedProfile})`
+        + ` durationMs=${Math.round(performance.now() - startedAtMs)}`
+        + ` strategy=${report.timings.strategy} activeRooms=${activeRooms.length} bindBackfillMs=${Math.round(bindBackfillMs)}`
+        + ` queryMs=${Math.round(report.timings.queryMs)} refundMs=${Math.round(report.timings.refundMs)}`
+        + ` detailedRows=${report.timings.detailedRows} cacheKiB=${report.timings.cacheKiB ?? 'none'}`
+        + (report.timings.fallbackReason === null ? '' : ` fallback=${JSON.stringify(report.timings.fallbackReason)}`),
     )
     for (const item of report.refunded) {
       console.log(`[queue-stake-reconcile] refunded scope=${item.queueScope} profile=${item.profileId} amount=${item.amount} debitedAt=${item.debitedAt}`)
@@ -5431,7 +5579,8 @@ function reconcileOrphanedQueueStakesOnBoot(state: ServerState): void {
       console.error(`[queue-stake-reconcile] refund FAILED (${item.kind}) scope=${item.queueScope} profile=${item.profileId} amount=${item.amount}: ${item.message}`)
     }
     // Историческите (отпреди проследяването) могат да са хиляди — само брой
-    // по-горе; подробно се логват само случаите, които изискват проверка.
+    // по-горе; подробно се логват само случаите, които изискват проверка
+    // (отделени по ред на created_at; ambiguous винаги съдържа всички такива).
     for (const item of report.ambiguous.filter((entry) => entry.reason !== 'pre-tracking-debit').slice(0, 100)) {
       console.warn(`[queue-stake-reconcile] NEEDS REVIEW reason=${item.reason} scope=${item.queueScope} profile=${item.profileId} amount=${item.amount} debitedAt=${item.debitedAt}`)
     }
@@ -5567,7 +5716,7 @@ function registerHeldPayoutsForRestoredRoomsOnBoot(state: ServerState): void {
   // без winner_payout и без ред в регистъра — напр. срив между края на мача
   // и изплащането/записа, или изтрит snapshot. Само регистрация за преглед.
   try {
-    const diagnostic = matchEconomyStore.registerMissingPayoutsFromCompletionLedger()
+    const diagnostic = startupTimeline.measure('registerMissingPayoutsFromCompletionLedger', () => matchEconomyStore.registerMissingPayoutsFromCompletionLedger())
     if (diagnostic.found > 0 || diagnostic.failed.length > 0) {
       console.warn(
         `[match-economy] missing-payout diagnostic found=${diagnostic.found} registered=${diagnostic.registered.length} failed=${diagnostic.failed.length}`,
@@ -6119,7 +6268,8 @@ function removeCommittedServerRoom(
   return detachConnectionsBoundToRoom(nextState, roomId)
 }
 
-reconcileLegacySoloTournamentEntriesOnBoot()
+startupTimeline.recordSince('initializeStoresAndGuards', initializeStoresAndGuardsStartedAt)
+startupTimeline.measure('reconcileLegacySoloTournamentEntriesOnBoot', () => reconcileLegacySoloTournamentEntriesOnBoot())
 
 // Belot Spectator Mode ("Гледай", Phase 2A) — in-memory, НЕ persisted
 // spectator subscriptions (виж core/belotSpectatorRegistry.ts). Деклариран
@@ -6135,14 +6285,14 @@ const tournamentMatchesLiveTokenSigner = createTournamentMatchesLiveTokenSigner(
 // lastNotifiedPrivateGameScoreByRoomId). Чисти се при room removal.
 const lastNotifiedTournamentMatchesScoreByRoomId = new Map<string, string>()
 
-let serverState: ServerState = loadPersistedServerState()
+let serverState: ServerState = startupTimeline.measure('loadPersistedServerState', () => loadPersistedServerState())
 // Етап 3Б.1: СЛЕД възстановяването на активните маси (и техните
 // financialTerms) и ПРЕДИ опашката/връзките да тръгнат — синхронно, при
 // инициализацията. Връща само доказано осиротелите queue:<id> входове.
 startupTimeline.measure('reconcileOrphanedQueueStakesOnBoot', () => reconcileOrphanedQueueStakesOnBoot(serverState))
 // Етап 3Б.2: възстановени, вече приключили маси с невалидни financialTerms,
 // чието задържане не е стигнало до регистъра преди рестарта.
-registerHeldPayoutsForRestoredRoomsOnBoot(serverState)
+startupTimeline.measure('registerHeldPayoutsForRestoredRoomsOnBoot', () => registerHeldPayoutsForRestoredRoomsOnBoot(serverState))
 const roomRevisionRegistry = createRoomRevisionRegistry()
 // Zombie-room liveness tracking (root-cause audit "session_in_game lock") —
 // runtime-only, NOT persisted, intentionally reconstructable from nothing on
@@ -6159,6 +6309,14 @@ let matchmakingState: MatchmakingState = createInitialMatchmakingState()
 let matchmakingCapacityRetryAt = 0
 
 const socketRegistry = new Map<ConnectionId, WebSocket>()
+// Диагностика на връзката на участник в мач на Свара (само наблюдение): най-много 60 реда в минута, с един обобщаващ ред за
+// пропуснатите. Без имена, e-mail, IP, карти и токени — само опаки идентификатори (както `[ludo-link]`).
+const writeSvaraLinkLine = createRateLimitedLogWriter({
+  tag: '[svara-link]',
+  maxPerWindow: 60,
+  windowMs: 60_000,
+  write: (line) => console.log(line),
+})
 const svaraService = await createPersistentSvaraLobby({
   databaseFilePath: databaseBootstrap.databaseFilePath,
   // Етап 4Б: „Интервал за увеличаване на антето“ (Админ → Настройки), само за нови маси.
@@ -6252,6 +6410,7 @@ const svaraService = await createPersistentSvaraLobby({
   onError: (error) => console.error('[svara-lobby] request failed', error),
   // Етап 7Б: траен технически отказ на бот/системно действие — един ред на серия, с ограничение на честотата (без карти).
   onStuck: (event) => console.error(formatSvaraStuckLine(event, Date.now())),
+  onLink: (event) => writeSvaraLinkLine(`[svara-link] ${JSON.stringify({ at: new Date().toISOString(), ...event })}`),
   onSystemRetryRecovered: ({ matchId, failures, durationMs }) => console.warn(`[svara-lobby] system command recovered after ${failures} failed write(s) in ${durationMs} ms match=${matchId}`),
   onAdmission: (profileId) => endBelotSpectatingForProfile(profileId, 'game_commitment'),
   clock: createSvaraRealClock((label, durationMs) => mainThreadTimings.record('timer', label, durationMs)),
@@ -6274,6 +6433,9 @@ const guestIdByConnection = new Map<ConnectionId, string>()
 // connect (никога от клиента); profileId на връзката не се сменя след това.
 // Само за проверките за съвместна игра, без SQL в честите пътища.
 const coPlayAccountIdByConnection = new Map<ConnectionId, string>()
+// „Празнични оферти“: последното обработено `request_shop_banner_offers` на връзка (ограничение на честотата).
+const shopBannerRequestLastAtByConnection = new Map<ConnectionId, number>()
+const SHOP_BANNER_REQUEST_MIN_INTERVAL_MS = 15_000
 const roomGameRuntimeRegistry = new Map<string, ServerGameRuntime>()
 
 const inProcessActiveRoomRuntime =
@@ -7503,6 +7665,9 @@ function sendLudoRoomUpdate(room: LudoRoom): void {
 
 const LUDO_FINISHED_VISIBILITY_HOURS = 2
 
+// B3 (net-recovery S1Б; A§8.2): лимит по връзка за ludo_match_status_request (3 burst, 6/мин).
+const ludoMatchStatusLimiter = createLudoMatchStatusRateLimiter()
+
 function buildLudoRoomMatchOccupant(player: {
   profileId: string
   displayName: string
@@ -8190,8 +8355,15 @@ function resolveLudoDurableFinishedAt(matchId: string): string | null {
   }
 }
 
+// Net-recovery 1А-1: структурирана диагностика на Ludo lifecycle ([ludo-leave],
+// [ludo-finish], [ludo-link]) — само наблюдение, без DB, с ограничен обем.
+const ludoLifecycleDiagnostics = createLudoLifecycleDiagnostics({ write: (line) => console.log(line) })
+
 const ludoMatchRuntime = createLudoMatchRuntime({
   onSnapshot: (snapshot) => {
+    // Net-recovery 1А-1: край на мач (причина по терминалния преход) и поемане
+    // на контрол от бот — преди уреждането, за да се запише и при по-късна грешка.
+    ludoLifecycleDiagnostics.recordSnapshot(snapshot)
     // Етап 9Д.3Г: финалът тук е ВЕЧЕ трайно записан заедно с изплащането или
     // задържането (атомарното приключване). Довършват се прогрес, кампания,
     // история и почистване — всяка стъпка идемпотентна; незавършеното се
@@ -8544,6 +8716,8 @@ for (const persisted of restoredLudoMatches) {
   // (изплащане по мач, прогрес, кампания, история, почистване). Задържаният
   // случай не се изплаща; доказателствата остават.
   if (persisted.state.status === 'finished') {
+    // Net-recovery 1А-1: терминалните събития не са налични при boot recovery → recovered_unknown.
+    ludoLifecycleDiagnostics.recordRecoveredFinish(persisted)
     restoredLudoCompletionStates[completeLudoFinishedMatch(persisted, null).state] += 1
   }
 }
@@ -16124,6 +16298,10 @@ async function handleShopPurchasesRequest(
   }
 
   if (req.method === 'POST') {
+    if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
+      return true
+    }
+
     const body = await readJsonRequestBody(req)
 
     if (!isRecord(body)) {
@@ -16134,13 +16312,20 @@ async function handleShopPurchasesRequest(
       return true
     }
 
+    const legacyOptions = parseCheckoutExpectedPrice(res, body)
+    if (legacyOptions === null) {
+      return true
+    }
+
     const result = coinPurchaseStore.createPendingPurchase(
       session.profile.profileId,
       getStringField(body, 'packageId'),
+      undefined,
+      legacyOptions,
     )
 
     if (!result.ok) {
-      sendJsonResponse(res, 400, result)
+      sendPendingPurchaseFailure(res, result)
       return true
     }
 
@@ -16182,6 +16367,10 @@ async function handleShopCheckoutRequest(
     return true
   }
 
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
+    return true
+  }
+
   const body = await readJsonRequestBody(req)
 
   if (!isRecord(body)) {
@@ -16213,14 +16402,20 @@ async function handleShopCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
   const pendingResult = coinPurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16243,7 +16438,7 @@ async function handleShopCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Reuse на отворената сесия на pending реда (ако има) вместо нова — виж
   // obtainPendingPurchaseCheckoutSession.ts. Параметрите са общи с resume.
@@ -16253,27 +16448,42 @@ async function handleShopCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildCoinCheckoutSessionParams(p, payerProfileId, successUrl, cancelUrl),
     retirePendingPurchase: (id) => coinPurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => coinPurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId),
+    createReplacementPurchase: () => coinPurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId, checkoutOptions),
+    // Финална синхронна проверка непосредствено преди НОВА Stripe сесия.
+    isPurchaseCurrent: (id) => coinPurchaseStore.isPurchaseOfferCurrent(id),
     logLabel: 'shop/checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
   const checkoutSession = obtained.session
 
-  const attached = coinPurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/checkout',
+    attach: () => coinPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -16281,7 +16491,7 @@ async function handleShopCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -16393,6 +16603,10 @@ async function handleVipCheckoutRequest(
     return true
   }
 
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
+    return true
+  }
+
   const body = await readJsonRequestBody(req)
 
   if (!isRecord(body)) {
@@ -16427,15 +16641,23 @@ async function handleVipCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
+  // priceCents е РЕДОВНАТА цена от настройките; store-ът определя крайната през
+  // ценовото ядро (намаление) и сверява с потвърдената от клиента сума.
   const pendingResult = vipPurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     priceCents,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16458,7 +16680,7 @@ async function handleVipCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Reuse на отворената сесия на pending реда (ако има) — VIP webhook-ът търси
   // реда СТРОГО по session id, затова не бива да остава платима „осиротяла“
@@ -16469,27 +16691,41 @@ async function handleVipCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildVipCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
     retirePendingPurchase: (id) => vipPurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => vipPurchaseStore.createPendingPurchase(payerProfileId, packageId, priceCents, recipientProfileId),
+    createReplacementPurchase: () => vipPurchaseStore.createPendingPurchase(payerProfileId, packageId, priceCents, recipientProfileId, checkoutOptions),
+    isPurchaseCurrent: (id) => vipPurchaseStore.isPurchaseOfferCurrent(id, getVipPackagePriceCents(packageId)),
     logLabel: 'vip/checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
   const checkoutSession = obtained.session
 
-  const attached = vipPurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'vip/checkout',
+    attach: () => vipPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -16497,10 +16733,53 @@ async function handleVipCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
+}
+
+// ─── „VIP ограничения за общуване“ ─────────────────────────────────────────
+// Админ превключвател (Настройки): изключен → всички РЕГИСТРИРАНИ профили без VIP пишат в Лафче/Теми (публикация и
+// отговор), говорят в гласови маси и сами създават гласови маси (Белот/„Свара“/„Човече“ — през общия voiceChatService;
+// лимитът на слотовете/LiveKit е непроменен). Гостите, „Гледай“, създаването на нова тема (остава VIP — интерфейсът не я
+// ползва), мутовете, баните, модерацията и защитите от спам не се променят. Липсващ/невалиден ред → ограниченията действат. Ефективното
+// състояние се изчислява при всяко четене (изтекла дата = ограниченията отново действат, без таймер/deploy).
+function isVipCommunicationOpenForProfile(profileId: string): boolean {
+  try {
+    if (!adminSettingsStore.getVipCommunicationPolicy().open) return false
+    return !playerProgressStore.isTemporaryProfile(profileId)
+  } catch {
+    return false
+  }
+}
+
+/** Публикация и отговор в „Теми“/Лафче: активен VIP ИЛИ временно отворено общуване за регистриран профил. НЕ важи за create_topic. */
+function canWriteInTopicsSection(profileId: string): boolean {
+  return vipStore.getStatus(profileId).isActive || isVipCommunicationOpenForProfile(profileId)
+}
+
+// Последното ЗНАЕНО от тази инстанция ефективно състояние; при промяна (ръчна тук, ръчна през друга инстанция или
+// изтичане на датата) — известие към свързаните клиенти и прилагане към гласа. Тихо при старт (без известия).
+let lastKnownVipCommunicationOpen: boolean = (() => {
+  try { return adminSettingsStore.getVipCommunicationPolicy().open } catch { return false }
+})()
+
+function syncVipCommunicationPolicy(source: 'admin' | 'watcher'): void {
+  if (isServerShuttingDown) return
+  const policy = adminSettingsStore.getVipCommunicationPolicy()
+  if (policy.open === lastKnownVipCommunicationOpen) return
+  lastKnownVipCommunicationOpen = policy.open
+  console.log(`[vip-communication] effective state changed source=${source} restrictions=${policy.restrictionsEnabled ? 'ON' : 'OFF'} restoreAt=${policy.restoreAt ?? 'none'}`)
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.profileId === null) continue
+    safeSendToConnection(conn.id, { type: 'vip_communication_policy_updated', open: policy.open })
+  }
+  try {
+    voiceChatService.onCommunicationPolicyChanged()
+  } catch (error) {
+    console.error('[vip-communication] voice apply failed', error instanceof Error ? error.message : String(error))
+  }
 }
 
 // ─── VIP: launch gift + status ─────────────────────────────────────────────
@@ -16535,6 +16814,9 @@ async function handleVipStatusRequest(
     // (adminSettingsStore.getSettings() няма кеш) — popup-ът в "Теми" е
     // изцяло динамичен по тази стойност, никакъв frontend hardcode.
     launchGiftDays: adminSettingsStore.getSettings().freeTopicsVipDays,
+    // „VIP ограничения за общуване“ изключени (за ТОЗИ профил): писането в Лафче/Теми и говоренето не изискват VIP.
+    // Отделно поле — status.isActive остава истинският VIP статус (ползва се и от „Гледай“).
+    communicationOpen: isVipCommunicationOpenForProfile(session.profile.profileId),
   })
   return true
 }
@@ -16653,6 +16935,285 @@ async function handleShopBundlePurchasesRequest(
   return true
 }
 
+// ─── „Празнични оферти“ (Етап 2): цени, потвърдена цена и банер оферти ───────
+
+// Потвърдената от клиента цена (expectedPriceCents) е САМО съгласие: сървърът
+// определя цената и сравнява. Липсва → стар клиент (виж evaluateExpectedPrice).
+// Подадена, но невалидна (низ/дробно/отрицателно) → 400, не „липсваща“.
+function parseCheckoutExpectedPrice(
+  res: ServerResponse,
+  body: Record<string, unknown>,
+): CreatePendingPurchaseOptions | null {
+  const parsed = parseExpectedPriceCents(body)
+
+  if (!parsed.ok) {
+    sendJsonResponse(res, 400, { ok: false, message: parsed.message })
+    return null
+  }
+
+  return { expectedPriceCents: parsed.value }
+}
+
+// Режим „Преглед“ (администратор разглежда непубликувана кампания/оферта): никаква
+// покупка от сайта — монети, VIP, пакети, подаръци, продължаване на плащане. Вече
+// започнато плащане извън сайта и неговият webhook не минават оттук и не се засягат.
+// Същият отговор като при банер офертите.
+function rejectPurchaseInPreviewMode(res: ServerResponse, profileId: string): boolean {
+  if (!shopPromotionService.isViewerInPreview(profileId)) return false
+  sendJsonResponse(res, 409, {
+    ok: false,
+    code: 'preview_mode',
+    message: 'Не можеш да купуваш, докато си в режим „Преглед“.',
+  })
+  return true
+}
+
+// Отказ от createPendingPurchase: price_changed → 409 (с текущата сума, без
+// Stripe сесия); всичко друго → 400 (непроменено поведение).
+function sendPendingPurchaseFailure(
+  res: ServerResponse,
+  failure: { message: string; code?: string },
+): void {
+  sendJsonResponse(res, failure.code === 'price_changed' ? 409 : 400, failure)
+}
+
+function toShopOfferTerms(offer: BannerOfferSnapshot): ShopOfferTerms {
+  return {
+    offerId: offer.offerId,
+    name: offer.name,
+    coinsAmount: offer.coinsAmount,
+    vipDays: offer.vipDays,
+    priceCents: offer.priceCents,
+    currency: offer.currency,
+  }
+}
+
+// GET /api/shop/offer-purchases[?checkoutSessionId=…] — собствената история на
+// покупките на оферти + (по желание) покупката по сесия след Stripe redirect
+// (webhook-ът е единственият източник на истина; redirect-ът сам не кредитира).
+async function handleShopOfferPurchasesRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+): Promise<boolean> {
+  if (pathname !== '/api/shop/offer-purchases' || req.method !== 'GET') {
+    return false
+  }
+
+  const sessionToken = getSessionTokenFromCookieHeader(req.headers.cookie)
+  const session = authStore.getSession(sessionToken)
+
+  if (session === null || session.profile.profileId === null) {
+    sendJsonResponse(res, 401, { ok: false, message: 'Трябва да влезеш в профила си.' })
+    return true
+  }
+
+  sendJsonResponse(res, 200, {
+    ok: true,
+    purchases: withPolledCheckoutSessionPurchase(
+      shopOfferPurchaseStore.listProfilePurchases(session.profile.profileId),
+      shopOfferPurchaseStore.findProfilePurchaseByCheckoutSessionId(
+        session.profile.profileId,
+        getCheckoutSessionIdQueryParam(req),
+      ),
+    ),
+  })
+  return true
+}
+
+// POST /api/shop/offer-checkout — покупка на банер оферта.
+//
+// Клиентът праща САМО { offerId, expectedPriceCents }: цената, жълтиците и VIP
+// дните идват от сървърния snapshot на офертата. Блокира се когато: няма валидна
+// сесия, функцията е изключена, офертата не е активна/е изтекла, или профилът е
+// в режим „Преглед“. Двойно натискане/конкурентни заявки получават ЕДИН pending
+// ред и ЕДНА Stripe сесия (уникален индекс + idempotency key).
+async function handleShopOfferCheckoutRequest(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string,
+): Promise<boolean> {
+  if (pathname !== '/api/shop/offer-checkout' || req.method !== 'POST') {
+    return false
+  }
+
+  const sessionToken = getSessionTokenFromCookieHeader(req.headers.cookie)
+  const session = authStore.getSession(sessionToken)
+
+  if (session === null || session.profile.profileId === null) {
+    sendJsonResponse(res, 401, {
+      ok: false,
+      message: 'Трябва да влезеш в профила си, за да купиш оферта.',
+    })
+    return true
+  }
+
+  const body = await readJsonRequestBody(req)
+
+  if (!isRecord(body)) {
+    sendJsonResponse(res, 400, { ok: false, message: 'Invalid request body.' })
+    return true
+  }
+
+  const offerId = getStringField(body, 'offerId').trim()
+
+  if (offerId.length === 0 || offerId.length > 96) {
+    sendJsonResponse(res, 400, { ok: false, message: 'Невалидна оферта.' })
+    return true
+  }
+
+  const parsedExpected = parseExpectedPriceCents(body)
+
+  if (!parsedExpected.ok) {
+    sendJsonResponse(res, 400, { ok: false, message: parsedExpected.message })
+    return true
+  }
+
+  const payerProfileId = session.profile.profileId
+
+  // Режим „Преглед“: администраторът вижда непубликувани оферти САМО за
+  // преглед — покупка в този режим никога не започва.
+  if (shopPromotionService.isViewerInPreview(payerProfileId)) {
+    sendJsonResponse(res, 409, {
+      ok: false,
+      code: 'preview_mode',
+      message: 'Не можеш да купуваш, докато си в режим „Преглед“.',
+    })
+    return true
+  }
+
+  const readCurrentOfferTerms = (): ShopOfferTerms | null => {
+    const purchasable = shopPromotionService.assertOfferPurchasable(offerId)
+    return purchasable.ok ? toShopOfferTerms(purchasable.offer) : null
+  }
+
+  const offerTerms = readCurrentOfferTerms()
+
+  if (offerTerms === null) {
+    // Една и съща формулировка за „няма такава“, „изключено“, „не е активна“ и
+    // „изтекла“ — не разкрива състоянието на флага.
+    sendJsonResponse(res, 409, {
+      ok: false,
+      code: 'offer_unavailable',
+      message: 'Тази оферта вече не е налична.',
+    })
+    return true
+  }
+
+  const pendingResult = shopOfferPurchaseStore.createPendingPurchase(
+    payerProfileId,
+    offerTerms,
+    parsedExpected.value,
+  )
+
+  if (!pendingResult.ok) {
+    sendPendingPurchaseFailure(res, pendingResult)
+    return true
+  }
+
+  const stripeSecretKey = process.env.STRIPE_SECRET_KEY
+
+  if (!stripeSecretKey) {
+    sendJsonResponse(res, 500, {
+      ok: false,
+      message: 'Stripe не е конфигуриран на сървъра. Моля, свържи се с администратор.',
+    })
+    return true
+  }
+
+  const { purchase } = pendingResult
+
+  const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173'
+  const successUrl =
+    process.env.STRIPE_SUCCESS_URL ??
+    `${clientOrigin}/lobby?payment=success&session_id={CHECKOUT_SESSION_ID}`
+  const cancelUrl =
+    process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
+
+  const stripe = createStripeClient(stripeSecretKey)
+
+  const obtained = await obtainBuyCheckoutSession({
+    stripe,
+    purchase,
+    buildCreateParams: (p) => buildShopOfferCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
+    retirePendingPurchase: (id) => shopOfferPurchaseStore.retirePendingPurchase(id),
+    createReplacementPurchase: () => {
+      const currentTerms = readCurrentOfferTerms()
+      if (currentTerms === null) {
+        return { ok: false, code: 'price_changed', message: 'Тази оферта вече не е налична.' } as const
+      }
+      return shopOfferPurchaseStore.createPendingPurchase(payerProfileId, currentTerms, parsedExpected.value)
+    },
+    // Финална синхронна проверка непосредствено преди НОВА сесия: спряна/изтекла
+    // оферта (или изключена функция) не създава сесия по стари условия.
+    isPurchaseCurrent: (id) => shopOfferPurchaseStore.isPurchaseOfferCurrent(id, readCurrentOfferTerms()),
+    logLabel: 'shop/offer-checkout',
+  })
+
+  if (!obtained.ok) {
+    if (obtained.code === 'price_changed') {
+      // Офертата е спряна/изтекла/изключена след като редът е създаден (или докато
+      // се е чакал Stripe) → „не е налична“, не „цената е променена“. Иначе —
+      // условията са се променили и клиентът получава новата сума за ново потвърждение.
+      const currentTerms = readCurrentOfferTerms()
+      if (currentTerms === null) {
+        sendJsonResponse(res, 409, {
+          ok: false,
+          code: 'offer_unavailable',
+          message: 'Тази оферта вече не е налична.',
+        })
+        return true
+      }
+      sendJsonResponse(res, 409, {
+        ok: false,
+        code: 'price_changed',
+        message: obtained.message,
+        currentPriceCents: currentTerms.priceCents,
+      })
+      return true
+    }
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
+    return true
+  }
+
+  const checkoutSession = obtained.session
+
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/offer-checkout',
+    attach: () => shopOfferPurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
+
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
+    return true
+  }
+
+  sendJsonResponse(res, 200, {
+    ok: true,
+    checkoutUrl: checkoutSession.url,
+    checkoutSessionId: checkoutSession.id,
+    purchase: settledAttach.purchase,
+  })
+
+  return true
+}
+
 async function handleShopBundleCheckoutRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -16672,6 +17233,10 @@ async function handleShopBundleCheckoutRequest(
       ok: false,
       message: 'Трябва да влезеш в профила си, за да купиш пакет.',
     })
+    return true
+  }
+
+  if (rejectPurchaseInPreviewMode(res, session.profile.profileId)) {
     return true
   }
 
@@ -16704,14 +17269,20 @@ async function handleShopBundleCheckoutRequest(
     return true
   }
 
+  const checkoutOptions = parseCheckoutExpectedPrice(res, body)
+  if (checkoutOptions === null) {
+    return true
+  }
+
   const pendingResult = bundlePurchaseStore.createPendingPurchase(
     session.profile.profileId,
     packageId,
     recipientProfileId,
+    checkoutOptions,
   )
 
   if (!pendingResult.ok) {
-    sendJsonResponse(res, 400, pendingResult)
+    sendPendingPurchaseFailure(res, pendingResult)
     return true
   }
 
@@ -16734,7 +17305,7 @@ async function handleShopBundleCheckoutRequest(
   const cancelUrl =
     process.env.STRIPE_CANCEL_URL ?? `${clientOrigin}/lobby?payment=cancel`
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   // Mirror на VIP checkout-а: reuse на отворената сесия (bundle webhook-ът
   // също търси реда СТРОГО по session id).
@@ -16744,27 +17315,41 @@ async function handleShopBundleCheckoutRequest(
     purchase,
     buildCreateParams: (p) => buildBundleCheckoutSessionParams(p, payerProfileId, { successUrl, cancelUrl }),
     retirePendingPurchase: (id) => bundlePurchaseStore.retirePendingPurchase(id),
-    createReplacementPurchase: () => bundlePurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId),
+    createReplacementPurchase: () => bundlePurchaseStore.createPendingPurchase(payerProfileId, packageId, recipientProfileId, checkoutOptions),
+    isPurchaseCurrent: (id) => bundlePurchaseStore.isPurchaseOfferCurrent(id),
     logLabel: 'shop/bundle-checkout',
   })
 
   if (!obtained.ok) {
-    sendJsonResponse(res, obtained.status, { ok: false, message: obtained.message })
+    sendJsonResponse(
+      res,
+      obtained.status,
+      obtained.code === undefined
+        ? { ok: false, message: obtained.message }
+        : { ok: false, code: obtained.code, message: obtained.message },
+    )
     return true
   }
 
   const checkoutSession = obtained.session
 
-  const attached = bundlePurchaseStore.attachCheckoutSession(
-    obtained.purchase.purchaseId,
-    checkoutSession.id,
-  )
+  // URL към сесията се връща САМО след потвърден запис (CAS). Иначе — 409, а
+  // новосъздадената неизползвана сесия се прекратява (виж guardedCheckoutAttach.ts).
+  const settledAttach = await settleGuardedCheckoutAttach({
+    stripe,
+    session: checkoutSession,
+    reused: obtained.reused,
+    purchaseId: obtained.purchase.purchaseId,
+    logLabel: 'shop/bundle-checkout',
+    attach: () => bundlePurchaseStore.attachCheckoutSessionGuarded(
+      obtained.purchase.purchaseId,
+      checkoutSession.id,
+      obtained.purchase.providerCheckoutSessionId,
+    ),
+  })
 
-  if (attached === null) {
-    sendJsonResponse(res, 500, {
-      ok: false,
-      message: 'Checkout сесията не беше записана към покупката.',
-    })
+  if (!settledAttach.ok) {
+    sendJsonResponse(res, settledAttach.status, { ok: false, code: settledAttach.code, message: settledAttach.message })
     return true
   }
 
@@ -16772,7 +17357,7 @@ async function handleShopBundleCheckoutRequest(
     ok: true,
     checkoutUrl: checkoutSession.url,
     checkoutSessionId: checkoutSession.id,
-    purchase: attached,
+    purchase: settledAttach.purchase,
   })
 
   return true
@@ -21395,7 +21980,11 @@ async function handleShopResumeCheckoutRequest(
   const purchaseId = match[1]
   const profileId = session.profile.profileId
 
-  const stripe = new Stripe(stripeSecretKey)
+  if (rejectPurchaseInPreviewMode(res, profileId)) {
+    return true
+  }
+
+  const stripe = createStripeClient(stripeSecretKey)
 
   const clientOrigin = process.env.CLIENT_ORIGIN ?? 'http://localhost:5173'
   const successUrl =
@@ -21414,7 +22003,13 @@ async function handleShopResumeCheckoutRequest(
   })
 
   if (!result.ok) {
-    sendJsonResponse(res, result.status, { ok: false, message: result.message })
+    sendJsonResponse(
+      res,
+      result.status,
+      result.code === undefined
+        ? { ok: false, message: result.message }
+        : { ok: false, code: result.code, message: result.message },
+    )
     return true
   }
 
@@ -21454,7 +22049,7 @@ async function handleShopHidePurchaseRequest(
     return true
   }
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
   const purchaseId = match[1]
   const profileId = session.profile.profileId
 
@@ -21669,7 +22264,7 @@ async function handleStripeWebhookRequest(
     return true
   }
 
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
 
   let event: Stripe.Event
 
@@ -21697,6 +22292,15 @@ async function handleStripeWebhookRequest(
     if (stripeSession.metadata?.purchaseType === 'profile_customization') {
       const customizationStatus = await settleProfileCustomizationCheckoutWebhook(stripe, stripeSession, event.id)
       sendJsonResponse(res, customizationStatus, { ok: customizationStatus === 200 })
+      return true
+    }
+
+    // „Празнични оферти“ — собствен клон ПРЕДИ vip/bundle и преди coin
+    // fallback-а. НЕ зависи от флага SHOP_PROMOTIONS_ENABLED (виж
+    // settleShopOfferCheckoutWebhook).
+    if (stripeSession.metadata?.purchaseType === 'shop_offer') {
+      const offerStatus = await settleShopOfferCheckoutWebhook(stripe, stripeSession, event.id)
+      sendJsonResponse(res, offerStatus, { ok: offerStatus === 200 })
       return true
     }
 
@@ -21932,6 +22536,16 @@ async function handleStripeWebhookRequest(
       return true
     }
 
+    // Изрично зададен, но непознат purchaseType НИКОГА не стига до coin
+    // fallback-а: стари сесии (без purchaseType) и изрично 'coin' продължават
+    // по стария път; всичко друго се записва за преглед и не се кредитира.
+    const explicitPurchaseType = (stripeSession.metadata?.purchaseType ?? '').trim()
+    if (explicitPurchaseType !== '' && explicitPurchaseType !== 'coin') {
+      const unknownTypeStatus = settleUnknownPurchaseTypeCheckoutWebhook(stripeSession, event.id, explicitPurchaseType)
+      sendJsonResponse(res, unknownTypeStatus, { ok: unknownTypeStatus === 200 })
+      return true
+    }
+
     if (stripeSession.payment_status === 'paid') {
       const purchaseId = stripeSession.metadata?.purchaseId ?? ''
       const checkoutSessionId = stripeSession.id
@@ -22059,7 +22673,9 @@ async function handleStripeWebhookRequest(
       vipPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
     } else if (stripeSession.metadata?.purchaseType === 'bundle') {
       bundlePurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
-    } else {
+    } else if (stripeSession.metadata?.purchaseType === 'shop_offer') {
+      shopOfferPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
+    } else if (((stripeSession.metadata?.purchaseType ?? '').trim()) === '' || stripeSession.metadata?.purchaseType === 'coin') {
       coinPurchaseStore.markPurchaseCanceledByCheckoutSessionId(stripeSession.id)
     }
   } else if (
@@ -22079,6 +22695,22 @@ async function handleStripeWebhookRequest(
     }
     profileCustomizationStore.markOrderFailedByCheckoutSessionId(stripeSession.id)
     console.log(`[stripe/webhook] profile customization async payment failed session=${stripeSession.id}`)
+  } else if (
+    (event.type === 'checkout.session.async_payment_succeeded' || event.type === 'checkout.session.async_payment_failed')
+    && (event.data.object as Stripe.Checkout.Session).metadata?.purchaseType === 'shop_offer'
+  ) {
+    // Оферти са само с карта (синхронно потвърждение) — тези събития не би
+    // трябвало да идват. Ако все пак дойдат (напр. променена настройка в
+    // Dashboard), успехът минава през СЪЩОТО идемпотентно кредитиране, а
+    // неуспехът маркира покупката 'failed'.
+    const offerSession = event.data.object as Stripe.Checkout.Session
+    if (event.type === 'checkout.session.async_payment_succeeded') {
+      const offerAsyncStatus = await settleShopOfferCheckoutWebhook(stripe, offerSession, event.id)
+      sendJsonResponse(res, offerAsyncStatus, { ok: offerAsyncStatus === 200 })
+      return true
+    }
+    shopOfferPurchaseStore.markPurchaseFailedByCheckoutSessionId(offerSession.id)
+    console.log(`[stripe/webhook] shop offer async payment failed session=${offerSession.id}`)
   } else if (
     (event.type as string) === 'refund.failed'
     || (event.type as string) === 'refund.updated'
@@ -22100,6 +22732,117 @@ async function handleStripeWebhookRequest(
 
   sendJsonResponse(res, webhookRetryRequested ? 500 : 200, { ok: !webhookRetryRequested })
   return true
+}
+
+// ─── „Празнични оферти“: webhook ───────────────────────────────────────────
+
+// checkout.session.completed / async_payment_succeeded за
+// purchaseType='shop_offer'. НЕ зависи от SHOP_PROMOTIONS_ENABLED: изключването
+// на функцията спира показването/започването на нови покупки, но вече
+// започнато плащане се кредитира, историята се пази, а повторен webhook е
+// идемпотентен. Сумата, валутата и наградата идват САМО от ledger snapshot-а —
+// metadata е pointer. Връща HTTP статуса (500 само при временна грешка или
+// неуспешен запис на проблем → Stripe опитва отново; вторият опит вижда
+// alreadyCredited, без повторен кредит).
+async function settleShopOfferCheckoutWebhook(
+  stripe: Stripe,
+  stripeSession: Stripe.Checkout.Session,
+  stripeEventId: string,
+): Promise<200 | 500> {
+  const purchaseId = stripeSession.metadata?.purchaseId ?? ''
+  const checkoutSessionId = stripeSession.id
+
+  const result = runFulfillment(() => shopOfferPurchaseStore.fulfillPaidPurchase({
+    checkoutSessionId,
+    purchaseId,
+    stripePaymentStatus: stripeSession.payment_status,
+    stripeCurrency: (stripeSession.currency ?? '').toUpperCase(),
+    stripeAmountTotalCents: stripeSession.amount_total ?? -1,
+    metadataProfileId: stripeSession.metadata?.profileId?.trim() ?? '',
+  }))
+
+  if (!result.ok) {
+    console.error(
+      `[stripe/webhook] Offer fulfillPaidPurchase failed session=${checkoutSessionId} purchaseId=${purchaseId} message=${result.message}`,
+    )
+    return reportUncreditedPaidCheckout('offer', stripeSession, stripeEventId, result)
+  }
+
+  if (result.alreadyCredited) {
+    console.log(`[stripe/webhook] Offer already credited session=${checkoutSessionId} purchaseId=${purchaseId}`)
+  } else {
+    console.log(
+      `[stripe/webhook] Offer fulfilled purchaseId=${result.purchase.purchaseId} offerId=${result.purchase.offerId} coins=${result.purchase.yellowCoinsAmount} vipDays=${result.purchase.vipDays} newActiveUntil=${result.newActiveUntil}`,
+    )
+  }
+
+  // Кампаниите за покупки (recordPurchaseForCampaign) НЕ се викат за оферти:
+  // те са отделен търговски канал и не са „пакет“ от каталога на кампаниите.
+  const httpStatus: 200 | 500 = settleCreditedWebhookCheckout(checkoutSessionId) ? 200 : 500
+
+  // Payment-method enrichment — display-only, никога не влияе на кредита.
+  const fulfilledPurchaseId = result.purchase.purchaseId
+  const paymentIntentId = typeof stripeSession.payment_intent === 'string'
+    ? stripeSession.payment_intent
+    : (stripeSession.payment_intent as { id?: string } | null)?.id ?? null
+
+  if (paymentIntentId && shopOfferPurchaseStore.needsPaymentMethodSnapshot(fulfilledPurchaseId)) {
+    try {
+      const paymentIntent = await trackHttpWait('io', stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] }))
+      let charge: Stripe.Charge | null = null
+      if (paymentIntent.latest_charge && typeof paymentIntent.latest_charge === 'object') {
+        charge = paymentIntent.latest_charge as Stripe.Charge
+      } else if (paymentIntent.latest_charge && typeof paymentIntent.latest_charge === 'string') {
+        charge = await trackHttpWait('io', stripe.charges.retrieve(paymentIntent.latest_charge))
+      }
+      const details = charge?.payment_method_details ?? null
+      shopOfferPurchaseStore.updatePaymentMethodSnapshot(fulfilledPurchaseId, {
+        stripePaymentIntentId: paymentIntentId,
+        stripeChargeId: charge?.id ?? null,
+        paymentMethodType: details?.type ?? null,
+        walletType: details?.card?.wallet?.type ?? null,
+        cardBrand: details?.card?.brand ?? null,
+        cardLast4: details?.card?.last4 ?? null,
+        cardCountry: details?.card?.country ?? null,
+      })
+    } catch (enrichErr) {
+      console.warn(
+        `[stripe/webhook] Offer payment method enrichment failed purchaseId=${fulfilledPurchaseId}:`,
+        enrichErr instanceof Error ? enrichErr.message : String(enrichErr),
+      )
+    }
+  }
+
+  return httpStatus
+}
+
+// Изрично зададен, но непознат metadata.purchaseType (напр. сесия от по-нова
+// версия на сървъра след връщане към стара). НИКОГА не се третира като
+// жълтици и не се кредитира. Потвърдено плащане → устойчив запис в
+// payment_review_issues (purchase_type='unknown') и 200; неуспешен запис → 500
+// (Stripe опитва отново). Неплатено събитие → само лог.
+function settleUnknownPurchaseTypeCheckoutWebhook(
+  stripeSession: Stripe.Checkout.Session,
+  stripeEventId: string,
+  explicitPurchaseType: string,
+): 200 | 500 {
+  console.error(
+    `[stripe/webhook] unknown purchaseType="${explicitPurchaseType.slice(0, 64)}" session=${stripeSession.id} paymentStatus=${stripeSession.payment_status} — not credited`,
+  )
+
+  if (stripeSession.payment_status !== 'paid') {
+    return 200
+  }
+
+  const failure: PurchaseFulfillmentFailure = {
+    ok: false,
+    reason: 'not_creditable',
+    purchaseId: stripeSession.metadata?.purchaseId?.trim() || null,
+    payerProfileId: stripeSession.metadata?.profileId?.trim() || null,
+    message: `Непознат purchaseType "${explicitPurchaseType.slice(0, 64)}" — плащането не е кредитирано автоматично; необходим е ръчен преглед.`,
+  }
+
+  return reportUncreditedPaidCheckout('unknown', stripeSession, stripeEventId, failure)
 }
 
 // ─── Персонализация на профила: webhook ────────────────────────────────────
@@ -22411,8 +23154,31 @@ async function handleAdminSettingsRequest(
       nextSvaraPublicAccessEnabled = body.svaraPublicAccessEnabled
     }
 
+    // „VIP ограничения за общуване“: превключвател (boolean) + незадължителна дата на автоматично възстановяване
+    // (UTC ISO или null). Двойка — датата без превключвателя се отказва; store-ът валидира срока (бъдеще, ≤365 дни).
+    let nextVipCommunicationRestrictionsEnabled: boolean | undefined
+    let nextVipCommunicationRestoreAt: string | null | undefined
+    if ('vipCommunicationRestrictionsEnabled' in body) {
+      if (typeof body.vipCommunicationRestrictionsEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "vipCommunicationRestrictionsEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextVipCommunicationRestrictionsEnabled = body.vipCommunicationRestrictionsEnabled
+    }
+    if ('vipCommunicationRestoreAt' in body) {
+      const rawRestoreAt = body.vipCommunicationRestoreAt
+      if (rawRestoreAt !== null && typeof rawRestoreAt !== 'string') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "vipCommunicationRestoreAt" трябва да е дата (UTC ISO) или null.' })
+        return true
+      }
+      nextVipCommunicationRestoreAt = rawRestoreAt
+    }
+
     const previousAntiBadLuckConfig = antiBadLuckRuntimeConfig
+    const previousVipCommunicationPolicy = adminSettingsStore.getVipCommunicationPolicy()
     const result = adminSettingsStore.updateSettings({
+      vipCommunicationRestrictionsEnabled: nextVipCommunicationRestrictionsEnabled,
+      vipCommunicationRestoreAt: nextVipCommunicationRestoreAt,
       svaraPublicAccessEnabled: nextSvaraPublicAccessEnabled,
       svaraBotStrategy: nextSvaraBotStrategy,
       svaraBotRulesEnabled: nextSvaraBotRulesEnabled,
@@ -22445,6 +23211,16 @@ async function handleAdminSettingsRequest(
       // Етап 6Б6Б: възстановен достъп → актуалното състояние към абонатите, получили го
       // току-що (без привилегирована роля). Изключване → нищо (доставките спират сами).
       if (svaraPublicAccessEnabled) svaraLobby.resyncSubscribers({ gainedByPublicAccess: true })
+    }
+
+    if (nextVipCommunicationRestrictionsEnabled !== undefined) {
+      // Административният лог (формат като останалите настройки): кой и какво промени — стойността ПРЕди/СЛЕД.
+      const nextVipCommunicationPolicy = adminSettingsStore.getVipCommunicationPolicy()
+      console.log(
+        `[vip-communication] admin profile=${session.profile.profileId} set restrictions ${previousVipCommunicationPolicy.restrictionsEnabled ? 'ON' : 'OFF'} -> ${nextVipCommunicationPolicy.restrictionsEnabled ? 'ON' : 'OFF'} restoreAt=${previousVipCommunicationPolicy.restoreAt ?? 'none'} -> ${nextVipCommunicationPolicy.restoreAt ?? 'none'}`,
+      )
+      // Веднага (не чака 5-секундния watcher): известие към свързаните клиенти и прилагане към гласа.
+      syncVipCommunicationPolicy('admin')
     }
 
     if (nextAntiBadLuckThreshold !== undefined || nextPhysicalShuffleMode !== undefined) {
@@ -23629,7 +24405,7 @@ async function handleProfileCustomizationRequest(
   }
 
   const { successUrl, cancelUrl } = buildProfileCustomizationReturnUrls(process.env)
-  const stripe = new Stripe(stripeSecretKey)
+  const stripe = createStripeClient(stripeSecretKey)
   // obtainBuyCheckoutSession работи с { purchaseId, providerCheckoutSessionId } —
   // тук "покупката" е цялата поръчка (една сесия за всички редове).
   const asCheckoutTarget = (order: ProfileCustomizationOrderSnapshot) => ({ purchaseId: order.orderId, providerCheckoutSessionId: order.providerCheckoutSessionId, order })
@@ -26035,6 +26811,7 @@ async function handleAdminStatsRequest(
     coinPurchaseStore.getAdminPaymentStats(),
     vipPurchaseStore.getAdminPaymentStats(),
     bundlePurchaseStore.getAdminPaymentStats(),
+    shopOfferPurchaseStore.getAdminPaymentStats(),
     profileCustomizationStore.getAdminPaymentStats(),
   )
 
@@ -26355,6 +27132,13 @@ async function handleAdminPaymentsListRequest(
     .sort((a, b) => (Date.parse(b.creditedAt ?? '') || 0) - (Date.parse(a.creditedAt ?? '') || 0))
     .slice(0, topNFetchLimit)
 
+  // Банер оферти („Празнични оферти“): whole-period + post-hoc top-N (както VIP/bundle).
+  const offerRowsForPeriod = shopOfferPurchaseStore.getAdminPaymentListByPeriod({ period })
+  const offerTopN = offerRowsForPeriod
+    .slice()
+    .sort((a, b) => (Date.parse(b.creditedAt ?? '') || 0) - (Date.parse(a.creditedAt ?? '') || 0))
+    .slice(0, topNFetchLimit)
+
   // Персонализация: ЕДНА Stripe поръчка (1..4 екстри) = ЕДИН ред с общата
   // платена сума. Безплатните admin предоставяния не са тук (отделна
   // таблица). Оборотът е НЕТЕН: възстановената сума не се отчита като приход.
@@ -26363,7 +27147,7 @@ async function handleAdminPaymentsListRequest(
     .slice(0, topNFetchLimit)
     .map(({ netCents: _netCents, ...row }) => row)
 
-  const combinedRows: AdminPaymentListRow[] = [...coinTopN.rows, ...vipTopN, ...bundleTopN, ...customizationTopN].sort((a, b) => {
+  const combinedRows: AdminPaymentListRow[] = [...coinTopN.rows, ...vipTopN, ...bundleTopN, ...offerTopN, ...customizationTopN].sort((a, b) => {
     const aTime = a.creditedAt ? Date.parse(a.creditedAt) : 0
     const bTime = b.creditedAt ? Date.parse(b.creditedAt) : 0
     if (bTime !== aTime) return bTime - aTime
@@ -26376,13 +27160,16 @@ async function handleAdminPaymentsListRequest(
   // period count от summary заявката вътре в coinPurchaseStore, независимо
   // от LIMIT-а подаден тук; vipRowsForPeriod/bundleRowsForPeriod са пълните
   // period набори за съответния source).
-  const total = coinTopN.total + vipRowsForPeriod.length + bundleRowsForPeriod.length + customizationRowsForPeriod.length
+  const total = coinTopN.total + vipRowsForPeriod.length + bundleRowsForPeriod.length + offerRowsForPeriod.length + customizationRowsForPeriod.length
   const combinedTotalsByCurrency: Record<string, number> = { ...coinTopN.totalsByCurrency }
   for (const vipRow of vipRowsForPeriod) {
     combinedTotalsByCurrency[vipRow.currency] = (combinedTotalsByCurrency[vipRow.currency] ?? 0) + vipRow.priceCents
   }
   for (const bundleRow of bundleRowsForPeriod) {
     combinedTotalsByCurrency[bundleRow.currency] = (combinedTotalsByCurrency[bundleRow.currency] ?? 0) + bundleRow.priceCents
+  }
+  for (const offerRow of offerRowsForPeriod) {
+    combinedTotalsByCurrency[offerRow.currency] = (combinedTotalsByCurrency[offerRow.currency] ?? 0) + offerRow.priceCents
   }
   for (const customizationRow of customizationRowsForPeriod) {
     combinedTotalsByCurrency[customizationRow.currency] = (combinedTotalsByCurrency[customizationRow.currency] ?? 0) + customizationRow.netCents
@@ -26471,6 +27258,7 @@ async function handleAdminPaymentDetailRequest(
     coinPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     vipPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     bundlePurchaseStore.getAdminPaymentDetail(purchaseId) ??
+    shopOfferPurchaseStore.getAdminPaymentDetail(purchaseId) ??
     (customizationDetail !== null ? (({ netCents: _netCents, ...row }) => row)(customizationDetail) : null)
   if (!detail) {
     sendJsonResponse(res, 404, { ok: false, message: 'Плащането не е намерено.' })
@@ -27717,6 +28505,34 @@ const handleBelotLagRequest = createBelotLagHttpHandler({
   write: (line) => console.log(line),
 })
 
+// net-recovery S1Φ — netFlags (контролирана активация на новите reconnect механизми,
+// A§10) и телеметрия на тихите възстановявания (A§11.3). Без база; всички флагове по
+// подразбиране са 0. Файл: database/diagnostics/net-flags.json (виж diagnostics/netFlags.ts).
+function broadcastNetFlags(state: NetFlagsState): void {
+  const message = { type: 'net_flags' as const, rev: state.rev, flags: state.flags }
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.status !== 'connected') continue
+    safeSendToConnection(conn.id, message)
+  }
+}
+const netFlagsDirectory = getNetFlagsDirectory()
+const netFlags = createNetFlagsService({
+  dir: netFlagsDirectory,
+  write: (line) => console.log(line),
+  onChange: broadcastNetFlags,
+})
+const handleNetDiagRequest = createNetDiagHttpHandler({
+  isEnabled: createNetDiagSwitch({
+    offFile: getNetDiagOffFile(netFlagsDirectory),
+    getTelemetryPercent: () => netFlags.getFlag('telemetry'),
+  }),
+  isAllowedOrigin: (req) => isAllowedVisitorRequestOrigin(req),
+  readJsonBody: (req, maxBytes) => readJsonRequestBody(req, maxBytes),
+  // Телеметрията не вярва на първия запис на X-Forwarded-For (подаден от клиента) — виж getNetDiagClientKey.
+  getClientKey: (req) => getNetDiagClientKey(req),
+  write: (line) => console.log(line),
+})
+
 async function handleHttpRequest(
   req: IncomingMessage,
   res: ServerResponse,
@@ -27745,6 +28561,10 @@ async function handleHttpRequest(
   activityCounters.incrementHttpCategory(classifyHttpRequestPath(requestUrl.pathname))
 
   if (requestUrl.pathname.startsWith(BELOT_LAG_API_BASE_PATH) && await handleBelotLagRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (requestUrl.pathname.startsWith(NET_DIAG_API_BASE_PATH) && await handleNetDiagRequest(req, res, requestUrl.pathname)) {
     return
   }
 
@@ -27979,6 +28799,14 @@ async function handleHttpRequest(
     return
   }
 
+  if (await handleShopOfferPurchasesRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (await handleShopOfferCheckoutRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
   if (await handleShopBundleHidePurchaseRequest(req, res, requestUrl.pathname)) {
     return
   }
@@ -28209,6 +29037,10 @@ async function handleHttpRequest(
   }
 
   if (await handleProfileCustomizationRequest(req, res, requestUrl)) {
+    return
+  }
+
+  if (await handleShopPromotionsRequest(req, res, requestUrl.pathname, requestUrl)) {
     return
   }
 
@@ -28606,6 +29438,7 @@ function handleWsConnectionAuthenticated(
     authenticated: connection.sessionId !== null,
   }))
 
+  const connectedNetFlags = netFlags.getState()
   sendJsonMessage(socket, {
     type: 'connected',
     clientId: connection.id,
@@ -28620,7 +29453,12 @@ function handleWsConnectionAuthenticated(
     lagDiagnostics: isBelotLagDiagnosticsEnabled(),
     // Етап 6Б6Б: абонамент само за брояча на чакащите маси в „Свара“.
     svaraWaitingTablesCount: true,
+    // net-recovery S1Φ: състоянието на netFlags; липсва, когато няма нищо включено (rev 0) —
+    // клиентът го чете като „всичко изключено“ (A§10.2).
+    ...(connectedNetFlags.rev > 0 ? { netFlags: { rev: connectedNetFlags.rev, flags: connectedNetFlags.flags } } : {}),
   })
+  // Само ако наблюдението на директорията не е налично: лениво препрочитане (≤1 на 30 s, без таймер).
+  netFlags.noteConnected()
 
   // Фаза 10 — bootstrap flush на всяко ново connection (login/reconnect/
   // restart), УМИШЛЕНО извън profileId!==null guard-а по-долу: Белот
@@ -28645,6 +29483,15 @@ function handleWsConnectionAuthenticated(
       if (!sendSessionInGameIfNeeded(connection.id, connection.profileId)) {
         displaceProfileConnections(connection.profileId, connection.id)
         svaraLobby.reconnect(connection.id)
+      }
+
+      // „Празнични оферти“: банер оферта, която е стартирала/приключила, докато връзката е била
+      // прекъсната, се синхронизира със САМОТО свързване (по WS, без HTTP от клиента). Без активни оферти
+      // съобщението е константно и не чете базата; иначе е едно четене „кога е показана“ на профил.
+      try {
+        sendJsonMessage(socket, { type: 'shop_banner_offers', ...shopPromotionService.getBannerOffersPush(connection.profileId, authSession !== null && isFullAdminSession(authSession)) })
+      } catch (error) {
+        console.error('[shop-banner-offers] bootstrap push failed', error)
       }
 
       const pendingFriendships = friendshipStore.listForProfile(connection.profileId)
@@ -29520,6 +30367,9 @@ function handleWsConnectionAuthenticated(
           })
           return
         }
+
+        // Мястото не е било под бот: същата стая → без удължаване на хода, запис и излишен snapshot.
+        if (result.room === room) return
 
         // Етап 9Д.4Б: строг commit — контролът се връща едва след трайния запис.
         commitDirectRoomAction({
@@ -31235,7 +32085,8 @@ function handleWsConnectionAuthenticated(
 
       if (message.type === 'request_ludo_rooms_list') {
         const latestConnection = getConnectionById(serverState, connection.id)
-        if (latestConnection?.profileId) {
+        // Изместена връзка не пренасочва членството в стаята към себе си (списъкът е само за четене).
+        if (latestConnection?.profileId && latestConnection.status === 'connected') {
           const room = ludoRoomsStore.reconnectMember(connection.id, latestConnection.profileId)
           if (room) safeSendToConnection(connection.id, ludoRoomUpdatedMessageFor(room, latestConnection.profileId))
         }
@@ -31252,6 +32103,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (status 'disconnected') не създава стая (виж ludo_game_state_request).
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31328,6 +32181,8 @@ function handleWsConnectionAuthenticated(
         // Огледално на create_ludo_room по-горе — преди тази поправка тук
         // липсваше и active-room, и cross-game проверка (виж audit бележките
         // в тикета за cross-game commitment guard-а).
+        // Изместена връзка (status 'disconnected') не сяда в стая.
+        if (latestConnection.status !== 'connected') return
         if (sendSessionInGameIfNeeded(connection.id, latestConnection.profileId)) return
         if (sendCrossGameCommitmentBlockedIfNeeded(connection.id, findActiveBelotCommitment(latestConnection.profileId))) return
         if (ludoMatchRuntime.requestState(latestConnection.profileId)) {
@@ -31362,6 +32217,8 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'leave_ludo_room') {
+        // Изместена връзка не напуска стаята (членството е на актуалната връзка след reconnectMember).
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const room = ludoRoomsStore.getRoomByConnectionId(connection.id)
         // Етап 9Д.3Б: стартът е с неясен резултат (възможно удържан вход) —
         // участниците не могат да напуснат, докато не се провери базата.
@@ -31376,12 +32233,15 @@ function handleWsConnectionAuthenticated(
       }
 
       if (message.type === 'kick_from_ludo_room') {
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.kickMember(connection.id, message.profileId)
         if (!result.ok) safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
         return
       }
 
       if (message.type === 'start_ludo_room') {
+        // Изместена връзка не стартира мач и не предизвиква удържане на залози.
+        if (getConnectionById(serverState, connection.id)?.status !== 'connected') return
         const result = ludoRoomsStore.startRoom(connection.id)
         if (!result.ok) {
           safeSendToConnection(connection.id, { type: 'error', message: result.message, code: result.code })
@@ -31394,9 +32254,15 @@ function handleWsConnectionAuthenticated(
       if (message.type === 'ludo_game_state_request') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) return
+        // Изместена връзка (displaceProfileConnections → status 'disconnected'): `ws` предава
+        // входящи съобщения и докато затварянето тече — тя не бива да пренасочва мача към себе си.
+        if (latestConnection.status !== 'connected') return
         logLudoDiagnosticEvent('ludo_state_request_received', { profileId: latestConnection.profileId })
+        // Net-recovery 1А-1: връзката на играча ПРЕДИ reconnect() (само четене) — за [ludo-link] reconnect.
+        const linkBeforeReconnect = readLudoPlayerLinkState(ludoMatchRuntime, latestConnection.profileId)
         const snapshot = ludoMatchRuntime.reconnect(latestConnection.profileId, connection.id)
         if (snapshot) {
+          ludoLifecycleDiagnostics.link(decideLudoReconnectLink(linkBeforeReconnect, connection.id, latestConnection.profileId))
           safeSendToConnection(connection.id, {
             type: 'ludo_game_state',
             snapshot: toLudoGameProtocolSnapshot(snapshot),
@@ -31428,13 +32294,72 @@ function handleWsConnectionAuthenticated(
         return
       }
 
+      // B3 (net-recovery S1Б; A§8.2) — САМО четене: един map lookup в runtime-а + най-много една заявка по първичен
+      // ключ в ludo_room_matches. Не вика reconnect()/disconnect()/leave(), не пипа profileToMatch, таймери, ledger,
+      // статистика. Еднакъв `unknown` за липсващ мач / липса на профил / не-участник / лимит / грешка в БД.
+      if (message.type === 'ludo_match_status_request') {
+        const statusReply = (state: LudoMatchStatusState, extra: { winnerProfileId?: string | null; finishedAt?: number | null } = {}): void => {
+          safeSendToConnection(connection.id, { type: 'ludo_match_status', matchId: message.matchId, state, ...extra })
+        }
+        try {
+          if (!ludoMatchStatusLimiter.tryTake(connection.id)) {
+            statusReply('unknown')
+            return
+          }
+          const profileId = getConnectionById(serverState, connection.id)?.profileId ?? null
+          if (profileId === null) {
+            statusReply('unknown')
+            return
+          }
+          let record: LudoMatchStatusRecordView | null | 'error'
+          try {
+            const stored = ludoRoomMatchStore.getMatch(message.matchId)
+            const finishedAtMs = stored?.finishedAt != null ? Date.parse(dbDateToUtc(stored.finishedAt)) : null
+            record = stored === null ? null : {
+              status: stored.status,
+              players: stored.players.map((player) => ({ profileId: player.profileId, color: player.color })),
+              winnerProfileId: stored.winnerProfileId,
+              finishedAtMs: finishedAtMs !== null && Number.isFinite(finishedAtMs) ? finishedAtMs : null,
+            }
+          } catch {
+            record = 'error'
+          }
+          const liveMatch = ludoMatchRuntime.getMatch(message.matchId)
+          const result = resolveLudoMatchStatus({
+            profileId,
+            runtime: liveMatch === undefined ? null : {
+              status: liveMatch.state.status,
+              leftColors: liveMatch.state.leftColors,
+              winnerColor: liveMatch.state.winnerColor,
+            },
+            record,
+          })
+          statusReply(result.state, result.state === 'ended' ? { winnerProfileId: result.winnerProfileId ?? null, finishedAt: result.finishedAt ?? null } : {})
+        } catch {
+          statusReply('unknown')
+        }
+        return
+      }
+
       if (message.type === 'leave_ludo_match') {
         const latestConnection = getConnectionById(serverState, connection.id)
         if (!latestConnection?.profileId) {
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не може да подаде изричен изход (отказ от мача).
+        if (latestConnection.status !== 'connected') return
+        // Net-recovery 1А-1: състоянието ПРЕДИ leave() (само четене, сървърно) + диагностичният
+        // source от клиента. source никога не влияе на leave() — подава се само на логера.
+        const leavePreState = readLudoLeavePreState(ludoMatchRuntime.getMatch(message.matchId), latestConnection.profileId)
         const result = ludoMatchRuntime.leave(message.matchId, latestConnection.profileId)
+        ludoLifecycleDiagnostics.leave({
+          matchId: message.matchId,
+          profileId: latestConnection.profileId,
+          source: message.source ?? 'unknown_legacy',
+          pre: leavePreState,
+          result: classifyLudoLeaveResult(result, leavePreState),
+        })
         if (!result.ok) {
           if (result.code === 'ludo_match_not_found') {
             safeSendToConnection(connection.id, { type: 'ludo_match_left', matchId: message.matchId })
@@ -31453,6 +32378,8 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, { type: 'error', code: 'ludo_match_not_participant', message: 'Трябва да влезеш в профила си.' })
           return
         }
+        // Изместена връзка (виж ludo_game_state_request): не изпълнява игрови действия.
+        if (latestConnection.status !== 'connected') return
         // Diagnostic "received" + before-state snapshot — само за roll/move
         // (виж task spec §2, reclaim не е поискан). getMatch() е read-only,
         // не мутира нищо (виж ludoMatchRuntime.ts) — четем ПРЕДИ action-а,
@@ -32750,6 +33677,30 @@ function handleWsConnectionAuthenticated(
         return
       }
 
+      if (message.type === 'request_shop_banner_offers') {
+        // „Празнични оферти“: еднократно запитване от клиента (изтекъл часов интервал / връщане от игра / преден план).
+        // Само четене + един отговор до ТАЗИ връзка; най-много едно на 15 s на връзка (против залпове при синхронни
+        // таймери); без нови таймери на сървъра. Допустимостта (честота, редуване, игра) е изцяло тук.
+        const requester = getConnectionById(serverState, connection.id)
+        if (requester?.profileId == null) return
+        const nowMs = Date.now()
+        if (nowMs - (shopBannerRequestLastAtByConnection.get(connection.id) ?? 0) < SHOP_BANNER_REQUEST_MIN_INTERVAL_MS) return
+        shopBannerRequestLastAtByConnection.set(connection.id, nowMs)
+        try {
+          const requesterSession = authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie))
+          safeSendToConnection(connection.id, {
+            type: 'shop_banner_offers',
+            ...shopPromotionService.getBannerOffersPush(
+              requester.profileId,
+              requesterSession !== null && isFullAdminSession(requesterSession),
+            ),
+          })
+        } catch (error) {
+          console.error('[shop-banner-offers] request failed', error)
+        }
+        return
+      }
+
       if (message.type === 'request_pending_ad_campaigns') {
         // Реален Lobby entry (Checkpoint B) — ре-заявяваме DB fresh (не
         // кеш), за да хванем delete/dismiss, случили се докато профилът е
@@ -33029,7 +33980,7 @@ function handleWsConnectionAuthenticated(
         // и send-а, клиентът получава 'vip_required' тук и re-fetch-ва
         // canonical статус (виж controller-а, т.5 от корекциите). Снимка е
         // писане, значи СЪЩИЯТ VIP guard важи за нея (Attachment брифа т.3).
-        if (!vipStore.getStatus(latestConnection.profileId).isActive) {
+        if (!canWriteInTopicsSection(latestConnection.profileId)) {
           sendTopicMessageError('vip_required', 'Писането в „Теми“ изисква активен VIP.')
           return
         }
@@ -33238,7 +34189,7 @@ function handleWsConnectionAuthenticated(
         // брифа: "Reply е писане в Topics" → "Server-side VIP guard е
         // задължителен и остава security boundary"). Снимка към reply е
         // писане, значи СЪЩИЯТ guard важи (Attachment брифа т.3).
-        if (!vipStore.getStatus(senderProfileId).isActive) {
+        if (!canWriteInTopicsSection(senderProfileId)) {
           sendTopicReplyError('vip_required', 'Писането в „Теми“ изисква активен VIP.')
           return
         }
@@ -33518,6 +34469,8 @@ function handleWsConnectionAuthenticated(
         // guard като send_topic_message/send_topic_reply (виж CLAUDE.md /
         // Топикс брифовете) — server е source of truth, "+" клик на клиента е
         // само UX, не security boundary.
+        // Създаването на нова тема остава ВИНАГИ VIP привилегия (дори при изключени „VIP ограничения за общуване“):
+        // интерфейсът не го ползва — публикациите се правят през полето за писане (send_topic_message/send_topic_reply).
         if (!vipStore.getStatus(creatorProfileId).isActive) {
           sendTopicCreateError('vip_required', 'Създаването на теми изисква активен VIP.')
           return
@@ -33654,10 +34607,12 @@ function handleWsConnectionAuthenticated(
 
     guestIdByConnection.delete(connection.id)
     coPlayAccountIdByConnection.delete(connection.id)
+    shopBannerRequestLastAtByConnection.delete(connection.id)
     lobbyChatSubscriberConnectionIds.delete(connection.id)
     adCampaignManagementSubscriberConnectionIds.delete(connection.id)
     topicsDirectorySubscriberConnectionIds.delete(connection.id)
     tournamentMatchesViewerRegistry.unsubscribe(connection.id)
+    ludoMatchStatusLimiter.forget(connection.id)
 
     const disconnectedTopicId = topicMessageSubscriberTopicIdByConnectionId.get(connection.id)
     if (disconnectedTopicId !== undefined) {
@@ -33691,7 +34646,23 @@ function handleWsConnectionAuthenticated(
       removeConnectionFromMatchmaking(connection.id)
       privateRoomsStore.removeConnection(connection.id)
       ludoRoomsStore.removeConnection(connection.id)
-      if (connection.profileId) ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+      if (connection.profileId) {
+        // Изместена връзка (status 'disconnected' от displaceProfileConnections), чийто профил вече
+        // има жива нова връзка: мястото принадлежи на новата — затварянето на старата не го дава на бот.
+        // Проверката за друга връзка тече само за вече-изместени връзки (без O(n) обхождане при масово затваряне).
+        const supersededByLiveConnectionId = preDisconnectConnection?.status === 'disconnected'
+          ? Object.values(serverState.connections).find((candidate) =>
+              candidate.id !== connection.id && candidate.profileId === connection.profileId && candidate.status === 'connected')?.id ?? null
+          : null
+        if (supersededByLiveConnectionId !== null) {
+          ludoMatchRuntime.reconnect(connection.profileId, supersededByLiveConnectionId)
+        } else {
+          // Net-recovery 1А-1: състоянието ПРЕДИ disconnect() (само четене) → [ludo-link] disconnect/ignored_stale.
+          const linkBeforeDisconnect = readLudoPlayerLinkState(ludoMatchRuntime, connection.profileId)
+          ludoMatchRuntime.disconnect(connection.profileId, connection.id)
+          ludoLifecycleDiagnostics.link(decideLudoDisconnectLink(linkBeforeDisconnect, connection.id, connection.profileId))
+        }
+      }
 
       // Финален close: участникът в стаята -> disconnected + O(1) премахване
       // на записа от serverState.connections на място (виж
@@ -34762,6 +35733,9 @@ function closeActiveRoomSnapshotStore(): boolean {
   closeStore('coinPackageStore', () => coinPackageStore.close())
   closeStore('coinPurchaseStore', () => coinPurchaseStore.close())
   closeStore('paymentReviewIssueStore', () => paymentReviewIssueStore.close())
+  closeStore('shopOfferPurchaseStore', () => shopOfferPurchaseStore.close())
+  closeStore('shopPromotionService', () => shopPromotionService.dispose())
+  closeStore('shopPromotionStore', () => shopPromotionStore.close())
   closeStore('paidGiftNotificationStore', () => paidGiftNotificationStore.close())
   closeStore('dailyRewardsStore', () => dailyRewardsStore.close())
   closeStore('adCampaignsStore', () => adCampaignsStore.close())
@@ -34800,6 +35774,7 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
     let exitCode = 0
     isServerShuttingDown = true
     svaraLobby.shutdown()
+    netFlags.stop()
 
     try {
       wsServer.close((error) => {
@@ -34945,6 +35920,15 @@ setInterval(() => {
     console.error('[spectator-vip] revalidate failed', error instanceof Error ? error.message : String(error))
   }
 }, SPECTATOR_VIP_REVALIDATE_INTERVAL_MS).unref()
+// „VIP ограничения за общуване“: автоматичното възстановяване (и промяна от друга инстанция) се засича на 5 s; самото
+// решение за писане/говорене се изчислява при всяко четене, затова закъснението засяга само известията и спирането
+// на микрофоните на вече говорещите.
+const VIP_COMMUNICATION_POLICY_WATCH_INTERVAL_MS = 5_000
+setInterval(() => {
+  try { syncVipCommunicationPolicy('watcher') } catch (error) {
+    console.error('[vip-communication] watcher failed', error instanceof Error ? error.message : String(error))
+  }
+}, VIP_COMMUNICATION_POLICY_WATCH_INTERVAL_MS).unref()
 // "Визия на Белот" — изчиства неизползвани файлове ПРЕДИ първата заявка
 // (никакъв паралелен upload не може да е започнал).
 try {
@@ -34953,7 +35937,14 @@ try {
 } catch (error) {
   console.error('[belot-visual] startup prune failed:', error)
 }
+// net-recovery S1Φ: първото четене на netFlags — преди първата връзка (грешка/липса = всичко 0).
+try {
+  await netFlags.start()
+} catch (error) {
+  console.error('[net-flags] start failed:', error instanceof Error ? error.message : String(error))
+}
 startupTimeline.measure('httpServer.listen', () => httpServer.listen(PORT, HOST, () => {
+  startupTimeline.markListening()
   console.log(`[http] Belot V2 server is running at http://${HOST}:${PORT}`)
   // Етап 4K2 — след възстановяването на Белот/Не се сърди човече/Свара (по-горе).
   reconcileProfileDeletionRequestsWithGameCommitments('startup')

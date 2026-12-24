@@ -1,3 +1,11 @@
+import { catalogLockedFailure, isCatalogLockedError } from '../shopPromotions/catalogLock.js'
+import {
+  VIP_COMMUNICATION_RESTORE_AT_KEY,
+  VIP_COMMUNICATION_RESTRICTIONS_ENABLED_KEY,
+  resolveVipCommunicationPolicy,
+  validateVipCommunicationRestoreAt,
+  type VipCommunicationPolicy,
+} from '../core/vipCommunicationPolicy.js'
 import {
   SERVER_ANTI_BAD_LUCK_DEFAULT_THRESHOLD,
   isServerAntiBadLuckThreshold,
@@ -115,6 +123,15 @@ export type AdminSettingsSnapshot = {
    * по подразбиране е изключено; промяната засяга само новостартиращите мачове.
    */
   svaraBotRulesEnabled: boolean
+  /**
+   * „VIP ограничения за общуване“ — EФЕКТИВНАТА стойност (виж core/vipCommunicationPolicy.ts), default true
+   * (ограниченията действат). false = всички регистрирани без VIP пишат в Лафче/Теми и говорят в гласови маси;
+   * създаването на гласова маса, „Гледай“ и останалите VIP привилегии не се променят. Липсващ/невалиден ред → true.
+   * Изтекла дата за автоматично възстановяване също дава true (изчислява се при четене — без таймер и без запис).
+   */
+  vipCommunicationRestrictionsEnabled: boolean
+  /** UTC ISO на автоматичното възстановяване (само при изключени ограничения и валидна бъдеща дата); иначе null. */
+  vipCommunicationRestoreAt: string | null
 }
 
 /**
@@ -139,7 +156,13 @@ export type AdminSettingsStore = {
   getAntiBadLuckRuntimeConfig: () => ServerAntiBadLuckConfig
   updateSettings: (
     input: Partial<AdminSettingsSnapshot>,
+    options?: { nowMs?: number },
   ) => { ok: true; settings: AdminSettingsSnapshot } | { ok: false; message: string }
+  /**
+   * Ефективната политика „VIP ограничения за общуване“ в момента `nowMs` (по подразбиране — часовникът).
+   * Евтино четене на два реда по ключ (без кеш → верен и между инстанции); липсващ/невалиден ред → ограниченията действат.
+   */
+  getVipCommunicationPolicy: (nowMs?: number) => VipCommunicationPolicy
   /**
    * Persistent cutoff за "Публикации от Pika.bg" — seq на последното
    * съобщение от СТАРИЯ общ Live Chat в момента на cutover-а (seed-нато
@@ -210,6 +233,9 @@ const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   svaraBotStrategy: 'aggressive',
   // Само точно '1' включва новите правила (fail-closed).
   svaraBotRulesEnabled: false,
+  // Липсващ ред или невалидна стойност → ограниченията ДЕЙСТВАТ (само точно '0' ги изключва).
+  vipCommunicationRestrictionsEnabled: true,
+  vipCommunicationRestoreAt: null,
 }
 
 const SETTING_KEYS = {
@@ -229,6 +255,8 @@ const SETTING_KEYS = {
   svaraPublicAccessEnabled: 'svara_public_access_enabled',
   svaraBotStrategy: 'svara_bot_strategy',
   svaraBotRulesEnabled: 'svara_bot_rules_enabled',
+  vipCommunicationRestrictionsEnabled: VIP_COMMUNICATION_RESTRICTIONS_ENABLED_KEY,
+  vipCommunicationRestoreAt: VIP_COMMUNICATION_RESTORE_AT_KEY,
 } as const
 
 export const SVARA_ANTE_INTERVAL_MIN_MINUTES = 1
@@ -369,8 +397,18 @@ export async function createAdminSettingsStore(
       'svara_ante_increase_interval_minutes',
       'svara_public_access_enabled',
       'svara_bot_strategy',
-      'svara_bot_rules_enabled'
+      'svara_bot_rules_enabled',
+      'vip_communication_restrictions_enabled',
+      'vip_communication_restore_at'
     );
+  `)
+
+  // Само двата реда на политиката „VIP ограничения за общуване“ — гореща пътека (всяко писане в Теми и всяко
+  // решение за говорене), затова не се чете целият набор от настройки.
+  const selectVipCommunicationPolicyStatement = database.prepare(`
+    SELECT setting_key, setting_value
+    FROM admin_settings
+    WHERE setting_key IN ('vip_communication_restrictions_enabled', 'vip_communication_restore_at');
   `)
 
   const selectAntiBadLuckRuntimeStatement = database.prepare(`
@@ -453,7 +491,24 @@ export async function createAdminSettingsStore(
       // Само точните три стойности; всичко друго (повреда, ръчна редакция) → агресивна, не тихо различна стратегия.
       svaraBotStrategy: ((value) => (isSvaraBotStrategySetting(value) ? value : DEFAULT_SETTINGS.svaraBotStrategy))(values.get(SETTING_KEYS.svaraBotStrategy)),
       svaraBotRulesEnabled: values.get(SETTING_KEYS.svaraBotRulesEnabled) === '1',
+      ...((policy) => ({ vipCommunicationRestrictionsEnabled: policy.restrictionsEnabled, vipCommunicationRestoreAt: policy.restoreAt }))(
+        resolveVipCommunicationPolicy({
+          enabledRaw: values.get(SETTING_KEYS.vipCommunicationRestrictionsEnabled),
+          restoreAtRaw: values.get(SETTING_KEYS.vipCommunicationRestoreAt),
+          nowMs: Date.now(),
+        }),
+      ),
     }
+  }
+
+  function getVipCommunicationPolicy(nowMs: number = Date.now()): VipCommunicationPolicy {
+    const rows = selectVipCommunicationPolicyStatement.all() as SettingRow[]
+    const values = new Map(rows.map((row) => [row.setting_key, row.setting_value]))
+    return resolveVipCommunicationPolicy({
+      enabledRaw: values.get(SETTING_KEYS.vipCommunicationRestrictionsEnabled),
+      restoreAtRaw: values.get(SETTING_KEYS.vipCommunicationRestoreAt),
+      nowMs,
+    })
   }
 
   function getAntiBadLuckRuntimeConfig(): ServerAntiBadLuckConfig {
@@ -468,6 +523,7 @@ export async function createAdminSettingsStore(
 
   function updateSettings(
     input: Partial<AdminSettingsSnapshot>,
+    options?: { nowMs?: number },
   ): { ok: true; settings: AdminSettingsSnapshot } | { ok: false; message: string } {
     const nextSignupBonus =
       input.signupBonusYellowCoins === undefined
@@ -612,6 +668,30 @@ export async function createAdminSettingsStore(
     if (input.svaraBotStrategy !== undefined && !isSvaraBotStrategySetting(input.svaraBotStrategy)) {
       return { ok: false, message: 'Стратегията на ботовете трябва да е „Предпазлива“, „Нормална“ или „Агресивна“.' }
     }
+    // „VIP ограничения за общуване“: превключвателят и датата са ЕДНА двойка — записват се заедно (една транзакция).
+    // Включване (true) винаги изчиства датата; изключване (false) е със или без дата (без дата = до ръчно включване).
+    let nextVipCommunicationRestoreAtValue: string | undefined
+    if (input.vipCommunicationRestrictionsEnabled !== undefined && typeof input.vipCommunicationRestrictionsEnabled !== 'boolean') {
+      return { ok: false, message: '„VIP ограничения за общуване“ трябва да е включено или изключено.' }
+    }
+    if (input.vipCommunicationRestoreAt !== undefined && input.vipCommunicationRestrictionsEnabled === undefined) {
+      return { ok: false, message: 'Датата за автоматично възстановяване се задава заедно с изключването на ограниченията.' }
+    }
+    if (input.vipCommunicationRestrictionsEnabled !== undefined) {
+      const restoreAtInput = input.vipCommunicationRestoreAt ?? null
+      if (input.vipCommunicationRestrictionsEnabled === true) {
+        if (restoreAtInput !== null) {
+          return { ok: false, message: 'Датата за автоматично възстановяване не се задава при включени ограничения.' }
+        }
+        nextVipCommunicationRestoreAtValue = ''
+      } else if (restoreAtInput === null) {
+        nextVipCommunicationRestoreAtValue = ''
+      } else {
+        const validation = validateVipCommunicationRestoreAt(restoreAtInput, options?.nowMs ?? Date.now())
+        if (!validation.ok) return { ok: false, message: validation.message }
+        nextVipCommunicationRestoreAtValue = validation.restoreAt
+      }
+    }
     if (input.svaraAnteIncreaseIntervalMinutes !== undefined && nextSvaraAnteIntervalMinutes === null) {
       return {
         ok: false,
@@ -710,6 +790,12 @@ export async function createAdminSettingsStore(
         upsertSettingStatement.run(SETTING_KEYS.svaraBotRulesEnabled, input.svaraBotRulesEnabled ? '1' : '0')
       }
 
+      if (input.vipCommunicationRestrictionsEnabled !== undefined && nextVipCommunicationRestoreAtValue !== undefined) {
+        // Флагът и датата — в ЕДНАТА транзакция: никога не се вижда „изключено“ със старата/липсваща дата.
+        upsertSettingStatement.run(SETTING_KEYS.vipCommunicationRestoreAt, nextVipCommunicationRestoreAtValue)
+        upsertSettingStatement.run(SETTING_KEYS.vipCommunicationRestrictionsEnabled, input.vipCommunicationRestrictionsEnabled ? '1' : '0')
+      }
+
       database.exec('COMMIT;')
     } catch (error) {
       try {
@@ -717,6 +803,9 @@ export async function createAdminSettingsStore(
       } catch {
         // Preserve the original failure.
       }
+      // Активна промоция обхваща VIP продукта: цената му е заключена. Целият
+      // PATCH е върнат (rollback) — нищо от него не е записано частично.
+      if (isCatalogLockedError(error)) return catalogLockedFailure()
       throw error
     }
 
@@ -746,6 +835,7 @@ export async function createAdminSettingsStore(
     getSettings,
     getAntiBadLuckRuntimeConfig,
     updateSettings,
+    getVipCommunicationPolicy,
     getLobbyChatPikaAnnouncementCutoffSeq,
     close,
   }

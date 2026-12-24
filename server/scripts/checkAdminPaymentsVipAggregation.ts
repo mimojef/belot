@@ -182,6 +182,8 @@ function buildSchema(db: DatabaseSync): void {
       recipient_display_name_snapshot TEXT NULL,
       deleted_recipient_profile_id_snapshot TEXT NULL
     );
+    ALTER TABLE coin_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE coin_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE TABLE IF NOT EXISTS profile_wallets (
       profile_id TEXT PRIMARY KEY,
@@ -225,6 +227,8 @@ function buildSchema(db: DatabaseSync): void {
       deleted_recipient_profile_id_snapshot TEXT NULL,
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE SET NULL
     );
+    ALTER TABLE vip_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE vip_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_purchase_ledger_pending_package
       ON vip_purchase_ledger(profile_id, package_id, status)
@@ -303,6 +307,8 @@ function buildSchema(db: DatabaseSync): void {
       FOREIGN KEY (vip_grant_id) REFERENCES vip_grants(grant_id) ON DELETE SET NULL,
       FOREIGN KEY (recipient_profile_id) REFERENCES profiles(profile_id) ON DELETE SET NULL
     );
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_purchase_ledger_pending_package
       ON bundle_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)

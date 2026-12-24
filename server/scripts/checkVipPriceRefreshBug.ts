@@ -66,12 +66,17 @@
  *        non-null); delayed само след като И ДВАТА индивидуално timeout-нат
  */
 
-import { mkdtemp, rm, readFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { cp, mkdir, mkdtemp, readdir, rm, readFile } from 'node:fs/promises'
+import { extname, join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { createAdminSettingsStore } from '../src/db/adminSettingsStore.js'
+import { ensureServerDatabaseReady } from '../src/db/ensureServerDatabaseReady.js'
 import { createVipPurchaseStore, VIP_PACKAGE_CATALOG, type VipPackageId } from '../src/db/vipPurchaseStore.js'
+
+const serverRoot = resolve(
+  process.argv.slice(2).find((arg) => arg.startsWith('--server-root='))?.slice('--server-root='.length) ?? process.cwd(),
+)
 
 let passed = 0
 let failed = 0
@@ -110,77 +115,25 @@ async function withTempDir(fn: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-function buildSchema(db: DatabaseSync): void {
-  db.exec('PRAGMA foreign_keys = ON;')
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS admin_settings (
-      setting_key TEXT PRIMARY KEY,
-      setting_value TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS profiles (
-      profile_id TEXT PRIMARY KEY,
-      display_name TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE TABLE IF NOT EXISTS vip_status (
-      profile_id TEXT PRIMARY KEY,
-      active_until TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
-    );
-
-    CREATE TABLE IF NOT EXISTS vip_purchase_ledger (
-      purchase_id TEXT PRIMARY KEY,
-      profile_id TEXT NOT NULL,
-      package_id TEXT NOT NULL CHECK (package_id IN ('vip_30', 'vip_180', 'vip_365')),
-      days_snapshot INTEGER NOT NULL CHECK (days_snapshot > 0),
-      price_cents_snapshot INTEGER NOT NULL CHECK (price_cents_snapshot >= 0),
-      currency TEXT NOT NULL,
-      provider TEXT NOT NULL DEFAULT 'stripe',
-      provider_checkout_session_id TEXT UNIQUE,
-      status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'canceled', 'failed')),
-      credited_at TEXT,
-      vip_grant_id TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      hidden_at TEXT, -- 20261019_001 (остарели pending VIP поръчки)
-      FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_purchase_ledger_pending_package
-      ON vip_purchase_ledger(profile_id, package_id, status)
-      WHERE status = 'pending' AND hidden_at IS NULL;
-
-    CREATE TABLE IF NOT EXISTS vip_grants (
-      grant_id TEXT PRIMARY KEY,
-      profile_id TEXT NOT NULL,
-      reason TEXT NOT NULL CHECK (reason IN ('launch_gift', 'purchase', 'admin_grant')),
-      interval_unit TEXT NOT NULL CHECK (interval_unit IN ('days', 'months', 'years')),
-      interval_amount INTEGER NOT NULL CHECK (interval_amount > 0),
-      granted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      granted_by_profile_id TEXT NULL REFERENCES profiles(profile_id) ON DELETE SET NULL,
-      resulting_active_until TEXT NULL,
-      purchase_id TEXT NULL REFERENCES vip_purchase_ledger(purchase_id) ON DELETE SET NULL,
-      amount_paid_cents INTEGER NULL,
-      currency TEXT NULL,
-      FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
-    );
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_grants_launch_gift_once
-      ON vip_grants(profile_id)
-      WHERE reason = 'launch_gift';
-
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_grants_purchase_id_once
-      ON vip_grants(purchase_id)
-      WHERE reason = 'purchase' AND purchase_id IS NOT NULL;
-  `)
+// Схемата идва от РЕАЛНИТЕ миграции (както в проверките на „Празнични оферти“), а не от
+// ръчно изградено копие: ръчната схема остаря (липсваха recipient_profile_id,
+// profile_bans, profile_kind и др.), а store-овете четат/пишат колоните на живата
+// схема. Твърденията в проверката не са променени.
+async function buildMigratedDatabase(dir: string): Promise<string> {
+  const sourceMigrations = join(serverRoot, 'database', 'migrations')
+  const migrations = join(dir, 'database', 'migrations')
+  await mkdir(migrations, { recursive: true })
+  await mkdir(join(dir, 'database', 'data'), { recursive: true })
+  const names = (await readdir(sourceMigrations, { withFileTypes: true }))
+    .filter((entry) => entry.isFile() && extname(entry.name).toLowerCase() === '.sql')
+    .map((entry) => entry.name)
+  for (const name of names) await cp(join(sourceMigrations, name), join(migrations, name))
+  const ready = await ensureServerDatabaseReady({ serverRootOverride: dir })
+  return ready.databaseFilePath
 }
 
 function seedProfile(db: DatabaseSync, profileId: string): void {
-  db.prepare(`INSERT INTO profiles (profile_id, display_name) VALUES (?, ?)`).run(profileId, profileId)
+  db.prepare(`INSERT INTO profiles (profile_id, display_name, normalized_display_name) VALUES (?, ?, ?)`).run(profileId, profileId, profileId)
 }
 
 // Симулира точно това, което handleVipPackagesRequest/getVipPackagePriceCents
@@ -198,18 +151,18 @@ function readVipPackagesLikeEndpoint(
 }
 
 await withTempDir(async (dir) => {
-  const dbPath = join(dir, 'vip-price-refresh.sqlite')
+  const dbPath = await buildMigratedDatabase(dir)
   const db = new DatabaseSync(dbPath, { open: true })
-  buildSchema(db)
+  db.exec('PRAGMA busy_timeout = 5000;')
   seedProfile(db, 'profile-vip180-a')
   seedProfile(db, 'profile-vip180-b')
   seedProfile(db, 'profile-vip365-a')
 
-  // Migration 20260818_006 seed simulation — default стойности, никога не
-  // презаписвани при повторно приложение (ON CONFLICT DO NOTHING).
-  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?)`).run('vip_price_30_days_cents', '789')
-  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?)`).run('vip_price_180_days_cents', '3989')
-  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?)`).run('vip_price_365_days_cents', '6989')
+  // Фиксираме началните стойности (789/3989/6989), от които проверката измерва
+  // промените; миграциите вече са създали реда, затова е upsert.
+  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value`).run('vip_price_30_days_cents', '789')
+  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value`).run('vip_price_180_days_cents', '3989')
+  db.prepare(`INSERT INTO admin_settings (setting_key, setting_value) VALUES (?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value`).run('vip_price_365_days_cents', '6989')
 
   const adminSettingsStore = await createAdminSettingsStore(dbPath)
   const vipPurchaseStore = await createVipPurchaseStore(dbPath)
@@ -323,10 +276,12 @@ await check('[9] submitAdminSettings() инвалидира state.vipPackages с
 })
 
 await check('[10] switchShopTab() остава чист локален state switch (без принудителен network round-trip при просто превключване)', () => {
-  const switchFnMatch = controllerSource.match(/function switchShopTab\(tab: 'coins' \| 'vip'\): void \{[\s\S]*?\n  \}/)
+  // Подписът на таба се разширява с времето (сега 'coins' | 'vip' | 'bundle') — не го фиксираме.
+  const switchFnMatch = controllerSource.match(/function switchShopTab\(tab: [^)]*\): void \{[\s\S]*?\n  \}/)
   assert(switchFnMatch !== null, 'switchShopTab функцията трябва да съществува')
   const fnBody = switchFnMatch?.[0] ?? ''
   assert(!fnBody.includes('loadVipPackages(true)'), 'switchShopTab НЕ трябва да форсира refresh при обикновено tab превключване (само showShopPanel entry прави force-refresh)')
+  assert(!/load\w+Packages\(\s*true\s*\)/.test(fnBody), 'switchShopTab не трябва да форсира refresh на НИТО един каталог (VIP/bundle) при обикновено превключване — позволено е само мързеливо първоначално зареждане при празен каталог')
   assert(fnBody.includes('state.shopActiveTab = tab'), 'tab switch трябва да остане локален state промяна')
 })
 
@@ -380,16 +335,27 @@ await check('[12b] handleStripePaymentSuccessReturn НЕ използва Promis
   )
   assert(
     fnBody.includes('waitForPaidStripePurchase(normalizedSessionId).then(') &&
-    fnBody.includes('waitForPaidVipPurchase(normalizedSessionId).then('),
-    'двата poller-а трябва да стартират паралелно (fire независимо), не да се await-ват последователно',
+    fnBody.includes('waitForPaidVipPurchase(normalizedSessionId).then(') &&
+    fnBody.includes('waitForPaidBundlePurchase(normalizedSessionId).then('),
+    'трите poller-а (coin/VIP/bundle) трябва да стартират паралелно (fire независимо), не да се await-ват последователно',
   )
   assert(
-    fnBody.includes('settleOnce({ kind: \'coin\', purchase })') && fnBody.includes('settleOnce({ kind: \'vip\', purchase })'),
-    'първият non-null резултат от който и да е от двата poller-а трябва да settle-не веднага (race semantics), без да чака другия poller да приключи',
+    fnBody.includes('settleOnce({ kind: \'coin\', purchase })') &&
+    fnBody.includes('settleOnce({ kind: \'vip\', purchase })') &&
+    fnBody.includes('settleOnce({ kind: \'bundle\', purchase })'),
+    'първият non-null резултат от който и да е от poller-ите трябва да settle-не веднага (race semantics), без да чака останалите да приключат',
+  )
+  // Броят на poller-ите се пази в константа и ТРЯБВА да съвпада с реално стартираните .then() poller-и.
+  const pollerCountMatch = fnBody.match(/const pollerCount = (\d+)/)
+  assert(pollerCountMatch !== null, 'броят на poller-ите трябва да е изрична константа pollerCount')
+  const startedPollers = (fnBody.match(/waitForPaid\w+Purchase\(normalizedSessionId\)\.then\(/g) ?? []).length
+  assert(
+    Number(pollerCountMatch?.[1]) === startedPollers && startedPollers >= 2,
+    `pollerCount (${pollerCountMatch?.[1]}) трябва да е равен на реално стартираните poller-и (${startedPollers}) — иначе delayed никога не настъпва или настъпва преждевременно`,
   )
   assert(
-    fnBody.includes('nullCount === 2'),
-    'delayed трябва да се показва само след като И ДВАТА poller-а индивидуално са потвърдили null (изчерпали собствения си timeout) — не след първия null',
+    (fnBody.match(/if \(nullCount === pollerCount\) settleOnce\(null\)/g) ?? []).length === startedPollers,
+    'delayed (settleOnce(null)) трябва да се показва само след като ВСИЧКИ poller-и индивидуално са потвърдили null (изчерпали собствения си timeout) — не след първия null; всеки poller има този guard',
   )
 })
 
@@ -401,9 +367,14 @@ await check('[13] showVipPurchaseSuccessMessage подава purchase.days (ре
     fnBody.includes('await loadOwnVipStatus()'),
     'popup-ната дата трябва да идва от РЕАЛНИЯ обновен /api/vip/status отговор (loadOwnVipStatus), не от client-side "днес + days" изчисление',
   )
+  // Допълнителен (трети) аргумент — получателят при подарък — е добавен по-късно; първите два остават непроменени.
   assert(
-    fnBody.includes('lobby.showVipPurchaseSuccessPopup(purchase.days, activeUntilLabel)'),
-    'дните, подадени към popup-а, трябва да са purchase.days — реалният закупен пакет (30/180/365), не хардкоднати',
+    /lobby\.showVipPurchaseSuccessPopup\(\s*purchase\.days,\s*activeUntilLabel\b/.test(fnBody),
+    'дните, подадени към popup-а, трябва да са purchase.days — реалният закупен пакет (30/180/365), не хардкоднати; датата — activeUntilLabel от сървърния статус',
+  )
+  assert(
+    /showVipPurchaseSuccessPopup\([^)]*purchase\.recipientDisplayNameSnapshot/.test(fnBody),
+    'получателят при подарък трябва да идва от immutable snapshot на ledger реда (recipientDisplayNameSnapshot), не от клиентско състояние',
   )
 })
 
@@ -456,16 +427,25 @@ await check('[17] renderVipPurchaseSuccessPopup: delayed фаза показва
 })
 
 await check('[18] Един popup instance за целия loading -> success/delayed преход (никога два stacked popup-а)', () => {
+  // Параметрите на handler-ите се разшириха (напр. получател при подарък) — проверяваме имената, не точния подпис.
   assert(
-    controllerSource.includes('showVipPurchaseProcessingPopup: () =>') &&
-    controllerSource.includes('showVipPurchaseSuccessPopup: (days, activeUntilLabel) =>') &&
-    controllerSource.includes('showVipPurchaseDelayedPopup: () =>'),
+    /showVipPurchaseProcessingPopup: \(\) =>/.test(controllerSource) &&
+    /showVipPurchaseSuccessPopup: \([^)]*\) =>/.test(controllerSource) &&
+    /showVipPurchaseDelayedPopup: \(\) =>/.test(controllerSource),
     'трите фази трябва да пишат в СЪЩОТО state.vipPurchaseSuccessPopup поле (единствен popup компонент, discriminated по state.phase)',
   )
   // И трите handler-а трябва да задават state.currentScreen/state.vipPurchaseSuccessPopup
   // директно (не да отварят допълнителен отделен модал компонент/state field).
+  // Присвоявания: ОТВОРЕНИ = processing + success(VIP) + success(bundle) + delayed = 4; ЗАТВОРЕНИ = onVipPurchaseSuccessClose + closeSilently = 2.
   const vipPopupFieldOccurrences = (controllerSource.match(/state\.vipPurchaseSuccessPopup = \{/g) ?? []).length
-  assert(vipPopupFieldOccurrences === 4, `очаквах точно 4 присвоявания на state.vipPurchaseSuccessPopup (processing/success/delayed/close), намерих ${vipPopupFieldOccurrences}`)
+  const openedAssignments = (controllerSource.match(/state\.vipPurchaseSuccessPopup = \{ isOpen: true,/g) ?? []).length
+  const closedAssignments = (controllerSource.match(/state\.vipPurchaseSuccessPopup = \{ isOpen: false,/g) ?? []).length
+  assert(
+    vipPopupFieldOccurrences === 6 && openedAssignments === 4 && closedAssignments === 2,
+    `очаквах точно 6 присвоявания на state.vipPurchaseSuccessPopup (4 отваряния: processing/success/bundle-success/delayed + 2 затваряния), намерих общо ${vipPopupFieldOccurrences} (отваряния ${openedAssignments}, затваряния ${closedAssignments})`,
+  )
+  // Единствен компонент: никакво отделно състояние за втори popup.
+  assert(!/state\.vipPurchaseDelayedPopup|state\.vipPurchaseProcessingPopup|state\.bundlePurchaseSuccessPopup/.test(controllerSource), 'не трябва да има отделно popup състояние за processing/delayed/bundle — единствен instance')
 })
 
 await check('[19] Звукът (notification-3.mp3) се пуска ТОЧНО на прехода loading -> confirmed paid, никога при loading/delayed', () => {

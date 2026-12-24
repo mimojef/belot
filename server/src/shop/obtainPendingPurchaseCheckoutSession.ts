@@ -18,6 +18,12 @@ import type Stripe from 'stripe'
 //     (два таба, „Купи“ + „Плати“) получават ЕДНА И СЪЩА нова сесия от Stripe.
 //     Затова всички пътища за един и същ тип покупка трябва да подават
 //     идентични createParams (Stripe отказва същия key с различни параметри).
+//   - „Празнични оферти“: непосредствено ПРЕДИ създаване на нова сесия се
+//     вика isPurchaseCurrent (синхронно, без await между проверката и
+//     извикването на Stripe). Ако цената/кампанията вече не съвпада със
+//     снимката на реда (кампанията е спряла/изтекла, цената е сменена, флагът е
+//     изключен), НЕ се създава сесия по стари условия → 409 price_changed.
+//     Вече отворена сесия се връща такава, каквато е (договорени параметри).
 
 export type ObtainPendingPurchaseCheckoutSessionParams = {
   stripe: Pick<Stripe, 'checkout'>
@@ -26,11 +32,16 @@ export type ObtainPendingPurchaseCheckoutSessionParams = {
   createParams: Stripe.Checkout.SessionCreateParams
   /** За логове — без payload/payment данни. */
   logLabel: string
+  /**
+   * Финална проверка непосредствено преди НОВА сесия (виж коментара по-горе).
+   * Липсва = без проверка (поведение преди Етап 2).
+   */
+  isPurchaseCurrent?: (purchaseId: string) => boolean
 }
 
 export type ObtainPendingPurchaseCheckoutSessionResult =
   | { ok: true; session: Stripe.Checkout.Session; reused: boolean }
-  | { ok: false; status: number; message: string; code?: 'session_complete' }
+  | { ok: false; status: number; message: string; code?: 'session_complete' | 'price_changed' }
 
 export function getPendingPurchaseCheckoutIdempotencyKey(
   purchaseId: string,
@@ -42,7 +53,7 @@ export function getPendingPurchaseCheckoutIdempotencyKey(
 export async function obtainPendingPurchaseCheckoutSession(
   params: ObtainPendingPurchaseCheckoutSessionParams,
 ): Promise<ObtainPendingPurchaseCheckoutSessionResult> {
-  const { stripe, purchaseId, existingCheckoutSessionId, createParams, logLabel } = params
+  const { stripe, purchaseId, existingCheckoutSessionId, createParams, logLabel, isPurchaseCurrent } = params
 
   if (existingCheckoutSessionId) {
     let existing: Stripe.Checkout.Session
@@ -85,6 +96,16 @@ export async function obtainPendingPurchaseCheckoutSession(
     }
   }
 
+  // Синхронна проверка + незабавно извикване: няма await между тях.
+  if (isPurchaseCurrent !== undefined && !isPurchaseCurrent(purchaseId)) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'price_changed',
+      message: 'Цената или условията на продукта са променени. Обнови магазина и опитай отново.',
+    }
+  }
+
   let created: Stripe.Checkout.Session
 
   try {
@@ -109,13 +130,15 @@ export type ObtainBuyCheckoutSessionParams<P extends { purchaseId: string; provi
   purchase: P
   buildCreateParams: (purchase: P) => Stripe.Checkout.SessionCreateParams
   retirePendingPurchase: (purchaseId: string) => boolean
-  createReplacementPurchase: () => { ok: true; purchase: P } | { ok: false; message: string }
+  createReplacementPurchase: () => { ok: true; purchase: P } | { ok: false; message: string } | { ok: false; message: string; code: 'price_changed' }
   logLabel: string
+  /** Виж ObtainPendingPurchaseCheckoutSessionParams.isPurchaseCurrent. */
+  isPurchaseCurrent?: (purchaseId: string) => boolean
 }
 
 export type ObtainBuyCheckoutSessionResult<P> =
   | { ok: true; purchase: P; session: Stripe.Checkout.Session; reused: boolean }
-  | { ok: false; status: number; message: string }
+  | { ok: false; status: number; message: string; code?: 'price_changed' }
 
 // „Купи“ (не resume): ако сесията на reuse-натия pending ред вече е complete,
 // редът се скрива и се създава НОВ pending ред с нова сесия. Старата сесия
@@ -125,7 +148,7 @@ export type ObtainBuyCheckoutSessionResult<P> =
 export async function obtainBuyCheckoutSession<P extends { purchaseId: string; providerCheckoutSessionId: string | null }>(
   params: ObtainBuyCheckoutSessionParams<P>,
 ): Promise<ObtainBuyCheckoutSessionResult<P>> {
-  const { stripe, buildCreateParams, retirePendingPurchase, createReplacementPurchase, logLabel } = params
+  const { stripe, buildCreateParams, retirePendingPurchase, createReplacementPurchase, logLabel, isPurchaseCurrent } = params
   let purchase = params.purchase
 
   let obtained = await obtainPendingPurchaseCheckoutSession({
@@ -134,6 +157,7 @@ export async function obtainBuyCheckoutSession<P extends { purchaseId: string; p
     existingCheckoutSessionId: purchase.providerCheckoutSessionId,
     createParams: buildCreateParams(purchase),
     logLabel,
+    isPurchaseCurrent,
   })
 
   if (!obtained.ok && obtained.code === 'session_complete') {
@@ -141,6 +165,9 @@ export async function obtainBuyCheckoutSession<P extends { purchaseId: string; p
     const replacement = createReplacementPurchase()
 
     if (!replacement.ok) {
+      if ('code' in replacement && replacement.code === 'price_changed') {
+        return { ok: false, status: 409, code: 'price_changed', message: replacement.message }
+      }
       return { ok: false, status: 400, message: replacement.message }
     }
 
@@ -155,11 +182,14 @@ export async function obtainBuyCheckoutSession<P extends { purchaseId: string; p
       existingCheckoutSessionId: purchase.providerCheckoutSessionId,
       createParams: buildCreateParams(purchase),
       logLabel,
+      isPurchaseCurrent,
     })
   }
 
   if (!obtained.ok) {
-    return { ok: false, status: obtained.status, message: obtained.message }
+    return obtained.code === 'price_changed'
+      ? { ok: false, status: obtained.status, code: 'price_changed', message: obtained.message }
+      : { ok: false, status: obtained.status, message: obtained.message }
   }
 
   return { ok: true, purchase, session: obtained.session, reused: obtained.reused }

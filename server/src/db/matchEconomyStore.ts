@@ -9,6 +9,7 @@ import { resolvePinnedBelotPrize } from '../economy/belotFinancialTerms.js'
 import type { HeldPayoutJournal } from '../economy/heldPayoutJournal.js'
 import { commitTransaction, failStopProcess, rollbackAfterFailure, type FailStop } from './sqliteTransactionGuard.js'
 import { classifySqliteError } from '../diagnostics/sqliteErrorDiagnostics.js'
+import { QUEUE_STAKE_RECONCILE_CACHE_KIB, withBoundedSqliteCache } from './startupSqliteCache.js'
 import { ROOM_SNAPSHOT_UPSERT_SQL, buildRoomSnapshotUpsertParams } from './activeRoomSnapshotStore.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
@@ -177,6 +178,8 @@ export type MatchEconomyStore = {
    */
   reconcileOrphanedQueueStakes: (input: {
     activeRooms: ReadonlyArray<{ roomId: string; queueStakes: ReadonlyArray<{ queueScope: string; profileId: ProfileId }> }>
+    /** 'auto' (по подразбиране) = бърз път след epoch; 'full-scan' = пълният скан (еталон за тестове, fallback). */
+    strategy?: QueueStakeReconcileStrategy
   }) => QueueStakeReconciliationReport
   close: () => void
 }
@@ -281,13 +284,52 @@ export type QueueStakeAmbiguousReason =
   /** Профилът е изтрит (profile_id = NULL) — няма къде да се върне. */
   | 'deleted-profile'
 
+/** Точни броячи на класификацията (винаги пълни, независимо от стратегията). */
+export type QueueStakeReconciliationCounts = {
+  refunded: number
+  inActiveRoom: number
+  consumed: number
+  refundFailed: number
+  /** Сума на четирите причини по-долу. */
+  ambiguous: number
+  preTracking: number
+  noEpoch: number
+  boundRoomMissing: number
+  deletedProfile: number
+}
+
+export type QueueStakeReconcileStrategy = 'auto' | 'full-scan'
+
+export type QueueStakeReconciliationTimings = {
+  /** Реално използваната стратегия: бърз път (след epoch) или пълен скан на всички исторически входове. */
+  strategy: 'fast-path' | 'full-scan'
+  /** Заявките за четене (без refund-ите). */
+  queryMs: number
+  /** Refund-ите (refundParticipantScopedStake). */
+  refundMs: number
+  totalMs: number
+  /** Редове, класифицирани поотделно (бърз път: след epoch + изключенията; пълен скан: всички). */
+  detailedRows: number
+  /** Лимитът на временния кеш (KiB) или null, ако не е променян. */
+  cacheKiB: number | null
+  /** Причина за връщане към пълния скан (само при бърз път, който е отказал). */
+  fallbackReason: string | null
+}
+
 export type QueueStakeReconciliationReport = {
   trackingEpoch: string | null
   refunded: QueueStakeItem[]
   inActiveRoom: QueueStakeItem[]
   consumedByCompletedMatch: QueueStakeItem[]
+  /**
+   * Случаите, изискващи преглед, са ВИНАГИ пълни с детайли. Исторически
+   * 'pre-tracking-debit' записи (стотици хиляди в production) са само в
+   * counts.preTracking — при стратегия 'full-scan' са и тук.
+   */
   ambiguous: Array<QueueStakeItem & { reason: QueueStakeAmbiguousReason }>
   refundFailed: Array<QueueStakeItem & { message: string; kind: 'transient' | 'permanent' }>
+  counts: QueueStakeReconciliationCounts
+  timings: QueueStakeReconciliationTimings
 }
 
 type WalletRow = {
@@ -465,6 +507,133 @@ export const QUEUE_STAKE_RECONCILE_SELECT_SQL = `
             AND settled.entry_type IN ('stake_refund', 'winner_payout')
         )
       ORDER BY debit.created_at ASC, debit.room_id ASC;
+    `
+
+/**
+ * Бърз път (след epoch): СЪЩАТА заявка + `debit.created_at > ?` + ledger_rowid.
+ * Филтърът е върху колоните на idx_match_economy_ledger_room_id
+ * (room_id, created_at) → SQLite отхвърля старите редове от индекса, без
+ * да чете реда от таблицата. Редовете на пост-epoch подмножеството са
+ * идентични с тези на QUEUE_STAKE_RECONCILE_SELECT_SQL (доказва се в
+ * scripts/checkQueueStakeReconcileEquivalence.ts).
+ */
+export const QUEUE_STAKE_RECONCILE_POST_EPOCH_SQL = `
+      SELECT
+        debit.rowid AS ledger_rowid,
+        debit.room_id AS queue_scope,
+        debit.profile_id AS profile_id,
+        debit.amount AS amount,
+        debit.created_at AS created_at,
+        binding.room_id AS bound_room_id,
+        CASE
+          WHEN binding.room_id IS NULL THEN 0
+          ELSE EXISTS (
+            SELECT 1 FROM belot_match_completion_ledger AS completion
+              INDEXED BY idx_belot_match_completion_ledger_room
+            WHERE completion.room_id = binding.room_id
+              AND completion.profile_id = debit.profile_id
+          )
+        END AS has_completion
+      FROM match_economy_ledger AS debit
+      LEFT JOIN matchmaking_stake_bindings AS binding
+        ON binding.queue_scope = debit.room_id
+       AND binding.profile_id = debit.profile_id
+      WHERE debit.room_id >= 'queue:' AND debit.room_id < 'queue;'
+        AND debit.entry_type = 'stake_debit'
+        AND debit.created_at > ?
+        AND NOT EXISTS (
+          SELECT 1 FROM match_economy_ledger AS settled
+          WHERE settled.room_id = debit.room_id
+            AND settled.profile_id IS debit.profile_id
+            AND settled.entry_type IN ('stake_refund', 'winner_payout')
+        )
+      ORDER BY debit.created_at ASC, debit.room_id ASC, debit.rowid ASC;
+    `
+
+/** Същите колони за ЕДИН ред по rowid (редове от pre-epoch изключенията; rowid идва от заявките по-долу). */
+export const QUEUE_STAKE_RECONCILE_DETAIL_BY_ROWID_SQL = `
+      SELECT
+        debit.rowid AS ledger_rowid,
+        debit.room_id AS queue_scope,
+        debit.profile_id AS profile_id,
+        debit.amount AS amount,
+        debit.created_at AS created_at,
+        binding.room_id AS bound_room_id,
+        CASE
+          WHEN binding.room_id IS NULL THEN 0
+          ELSE EXISTS (
+            SELECT 1 FROM belot_match_completion_ledger AS completion
+              INDEXED BY idx_belot_match_completion_ledger_room
+            WHERE completion.room_id = binding.room_id
+              AND completion.profile_id = debit.profile_id
+          )
+        END AS has_completion
+      FROM match_economy_ledger AS debit
+      LEFT JOIN matchmaking_stake_bindings AS binding
+        ON binding.queue_scope = debit.room_id
+       AND binding.profile_id = debit.profile_id
+      WHERE debit.rowid = ?;
+    `
+
+const QUEUE_STAKE_UNSETTLED_PREDICATE = `
+        debit.room_id >= 'queue:' AND debit.room_id < 'queue;'
+        AND debit.entry_type = 'stake_debit'
+        AND NOT EXISTS (
+          SELECT 1 FROM match_economy_ledger AS settled
+          WHERE settled.room_id = debit.room_id
+            AND settled.profile_id IS debit.profile_id
+            AND settled.entry_type IN ('stake_refund', 'winner_payout')
+        )`
+
+/** rowid на невърнатите дебити с изтрит профил (само индекс; детайлите — по rowid). */
+export const QUEUE_STAKE_NULL_PROFILE_ROWIDS_SQL = `
+      SELECT debit.rowid AS ledger_rowid FROM match_economy_ledger AS debit
+      WHERE debit.profile_id IS NULL AND ${QUEUE_STAKE_UNSETTLED_PREDICATE};
+    `
+
+/**
+ * Невърнатите дебити С връзка (rowid + маса). CROSS JOIN фиксира реда: води се
+ * от връзките (колкото са), а за всяка се търси дебитът по ключ в покриващия
+ * индекс — вместо да се обхождат всички queue записи.
+ */
+export const QUEUE_STAKE_BOUND_ROWIDS_SQL = `
+      SELECT debit.rowid AS ledger_rowid, binding.room_id AS bound_room_id
+      FROM matchmaking_stake_bindings AS binding
+      CROSS JOIN match_economy_ledger AS debit
+        ON debit.room_id = binding.queue_scope AND debit.profile_id = binding.profile_id
+      WHERE ${QUEUE_STAKE_UNSETTLED_PREDICATE};
+    `
+
+/**
+ * Два брояча (само индекс) за броя на невърнатите дебити БЕЗ връзка на
+ * съществуващ профил: non_null_debits − settled_debits − (брой невърнати С
+ * връзка) = невърнати без връзка. UNIQUE(room_id, profile_id, entry_type)
+ * гарантира най-много един дебит на ключ (профилът не е NULL); DISTINCT
+ * по ключа не брои двойно дебит с refund И payout.
+ */
+export const QUEUE_STAKE_UNBOUND_INPUT_COUNTS_SQL = `
+      SELECT
+        (SELECT COUNT(*) FROM match_economy_ledger AS debit
+          WHERE debit.profile_id IS NOT NULL
+            AND debit.room_id >= 'queue:' AND debit.room_id < 'queue;'
+            AND debit.entry_type = 'stake_debit') AS non_null_debits,
+        (SELECT COUNT(*) FROM (
+            SELECT DISTINCT settled.room_id, settled.profile_id FROM match_economy_ledger AS settled
+            WHERE settled.profile_id IS NOT NULL
+              AND settled.room_id >= 'queue:' AND settled.room_id < 'queue;'
+              AND settled.entry_type IN ('stake_refund', 'winner_payout')
+          ) AS settled_key
+          WHERE EXISTS (
+            SELECT 1 FROM match_economy_ledger AS debit
+            WHERE debit.room_id = settled_key.room_id AND debit.profile_id = settled_key.profile_id
+              AND debit.entry_type = 'stake_debit'
+          )) AS settled_debits;
+    `
+
+/** rowid на невърнатия дебит на конкретен ключ (за активните маси). */
+export const QUEUE_STAKE_BY_KEY_ROWID_SQL = `
+      SELECT debit.rowid AS ledger_rowid FROM match_economy_ledger AS debit
+      WHERE debit.room_id = ? AND debit.profile_id = ? AND ${QUEUE_STAKE_UNSETTLED_PREDICATE};
     `
 
 export async function createMatchEconomyStore(
@@ -1296,9 +1465,176 @@ export async function createMatchEconomyStore(
     }
   }
 
+  type QueueStakeRow = {
+    ledger_rowid: number
+    queue_scope: string
+    profile_id: ProfileId | null
+    amount: number
+    created_at: string
+    bound_room_id: string | null
+    has_completion: number
+  }
+
+  type QueueStakeDecision =
+    | { kind: 'ambiguous'; reason: QueueStakeAmbiguousReason }
+    | { kind: 'in-active-room' }
+    | { kind: 'consumed' }
+    | { kind: 'refund' }
+
+  /**
+   * Единствената класификация на един невърнат queue дебит (ползват я и двете
+   * стратегии — редът на проверките е непроменен спрямо Етап 3Б.1).
+   */
+  function classifyQueueStakeRow(
+    row: Pick<QueueStakeRow, 'queue_scope' | 'profile_id' | 'created_at' | 'bound_room_id' | 'has_completion'>,
+    context: { trackingEpoch: string | null; activeRoomIds: ReadonlySet<string>; activeStakeKeys: ReadonlySet<string> },
+  ): QueueStakeDecision {
+    if (row.profile_id === null) return { kind: 'ambiguous', reason: 'deleted-profile' }
+    if (context.activeStakeKeys.has(`${row.queue_scope}\u0000${row.profile_id}`)) return { kind: 'in-active-room' }
+    if (row.bound_room_id !== null) {
+      if (context.activeRoomIds.has(row.bound_room_id)) return { kind: 'in-active-room' }
+      if (row.has_completion === 1) return { kind: 'consumed' }
+      return { kind: 'ambiguous', reason: 'bound-room-missing-without-completion' }
+    }
+    if (context.trackingEpoch === null) return { kind: 'ambiguous', reason: 'no-tracking-epoch' }
+    // Строго СЛЕД прилагането на миграцията: вход от същата секунда може да
+    // е от стария процес (без връзки) → не се приема за доказан.
+    if (!(row.created_at > context.trackingEpoch)) return { kind: 'ambiguous', reason: 'pre-tracking-debit' }
+    // Доказано осиротял: проследяван, без връзка към маса, без активна маса,
+    // без refund/payout. Връщане през съществуващия атомарен/идемпотентен път.
+    return { kind: 'refund' }
+  }
+
+  function emptyQueueStakeCounts(): QueueStakeReconciliationCounts {
+    return { refunded: 0, inActiveRoom: 0, consumed: 0, refundFailed: 0, ambiguous: 0, preTracking: 0, noEpoch: 0, boundRoomMissing: 0, deletedProfile: 0 }
+  }
+
+  function toQueueStakeItem(row: QueueStakeRow): QueueStakeItem {
+    return { queueScope: row.queue_scope, profileId: row.profile_id, amount: row.amount, debitedAt: row.created_at }
+  }
+
+  function addAmbiguousQueueStake(
+    report: QueueStakeReconciliationReport,
+    item: QueueStakeItem,
+    reason: QueueStakeAmbiguousReason,
+    options: { itemize: boolean },
+  ): void {
+    report.counts.ambiguous += 1
+    if (reason === 'pre-tracking-debit') report.counts.preTracking += 1
+    else if (reason === 'no-tracking-epoch') report.counts.noEpoch += 1
+    else if (reason === 'bound-room-missing-without-completion') report.counts.boundRoomMissing += 1
+    else report.counts.deletedProfile += 1
+    if (options.itemize) report.ambiguous.push({ ...item, reason })
+  }
+
+  function applyQueueStakeRow(
+    report: QueueStakeReconciliationReport,
+    row: QueueStakeRow,
+    decision: QueueStakeDecision,
+    refundQueue: QueueStakeRow[],
+  ): void {
+    const item = toQueueStakeItem(row)
+    if (decision.kind === 'ambiguous') addAmbiguousQueueStake(report, item, decision.reason, { itemize: true })
+    else if (decision.kind === 'in-active-room') { report.counts.inActiveRoom += 1; report.inActiveRoom.push(item) }
+    else if (decision.kind === 'consumed') { report.counts.consumed += 1; report.consumedByCompletedMatch.push(item) }
+    else refundQueue.push(row)
+  }
+
+  function executeQueueStakeRefunds(report: QueueStakeReconciliationReport, refundQueue: QueueStakeRow[]): number {
+    const startedAt = performance.now()
+    for (const row of refundQueue) {
+      const item = toQueueStakeItem(row)
+      const refund = refundParticipantScopedStake(row.queue_scope, row.profile_id as ProfileId)
+      if (!refund.ok) {
+        report.counts.refundFailed += 1
+        report.refundFailed.push({ ...item, message: refund.message, kind: refund.kind })
+      } else if (refund.refunded) {
+        report.counts.refunded += 1
+        report.refunded.push(item)
+      }
+    }
+    return performance.now() - startedAt
+  }
+
+  /** Стратегия 'full-scan': всички невърнати входове (Етап 3Б.1 + корекцията 45f18701). Еталон и fallback. */
+  function planQueueStakesFullScan(
+    report: QueueStakeReconciliationReport,
+    context: { trackingEpoch: string | null; activeRoomIds: ReadonlySet<string>; activeStakeKeys: ReadonlySet<string> },
+  ): { refundQueue: QueueStakeRow[]; detailedRows: number } {
+    const rows = database.prepare(QUEUE_STAKE_RECONCILE_SELECT_SQL).all() as unknown as QueueStakeRow[]
+    const refundQueue: QueueStakeRow[] = []
+    for (const row of rows) applyQueueStakeRow(report, row, classifyQueueStakeRow(row, context), refundQueue)
+    return { refundQueue, detailedRows: rows.length }
+  }
+
+  /**
+   * Стратегия 'fast-path' (epoch е известен). Разделя невърнатите входове на:
+   *   - ПОСЛЕ epoch (created_at > epoch): пълна класификация със същия SQL и
+   *     същия код — само тук е възможен refund;
+   *   - ДО epoch (или равни): никога не водят до refund. Класифицират се
+   *     по ИНДЕКС (без четене на реда): изтрит профил, с връзка и активните
+   *     ключове — поотделно (rowid → детайли); останалите (без връзка, не в
+   *     активна маса) са 'pre-tracking-debit' и се броят като
+   *     (всички без връзка) − (тези след epoch) − (изключенията).
+   * Всичко се чете ПРЕДИ първия refund (същият снимков момент); при вътрешно
+   * несъответствие или грешка → пълният скан.
+   */
+  function planQueueStakesFastPath(
+    report: QueueStakeReconciliationReport,
+    trackingEpoch: string,
+    context: { trackingEpoch: string | null; activeRoomIds: ReadonlySet<string>; activeStakeKeys: ReadonlySet<string> },
+    activeKeyPairs: ReadonlyArray<{ queueScope: string; profileId: ProfileId }>,
+  ): { refundQueue: QueueStakeRow[]; detailedRows: number } {
+    const postRows = database.prepare(QUEUE_STAKE_RECONCILE_POST_EPOCH_SQL).all(trackingEpoch) as unknown as QueueStakeRow[]
+    const postRowIds = new Set<number>(postRows.map((row) => Number(row.ledger_rowid)))
+
+    const nullProfileIds = (database.prepare(QUEUE_STAKE_NULL_PROFILE_ROWIDS_SQL).all() as Array<{ ledger_rowid: number }>).map((r) => Number(r.ledger_rowid))
+    const boundIds = (database.prepare(QUEUE_STAKE_BOUND_ROWIDS_SQL).all() as Array<{ ledger_rowid: number }>).map((r) => Number(r.ledger_rowid))
+    const unboundInputs = database.prepare(QUEUE_STAKE_UNBOUND_INPUT_COUNTS_SQL).get() as { non_null_debits: number; settled_debits: number }
+    const unboundTotal = Number(unboundInputs.non_null_debits) - Number(unboundInputs.settled_debits) - boundIds.length
+
+    // pre-epoch редове, които се класифицират поотделно (по rowid)
+    const preRowIds = new Set<number>()
+    for (const id of nullProfileIds) if (!postRowIds.has(id)) preRowIds.add(id)
+    for (const id of boundIds) if (!postRowIds.has(id)) preRowIds.add(id)
+    const selectByKey = database.prepare(QUEUE_STAKE_BY_KEY_ROWID_SQL)
+    for (const key of activeKeyPairs) {
+      const found = selectByKey.get(key.queueScope, key.profileId) as { ledger_rowid: number } | undefined
+      if (found !== undefined && !postRowIds.has(Number(found.ledger_rowid))) preRowIds.add(Number(found.ledger_rowid))
+    }
+    const selectDetail = database.prepare(QUEUE_STAKE_RECONCILE_DETAIL_BY_ROWID_SQL)
+    const preRows: QueueStakeRow[] = []
+    for (const id of preRowIds) {
+      const row = selectDetail.get(id) as unknown as QueueStakeRow | undefined
+      if (row === undefined) throw new Error(`queue stake fast-path: rowid ${id} изчезна между заявките`)
+      if (row.created_at > trackingEpoch) throw new Error(`queue stake fast-path: rowid ${id} е след epoch, но не е в основната заявка`)
+      preRows.push(row)
+    }
+
+    // pre-epoch без връзка, не в активна маса → pre-tracking (само брой)
+    const isUnboundNonNull = (row: Pick<QueueStakeRow, 'profile_id' | 'bound_room_id'>) => row.profile_id !== null && row.bound_room_id === null
+    const unboundDetailed = postRows.filter(isUnboundNonNull).length + preRows.filter(isUnboundNonNull).length
+    const preTrackingOnly = unboundTotal - unboundDetailed
+    if (!Number.isSafeInteger(preTrackingOnly) || preTrackingOnly < 0) {
+      throw new Error(`queue stake fast-path: несъответствие на броячите (unbound=${unboundTotal}, detailed=${unboundDetailed})`)
+    }
+
+    // Класификация: същата функция; ред по (created_at, room_id, rowid) като в пълния скан.
+    const combined = [...postRows, ...preRows].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.queue_scope < b.queue_scope ? -1 : a.queue_scope > b.queue_scope ? 1 : Number(a.ledger_rowid) - Number(b.ledger_rowid)))
+    const refundQueue: QueueStakeRow[] = []
+    for (const row of combined) applyQueueStakeRow(report, row, classifyQueueStakeRow(row, context), refundQueue)
+    for (let i = 0; i < preTrackingOnly; i++) {
+      report.counts.ambiguous += 1
+      report.counts.preTracking += 1
+    }
+    return { refundQueue, detailedRows: combined.length }
+  }
+
   function reconcileOrphanedQueueStakes(input: {
     activeRooms: ReadonlyArray<{ roomId: string; queueStakes: ReadonlyArray<{ queueScope: string; profileId: ProfileId }> }>
+    strategy?: QueueStakeReconcileStrategy
   }): QueueStakeReconciliationReport {
+    const startedAt = performance.now()
     const report: QueueStakeReconciliationReport = {
       trackingEpoch: null,
       refunded: [],
@@ -1306,6 +1642,8 @@ export async function createMatchEconomyStore(
       consumedByCompletedMatch: [],
       ambiguous: [],
       refundFailed: [],
+      counts: emptyQueueStakeCounts(),
+      timings: { strategy: 'full-scan', queryMs: 0, refundMs: 0, totalMs: 0, detailedRows: 0, cacheKiB: null, fallbackReason: null },
     }
 
     const epochRow = database.prepare(`SELECT applied_at FROM server_migrations WHERE filename = ? LIMIT 1;`)
@@ -1313,63 +1651,38 @@ export async function createMatchEconomyStore(
     report.trackingEpoch = epochRow?.applied_at ?? null
 
     const activeRoomIds = new Set(input.activeRooms.map((room) => room.roomId))
-    const activeStakeKeys = new Set(
-      input.activeRooms.flatMap((room) => room.queueStakes.map((stake) => `${stake.queueScope}\u0000${stake.profileId}`)),
-    )
+    const activeKeyPairs = input.activeRooms.flatMap((room) => room.queueStakes.map((stake) => ({ queueScope: stake.queueScope, profileId: stake.profileId })))
+    const activeStakeKeys = new Set(activeKeyPairs.map((stake) => `${stake.queueScope}\u0000${stake.profileId}`))
+    const context = { trackingEpoch: report.trackingEpoch, activeRoomIds, activeStakeKeys }
 
-    // Невърнати queue:<id> дебити — виж QUEUE_STAKE_RECONCILE_SELECT_SQL.
-    const rows = database.prepare(QUEUE_STAKE_RECONCILE_SELECT_SQL).all() as Array<{
-      queue_scope: string
-      profile_id: ProfileId | null
-      amount: number
-      created_at: string
-      bound_room_id: string | null
-      has_completion: number
-    }>
+    // Само за тази стартова операция: ограничен по-голям page cache (връща се в края).
+    withBoundedSqliteCache(database, QUEUE_STAKE_RECONCILE_CACHE_KIB, (cache) => {
+      report.timings.cacheKiB = cache.appliedKiB
+      const queryStartedAt = performance.now()
+      let plan: { refundQueue: QueueStakeRow[]; detailedRows: number } | null = null
+      if ((input.strategy ?? 'auto') === 'auto' && report.trackingEpoch !== null) {
+        // Бързият път само ЧЕТЕ; при грешка/несъответствие докладът се нулира и се ползва пълният скан.
+        try {
+          plan = planQueueStakesFastPath(report, report.trackingEpoch, context, activeKeyPairs)
+          report.timings.strategy = 'fast-path'
+        } catch (error) {
+          report.refunded.length = 0
+          report.inActiveRoom.length = 0
+          report.consumedByCompletedMatch.length = 0
+          report.ambiguous.length = 0
+          report.refundFailed.length = 0
+          report.counts = emptyQueueStakeCounts()
+          report.timings.fallbackReason = error instanceof Error ? error.message : String(error)
+        }
+      }
+      if (plan === null) plan = planQueueStakesFullScan(report, context)
+      report.timings.detailedRows = plan.detailedRows
+      report.timings.queryMs = performance.now() - queryStartedAt
+      // Refund-ите — след ВСИЧКИ четения, през същия refundParticipantScopedStake, в реда на заявката.
+      report.timings.refundMs = executeQueueStakeRefunds(report, plan.refundQueue)
+    })
 
-    for (const row of rows) {
-      const item: QueueStakeItem = {
-        queueScope: row.queue_scope,
-        profileId: row.profile_id,
-        amount: row.amount,
-        debitedAt: row.created_at,
-      }
-
-      if (row.profile_id === null) {
-        report.ambiguous.push({ ...item, reason: 'deleted-profile' })
-        continue
-      }
-      if (activeStakeKeys.has(`${row.queue_scope}\u0000${row.profile_id}`)) {
-        report.inActiveRoom.push(item)
-        continue
-      }
-      if (row.bound_room_id !== null) {
-        if (activeRoomIds.has(row.bound_room_id)) report.inActiveRoom.push(item)
-        else if (row.has_completion === 1) report.consumedByCompletedMatch.push(item)
-        else report.ambiguous.push({ ...item, reason: 'bound-room-missing-without-completion' })
-        continue
-      }
-      if (report.trackingEpoch === null) {
-        report.ambiguous.push({ ...item, reason: 'no-tracking-epoch' })
-        continue
-      }
-      // Строго СЛЕД прилагането на миграцията: вход от същата секунда може да
-      // е от стария процес (без връзки) → не се приема за доказан.
-      if (!(row.created_at > report.trackingEpoch)) {
-        report.ambiguous.push({ ...item, reason: 'pre-tracking-debit' })
-        continue
-      }
-
-      // Доказано осиротял: проследяван, без връзка към маса, без активна маса,
-      // без refund/payout. Връщане през съществуващия атомарен/идемпотентен път.
-      const refund = refundParticipantScopedStake(row.queue_scope, row.profile_id)
-      if (!refund.ok) {
-        report.refundFailed.push({ ...item, message: refund.message, kind: refund.kind })
-      } else if (refund.refunded) {
-        report.refunded.push(item)
-      }
-    }
-
+    report.timings.totalMs = performance.now() - startedAt
     return report
   }
 

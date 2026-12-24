@@ -21,6 +21,7 @@ import { extname, join, resolve } from 'node:path'
 import { ensureServerDatabaseReady } from '../src/db/ensureServerDatabaseReady.js'
 import { createVoiceChatAdminRequestHandler, type VoiceChatAdminApiDeps } from '../src/voice/voiceChatAdminApi.js'
 import {
+  describeVoiceTableCreationOption,
   evaluateVoiceAccess,
   evaluateVoiceTableCreation,
   isVoiceSessionBindingCurrent,
@@ -396,6 +397,62 @@ try {
     assert(entitled.canListen && entitled.canSpeak && entitled.speakBasis === 'membership', 'изтекъл VIP, придобито право в участието')
     const adminNoVip = evaluateVoiceAccess(accessInput({ admin: true, vip: false }))
     assert(adminNoVip.canListen && !adminNoVip.canSpeak, 'admin играч без VIP — слуша, без bypass за говорене')
+  })
+
+  await check('[E3o] „VIP ограничения за общуване“ изключени: non-VIP говори с основание open (не се записва); мют/бан/зрител/гост не се променят', () => {
+    const openRequester = (over: { vip?: boolean; muted?: boolean; banned?: boolean; profileId?: string | null } = {}) => ({
+      profileId: over.profileId === undefined ? 'p1' : over.profileId,
+      isFullAdmin: false,
+      isVipActive: over.vip ?? false,
+      isBanned: over.banned ?? false,
+      isChatMuted: over.muted ?? false,
+      isCommunicationOpen: true,
+    })
+    const plain = evaluateVoiceAccess(accessInput({ requester: openRequester() }))
+    assert(plain.canListen && plain.canSpeak && plain.speakBasis === 'open', 'non-VIP говори с основание open')
+    assertEqual(shouldPersistSpeakingEntitlement(plain, false), false, 'open НЕ се записва като придобито право')
+    const vip = evaluateVoiceAccess(accessInput({ requester: openRequester({ vip: true }) }))
+    assert(vip.canListen && vip.canSpeak && vip.speakBasis === 'vip', 'VIP пази основание vip (и се записва)')
+    assertEqual(shouldPersistSpeakingEntitlement(vip, false), true, 'VIP придобива право както досега')
+    const entitled = evaluateVoiceAccess(accessInput({ requester: openRequester(), hasSpeakingEntitlement: true }))
+    assert(entitled.canListen && entitled.canSpeak && entitled.speakBasis === 'membership', 'придобитото право има приоритет пред open')
+    const muted = evaluateVoiceAccess(accessInput({ requester: openRequester({ muted: true }) }))
+    assert(muted.canListen && !muted.canSpeak && muted.speakDenialCode === 'muted', 'мутът има приоритет')
+    assertEqual(shouldPersistSpeakingEntitlement(muted, false), false, 'мют + open: нищо не се записва')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester({ banned: true }) }))), 'banned', 'банът отказва')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester({ profileId: null }) }))), 'not_authenticated', 'без профил/гост — отказ')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester(), relation: 'spectator' }))), 'spectator', 'зрител — отказ')
+    assertEqual(denial(evaluateVoiceAccess(accessInput({ requester: openRequester(), relation: 'bot' }))), 'bot', 'бот — отказ')
+    const closed = evaluateVoiceAccess(accessInput({ requester: { ...openRequester(), isCommunicationOpen: false } }))
+    assert(closed.canListen && !closed.canSpeak && closed.speakDenialCode === 'vip_required', 'ограниченията действат -> vip_required')
+  })
+
+  await check('[E3c] Създаване на гласова маса при изключени „VIP ограничения за общуване“: регистриран без VIP може; режим, бан, админ-режим и гост не се променят', () => {
+    const create = (mode: 'public' | 'admin_only' | 'off', requester: { profileId?: string | null; isFullAdmin?: boolean; vip?: boolean; banned?: boolean; open?: boolean }, emergencyStop = false) =>
+      evaluateVoiceTableCreation({
+        mode: { storedMode: mode, emergencyStop },
+        requester: { profileId: requester.profileId === undefined ? 'p1' : requester.profileId, isFullAdmin: requester.isFullAdmin ?? false, isVipActive: requester.vip ?? false, isBanned: requester.banned ?? false, isCommunicationOpen: requester.open },
+      })
+    assertEqual(create('public', { open: true }).ok, true, 'отворено: регистриран без VIP създава')
+    assertEqual(create('public', {}).ok, false, 'ограниченията действат: без VIP не')
+    assertEqual(create('public', { open: false }).ok, false, 'явно затворено: без VIP не')
+    assertEqual(create('public', { vip: true }).ok, true, 'VIP създава както досега')
+    const closed = create('public', {})
+    assert(!closed.ok && closed.code === 'vip_required', 'код vip_required')
+    const denied = (decision: ReturnType<typeof create>): string => (decision.ok ? 'ok' : decision.code)
+    assertEqual(denied(create('public', { open: true, banned: true })), 'banned', 'банът отказва')
+    assertEqual(denied(create('public', { open: true, profileId: null })), 'not_authenticated', 'без профил/гост — отказ')
+    assertEqual(denied(create('off', { open: true })), 'voice_off', 'режим „Изключен“')
+    assertEqual(denied(create('public', { open: true }, true)), 'voice_off', 'авариен стоп')
+    assertEqual(denied(create('admin_only', { open: true })), 'admin_only_mode', '„Само админ“: не-админ не')
+    assertEqual(denied(create('admin_only', { open: true, isFullAdmin: true })), 'ok', '„Само админ“: админ без VIP при отворено общуване')
+    assertEqual(denied(create('admin_only', { isFullAdmin: true })), 'vip_required', '„Само админ“ при действащи ограничения: админ без VIP не (без bypass)')
+    // Опцията във формата „Нова маса“: същият вид като при VIP (видима и отключена), без текст за VIP.
+    const option = (open: boolean | undefined, vip = false) => describeVoiceTableCreationOption({ mode: { storedMode: 'public', emergencyStop: false }, requester: { profileId: 'p1', isFullAdmin: false, isVipActive: vip, isBanned: false, isCommunicationOpen: open } })
+    assertEqual(JSON.stringify(option(true)), JSON.stringify({ visible: true, canCreate: true, reason: null }), 'опция при отворено общуване')
+    assertEqual(JSON.stringify(option(undefined, true)), JSON.stringify({ visible: true, canCreate: true, reason: null }), 'опция за VIP')
+    assertEqual(JSON.stringify(option(true)), JSON.stringify(option(undefined, true)), 'същата опция като за VIP')
+    assertEqual(JSON.stringify(option(false)), JSON.stringify({ visible: true, canCreate: false, reason: 'vip_required' }), 'заключена при затворено общуване')
   })
 
   await check('[E4] Пълна матрица на достъпа (3×2 режима × 4 отношения × маса × напуснал × бан × сесия × VIP × право × admin × 3 статуса = 9216)', () => {

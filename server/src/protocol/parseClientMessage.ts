@@ -1,3 +1,4 @@
+import { normalizeLudoLeaveSource } from '../diagnostics/ludoLifecycleDiagnostics.js'
 import { parseVoicePresenceMessage } from '../voice/voiceChatProtocol.js'
 import { GAME_TABLE_ID_MAX_LENGTH, isGameTableGameId } from '../tables/gameTableRegistry.js'
 import { TABLE_INVITE_MAX_TARGETS } from '../tables/tableInviteService.js'
@@ -562,9 +563,18 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     if (parsed.type === 'start_ludo_room') return { type: 'start_ludo_room' }
 
     if (parsed.type === 'ludo_game_state_request') return { type: 'ludo_game_state_request' }
+    if (parsed.type === 'ludo_match_status_request') {
+      const matchId = normalizeRequiredText(parsed.matchId)
+      return matchId === null || matchId.length > 128 ? null : { type: 'ludo_match_status_request', matchId }
+    }
     if (parsed.type === 'leave_ludo_match') {
       const matchId = normalizeRequiredText(parsed.matchId)
-      return matchId === null ? null : { type: 'leave_ludo_match', matchId }
+      if (matchId === null) return null
+      // Диагностичен източник (net-recovery 1А-1): ключът се добавя само ако клиентът го е пратил;
+      // стар клиент → точно предишният резултат. Непозната стойност → 'invalid' (никога не се отхвърля съобщението).
+      return parsed.source === undefined
+        ? { type: 'leave_ludo_match', matchId }
+        : { type: 'leave_ludo_match', matchId, source: normalizeLudoLeaveSource(parsed.source) }
     }
 
     if (parsed.type === 'ludo_roll_request') {
@@ -1051,6 +1061,10 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
 
     if (parsed.type === 'request_pending_ad_campaigns') {
       return { type: 'request_pending_ad_campaigns' }
+    }
+
+    if (parsed.type === 'request_shop_banner_offers') {
+      return { type: 'request_shop_banner_offers' }
     }
 
     if (parsed.type === 'ack_mute_end_notice') {

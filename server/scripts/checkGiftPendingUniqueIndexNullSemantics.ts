@@ -69,6 +69,8 @@ function buildLedgerTable(db: DatabaseSync, indexSql: string): void {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
     );
+    ALTER TABLE coin_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE coin_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
   `)
   db.exec(indexSql)
 }
@@ -342,6 +344,8 @@ await withTempDir(async (dir) => {
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
     );
+    ALTER TABLE vip_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE vip_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
   `)
   db.exec(FIXED_VIP_INDEX_SQL)
   seed(db, 'payer-1')

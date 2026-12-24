@@ -14,9 +14,25 @@
 // - Само фиксирани label-и; без roomId/profileId/user данни; без DB.
 
 export const STARTUP_TIMELINE_STEPS = [
-  // ПРЕДИ seed-а (module init, преди httpServer.listen): синхронната
-  // класификация на queue залозите. Не влиза в measuredAfterSeedMs.
+  // ПРЕДИ seed-а (module init, преди httpServer.listen). Не влизат в
+  // measuredAfterSeedMs; виж PRE_SEED_STEPS / PRE_SEED_NESTED_STEPS.
+  // Време от старта на процеса до началото на тялото на index.ts
+  // (Node bootstrap + зареждане/компилиране на всички импортирани модули).
+  'moduleLoadAndImports',
+  'acquireDatabaseCoordinationLock',
+  'ensureServerDatabaseReady',
+  // От края на ensureServerDatabaseReady до първата boot reconcile стъпка:
+  // каталог ботове, всички store-ове (отваряне на връзки, prepare),
+  // регистър на изтривания и т.н. Съдържа 'profileDeletionHistoryStartupGate'.
+  'initializeStoresAndGuards',
+  'profileDeletionHistoryStartupGate',
+  'reconcileLegacySoloTournamentEntriesOnBoot',
+  'loadPersistedServerState',
   'reconcileOrphanedQueueStakesOnBoot',
+  // Съдържа 'registerMissingPayoutsFromCompletionLedger' (пълното сканиране
+  // на completion ledger-а).
+  'registerHeldPayoutsForRestoredRoomsOnBoot',
+  'registerMissingPayoutsFromCompletionLedger',
   'seedRestoredActiveRooms',
   'runMuteExpirySweep',
   'createTournamentScheduler',
@@ -36,6 +52,27 @@ export const STARTUP_TIMELINE_STEPS = [
 ] as const
 
 export type StartupTimelineStep = (typeof STARTUP_TIMELINE_STEPS)[number]
+
+/** Всички стъпки, изпълнени ПРЕДИ края на seed-а (не са част от measuredAfterSeedMs). */
+export const PRE_SEED_STEPS: ReadonlySet<StartupTimelineStep> = new Set<StartupTimelineStep>([
+  'moduleLoadAndImports',
+  'acquireDatabaseCoordinationLock',
+  'ensureServerDatabaseReady',
+  'initializeStoresAndGuards',
+  'profileDeletionHistoryStartupGate',
+  'reconcileLegacySoloTournamentEntriesOnBoot',
+  'loadPersistedServerState',
+  'reconcileOrphanedQueueStakesOnBoot',
+  'registerHeldPayoutsForRestoredRoomsOnBoot',
+  'registerMissingPayoutsFromCompletionLedger',
+  'seedRestoredActiveRooms',
+])
+
+/** Вложени в друга стъпка — не се събират два пъти в preSeedMeasuredMs. */
+export const PRE_SEED_NESTED_STEPS: ReadonlySet<StartupTimelineStep> = new Set<StartupTimelineStep>([
+  'profileDeletionHistoryStartupGate',
+  'registerMissingPayoutsFromCompletionLedger',
+])
 
 const STEP_SET: ReadonlySet<string> = new Set(STARTUP_TIMELINE_STEPS)
 
@@ -75,6 +112,14 @@ export type StartupTimelineSnapshot = {
   // (неизмерен sync код между стъпките).
   measuredAfterSeedMs: number
   unattributedAfterSeedMs: number | null
+  // Време от старта на процеса (clock `now`, в production performance.now()):
+  // край на seed-а и момент на listen (null, ако още не са настъпили).
+  uptimeAtSeedEndMs: number | null
+  uptimeAtListenMs: number | null
+  // Сума на невложените стъпки преди/в seed-а и неизмереният остатък до него
+  // (sync код между стъпките, не измерени участъци).
+  preSeedMeasuredMs: number
+  preSeedUnattributedMs: number | null
   shadow: StartupShadowTotals | null
   schedulerStartupTick: StartupSchedulerTick | null
   coordinatorStartupTick: StartupCoordinatorTick | null
@@ -91,6 +136,8 @@ export type StartupTimeline = {
   }): void
   captureSchedulerTick(tick: { durationMs: number }): void
   captureCoordinatorTick(tick: Partial<Record<keyof StartupCoordinatorTick, unknown>>): void
+  /** Извиква се еднократно при успешен listen: фиксира uptime и печата ЕДИН кратък ред с префикс [startup-listen] (не е JSON). */
+  markListening(): void
   getSnapshot(): StartupTimelineSnapshot | null
 }
 
@@ -129,6 +176,7 @@ export function createStartupTimeline(deps: StartupTimelineDeps = {}): StartupTi
   let schedulerStartupTick: StartupSchedulerTick | null = null
   let coordinatorStartupTick: StartupCoordinatorTick | null = null
   let logged = false
+  let uptimeAtListenMs: number | null = null
 
   function record(step: StartupTimelineStep, durationMs: number): void {
     // Само фиксирани label-и; първото измерване печели (startup е еднократен).
@@ -152,11 +200,15 @@ export function createStartupTimeline(deps: StartupTimelineDeps = {}): StartupTi
   function buildSnapshot(): StartupTimelineSnapshot {
     const steps = {} as Record<StartupTimelineStep, number | null>
     let measuredAfterSeedMs = 0
+    let preSeedMeasuredMs = 0
     for (const step of STARTUP_TIMELINE_STEPS) {
       const value = stepsMs.get(step)
       steps[step] = value === undefined ? null : round(value)
-      if (value !== undefined && step !== 'seedRestoredActiveRooms' && step !== 'reconcileOrphanedQueueStakesOnBoot') measuredAfterSeedMs += value
+      if (value === undefined) continue
+      if (!PRE_SEED_STEPS.has(step)) measuredAfterSeedMs += value
+      else if (!PRE_SEED_NESTED_STEPS.has(step)) preSeedMeasuredMs += value
     }
+    const uptimeAtSeedEndMs = armedAt
     return {
       totalUntilFirstImmediateMs: totalUntilFirstImmediateMs === null ? null : round(totalUntilFirstImmediateMs),
       totalUntilFirstTimeout0Ms: totalUntilFirstTimeout0Ms === null ? null : round(totalUntilFirstTimeout0Ms),
@@ -167,6 +219,10 @@ export function createStartupTimeline(deps: StartupTimelineDeps = {}): StartupTi
       unattributedAfterSeedMs: totalUntilFirstImmediateMs === null
         ? null
         : round(Math.max(0, totalUntilFirstImmediateMs - measuredAfterSeedMs)),
+      uptimeAtSeedEndMs: uptimeAtSeedEndMs === null ? null : round(uptimeAtSeedEndMs),
+      uptimeAtListenMs: uptimeAtListenMs === null ? null : round(uptimeAtListenMs),
+      preSeedMeasuredMs: round(preSeedMeasuredMs),
+      preSeedUnattributedMs: uptimeAtSeedEndMs === null ? null : round(Math.max(0, uptimeAtSeedEndMs - preSeedMeasuredMs)),
       shadow: shadow === null ? null : { ...shadow },
       schedulerStartupTick: schedulerStartupTick === null ? null : { ...schedulerStartupTick },
       coordinatorStartupTick: coordinatorStartupTick === null ? null : { ...coordinatorStartupTick },
@@ -244,6 +300,16 @@ export function createStartupTimeline(deps: StartupTimelineDeps = {}): StartupTi
         }
       } catch {
         // diagnostics — никога не влияе на tournament логиката
+      }
+    },
+    markListening() {
+      if (uptimeAtListenMs !== null) return
+      try {
+        uptimeAtListenMs = now()
+        // ОТДЕЛЕН префикс: редът [startup-timeline] остава винаги валиден JSON (за парсерите).
+        log(`[startup-listen] uptimeAtListenMs=${round(uptimeAtListenMs)}`)
+      } catch {
+        // diagnostics — никога не влияе на runtime
       }
     },
     getSnapshot() {

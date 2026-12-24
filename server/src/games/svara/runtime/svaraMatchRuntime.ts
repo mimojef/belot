@@ -546,9 +546,9 @@ export function createSvaraMatchRuntime(options: SvaraRuntimeOptions = {}): Svar
   }
   /** Env за командата: само докато мачът е в чакалнята (там се решава версията); иначе — базовият. */
   const envFor = (state: SvaraMatchState, at: number): SvaraMatchEnv => {
-    if (state.phase !== 'lobby') return { ...env, now: at }
+    if (state.phase !== 'lobby') return { ...env, now: at, strictBetSizes: true }
     const rules = env.rulesVersion === 2 || newRulesAllowed(state) ? { rulesVersion: 2 as const, ...startStrategy() } : {}
-    return { ...env, ...rules, now: at }
+    return { ...env, ...rules, now: at, strictBetSizes: true }
   }
   /** Атомарно: новото състояние се приема само при успех; иначе остава старото. */
   const apply = (entry: MatchEntry, command: SvaraMatchCommand, writeOptions?: SvaraSaveOptions, removedOverride?: string[]): SvaraRuntimeCommandResult => {

@@ -45,6 +45,11 @@ export type PwaUpdateSafetyState = {
   hasPrivateRoomMembership: boolean
   /** Активна или възстановяваща се гласова сесия на тази страница. */
   hasActiveVoice: boolean
+  /**
+   * S2В (флаг `pwaSafe`): неизпратена чернова на текущия профил или фокусиран composer — прилагането (и reload-ът след него)
+   * би ги загубило. Липсва/false при изключен флаг (досегашното поведение).
+   */
+  hasDirtyInput?: boolean
 }
 
 export type PwaApplyFn = () => void | Promise<void>
@@ -66,6 +71,66 @@ export function setPendingPwaUpdate(applyFn: PwaApplyFn): void {
   pendingApplyFn = applyFn
 }
 
+/**
+ * S2В: новият Service Worker вече контролира страницата (собствено прилагане или от друг таб) — чакащото прилагане е
+ * безсмислено: спира watchdog-а (иначе след 12 s той отчита „няма reload“ и започват безкрайни повторни опити с празен SKIP_WAITING).
+ */
+export function clearPendingPwaUpdate(): void {
+  pendingApplyFn = null
+  updateApplyInProgress = false
+  clearWatchdog()
+}
+
+/** Подпис на всичко, което решава дали прилагането е безопасно, плюс фазата на прилагане (в ход / пауза след неуспех). */
+function getApplySignature(state: PwaUpdateSafetyState, now: number): string {
+  const bits = [
+    state.bootstrapComplete, state.hasActiveRoom, state.isSearching, state.hasPrivateRoomInvite, state.hasQueuedPrivateRoomInvites,
+    state.isInPrivateRoomsScreen, state.isConnected, state.isReconnecting, state.hasActiveLudoMatch, state.hasActiveSvaraMatch,
+    state.hasPrivateRoomMembership, state.hasActiveVoice, state.hasDirtyInput === true,
+  ]
+  const phase = updateApplyInProgress ? 'p' : withinRetryCooldown(now) ? 'c' : 'i'
+  return `${bits.map((bit) => (bit ? '1' : '0')).join('')}:${phase}`
+}
+
+let lastEvaluatedSignature = ''
+
+/**
+ * S2В (флаг `pwaSafe`): дали да се прави опит за прилагане. 'event' — значимо събитие (нов update, край на зареждането, връщане в
+ * страницата, възстановена връзка, край на мач): винаги. 'message' — произволно WS съобщение: досега ВСЯКО съобщение
+ * караше координатора да преценява (D10); сега само когато нещо от решаващото безопасността състояние се е променило от
+ * последната преценка (подпис) — без таймер и без постоянно запитване. Без чакащ update — никога.
+ */
+export function shouldAttemptPwaApply(trigger: 'event' | 'message', state: PwaUpdateSafetyState, now: number): boolean {
+  if (pendingApplyFn === null) return false
+  const signature = getApplySignature(state, now)
+  if (trigger === 'message' && signature === lastEvaluatedSignature) return false
+  lastEvaluatedSignature = signature
+  return true
+}
+
+/** Състоянието е безопасно за прилагане на update-а (и за презареждане след него). Една дефиниция за координатора и за ReloadGate. */
+export function isPwaUpdateStateSafe(state: PwaUpdateSafetyState): boolean {
+  return isSafeToApply(state)
+}
+
+/**
+ * S2В: състоянието е безопасно за презареждане заради недостъпен chunk (`chunk_failure`). По-тясно от `isPwaUpdateStateSafe`:
+ * не изисква завършено зареждане и връзка — недостъпният chunk най-често е точно причината те да не завършат. Пази само това,
+ * което reload би загубил: активна игра/мач, чакалня/членство, глас, търсене, покани и неизпратен текст.
+ */
+export function isPwaChunkRecoveryStateSafe(state: PwaUpdateSafetyState): boolean {
+  if (state.hasActiveRoom) return false
+  if (state.hasActiveLudoMatch) return false
+  if (state.hasActiveSvaraMatch) return false
+  if (state.hasPrivateRoomMembership) return false
+  if (state.hasActiveVoice) return false
+  if (state.isSearching) return false
+  if (state.hasPrivateRoomInvite) return false
+  if (state.hasQueuedPrivateRoomInvites) return false
+  if (state.hasDirtyInput === true) return false
+  return true
+}
+
 function isSafeToApply(state: PwaUpdateSafetyState): boolean {
   if (!state.bootstrapComplete) return false
   if (state.hasActiveRoom) return false
@@ -73,6 +138,7 @@ function isSafeToApply(state: PwaUpdateSafetyState): boolean {
   if (state.hasActiveSvaraMatch) return false
   if (state.hasPrivateRoomMembership) return false
   if (state.hasActiveVoice) return false
+  if (state.hasDirtyInput === true) return false
   if (state.isSearching) return false
   if (state.hasPrivateRoomInvite) return false
   if (state.hasQueuedPrivateRoomInvites) return false
@@ -178,6 +244,7 @@ export function __resetPwaUpdateCoordinatorForTests(): void {
   pendingApplyFn = null
   updateApplyInProgress = false
   lastFailedAttemptAt = null
+  lastEvaluatedSignature = ''
   clearWatchdog()
 }
 

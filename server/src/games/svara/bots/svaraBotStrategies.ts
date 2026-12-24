@@ -7,6 +7,9 @@
  * източник; „случайността“ е хеш от полетата на избора (както закъснението на бота). Така повторен опит, рестарт и
  * неясен COMMIT дават същото решение и същия payload.
  *
+ * Размерът на залога/повишението е ВИНАГИ от допустимите суми на човека (min × 1/5/10/20/50 — engine/svaraBetSizes.ts,
+ * същият източник като проверката на сървъра и бутоните на клиента); стратегиите се различават само по теглата им.
+ *
  * Информация: само `view` (минимален защитен изглед — собствени карти едва след поглеждане) и `options` (позволените
  * от двигателя действия). Стратегията не съдържа правила — двигателят валидира всяко действие, а при отказ lifecycle-ът
  * прилага минималния резервен ход. Решението е винаги от позволените опции.
@@ -17,6 +20,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { svaraBetSizeLadder, type SvaraBetFactor } from '../engine/svaraBetSizes.js'
 import type { SvaraBotDecision, SvaraBotStrategy } from '../engine/svaraMatch.js'
 import { chooseMinimalSvaraBotDecision, type SvaraBotChoices } from '../runtime/svaraBotMinimalDecision.js'
 
@@ -31,8 +35,11 @@ type Profile = {
   headsUp: number
   /** Играч, който още не е погледнал: шанс за „Оставам на тъмно“ и за тъмен залог (иначе поглежда). */
   blind: { stayBlind: number; blindBet: number }
-  /** Колко над минималния залог може да е повишението (дял от минимума), по сила на ръката. */
-  spread: Record<Strength, number>
+  /**
+   * Тегла на допустимите размери на залог/повишаване (min × 1, 5, 10, 20, 50 — същите суми като бутоните на човека,
+   * engine/svaraBetSizes.ts), по сила на ръката. Размер без тегло или недостъпен (над стека) не се избира.
+   */
+  sizes: Record<Strength, Partial<Record<SvaraBetFactor, number>>>
   /** Шанс за включване в Свара: евтино (≤ 40% от стека) / скъпо. */
   join: { cheap: number; expensive: number }
   /** Когато единственият начин да продължи е ол-ин: слаба ръка / останалите. */
@@ -48,7 +55,8 @@ const PROFILES: Record<SvaraBotStrategy, Profile> = {
       strong: { fold: 0, noBet: 0.1, call: 0.4, bet: 0.4, allIn: 0.08 },
     },
     expensiveFold: 0.3, headsUp: 1, blind: { stayBlind: 0.2, blindBet: 0.03 },
-    spread: { weak: 0.2, medium: 0.25, good: 0.4, strong: 0.8 }, join: { cheap: 0.35, expensive: 0.12 }, allInOnly: { weak: 0.03, other: 0.25 },
+    sizes: { weak: { 1: 1, 5: 0.1 }, medium: { 1: 1, 5: 0.2 }, good: { 1: 1, 5: 0.5, 10: 0.15 }, strong: { 1: 1, 5: 1, 10: 0.5, 20: 0.15 } },
+    join: { cheap: 0.35, expensive: 0.12 }, allInOnly: { weak: 0.03, other: 0.25 },
   },
   normal: {
     weights: {
@@ -58,7 +66,8 @@ const PROFILES: Record<SvaraBotStrategy, Profile> = {
       strong: { fold: 0, noBet: 0.05, call: 0.3, bet: 0.5, allIn: 0.15 },
     },
     expensiveFold: 0.2, headsUp: 1.15, blind: { stayBlind: 0.35, blindBet: 0.12 },
-    spread: { weak: 0.35, medium: 0.35, good: 0.75, strong: 1.5 }, join: { cheap: 0.55, expensive: 0.3 }, allInOnly: { weak: 0.1, other: 0.45 },
+    sizes: { weak: { 1: 1, 5: 0.2 }, medium: { 1: 1, 5: 0.4, 10: 0.1 }, good: { 1: 1, 5: 1, 10: 0.5, 20: 0.15 }, strong: { 1: 0.6, 5: 1, 10: 0.8, 20: 0.4, 50: 0.1 } },
+    join: { cheap: 0.55, expensive: 0.3 }, allInOnly: { weak: 0.1, other: 0.45 },
   },
   aggressive: {
     weights: {
@@ -68,7 +77,8 @@ const PROFILES: Record<SvaraBotStrategy, Profile> = {
       strong: { fold: 0, noBet: 0.02, call: 0.2, bet: 0.5, allIn: 0.28 },
     },
     expensiveFold: 0.08, headsUp: 1.4, blind: { stayBlind: 0.5, blindBet: 0.25 },
-    spread: { weak: 0.6, medium: 0.9, good: 1.5, strong: 3 }, join: { cheap: 0.75, expensive: 0.45 }, allInOnly: { weak: 0.35, other: 0.8 },
+    sizes: { weak: { 1: 1, 5: 0.5, 10: 0.15 }, medium: { 1: 1, 5: 1, 10: 0.5, 20: 0.15 }, good: { 1: 0.6, 5: 1, 10: 0.9, 20: 0.5, 50: 0.1 }, strong: { 1: 0.4, 5: 1, 10: 1, 20: 0.8, 50: 0.3 } },
+    join: { cheap: 0.75, expensive: 0.45 }, allInOnly: { weak: 0.35, other: 0.8 },
   },
 }
 
@@ -102,6 +112,18 @@ function pickWeighted<T>(entries: Array<[T, number]>, random: () => number): T |
   return usable[usable.length - 1]![0]
 }
 
+/** Допустимите и достъпни размери на залог/повишаване по опциите на хода (единният източник — svaraBetSizes.ts). */
+function affordableBetSizes(options: NonNullable<SvaraBotChoices['options']>): Array<{ factor: SvaraBetFactor; total: number }> {
+  const ladder = svaraBetSizeLadder(options)
+  return ladder && ladder.kind === 'bet' ? ladder.sizes.filter((size) => size.affordable) : []
+}
+
+/** Избира размер само от допустимите по теглата на профила; без тегло за нито един — най-малкия допустим. */
+function pickBetTotal(sizes: Array<{ factor: SvaraBetFactor; total: number }>, weights: Partial<Record<SvaraBetFactor, number>>, random: () => number): number {
+  const picked = pickWeighted<number>(sizes.map((size): [number, number] => [size.total, weights[size.factor] ?? 0]), random)
+  return picked ?? sizes[0]!.total
+}
+
 function decideJoin(choices: SvaraBotChoices, profile: Profile, random: () => number): SvaraBotDecision {
   const stack = choices.view?.stack ?? 0
   const fee = choices.view?.joinFee ?? 0
@@ -128,24 +150,21 @@ function decideTurn(choices: SvaraBotChoices, profile: Profile, random: () => nu
   const allInOnly = o.allIn !== null && o.call === null && o.bet === null && !o.noBet
   const headsUp = (choices.view?.opponentsInHand ?? 2) === 1 ? profile.headsUp : 1
   const w = profile.weights[strength]
+  const betSizes = affordableBetSizes(o)
   type Choice = 'fold' | 'noBet' | 'call' | 'bet' | 'allIn'
   const choice = pickWeighted<Choice>([
     // Да бяга, когато може безплатно „без залог“, е безсмислено.
     ['fold', o.fold ? (o.noBet ? 0.02 : w.fold + (expensive && strength !== 'strong' ? profile.expensiveFold : 0)) : 0],
     ['noBet', o.noBet ? w.noBet : 0],
     ['call', o.call !== null ? w.call : 0],
-    ['bet', o.bet ? w.bet * headsUp : 0],
+    ['bet', o.bet && betSizes.length > 0 ? w.bet * headsUp : 0],
     ['allIn', o.allIn !== null ? (allInOnly ? (strength === 'weak' ? profile.allInOnly.weak : profile.allInOnly.other) : w.allIn * headsUp) : 0],
   ], random)
   switch (choice) {
     case 'fold': return act({ kind: 'fold' })
     case 'noBet': return act({ kind: 'no-bet' })
     case 'call': return act({ kind: 'call' })
-    case 'bet': {
-      const range = o.bet!
-      const total = Math.max(range.min, Math.min(range.max, range.min + Math.floor(random() * range.min * profile.spread[strength])))
-      return act({ kind: 'bet', total })
-    }
+    case 'bet': return act({ kind: 'bet', total: pickBetTotal(betSizes, profile.sizes[strength], random) })
     case 'allIn': return act({ kind: 'all-in' })
     default: return o.fold ? act({ kind: 'fold' }) : null
   }

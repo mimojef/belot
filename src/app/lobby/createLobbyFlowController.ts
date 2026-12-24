@@ -1,4 +1,7 @@
 import type { HumanTurnTimeoutMs } from '../../../server/src/shared/humanTurnTimeoutOptions'
+import { describePurchaseFailure, resolveDisplayedShopPrice } from './shopPromotionsPricing'
+import { CLOSED_SHOP_BANNER_OFFER_POPUP, type ShopBannerOfferPopupState } from './renderShopBannerOfferPopup'
+import type { ShopPromoCategory } from '../network/createGameServerClient'
 import { isTopicsPersonalEnabled } from '../../../server/src/shared/topicsPersonalFeatureFlag'
 import { isErrorResponseTo, isOtherGameErrorForLudo, LUDO_GAMEPLAY_ACTION_REQUEST_TYPES } from '../network/serverErrorCorrelation'
 import type { AdminSvaraHeldData, AdminSvaraHeldSettleInput, AdminSvaraHeldState } from './adminSvaraHeldPayouts'
@@ -27,6 +30,14 @@ import type { GiftLimitErrorPayload, PikaTeamDailyGiftLimitErrorPayload, Marketi
 import { applyRouteSeo } from '../seo/applyRouteSeo'
 import { setPublicInfoPageLoadListener } from './publicInfoPagesLazy'
 import { LUDO_GAME_SCREEN_Z_INDEX } from '../games/ludo/ludoLayerHierarchy'
+import { createLudoBackGuard } from '../games/ludo/ludoBackGuard'
+import {
+  LOBBY_DRAFT_ID,
+  attachDraftLifecycle,
+  createBrowserDraftEnv,
+  createDraftStore,
+  type DraftSendTicket,
+} from '../drafts/draftStore'
 import {
   MATCHMAKING_COUNTDOWN_PENDING_TEXT,
   formatMatchmakingCountdown,
@@ -136,6 +147,9 @@ import type {
   GiftItemSnapshot,
   CoinPackageStatus,
   CoinPurchaseSnapshot,
+  ShopBannerOffer,
+  ShopPromotionsSnapshot,
+  ShopPurchaseStartFailure,
   VipPackageSnapshot,
   BundlePackageInput,
   BundlePackageSnapshot,
@@ -186,6 +200,7 @@ import type {
   AdCampaignManagementDto,
   AdCampaignDispatchClientDto,
   ActiveLudoGiftSnapshot,
+  LudoLeaveSource,
   SvaraPublicTable,
   SvaraMatchSnapshotMessage,
   SvaraMatchTimingMessage,
@@ -201,6 +216,8 @@ import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
+import { removeSvaraMandatoryReturn, showSvaraMandatoryReturn } from '../games/svara/svaraMandatoryReturnPopup'
+import { createSvaraRecoveryDiagnostics, createSvaraRecoveryMarker, decideRecoveredFinishedOpen, type SvaraRecoveryEvent } from '../games/svara/svaraRecovery'
 import type { SvaraPageStatus } from '../games/svara/renderSvaraPage'
 import type { SvaraCreateDialogState } from '../games/svara/createSvaraLobbyController'
 import { createDefaultTableCreateDraft } from '../tables/tableCreateForm'
@@ -515,6 +532,11 @@ export type CreateLobbyFlowControllerOptions = {
   onGuestTrialLoginClick?: () => void
   tryUnlockDocumentAudio?: () => void
   getAuthSession?: () => LobbyAuthSession | null
+  /**
+   * S1В-1: `false` докато сесията е само от локалния кеш и още не е потвърдена от сървъра —
+   * черновите не се четат/пишат за неудостоверен профил (A§9.3). По подразбиране (липсва) — потвърдена.
+   */
+  isAuthSessionConfirmed?: () => boolean
   getSignupBonusYellowCoins?: () => number
   getProfileNameChangePrice?: () => number
   getOnlinePlayersCount?: () => number
@@ -676,6 +698,8 @@ export type CreateLobbyFlowControllerOptions = {
   onAdminVoiceChatRequest?: () => void
   /** „Забрани за съвместна игра“ (Етап 5) — admin меню: main.ts отваря панела. */
   onAdminCoPlayRestrictionsRequest?: () => void
+  /** „Празнични оферти“ (Етап 3) — admin меню: main.ts отваря панела. */
+  onAdminShopPromotionsRequest?: () => void
   onAdminHardDeleteProfile?: (
     targetProfileId: string,
     reason: string,
@@ -729,9 +753,9 @@ export type CreateLobbyFlowControllerOptions = {
   // Backend resolve-ва recipient/eligibility/price canonical (виж
   // coinPurchaseStore/vipPurchaseStore/bundlePurchaseStore.createPendingPurchase);
   // клиентът никога не подава друго освен package identifier + recipient id.
-  onShopPurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onShopPurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; purchases: CoinPurchaseSnapshot[]; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
   >
   onShopPurchaseResume?: (purchaseId: string) => Promise<
     | { ok: true; checkoutUrl: string }
@@ -745,9 +769,9 @@ export type CreateLobbyFlowControllerOptions = {
     | { ok: true; packages: VipPackageSnapshot[] }
     | { ok: false; message: string }
   >
-  onVipPurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onVipPurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
   >
   onBundlePackagesLoad?: () => Promise<
     | { ok: true; packages: BundlePackageSnapshot[] }
@@ -757,9 +781,20 @@ export type CreateLobbyFlowControllerOptions = {
     | { ok: true; purchases: BundlePurchaseSnapshot[] }
     | { ok: false; message: string }
   >
-  onBundlePurchaseStart?: (packageId: string, recipientProfileId?: string | null) => Promise<
+  onBundlePurchaseStart?: (packageId: string, recipientProfileId?: string | null, expectedPriceCents?: number | null) => Promise<
     | { ok: true; message: string }
-    | { ok: false; message: string }
+    | ShopPurchaseStartFailure
+  >
+  // „Празнични оферти“ (Етап 4): публични промоции и банер оферти. Цената е на сървъра;
+  // клиентът потвърждава показаната цена с expectedPriceCents.
+  onShopPromotionsLoad?: () => Promise<ShopPromotionsSnapshot | null>
+  onShopBannerOffersLoad?: () => Promise<ShopBannerOffer[]>
+  onShopBannerOfferShown?: (offerId: string) => void | Promise<void>
+  /** „Празнични оферти“: пита сървъра по WebSocket за допустима оферта. true = изпратено; false = няма връзка (остава в изчакване). */
+  onShopBannerOffersRecheck?: () => boolean
+  onShopOfferPurchaseStart?: (offerId: string, expectedPriceCents: number) => Promise<
+    | { ok: true; message: string }
+    | ShopPurchaseStartFailure
   >
   onAdminStatsLoad?: () => Promise<
     | { ok: true; stats: AdminStatsSnapshot }
@@ -1068,7 +1103,15 @@ export type CreateLobbyFlowControllerOptions = {
   // Етап 1: дали при 'connected' да се прати сляпата проба за активен Ludo
   // мач (по подразбиране — да). main.ts я спира, докато профилът е на Белот маса.
   shouldProbeLudoGameStateOnConnect?: () => boolean
-  onLudoMatchLeave?: (matchId: string) => void
+  // `source` (S1А-2) е само диагностичен; виж createGameServerClient::LudoLeaveSource.
+  // Резултатът (net-recovery S1Б): false — кадърът е изпуснат (сокетът не е OPEN); void/true — изпратен или без информация.
+  onLudoMatchLeave?: (matchId: string, source?: LudoLeaveSource) => void | boolean
+  // S1Б (net-recovery): входът на мача е заключен до потвърдена синхронизация (main.ts; липсва → не е).
+  isLudoInputLocked?: () => boolean
+  // S1Б, флаг `ludoCtx`: изгубен `end_ack` (сокетът не е бил OPEN) се изпраща наново при следващото `connected` (D14а).
+  shouldRetryDroppedLudoEndAck?: () => boolean
+  // S1Б, флаг `ludoEndResolve`: мач, монтиран вече приключен, показва финалния прозорец (D14б).
+  shouldPresentFinishedLudoOnMount?: () => boolean
   // Виж task-а "Ludo -> level/rank progression: stale profile cache след
   // мач" — извиква се ЕДИНСТВЕНО при onGameEndAcknowledged() (реално
   // приключен И acknowledged Ludo match — виж call site-а по-долу), НИКОГА
@@ -1519,9 +1562,11 @@ export type CreateLobbyFlowControllerOptions = {
   >
   /** GET VIP gate статус (isActive + hasClaimedLaunchGift + launchGiftDays) за composer gating в "Теми" — отделно от onGetOwnVipStatus (profile popup use case). */
   onGetTopicsVipGateStatus?: () => Promise<
-    | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number }
+    | { ok: true; isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number; communicationOpen: boolean }
     | { ok: false }
   >
+  /** „VIP ограничения за общуване“ — сменено ефективно състояние (WS) → гласовият интерфейс да обнови подкана/статуса. */
+  onVipCommunicationPolicyUpdated?: (open: boolean) => void
   onClaimTopicsLaunchGift?: () => Promise<
     | { ok: true; isActive: boolean; activeUntil?: string | null }
     | { ok: false; alreadyClaimed: boolean; giftDisabled: boolean }
@@ -1707,6 +1752,12 @@ export type LobbyFlowController = {
   resetToLobby: () => void
   /** Фаза 9 — опит за показване на следващата опашена кампанийна поздравление, ако е безопасен момент (виж isSafeToShowCampaignRewardCongratulations); no-op ако опашката е празна или моментът не е безопасен. Извиква се от main.ts's showLobby() (Белот End Game "затвори" -> лоби). */
   maybeShowCampaignRewardCongratulations: () => void
+  /** „Празнични оферти“ (Етап 4): показва следващия банер, ако е безопасен момент (лоби, не в игра, без друг popup). Троттлиран; no-op без сесия/оферти. */
+  maybeShowShopBannerOffers: () => void
+  /** Връзката със сървъра е прекъсната: известните банер оферти може да са остарели — не се показват от списъка до синхронизацията при свързване. */
+  markShopBannerOffersStale: () => void
+  /** Сесията е потвърдена: прилага банер офертите, получени по WebSocket преди това (без заявка, без забавяне). */
+  flushBufferedShopBannerPush: () => void
   openTournamentBetaAccessModal: () => void
   showTournamentDetail: (tournamentId: string) => void
   showTournamentInterRoundPendingResult: (
@@ -1797,6 +1848,10 @@ export type LobbyFlowController = {
   }
   beginSvaraReconnect: () => boolean
   hasPendingSvaraReconnect: () => boolean
+  /** Повторна преценка на задължителния прозорец за активна Свара (след затваряне на лендинг страницата). */
+  syncSvaraMandatoryReturn: () => void
+  /** Диагностика `[svara-recovery]` на прекъсването/възстановяването (main.ts: причина за прекъсване, нов socket). */
+  noteSvaraRecovery: (event: SvaraRecoveryEvent, detail?: Record<string, string | number | boolean | null>) => void
   /** Пълният списък на „Свара“ (през режима на абонамента — Етап 6Б6Б). */
   requestSvaraTablesList: () => void
   hasSvaraTableView: () => boolean
@@ -1817,6 +1872,24 @@ export type LobbyFlowController = {
    * _ludoController обявлението).
    */
   hasActiveLudoMatch: () => boolean
+  /** S1Б: мач на „Човече“ с участник (не зрител) — основание за Ludo reconnect контекста. */
+  hasActiveLudoParticipantMatch: () => boolean
+  /** S1В-2: има неизпратена чернова на лоби чата или личен чат (данни в риск за ReloadGate). */
+  hasUnsentDraft: () => boolean
+  /** S2А: незабавен запис на чакащите чернови (преди reload); без ефект върху изпращането или интерфейса. */
+  flushDrafts: () => void
+  /**
+   * S2А: записва чакащите чернови и ги чете ОБРАТНО от хранилището. 'none' — няма неизпратен текст; 'saved' — всеки
+   * неизпратен текст е потвърдено в sessionStorage; 'unconfirmed' — поне един не е (квота, частен режим, над лимита,
+   * непотвърдена сесия, ключ, който не се пази). Само това основание позволява твърдение „запазено“.
+   */
+  confirmDraftsSaved: () => 'none' | 'saved' | 'unconfirmed'
+  /** S1Б: състояние на монтирания мач на участник (null — няма/зрител). */
+  getActiveLudoMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+  /** S1Б: финален прозорец след потвърден от B3/списък край (без пълен приключил снапшот). */
+  presentLudoConfirmedEnd: (winnerProfileId: string | null) => void
+  /** S1Б: ЛОКАЛНО затваряне на мача и връщане към списъка — БЕЗ leave_ludo_match (никога не губи мач). */
+  exitLudoMatchLocally: () => void
   /** „Свара“: собствен започнал мач или наблюдение на започнал мач (известията за маси по време на игра). */
   hasActiveSvaraGameView: () => boolean
   /**
@@ -1964,6 +2037,12 @@ type InternalLobbyFlowState = {
    * reuse-ната, не дублирана.
    */
   topicsVipGate: { isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number } | null
+  /**
+   * „VIP ограничения за общуване“ са изключени за този профил (сървърно решение от /api/vip/status и от WS
+   * vip_communication_policy_updated). Отделно от topicsVipGate.isActive, защото същият gate служи и за „Гледай“,
+   * което остава VIP привилегия. Само за писане в Лафче/Теми — сървърът остава авторитет.
+   */
+  vipCommunicationOpen: boolean
   topicsVipGateLoading: boolean
   topicsVipPopupOpen: boolean
   topicsVipClaimSubmitting: boolean
@@ -2253,6 +2332,10 @@ type InternalLobbyFlowState = {
   shopPackages: CoinPackageSnapshot[]
   shopPackagesLoading: boolean
   shopPackagesErrorText: string | null
+  /** „Празнични оферти“ (Етап 4): публичен изглед на намаленията; null = няма/изключено → редовни цени. */
+  shopPromotions: ShopPromotionsSnapshot | null
+  shopBannerOffers: ShopBannerOffer[]
+  shopBannerOfferPopup: ShopBannerOfferPopupState
   shopPurchases: CoinPurchaseSnapshot[]
   shopPurchasesVisible: boolean
   shopPurchasesLoading: boolean
@@ -2947,6 +3030,7 @@ function createInitialState(): InternalLobbyFlowState {
     topicMessageViewerHasLikedById: {},
     topicMessageLikePendingRequestIdById: {},
     topicsVipGate: null,
+    vipCommunicationOpen: false,
     topicsVipGateLoading: false,
     topicsVipPopupOpen: false,
     topicsVipClaimSubmitting: false,
@@ -3141,6 +3225,9 @@ function createInitialState(): InternalLobbyFlowState {
     shopPackages: [],
     shopPackagesLoading: false,
     shopPackagesErrorText: null,
+    shopPromotions: null,
+    shopBannerOffers: [],
+    shopBannerOfferPopup: { ...CLOSED_SHOP_BANNER_OFFER_POPUP },
     shopPurchases: [],
     shopPurchasesVisible: false,
     shopPurchasesLoading: false,
@@ -3835,6 +3922,17 @@ export function createLobbyFlowController(
   options: CreateLobbyFlowControllerOptions,
 ): LobbyFlowController {
   const state = createInitialState()
+  // „Празнични оферти“: true = има известна, още непоказана банер оферта, но моментът не беше безопасен
+  // (друг екран/popup). render() я показва веднага щом стане безопасно (напр. при връщане от магазина в
+  // лобито) — без заявка и таймер. Декларирана тук, защото render() може да се извика рано.
+  let shopBannerPendingDisplay = false
+  // S1В-1: чернови на личния и лоби чата (sessionStorage; профилът е от потвърдената сесия).
+  const _drafts = createDraftStore(createBrowserDraftEnv(() => {
+    if (options.isAuthSessionConfirmed?.() === false) return null
+    return options.getAuthSession?.()?.profile?.profileId ?? null
+  }))
+  let _lobbyDraftHydratedGeneration = -1
+  let _lobbyChatSendTicket: { requestId: string; ticket: DraftSendTicket | null } | null = null
   // Глобалните известия за частната маса (syncPrivateRoomNoticeHost) — тук,
   // преди първия render(), за да няма TDZ при ранен render по време на init.
   let privateRoomNoticeHostEl: HTMLElement | null = null
@@ -3870,6 +3968,8 @@ export function createLobbyFlowController(
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') flushActiveTopicThreadSeen()
     })
+    // S1В-1: принудителен запис на чакащите чернови при pagehide / скриване на страницата.
+    attachDraftLifecycle(_drafts, window, document)
   }
   state.privateRoomInGameNotificationsEnabled = options.initialPrivateRoomInGameNotificationsEnabled ?? true
   state.privateRoomCreatedSoundEnabled = options.initialPrivateRoomCreatedSoundEnabled ?? true
@@ -3884,14 +3984,22 @@ export function createLobbyFlowController(
   // openGiftItemModal/closeGiftItemModal коментара.
   let _giftItemCatalogRequestToken = 0
 
+  // S1А-2 (D1): history guard за мач на играч (постоянна поправка, без флаг) —
+  // виж games/ludo/ludoBackGuard.ts и popstate слушателя най-долу.
+  const _ludoBackGuard = createLudoBackGuard()
+
   let _ludoController: {
     destroy: () => void
     applyAuthoritativeSnapshot: (snapshot: import('../network/createGameServerClient').LudoGameStateSnapshot, prizeAmount: number | null) => void
+    getMatchInfo: () => { matchId: string; status: 'in_progress' | 'finished'; revision: number } | null
+    presentConfirmedEnd: (winnerProfileId: string | null) => void
     applyEmojiReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', emojiId: string) => void
     applyPhraseReaction: (matchId: string, color: 'red' | 'blue' | 'green' | 'yellow', phraseId: string, receivedAt?: number) => void
     applySpectatorViewers: (matchId: string, viewers: Array<{ profileId: string; displayName: string }>) => void
     notifyGameplayActionRejected: () => void
     requestExit: () => void
+    // Системно „Назад“: играч → потвърждение (true = guard-ът се възстановява); зрител → директен изход (false).
+    handleSystemBack: () => boolean
     applyGiftSent: (message: {
       matchId: string
       transactionId: string
@@ -3914,6 +4022,10 @@ export function createLobbyFlowController(
     applyCampaignMatchCreditResult: (matchId: string, credit: import('../network/createGameServerClient').CampaignMatchCreditSnapshot | null) => void
   } | null = null
   const _acknowledgedLudoMatchIds = new Set<string>()
+  // S1Б (D14а, флаг `ludoCtx`): matchId на потвърдени (OK) приключили мачове, чийто `end_ack` кадър е изпуснат (сокетът не е
+  // бил OPEN). Изпраща се наново при всяко следващо `connected`, докато не дойде `ludo_match_left` (който го изчиства).
+  // Ограничено (≤8); без таймер.
+  const _undeliveredLudoEndAckMatchIds = new Set<string>()
   // Spectator mode ("Гледай", Ludo Spectator Mode Phase 2) — единственият
   // source of truth за "кой match се опитвам/съм да гледам в момента".
   // null = никакъв активен spectator intent. Служи ДВОЙНО: (1) race/staleness
@@ -4036,6 +4148,8 @@ export function createLobbyFlowController(
     requestExit: () => void
     refreshInvites: () => void
     focusInvitedRoom: (roomId: string) => void
+    /** Опресняване на „Гласов чат“ във „Нова маса“ (само при отворен прозорец). */
+    refreshVoiceCreateOption: () => void
     /** Собствената чакаща стая е отворена (чакалнята), не списъкът „Чакащи“. */
     isOwnRoomOpen: () => boolean
   } | null = null
@@ -4074,6 +4188,8 @@ export function createLobbyFlowController(
     onPlayerLooked: (event: SvaraPlayerLookedMessage) => void
     requestExit: () => void
     refreshInvites: () => void
+    /** Опресняване на „Гласов чат“ във „Нова маса“ (само при отворен прозорец). */
+    refreshVoiceCreateOption: () => void
     focusInvitedTable: (matchId: string) => void
     // Наблюдение („Гледай“).
     setSpectatorUpdate: (table: SvaraPublicTable, snapshot: import('../network/createGameServerClient').SvaraSpectatorSnapshot) => void
@@ -4226,11 +4342,26 @@ export function createLobbyFlowController(
   // Reconnect/reload: сървърът праща snapshot на участника при свързване
   // (svaraLobby.reconnect), а svara_tables_list — при абонамента на връзката.
   const _svaraAutoOpenedMatches = new Set<string>()
-  function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
-    if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) return
-    if (_svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId)) return
-    if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); return }
-    if (_ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)) return
+  // Възстановяване на КОНКРЕТНИЯ мач: маркер „този браузър е виждал мача като започнат“ (виж svaraRecovery.ts) и диагностика.
+  const _svaraRecoveryMarker = createSvaraRecoveryMarker()
+  const _svaraRecoveryDiag = createSvaraRecoveryDiagnostics()
+  let _svaraReconnectStartedAt: number | null = null
+  let _svaraReconnectAttempts = 0
+  function localProfileIdForSvaraRecovery(): string | null {
+    return options.getAuthSession?.()?.profile.profileId ?? null
+  }
+  // Задължително връщане в активна игра (като session_in_game в Белот): сървърът потвърди, че профилът има започнал
+  // мач (snapshot/маса в 'in-progress' със статус active/absent). Докато е така и играчът не е на екрана „Свара“,
+  // се показва прозорец „В момента се играе игра с този профил“ с „Върни се в играта“. Само изглед на сървърния
+  // факт — отпада при приключване/напускане (snapshot 'finished' или статус 'exited', svara_table_left) или
+  // изричен отказ на сървъра (match_not_found/not_a_participant), никога заради преходна грешка.
+  let _svaraMandatoryMatchId: string | null = null
+  let _svaraMandatoryTable: SvaraPublicTable | null = null
+  function returnToSvaraMatch(): void {
+    const matchId = _svaraMandatoryMatchId
+    removeSvaraMandatoryReturn()
+    if (matchId === null) return
+    _svaraDismissedMatches.delete(matchId)
     _svaraAutoOpenedMatches.add(matchId)
     // Кеш от друг (приключил) мач не бива да се показва вместо започналия.
     if (_svaraLastSnapshot && _svaraLastSnapshot.matchId !== matchId) {
@@ -4238,9 +4369,75 @@ export function createLobbyFlowController(
       _svaraLastTiming = null
       _svaraLastSnapshotRevision = null
     }
-    if (table) _svaraRemountMyTable = table
+    if (_svaraMandatoryTable?.matchId === matchId) _svaraRemountMyTable = _svaraMandatoryTable
+    setSvaraActiveGame(true)
     // Презареждане: snapshot-ът (при свързването) може да изпревари
     // първоначалната навигация по адреса, която иначе би го презаписала.
+    if (!_navigationReady) { _loadPath = '/games/svara'; return }
+    showSvaraPage()
+  }
+  function syncSvaraMandatoryReturn(): void {
+    // Излязъл профил: сървърният факт е за друг профил и не се пренася към следващия влязъл.
+    if ((options.getAuthSession?.() ?? null) === null) { clearSvaraMandatoryReturn(); return }
+    // Лендинг страницата (преди влизане в лобито) не е място за този прозорец: сървърният факт се пази
+    // (`_svaraMandatoryMatchId`), а прозорецът се показва веднага след затварянето ѝ — main.ts вика този метод оттам.
+    if (document.getElementById('pwa-landing-overlay') !== null) { removeSvaraMandatoryReturn(); return }
+    const blocked = _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
+    // Играчът вече е на екрана „Свара“ или друга игра има предимство (Белот/Човече) — няма какво да се налага.
+    if (_svaraMandatoryMatchId === null || state.currentScreen === 'svara' || blocked) {
+      removeSvaraMandatoryReturn()
+      return
+    }
+    showSvaraMandatoryReturn(returnToSvaraMatch)
+  }
+  function clearSvaraMandatoryReturn(matchId?: string): void {
+    if (matchId !== undefined && _svaraMandatoryMatchId !== matchId) return
+    _svaraMandatoryMatchId = null
+    _svaraMandatoryTable = null
+    removeSvaraMandatoryReturn()
+  }
+  function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
+    if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
+      const profileId = localProfileIdForSvaraRecovery()
+      if (profileId !== null) _svaraRecoveryMarker.remember(matchId, profileId)
+    }
+    if (phase !== 'in-progress' || (status !== 'active' && status !== 'absent')) {
+      // Сървърът потвърждава, че участието в този мач е приключило (finished / exited).
+      clearSvaraMandatoryReturn(matchId)
+      return
+    }
+    // Свеж сървърен факт за започнал мач на този профил: по-старо локално „отхвърляне“ не го отменя.
+    _svaraDismissedMatches.delete(matchId)
+    _svaraMandatoryMatchId = matchId
+    if (table) _svaraMandatoryTable = table
+    if (state.currentScreen === 'svara') { _svaraAutoOpenedMatches.add(matchId); setSvaraActiveGame(true) }
+    syncSvaraMandatoryReturn()
+  }
+  /**
+   * Мачът приключи, докато връзката беше прекъсната, а новата връзка (презареждане, възстановен таб/PWA) идва другаде
+   * освен на екрана „Свара“: сървърът праща snapshot на приключилия мач на участника (до изричното му затваряне или
+   * 10 мин), но досега клиентът го пропускаше и играчът оставаше в лобито без резултат. Отваря се САМО ако този браузър
+   * е виждал същия мач като започнат (маркер за същия профил) — обикновен вход, чужд/стар мач и изрично затворен
+   * резултат (сървърът вече не го праща; маркерът е изтрит) никога не отварят резултат.
+   */
+  function autoOpenRecoveredFinishedSvaraMatch(matchId: string, phase: string): void {
+    if (phase !== 'finished') return
+    const profileId = localProfileIdForSvaraRecovery()
+    if (profileId === null) return
+    const ownTableId = _svaraLobbyController?.getMyTableId() ?? null
+    const decision = decideRecoveredFinishedOpen({
+      marked: _svaraRecoveryMarker.matches(matchId, profileId),
+      dismissedOrHandled: _svaraDismissedMatches.has(matchId) || _svaraAutoOpenedMatches.has(matchId),
+      onSvaraScreen: state.currentScreen === 'svara',
+      // Стар резултат не прекъсва друга игра или друг мач/маса на Свара (известен от контролера или от последния snapshot).
+      otherActivity: _ludoController !== null || _ludoSpectatorMatchId !== null || !(options.canAutoOpenSvaraMatch?.() ?? true)
+        || (ownTableId !== null && ownTableId !== matchId)
+        || (_svaraLastSnapshot !== null && _svaraLastSnapshot.matchId !== matchId && _svaraLastSnapshot.phase !== 'finished'),
+    })
+    if (decision === 'skip') return
+    if (decision === 'handled') { _svaraAutoOpenedMatches.add(matchId); return }
+    _svaraAutoOpenedMatches.add(matchId)
+    _svaraRecoveryDiag.record('result_opened', { via: 'marker' })
     if (!_navigationReady) { _loadPath = '/games/svara'; return }
     showSvaraPage()
   }
@@ -4249,9 +4446,13 @@ export function createLobbyFlowController(
     const matchId = _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
     if (!matchId || _svaraDismissedMatches.has(matchId)) return false
     _svaraReconnect = { matchId, listed: false, snapshotRevision: null }
+    if (_svaraReconnectStartedAt === null) { _svaraReconnectStartedAt = Date.now(); _svaraReconnectAttempts = 0 }
+    _svaraReconnectAttempts += 1
+    _svaraRecoveryDiag.record('resync_begin', { attempt: _svaraReconnectAttempts })
     return true
   }
   function clearSvaraView(): void {
+    _svaraRecoveryMarker.clear()
     _svaraLastSnapshotRevision = null
     _svaraLastSnapshot = null
     _svaraLastTiming = null
@@ -4402,7 +4603,40 @@ export function createLobbyFlowController(
     if (previous?.matchId === matchId && previous.phase === phase) return
     if (phase === 'in-progress' || phase === 'finished') options.onSvaraWalletRefresh?.()
   }
+  // Преходна грешка при потвърждаване на мача (unauthenticated): ограничени повторения със нарастваща пауза,
+  // без трайно отхвърляне. След изчерпването мачът остава непотвърден (нова връзка/„Върни се в играта“ започва наново).
+  let _svaraTransientRetryTimer: ReturnType<typeof setTimeout> | null = null
+  let _svaraTransientRetryCount = 0
+  const SVARA_TRANSIENT_RETRY_DELAYS_MS = [1500, 3000, 5000, 8000] as const
+  function resetSvaraTransientRetry(): void {
+    if (_svaraTransientRetryTimer !== null) clearTimeout(_svaraTransientRetryTimer)
+    _svaraTransientRetryTimer = null
+    _svaraTransientRetryCount = 0
+  }
+  function scheduleSvaraTransientRetry(code: string): void {
+    if (_svaraReconnect === null || _svaraTransientRetryTimer !== null) return
+    const attempt = _svaraTransientRetryCount
+    _svaraRecoveryDiag.record('unresolved', { stage: `transient:${code}`, attempt })
+    if (attempt >= SVARA_TRANSIENT_RETRY_DELAYS_MS.length) { _svaraTransientRetryCount = 0; return }
+    _svaraTransientRetryCount += 1
+    _svaraTransientRetryTimer = setTimeout(() => {
+      _svaraTransientRetryTimer = null
+      const current = _svaraReconnect
+      if (current === null || _svaraDismissedMatches.has(current.matchId)) return
+      if (!current.listed) requestSvaraFullTablesList()
+      else options.onSvaraTableStateRequest?.(current.matchId)
+    }, SVARA_TRANSIENT_RETRY_DELAYS_MS[attempt])
+  }
   function finishSvaraReconnect(): void {
+    resetSvaraTransientRetry()
+    if (_svaraReconnect !== null) {
+      _svaraRecoveryDiag.record('resolved', {
+        outageMs: _svaraReconnectStartedAt === null ? null : Math.max(0, Date.now() - _svaraReconnectStartedAt),
+        attempts: _svaraReconnectAttempts,
+      })
+    }
+    _svaraReconnectStartedAt = null
+    _svaraReconnectAttempts = 0
     _svaraReconnect = null
     syncSvaraTablesSubscription()
     // Балансът от сървъра след всяко възстановяване (вкл. мач, започнал или
@@ -4782,6 +5016,8 @@ export function createLobbyFlowController(
         onGiftRecipientProfileLoad: options.onProfileByIdLoad,
         onGiftRecipientBlocked: (profileId, code) => { showGiftRecipientBlockedPopup(profileId, code) },
         isConnected: () => state.isConnected,
+        isInputLocked: () => options.isLudoInputLocked?.() === true,
+        presentFinishedOnMount: options.shouldPresentFinishedLudoOnMount?.() === true,
         getWalletBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         onGiftBalanceUpdate: (newBalance) => {
           const authSession = options.getAuthSession?.() ?? null
@@ -4790,15 +5026,24 @@ export function createLobbyFlowController(
         initialActiveGifts,
         onOpenProfile: (profileId, displayNameHint) => { void openProtectedProfileById(profileId, displayNameHint, 'other') },
       },
-      onExit: (matchId) => {
-        if (matchId) options.onLudoMatchLeave?.(matchId)
+      // `source` е само диагностичен (S1А-2): стига до `[ludo-leave] src` на сървъра.
+      onExit: (matchId, source) => {
+        if (matchId) options.onLudoMatchLeave?.(matchId, source)
         else closeLudoGameOverlay()
       },
       onGameEndAcknowledged: (matchId) => {
+        // Идемпотентно (S1А-2: „точно веднъж“) — повторно потвърждение на същия мач не праща втори кадър.
+        if (_acknowledgedLudoMatchIds.has(matchId)) return
         _acknowledgedLudoMatchIds.add(matchId)
-        options.onLudoMatchLeave?.(matchId)
+        const endAckSent = options.onLudoMatchLeave?.(matchId, 'end_ack')
+        // D14а: изпуснатият кадър (затворен сокет) не се губи — сървърът държи приключилия мач до 10 s и освобождава
+        // профила при `leave`; повторно изпращане при следващото `connected` (идемпотентно на сървъра).
+        if (endAckSent === false && options.shouldRetryDroppedLudoEndAck?.() === true && _undeliveredLudoEndAckMatchIds.size < 8) {
+          _undeliveredLudoEndAckMatchIds.add(matchId)
+        }
         closeLudoGameOverlay()
-        if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+        // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+        _ludoBackGuard.navigateAfterMatch('/games')
         options.onLudoRoomsOpen?.()
         // Виж ensureLudoLobbyControllerAndRefreshGames doc коментара —
         // гарантира, че "Играещи"/"Приключили" отразяват DB веднага при
@@ -4820,6 +5065,9 @@ export function createLobbyFlowController(
         maybeShowNextCampaignRewardCongratulations()
       },
     })
+    // S1А-2: мач на играч (не зрител) → предпазен запис в историята, за да е първото
+    // системно „Назад“ винаги popstate в документа (потвърждение вместо тихо напускане).
+    _ludoBackGuard.ensure()
     options.onActiveGameViewChanged?.()
     pruneRecentLudoPhraseReactions()
     for (const entry of _recentLudoPhraseReactions) {
@@ -6450,6 +6698,9 @@ export function createLobbyFlowController(
       shopPackages: state.shopPackages,
       shopPackagesLoading: state.shopPackagesLoading,
       shopPackagesErrorText: state.shopPackagesErrorText,
+      shopPromotions: state.shopPromotions,
+      shopBannerOffers: state.shopBannerOffers,
+      shopBannerOfferPopup: state.shopBannerOfferPopup,
       shopPurchases: state.shopPurchases,
       shopPurchasesVisible: state.shopPurchasesVisible,
       shopPurchasesLoading: state.shopPurchasesLoading,
@@ -6893,6 +7144,7 @@ export function createLobbyFlowController(
       topicMessageViewerHasLikedById: state.topicMessageViewerHasLikedById,
       topicMessageLikePendingRequestIdById: state.topicMessageLikePendingRequestIdById,
       topicsVipGate: state.topicsVipGate,
+      vipCommunicationOpen: state.vipCommunicationOpen,
       topicsVipGateLoading: state.topicsVipGateLoading,
       topicsVipPopupOpen: state.topicsVipPopupOpen,
       topicsVipClaimSubmitting: state.topicsVipClaimSubmitting,
@@ -7291,6 +7543,10 @@ export function createLobbyFlowController(
       onShopPurchaseClick: (packageId) => {
         openShopPurchaseConfirm(packageId)
       },
+      onShopBannerOfferOpen: (offerId) => openShopBannerOffer(offerId),
+      onShopBannerOfferBuy: (offerId) => { void buyShopBannerOffer(offerId) },
+      onShopBannerOfferBack: () => backShopBannerOffer(),
+      onShopBannerOfferClose: () => closeShopBannerOffer(),
       onShopPurchaseConfirm: () => {
         const dispatch = computeShopPurchaseConfirmDispatch(
           state.shopPurchaseResumeId,
@@ -7927,7 +8183,9 @@ export function createLobbyFlowController(
         // Нарочно без render(): чист локален state update, докато потребителят пише.
         // Браузърът пази фокуса/каретата в живия <input> без нужда от re-render;
         // state само служи като "чернова backup", ползван при следващ фонов re-render.
+        syncDraftSession()
         state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: draft }
+        if (friendshipId !== PENDING_VIP_DM_UPLOAD_KEY) _drafts.setText('personal', friendshipId, draft)
       },
       onChatImageSelect: (friendshipId, file) => {
         selectChatImage(friendshipId, file)
@@ -9201,6 +9459,10 @@ export function createLobbyFlowController(
       onAdminCoPlayRestrictionsOpen: () => {
         if (!isFullAdminAuthSession(options.getAuthSession?.() ?? null)) return
         options.onAdminCoPlayRestrictionsRequest?.()
+      },
+      onAdminShopPromotionsOpen: () => {
+        if (!isFullAdminAuthSession(options.getAuthSession?.() ?? null)) return
+        options.onAdminShopPromotionsRequest?.()
       },
       onAdminCampaignsBack: () => {
         void showAdminPanel()
@@ -12094,7 +12356,7 @@ export function createLobbyFlowController(
     if (trimmed.length === 0 && pendingImage === null) return
     if (state.topicReplyComposerPendingRequestIdByRootId[rootMessageId]) return
 
-    if (!(state.topicsVipGate?.isActive ?? false)) {
+    if (!canWriteInTopicsSection()) {
       openTopicsVipPopup()
       return
     }
@@ -12282,6 +12544,13 @@ export function createLobbyFlowController(
     }
     const before = state.privateRoomVoiceCreateOption
     state.privateRoomVoiceCreateOption = option
+    // Без право (напр. ограниченията са включени отново) изборът „Гласов чат“ в отворения прозорец се сваля —
+    // редът е заключен и сървърът така или иначе би отказал.
+    if (option?.canCreate !== true && state.privateRoomCreateDraft?.voiceEnabled === true) {
+      state.privateRoomCreateDraft = { ...state.privateRoomCreateDraft, voiceEnabled: false }
+    }
+    // Право за създаване вече има — VIP прозорецът „Гласов чат“ (подаръкът/магазинът) вече не е нужен.
+    if (option?.canCreate === true) state.privateRoomVoiceVipPopupOpen = false
     if (state.privateRoomsCreatePopupOpen && JSON.stringify(before) !== JSON.stringify(option)) render()
   }
 
@@ -12333,6 +12602,7 @@ export function createLobbyFlowController(
       }
       if (result.ok) {
         state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+        state.vipCommunicationOpen = result.communicationOpen === true
       }
       render()
     })().finally(() => {
@@ -12347,6 +12617,7 @@ export function createLobbyFlowController(
     const result = await options.onGetTopicsVipGateStatus()
     if (result.ok) {
       state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+      state.vipCommunicationOpen = result.communicationOpen === true
     }
     render()
   }
@@ -12465,6 +12736,7 @@ export function createLobbyFlowController(
     const result = await options.onGetTopicsVipGateStatus().catch(() => null)
     if (result === null || !result.ok) return null
     state.topicsVipGate = { isActive: result.isActive, hasClaimedLaunchGift: result.hasClaimedLaunchGift, launchGiftDays: result.launchGiftDays }
+    state.vipCommunicationOpen = result.communicationOpen === true
     return result.isActive
   }
 
@@ -12746,7 +13018,8 @@ export function createLobbyFlowController(
   function handleTopicCreateClick(): void {
     // Reuse на established composer non-VIP tap логиката (виж
     // handleTopicComposerNonVipTap) — server е source of truth, "+" клик е
-    // само UX gating, не security boundary.
+    // само UX gating, не security boundary. Нова тема остава само за VIP (временното право при изключени
+    // „VIP ограничения за общуване“ важи за публикация и отговор, не и за създаване на тема).
     if (!(state.topicsVipGate?.isActive ?? false)) {
       openTopicsVipPopup()
       return
@@ -12901,6 +13174,11 @@ export function createLobbyFlowController(
     openTopicsVipPopup()
   }
 
+  /** Писане в Лафче/Теми: активен VIP ИЛИ изключени „VIP ограничения за общуване“. Само UX — сървърът решава. */
+  function canWriteInTopicsSection(): boolean {
+    return (state.topicsVipGate?.isActive ?? false) || state.vipCommunicationOpen
+  }
+
   function isCurrentViewerVipForPersonalComposer(): boolean {
     if (state.topicsVipGate !== null) return state.topicsVipGate.isActive
     return options.getAuthSession?.()?.profile.isVip === true
@@ -12994,7 +13272,7 @@ export function createLobbyFlowController(
     // Client-side gate е само UX (избягва излишен round-trip) — реалният
     // guard е server-side (Етап 2 брифа: "Frontend скриването НЕ е security boundary").
     // Снимка е писане (Attachment брифа т.3) — СЪЩИЯТ VIP gate важи за нея.
-    if (!(state.topicsVipGate?.isActive ?? false)) {
+    if (!canWriteInTopicsSection()) {
       openTopicsVipPopup()
       return
     }
@@ -14210,6 +14488,9 @@ export function createLobbyFlowController(
       return
     }
 
+    // Промоциите се освежават при всяко влизане (кампания може да е стартирала/спряла).
+    void refreshShopPromotions()
+
     if (state.shopPackages.length > 0 && state.shopPackagesErrorText === null) {
       render()
       await Promise.all([loadShopPurchases(), loadVipPackages(true)])
@@ -14344,6 +14625,569 @@ export function createLobbyFlowController(
     }
   }
 
+  // ─── „Празнични оферти“ (Етап 4) ──────────────────────────────────────────
+
+  /** Цената, която се ПОКАЗВА (и се потвърждава с expectedPriceCents): промоционалната, ако има; иначе редовната. */
+  function getShopDisplayedPriceCents(category: ShopPromoCategory, productId: string, regularPriceCents: number, currency: string): number {
+    return resolveDisplayedShopPrice(state.shopPromotions, category, productId, regularPriceCents, currency).effectivePriceCents
+  }
+
+  /** Банер оферти за показване: нов списък + запазване на офертата от отворения popup (сървърът вече може да не я връща — честота). */
+  function mergeShopBannerOffers(next: ShopBannerOffer[]): ShopBannerOffer[] {
+    const openId = state.shopBannerOfferPopup.offerId
+    if (openId === null || next.some((offer) => offer.offerId === openId)) return next
+    const retained = state.shopBannerOffers.find((offer) => offer.offerId === openId)
+    return retained === undefined ? next : [...next, retained]
+  }
+
+  /** Освежава промоциите (и банер офертите за влезлия профил). Грешка/изключено → редовни цени, магазинът работи както досега. */
+  async function refreshShopPromotions(): Promise<void> {
+    if (!options.onShopPromotionsLoad) return
+    const promotions = await options.onShopPromotionsLoad()
+    state.shopPromotions = promotions
+    if ((options.getAuthSession?.() ?? null) !== null && options.onShopBannerOffersLoad) {
+      const pushSeqAtRequest = shopBannerPushSeq
+      state.shopBannerOffers = mergeShopBannerOffers(applyShopBannerSessionGate(reconcileShopBannerOffersWithPush(await options.onShopBannerOffersLoad(), pushSeqAtRequest)))
+    } else if (state.shopBannerOfferPopup.offerId === null) {
+      state.shopBannerOffers = []
+    }
+    render()
+  }
+
+  /** След 409 price_changed/preview_mode: презарежда промоциите и всички списъци с пакети, за да се види актуалната цена. */
+  async function reloadShopAfterPriceChange(): Promise<void> {
+    await refreshShopPromotions()
+    if (options.onShopPackagesLoad) {
+      const result = await options.onShopPackagesLoad()
+      if (result.ok) {
+        state.shopPackages = result.packages
+        state.shopPackagesErrorText = null
+      }
+    }
+    void loadLobbyPackages()
+    if (state.currentScreen === 'shop') {
+      await Promise.all([loadVipPackages(true), loadBundlePackages(true)])
+    }
+    render()
+  }
+
+  // Банер оферти: показват се само в лобито, веднъж на оферта за зареждане на страницата
+  // (честотата „веднъж/дневно“ допълнително се пази на сървъра).
+  const shownShopBannerOfferIds = new Set<string>()
+  // Автоматично редуване: сървърът подрежда допустимите оферти (невидяна/най-отдавна видяна първа) и клиентът показва
+  // САМО първата за тази страница. Останалите известни в този момент оферти се отлагат (не се редят опашка);
+  // отложената оферта е „нова“ отново, когато е напускала активните (пауза → продължи) и се върне.
+  const deferredShopBannerOfferIds = new Set<string>()
+  // „На всеки час“: показана часова оферта може да се покаже пак след 60 минути (по локалния часовник на показването),
+  // стига сървърът да я е върнал като допустима. Локалната защита покрива и забавеното отчитане „показано“ (≤8 s),
+  // така че reconnect/ново push-ване в интервала никога не я връща. Другите честоти остават „веднъж на страница“.
+  const SHOP_BANNER_HOURLY_MS = 60 * 60_000
+  const hourlyShopBannerShownAtMs = new Map<string, number>()
+  const knownHourlyShopBannerOfferIds = new Set<string>()
+  // Момент на показване в тази страница (за ВСЯКА честота): ако администратор смени честотата на вече показвана оферта
+  // на „На всеки час“, интервалът се брои от реалното показване, а не от момента на промяната (без нулиране).
+  const shopBannerShownAtMsById = new Map<string, number>()
+  /** „На всеки час“ и „При всяка сесия и на всеки час“ споделят ЕДИН общ часов интервал (60 мин от последното показване на коя да е от тях). */
+  const isHourlyWindowOffer = (offer: ShopBannerOffer | undefined): boolean =>
+    offer !== undefined && !offer.isPreview && (offer.frequency === 'hourly' || offer.frequency === 'session_hourly')
+  // „При всяка сесия и на всеки час“: допустима при НОВО ЗАРЕЖДАНЕ независимо от интервала. Ново зареждане = първата оценка на
+  // офертите в тази страница, която не е „в игра“ (отложена). Reconnect и всички по-късни push-ове НЕ са ново зареждане — тогава
+  // комбинираната оферта с изтичащ интервал (intervalBlocked) не се показва.
+  let shopBannerSessionStartOpen = true
+  function applyShopBannerSessionGate(offers: ShopBannerOffer[]): ShopBannerOffer[] {
+    if (shopBannerSessionStartOpen) return offers
+    return offers.filter((offer) => !(offer.frequency === 'session_hourly' && !offer.isPreview && offer.intervalBlocked === true))
+  }
+  const isShopBannerOfferPending = (offerId: string): boolean => {
+    if (shownShopBannerOfferIds.has(offerId)) {
+      const shownAt = hourlyShopBannerShownAtMs.get(offerId)
+      return shownAt !== undefined && Date.now() - shownAt >= SHOP_BANNER_HOURLY_MS
+    }
+    return !deferredShopBannerOfferIds.has(offerId)
+  }
+  /** Отбелязва показана оферта; другите известни в момента се отлагат за тази страница (един банер на кръг). */
+  function markShopBannerOfferShown(offerId: string, listed: readonly ShopBannerOffer[]): void {
+    shownShopBannerOfferIds.add(offerId)
+    const shownOffer = listed.find((offer) => offer.offerId === offerId)
+    if (shownOffer !== undefined && !shownOffer.isPreview) shopBannerShownAtMsById.set(offerId, Date.now())
+    if (isHourlyWindowOffer(shownOffer)) {
+      hourlyShopBannerShownAtMs.set(offerId, Date.now())
+      armShopBannerRecheck(SHOP_BANNER_HOURLY_MS)
+    }
+    for (const offer of listed) {
+      if (offer.offerId === offerId) continue
+      if (!shownShopBannerOfferIds.has(offer.offerId)) {
+        // Друга допустима оферта се отлага до следващия кръг (един банер на кръг).
+        deferredShopBannerOfferIds.add(offer.offerId)
+      } else if (isHourlyWindowOffer(shownOffer) && hourlyShopBannerShownAtMs.has(offer.offerId)) {
+        // Часов прозорец е ОБЩ: вече показвана на тази страница часова оферта пак чака цял час от ТОВА показване
+        // (иначе би изскочила веднага след затваряне на новата).
+        hourlyShopBannerShownAtMs.set(offer.offerId, Date.now())
+      }
+    }
+  }
+
+  // ─── „На всеки час“: ЕДНО еднократно запитване по WebSocket след изтичане на интервала ───
+  // Без периодични заявки и без таймери на сървъра: сървърът казва в push-а след колко ms най-рано часова оферта става
+  // допустима (recheckInMs); клиентът държи ЕДИН setTimeout (със случаен разсип, против синхронни заявки на много
+  // профили) и при изтичането му пита сървъра. Не се пита и нищо не се показва във фонов режим, в игра или с друг
+  // активен прозорец — „дължимата“ проверка изчаква (връщане на преден план / излизане от играта / затваряне на прозорец).
+  const SHOP_BANNER_RECHECK_MARGIN_MS = 10_000
+  const SHOP_BANNER_RECHECK_JITTER_MS = 60_000
+  let shopBannerRecheckAtMs: number | null = null
+  let shopBannerRecheckTimer: number | null = null
+  let shopBannerRecheckDue = false
+  let shopBannerForegroundBound = false
+
+  function armShopBannerRecheck(delayMs: number): void {
+    const target = Date.now() + Math.max(0, delayMs)
+    if (shopBannerRecheckAtMs !== null && shopBannerRecheckAtMs <= target) return
+    shopBannerRecheckAtMs = target
+    if (shopBannerRecheckTimer !== null) window.clearTimeout(shopBannerRecheckTimer)
+    const wait = Math.max(0, delayMs) + SHOP_BANNER_RECHECK_MARGIN_MS + Math.floor(Math.random() * SHOP_BANNER_RECHECK_JITTER_MS)
+    shopBannerRecheckTimer = window.setTimeout(() => {
+      shopBannerRecheckTimer = null
+      shopBannerRecheckAtMs = null
+      shopBannerRecheckDue = true
+      tryShopBannerRecheck()
+    }, wait)
+    if (!shopBannerForegroundBound) {
+      shopBannerForegroundBound = true
+      const onForeground = (): void => {
+        if (document.visibilityState !== 'visible') return
+        // Таймерите във фонов режим се забавят/замразяват: при връщане се сравнява времето, не таймерът.
+        if (shopBannerRecheckAtMs !== null && Date.now() >= shopBannerRecheckAtMs) {
+          if (shopBannerRecheckTimer !== null) window.clearTimeout(shopBannerRecheckTimer)
+          shopBannerRecheckTimer = null
+          shopBannerRecheckAtMs = null
+          shopBannerRecheckDue = true
+        }
+        tryShopBannerRecheck()
+        if (shopBannerPendingDisplay) render() // отложена оферта (изчакала фонов режим) — hook-ът в render() я показва
+      }
+      document.addEventListener('visibilitychange', onForeground)
+      window.addEventListener('pageshow', onForeground)
+    }
+  }
+
+  /** Игра (Белот / Свара / Не се сърди човече): банери не се показват и проверка не се прави до излизане от нея. */
+  function isShopBannerGameActive(): boolean {
+    if (options.getIsInGame?.() ?? false) return true
+    if (_ludoController !== null) return true
+    return state.currentScreen === 'svara' && (
+      (_svaraLobbyController?.isInActiveMatch() ?? false)
+      || (_svaraLobbyController?.isSpectating() ?? false)
+      || (_svaraLastSnapshot !== null && _svaraLastSnapshot.phase !== 'lobby' && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))
+    )
+  }
+
+  /** Друг активен модален прозорец (вкл. платежни/потвърждения/поздравления) — банерът не се показва върху него. */
+  function isAnotherModalOpenInDom(): boolean {
+    const nodes = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
+    for (const node of nodes) {
+      if (node.closest('[data-banner-offer-root]') !== null) continue
+      if (node.getClientRects().length === 0) continue
+      if (window.getComputedStyle(node).visibility === 'hidden') continue
+      return true
+    }
+    return false
+  }
+
+  // Сървърът приема едно запитване на 15 s на връзка и мълчаливо пренебрегва по-честите. За да не се загуби показване:
+  //  • клиентът НИКОГА не праща по-често от 16 s (по-ранен опит се отлага еднократно, не се губи);
+  //  • проверката остава „дължима“, докато не пристигне push (отговор); ако няма отговор, еднократен повтарящ опит след 20 s
+  //    (най-много 3 пъти) — без периодичност.
+  const SHOP_BANNER_RECHECK_MIN_GAP_MS = 16_000
+  const SHOP_BANNER_RECHECK_RETRY_MS = 20_000
+  const SHOP_BANNER_RECHECK_MAX_RETRIES = 3
+  let shopBannerRecheckLastSentAt = 0
+  let shopBannerRecheckRetryTimer: number | null = null
+  let shopBannerRecheckRetries = 0
+
+  function scheduleShopBannerRecheckRetry(delayMs: number, countsAsRetry: boolean): void {
+    if (shopBannerRecheckRetryTimer !== null) return
+    shopBannerRecheckRetryTimer = window.setTimeout(() => {
+      shopBannerRecheckRetryTimer = null
+      if (!shopBannerRecheckDue) return
+      if (countsAsRetry) {
+        if (shopBannerRecheckRetries >= SHOP_BANNER_RECHECK_MAX_RETRIES) return
+        shopBannerRecheckRetries += 1
+      }
+      tryShopBannerRecheck()
+    }, delayMs)
+  }
+
+  /** Пита сървъра (WS) за допустима оферта, ако проверката е „дължима“ и моментът е безопасен за самото запитване. */
+  function tryShopBannerRecheck(): void {
+    if (!shopBannerRecheckDue) return
+    if ((options.getAuthSession?.() ?? null) === null) return
+    if (document.visibilityState !== 'visible') return
+    if (isShopBannerGameActive()) return
+    const sinceLast = Date.now() - shopBannerRecheckLastSentAt
+    if (sinceLast < SHOP_BANNER_RECHECK_MIN_GAP_MS) {
+      // Твърде скоро след предишно запитване: сървърът би го пренебрегнал — отлага се, не се губи.
+      scheduleShopBannerRecheckRetry(SHOP_BANNER_RECHECK_MIN_GAP_MS - sinceLast + 500, false)
+      return
+    }
+    if (options.onShopBannerOffersRecheck?.() !== true) return // няма връзка: остава дължима до bootstrap-а при свързване
+    shopBannerRecheckLastSentAt = Date.now()
+    releaseDeferredHourlyShopBannerOffers()
+    // Дължима остава до отговора (push); без отговор — еднократен повтарящ опит.
+    scheduleShopBannerRecheckRetry(SHOP_BANNER_RECHECK_RETRY_MS, true)
+  }
+
+  // Прозорец, затворен без прерисуване на лобито (външен overlay): чакащата оферта се показва след следващото действие на
+  // потребителя (клик/клавиш) — събитие, не периодична проверка; без презареждане и без смяна на екран.
+  let shopBannerModalWatchBound = false
+  let shopBannerModalWatchTimer: number | null = null
+  function bindShopBannerModalWatch(): void {
+    if (shopBannerModalWatchBound) return
+    shopBannerModalWatchBound = true
+    const onUserAction = (): void => {
+      if (!shopBannerPendingDisplay || shopBannerModalWatchTimer !== null) return
+      shopBannerModalWatchTimer = window.setTimeout(() => {
+        shopBannerModalWatchTimer = null
+        if (shopBannerPendingDisplay && isSafeToShowShopBannerOffer()) render()
+      }, 300)
+    }
+    document.addEventListener('click', onUserAction, true)
+    document.addEventListener('keyup', onUserAction, true)
+  }
+
+  /** Нов кръг на часовия интервал: отложените ЧАСОВИ оферти пак участват (сървърът ги подрежда по редуване). */
+  function releaseDeferredHourlyShopBannerOffers(): void {
+    for (const offerId of knownHourlyShopBannerOfferIds) deferredShopBannerOfferIds.delete(offerId)
+  }
+  let shopBannerOffersCheckInFlight = false
+  let shopBannerOffersLastCheckAt = 0
+
+  function isSafeToShowShopBannerOffer(): boolean {
+    // Във фонов режим нищо не се показва и не се отчита (PWA/мобилно): оферта чака връщане на преден план.
+    if (document.visibilityState !== 'visible') return false
+    if (state.shopBannerOfferPopup.offerId !== null) return false
+    if (state.currentScreen !== 'lobby') return false
+    if (isShopBannerGameActive()) return false
+    if (isAnotherModalOpenInDom()) return false
+    return isSafeToShowCampaignRewardCongratulations()
+  }
+
+  // Реално време (WS `shop_banner_offers`): сървърът праща персоналния списък при активиране/насрочен старт/
+  // прекратяване/изтичане. Първата проверка след зареждане и проверката след игра остават единични HTTP заявки
+  // (по събитие, не периодични); при push не се прави HTTP заявка за списъка.
+  let shopBannerInitialChecked = false
+  // true = сървърът каза, че има активни оферти, но профилът е бил в игра (получава ги при връщане в лобито).
+  let shopBannerDeferred = false
+  // Остарели данни: (1) връзката е прекъсната — списъкът може вече да е неактуален и не се показва от него
+  // до синхронизацията при свързване (сървърът праща `shop_banner_offers` със самото свързване);
+  // (2) HTTP отговор, изпреварен от по-нов push, не може да върне вече прекратена оферта.
+  let shopBannerStateStale = false
+  // Първият push след зареждането (bootstrap при свързване) е „началната проверка“: без HTTP заявка и без
+  // изкуствено забавяне. Ако пристигне повече от 3 s след стартирането на лобито (бавна мрежа), лобито вече е
+  // интерактивно и офертата не се натрапва — чака безопасно връщане в лобито (от игра или от друг екран).
+  const SHOP_BANNER_BOOTSTRAP_WINDOW_MS = 3000
+  let shopBannerBootstrapSeen = false
+  // Момент на стартиране на лобито в тази страница (от тогава потребителят вижда и може да докосва лобито).
+  const shopBannerStartedAtMs = performance.now()
+  let shopBannerBufferedPush: { message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }; late: boolean } | null = null
+  let shopBannerHeldLate = false
+  let shopBannerLeftLobbyWhileHeld = false
+  // Защита от случайно докосване: през първите 800 ms след появата на банера не се отваря потвърждение за покупка (✕ работи веднага).
+  const SHOP_BANNER_OPEN_GUARD_MS = 800
+  let shopBannerShownAtMs = 0
+  let shopBannerPushSeq = 0
+  let shopBannerLiveIds: Set<string> | null = null
+
+  /** HTTP списък, получен, докато е пристигнал по-нов push: оставят се само още активните (и админ прегледите). */
+  function reconcileShopBannerOffersWithPush(offers: ShopBannerOffer[], pushSeqAtRequest: number): ShopBannerOffer[] {
+    if (pushSeqAtRequest === shopBannerPushSeq || shopBannerLiveIds === null) return offers
+    const live = shopBannerLiveIds
+    return offers.filter((offer) => offer.isPreview || live.has(offer.offerId))
+  }
+  // Отчитането „показано“ при push е на случаен интервал: много онлайн профили виждат банера в един миг и
+  // иначе биха пратили едновременно записи към базата. При напускане на страницата се изпраща веднага.
+  const SHOP_BANNER_SHOWN_REPORT_JITTER_MS = 8000
+  const pendingShopBannerShownReports = new Map<string, number>()
+  let shopBannerPageHideBound = false
+
+  function flushShopBannerShownReports(): void {
+    for (const [offerId, timerId] of pendingShopBannerShownReports) {
+      window.clearTimeout(timerId)
+      void options.onShopBannerOfferShown?.(offerId)
+    }
+    pendingShopBannerShownReports.clear()
+  }
+
+  function reportShopBannerShown(offerId: string, spread: boolean): void {
+    if (!spread) {
+      void options.onShopBannerOfferShown?.(offerId)
+      return
+    }
+    if (!shopBannerPageHideBound) {
+      shopBannerPageHideBound = true
+      window.addEventListener('pagehide', flushShopBannerShownReports)
+    }
+    if (pendingShopBannerShownReports.has(offerId)) return
+    const timerId = window.setTimeout(() => {
+      pendingShopBannerShownReports.delete(offerId)
+      void options.onShopBannerOfferShown?.(offerId)
+    }, Math.floor(Math.random() * SHOP_BANNER_SHOWN_REPORT_JITTER_MS))
+    pendingShopBannerShownReports.set(offerId, timerId)
+  }
+
+  /** Отваря следващата още непоказана оферта от известния списък (без HTTP, без render). true = отворена. */
+  function claimNextShopBannerOffer(spreadReport: boolean): boolean {
+    if (shopBannerStateStale || !isSafeToShowShopBannerOffer()) return false
+    const next = state.shopBannerOffers.find((offer) => isShopBannerOfferPending(offer.offerId))
+    if (next === undefined) return false
+    markShopBannerOfferShown(next.offerId, state.shopBannerOffers)
+    state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
+    shopBannerShownAtMs = performance.now()
+    // Отчита показване (честота); тиха операция.
+    reportShopBannerShown(next.offerId, spreadReport)
+    return true
+  }
+
+  /** Показва следващата още непоказана оферта от вече известния списък (без HTTP). */
+  function showNextShopBannerOfferFromState(spreadReport: boolean): void {
+    if (claimNextShopBannerOffer(spreadReport)) render()
+  }
+
+  /** Извиква се в началото на render(): отложена оферта (виж shopBannerPendingDisplay), когато вече е безопасно. */
+  function claimPendingShopBannerOffer(): void {
+    if (!state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))) {
+      shopBannerPendingDisplay = false
+      return
+    }
+    if (claimNextShopBannerOffer(true)) {
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
+    }
+  }
+
+  /**
+   * WS push от сървъра: ново състояние на банер офертите за профила.
+   *  • показан банер, чиято оферта вече не е активна (прекратена/изтекла) → затваря се;
+   *  • новите (не показвани в тази страница) оферти се показват, ако е лоби и няма друг popup;
+   *  • по време на игра нищо не се показва — `deferred` пази намерението за връщането в лобито.
+   * Честотата и приоритетът са приложени от сървъра в `offers`; затворена оферта не се показва пак
+   * (shownShopBannerOfferIds), а „веднъж/дневно“ допълнително се пази на сървъра.
+   */
+  function handleShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }): void {
+    const firstPush = !shopBannerBootstrapSeen
+    shopBannerBootstrapSeen = true
+    const late = firstPush && performance.now() - shopBannerStartedAtMs > SHOP_BANNER_BOOTSTRAP_WINDOW_MS
+    if ((options.getAuthSession?.() ?? null) === null) {
+      // Сесията още не е потвърдена (WS е по-бърз от /api/auth/me): запазва се и се прилага при потвърждението.
+      shopBannerBufferedPush = { message, late }
+      return
+    }
+    shopBannerBufferedPush = null
+    applyShopBannerOffersPush(message, firstPush, late)
+  }
+
+  /** Прилага запазения (преди потвърждението на сесията) push; безопасно извикване без такъв. */
+  function flushBufferedShopBannerPush(): void {
+    const buffered = shopBannerBufferedPush
+    if (buffered === null || (options.getAuthSession?.() ?? null) === null) return
+    shopBannerBufferedPush = null
+    applyShopBannerOffersPush(buffered.message, true, buffered.late)
+  }
+
+  function applyShopBannerOffersPush(message: { offers: ShopBannerOffer[]; liveOfferIds: string[]; deferred: boolean; recheckInMs?: number | null }, firstPush: boolean, late: boolean): void {
+    shopBannerPushSeq += 1
+    shopBannerLiveIds = new Set(message.liveOfferIds)
+    shopBannerStateStale = false
+    shopBannerInitialChecked = true
+    // Честотата на оферта може да е сменена от администратор по време на сесията (без промяна на набора оферти):
+    //  • стана „на всеки час“ след като е показана в тази страница → интервалът се брои от РЕАЛНОТО показване;
+    //  • спря да е „на всеки час“ → старото часово състояние се забравя (иначе би се показала пак след 60 мин).
+    // Нищо не се показва повторно заради самата промяна: показаните в тази страница остават „показани“.
+    for (const offer of message.offers) {
+      if (offer.isPreview) continue
+      if (isHourlyWindowOffer(offer)) {
+        knownHourlyShopBannerOfferIds.add(offer.offerId)
+        if (shownShopBannerOfferIds.has(offer.offerId) && !hourlyShopBannerShownAtMs.has(offer.offerId)) {
+          const shownAt = shopBannerShownAtMsById.get(offer.offerId)
+          if (shownAt !== undefined) hourlyShopBannerShownAtMs.set(offer.offerId, shownAt)
+        }
+      } else {
+        knownHourlyShopBannerOfferIds.delete(offer.offerId)
+        hourlyShopBannerShownAtMs.delete(offer.offerId)
+      }
+    }
+    // Дължима часова проверка, чийто отговор е този push (напр. bootstrap след възстановена връзка): нов кръг.
+    if (shopBannerRecheckDue) {
+      shopBannerRecheckDue = false
+      shopBannerRecheckRetries = 0
+      if (shopBannerRecheckRetryTimer !== null) { window.clearTimeout(shopBannerRecheckRetryTimer); shopBannerRecheckRetryTimer = null }
+      releaseDeferredHourlyShopBannerOffers()
+    }
+    // Сървърът казва кога най-рано часова оферта става допустима → ЕДНО еднократно запитване (без периодичност).
+    if (typeof message.recheckInMs === 'number' && message.recheckInMs >= 0) armShopBannerRecheck(message.recheckInMs)
+    for (const offerId of [...deferredShopBannerOfferIds]) {
+      if (!shopBannerLiveIds.has(offerId)) deferredShopBannerOfferIds.delete(offerId)
+    }
+    const popup = state.shopBannerOfferPopup
+    let closedVanished = false
+    if (popup.offerId !== null && !popup.busy) {
+      const shown = state.shopBannerOffers.find((offer) => offer.offerId === popup.offerId)
+      if (shown !== undefined && !shown.isPreview && !message.liveOfferIds.includes(popup.offerId)) {
+        state.shopBannerOfferPopup = { ...CLOSED_SHOP_BANNER_OFFER_POPUP }
+        closedVanished = true
+      }
+    }
+    // Администраторските прегледи (isPreview) идват при свързване (за администратор); по-късните push-ове не ги
+    // съдържат — те се запазват от вече известното състояние.
+    const previews = state.shopBannerOffers.filter((offer) => offer.isPreview && !message.offers.some((offer2) => offer2.offerId === offer.offerId))
+    // Ново зареждане (първа оценка не в игра) допуска и комбинираните оферти с изтичащ интервал; по-късни push-ове (вкл. reconnect) — не.
+    const evaluatedOffers = applyShopBannerSessionGate(message.offers)
+    if (!message.deferred) shopBannerSessionStartOpen = false
+    state.shopBannerOffers = mergeShopBannerOffers([...evaluatedOffers, ...previews])
+    // Сървърът е решил честотата и „в игра“ за ТОЗИ момент: true само докато профилът е бил в игра.
+    shopBannerDeferred = message.deferred
+    const hasUnshown = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
+    if (late && hasUnshown) {
+      // Закъсняла начална оферта: не изскача върху вече интерактивното лоби — чака безопасно връщане в лобито.
+      shopBannerHeldLate = true
+      shopBannerLeftLobbyWhileHeld = false
+      shopBannerPendingDisplay = false
+      return
+    }
+    shopBannerPendingDisplay = hasUnshown
+    if (hasUnshown) bindShopBannerModalWatch()
+    // Началният показ (при зареждане) е не-разпръснат: зареждания на страници не са синхронни, а бързото
+    // презареждане не бива да губи отчитането за честотата; push-овете при събитие се разпръскват.
+    if (state.shopBannerOfferPopup.offerId === null && claimNextShopBannerOffer(!firstPush)) {
+      shopBannerPendingDisplay = state.shopBannerOffers.some((offer) => isShopBannerOfferPending(offer.offerId))
+      render()
+      return
+    }
+    if (closedVanished) render()
+  }
+
+  async function maybeShowShopBannerOffers(): Promise<void> {
+    if (shopBannerOffersCheckInFlight) return
+    if ((options.getAuthSession?.() ?? null) === null || !options.onShopBannerOffersLoad) return
+    // Излизане от играта / безопасен екран: дължимата часова проверка се изпраща по WebSocket (един отговор).
+    tryShopBannerRecheck()
+    if (!isSafeToShowShopBannerOffer()) return
+    // Връщане в лобито (след игра): известните оферти се показват без заявка; HTTP само ако сървърът е
+    // казал, че е държал офертите заради играта.
+    if (shopBannerInitialChecked && !shopBannerDeferred) {
+      shopBannerHeldLate = false
+      shopBannerLeftLobbyWhileHeld = false
+      showNextShopBannerOfferFromState(false)
+      return
+    }
+    // Сървърът е държал офертите заради играта: иска се по WebSocket (един отговор; без HTTP). Няма връзка → остава
+    // дължимо и се решава с bootstrap-а при свързване.
+    if (shopBannerInitialChecked && shopBannerDeferred) {
+      shopBannerRecheckDue = true
+      tryShopBannerRecheck()
+      return
+    }
+    const nowMs = Date.now()
+    if (!shopBannerDeferred && nowMs - shopBannerOffersLastCheckAt < 30_000) return
+    shopBannerOffersLastCheckAt = nowMs
+    shopBannerOffersCheckInFlight = true
+    try {
+      const pushSeqAtRequest = shopBannerPushSeq
+      const loaded = await options.onShopBannerOffersLoad()
+      const offers = applyShopBannerSessionGate(reconcileShopBannerOffersWithPush(loaded, pushSeqAtRequest))
+      shopBannerInitialChecked = true
+      shopBannerDeferred = false
+      shopBannerSessionStartOpen = false // първата оценка на страницата (не в игра) е направена
+      state.shopBannerOffers = mergeShopBannerOffers(offers)
+      // Моментът е могъл да се промени по време на заявката (игра, друг popup).
+      if (!isSafeToShowShopBannerOffer()) { render(); return }
+      const next = offers.find((offer) => isShopBannerOfferPending(offer.offerId))
+      if (next === undefined) { render(); return }
+      markShopBannerOfferShown(next.offerId, offers)
+      state.shopBannerOfferPopup = { offerId: next.offerId, phase: 'banner', busy: false, message: null, blocked: false }
+      shopBannerShownAtMs = performance.now()
+      shopBannerHeldLate = false
+      shopBannerLeftLobbyWhileHeld = false
+      render()
+      // Отчита показване (честота); тиха операция.
+      reportShopBannerShown(next.offerId, false)
+    } finally {
+      shopBannerOffersCheckInFlight = false
+    }
+  }
+
+  function openShopBannerOffer(offerId: string): void {
+    if (state.shopBannerOfferPopup.offerId !== offerId || state.shopBannerOfferPopup.busy) return
+    // Първите 800 ms след появата: докосване по банера (вероятно неволно, по лобито отдолу) не отваря покупка.
+    if (state.shopBannerOfferPopup.phase === 'banner' && performance.now() - shopBannerShownAtMs < SHOP_BANNER_OPEN_GUARD_MS) return
+    state.shopBannerOfferPopup = { ...state.shopBannerOfferPopup, phase: 'confirm', message: null }
+    render()
+  }
+
+  function backShopBannerOffer(): void {
+    if (state.shopBannerOfferPopup.offerId === null || state.shopBannerOfferPopup.busy) return
+    state.shopBannerOfferPopup = { ...state.shopBannerOfferPopup, phase: 'banner', message: null }
+    render()
+  }
+
+  function closeShopBannerOffer(): void {
+    if (state.shopBannerOfferPopup.busy) return
+    state.shopBannerOfferPopup = { ...CLOSED_SHOP_BANNER_OFFER_POPUP }
+    render()
+  }
+
+  async function buyShopBannerOffer(offerId: string): Promise<void> {
+    const popup = state.shopBannerOfferPopup
+    if (popup.offerId !== offerId || popup.busy || popup.blocked) return
+    const offer = state.shopBannerOffers.find((candidate) => candidate.offerId === offerId)
+    if (offer === undefined) {
+      closeShopBannerOffer()
+      return
+    }
+    // Непубликувана оферта (режим „Преглед“, само за администрацията) НИКОГА не се купува.
+    if (offer.isPreview) {
+      state.shopBannerOfferPopup = { ...popup, message: 'Това е преглед на непубликувана оферта — не може да се купи.' }
+      render()
+      return
+    }
+    if ((options.getAuthSession?.() ?? null) === null) {
+      state.authModalMode = 'cta'
+      state.authErrorText = null
+      render()
+      return
+    }
+    if (!options.onShopOfferPurchaseStart) {
+      state.shopBannerOfferPopup = { ...popup, message: 'Покупките временно не са налични.' }
+      render()
+      return
+    }
+    state.shopBannerOfferPopup = { ...popup, busy: true, message: null }
+    render()
+
+    // expectedPriceCents = показаната цена на офертата (потвърждение; сървърът решава цената).
+    const result = await options.onShopOfferPurchaseStart(offer.offerId, offer.priceCents)
+    const current = state.shopBannerOfferPopup
+    if (current.offerId !== offerId) return
+
+    if (!result.ok) {
+      const handling = describePurchaseFailure(result.code, result.message)
+      if (result.code === 'price_changed' && typeof result.currentPriceCents === 'number') {
+        // Новата цена идва от сървъра; потребителят я вижда и потвърждава отново (не се купува автоматично).
+        const newPrice = result.currentPriceCents
+        state.shopBannerOffers = state.shopBannerOffers.map((candidate) => candidate.offerId === offerId ? { ...candidate, priceCents: newPrice } : candidate)
+        state.shopBannerOfferPopup = { ...current, busy: false, message: handling.message }
+      } else if (result.code === 'offer_unavailable') {
+        state.shopBannerOfferPopup = { ...current, busy: false, blocked: true, message: handling.message }
+      } else {
+        state.shopBannerOfferPopup = { ...current, busy: false, message: handling.message }
+      }
+      render()
+      if (result.code === 'preview_mode') void refreshShopPromotions()
+      return
+    }
+    // Успех: страницата се пренасочва към Stripe; бутонът остава заключен (без двойно натискане).
+    state.shopBannerOfferPopup = { ...current, busy: true, message: result.message }
+    render()
+  }
+
   async function startVipPurchase(packageId: string): Promise<void> {
     if (state.vipPurchaseActionPackageId !== null) {
       return
@@ -14355,17 +15199,28 @@ export function createLobbyFlowController(
       return
     }
 
+    const vipPackage = state.vipPackages.find((item) => item.packageId === packageId)
+    if (vipPackage === undefined) {
+      state.vipPurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    // Потвърждаваме ТОЧНО показаната цена; сървърът определя цената и връща 409 при разминаване.
+    const expectedPriceCents = getShopDisplayedPriceCents('vip', packageId, vipPackage.priceCents, vipPackage.currency)
+
     state.vipPurchaseActionPackageId = packageId
     state.vipPurchaseMessageText = null
     render()
 
-    const result = await options.onVipPurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onVipPurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.vipPurchaseActionPackageId = null
 
     if (!result.ok) {
-      state.vipPurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.vipPurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14468,17 +15323,27 @@ export function createLobbyFlowController(
       return
     }
 
+    const bundlePackage = state.bundlePackages.find((item) => item.packageId === packageId)
+    if (bundlePackage === undefined) {
+      state.bundlePurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    const expectedPriceCents = getShopDisplayedPriceCents('bundle', packageId, bundlePackage.priceCents, bundlePackage.currency)
+
     state.bundlePurchaseActionPackageId = packageId
     state.bundlePurchaseMessageText = null
     render()
 
-    const result = await options.onBundlePurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onBundlePurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.bundlePurchaseActionPackageId = null
 
     if (!result.ok) {
-      state.bundlePurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.bundlePurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14575,18 +15440,32 @@ export function createLobbyFlowController(
       return
     }
 
+    const coinPackage =
+      state.shopPackages.find((item) => item.packageId === packageId) ??
+      state.lobbyPackages.find((item) => item.packageId === packageId)
+    if (coinPackage === undefined) {
+      state.shopPurchaseConfirmPackageId = null
+      state.shopPurchaseMessageText = 'Избраният пакет не е наличен.'
+      render()
+      return
+    }
+    // Потвърждаваме ТОЧНО показаната цена (промоционална или редовна).
+    const expectedPriceCents = getShopDisplayedPriceCents('coins', packageId, coinPackage.priceCents, coinPackage.currency)
+
     state.shopPurchaseActionPackageId = packageId
     state.shopPurchaseMessageText = null
     render()
 
-    const result = await options.onShopPurchaseStart(packageId, state.shopGiftRecipientProfileId)
+    const result = await options.onShopPurchaseStart(packageId, state.shopGiftRecipientProfileId, expectedPriceCents)
 
     state.shopPurchaseActionPackageId = null
     state.shopPurchaseConfirmPackageId = null
 
     if (!result.ok) {
-      state.shopPurchaseMessageText = result.message
+      const handling = describePurchaseFailure(result.code, result.message)
+      state.shopPurchaseMessageText = handling.message
       render()
+      if (handling.refreshShop) void reloadShopAfterPriceChange()
       return
     }
 
@@ -14600,6 +15479,8 @@ export function createLobbyFlowController(
       purchases: state.shopPurchases,
       shopPackages: state.shopPackages,
       lobbyPackages: state.lobbyPackages,
+      // Поръчка, създадена по промоционална цена, остава „актуална“ докато кампанията тече.
+      getEffectivePriceCents: (coinPackage) => getShopDisplayedPriceCents('coins', coinPackage.packageId, coinPackage.priceCents, coinPackage.currency),
     })
 
     if (!result.ok) {
@@ -16622,6 +17503,7 @@ export function createLobbyFlowController(
       return
     }
 
+    void refreshShopPromotions()
     const result = await options.onLobbyPackagesLoad()
     _initPackagesDone = true
     maybeHideInitialOverlay()
@@ -18987,6 +19869,7 @@ export function createLobbyFlowController(
     // преди да стигне дотук, за да не презапише по-нов разговор с остаряла заявка.
     state.activeChatRequestGeneration += 1
     state.activeChatFriendshipId = friendshipId
+    restorePersonalDraft(friendshipId)
     if (state.currentScreen === 'topics' && state.topicsMode === 'personal') {
       state.topicsPersonalView = 'conversation'
     }
@@ -19667,6 +20550,9 @@ export function createLobbyFlowController(
       return
     }
 
+    // S1В-1: версията на черновата към момента на изпращането (изчиства се САМО тя при успех).
+    syncDraftSession()
+    const draftTicket = _drafts.beginSend('personal', friendshipId)
     const previousInput = options.root.querySelector<HTMLInputElement | HTMLTextAreaElement>(
       `[data-lobby-chat-form="${selectorEscape(friendshipId)}"] [data-lobby-chat-message-input="1"]`,
     )
@@ -19719,7 +20605,13 @@ export function createLobbyFlowController(
 
     // Изчистваме черновата и избраната снимка едва тук — след потвърден
     // успех от сървъра.
-    state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    // S1В-1: изпратената версия се маха; по-нов текст, написан междувременно, ОСТАВА;
+    // смяна на профил по време на изпращането („stale“) → нито полето, нито хранилището се пипат.
+    syncDraftSession()
+    const draftOutcome = draftTicket === null ? 'cleared' : _drafts.completeSend(draftTicket, 'ok')
+    if (draftOutcome === 'cleared') {
+      state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: '' }
+    }
     clearChatPendingImage(friendshipId)
     // Разговор е изтрит, докато заявката е била в движение — историята в
     // отговора може да е отпреди изтриването; взимаме свежото състояние.
@@ -21513,8 +22405,64 @@ export function createLobbyFlowController(
     sync.done(true)
   }
 
+  // ── S1В-1: чернови на личния и лоби чата (sessionStorage) ─────────────────────────────
+  function restorePersonalDraftNow(friendshipId: string): void {
+    if (friendshipId === PENDING_VIP_DM_UPLOAD_KEY) return
+    if ((state.chatDraftByFriendshipId[friendshipId] ?? '') !== '') return
+    // Само разговор на ТЕКУЩИЯ профил (списъкът е зареден от сървъра за тази сесия).
+    if (!state.chatConversations.some((conversation) => conversation.friendshipId === friendshipId)) return
+    const restored = _drafts.restore('personal', friendshipId)
+    if (restored !== null) state.chatDraftByFriendshipId = { ...state.chatDraftByFriendshipId, [friendshipId]: restored }
+  }
+
+  function restorePersonalDraft(friendshipId: string): void {
+    syncDraftSession()
+    restorePersonalDraftNow(friendshipId)
+  }
+
+  /**
+   * Сверява профила на сесията (вика се при всеки render и преди работа с чернови). При смяна/изход
+   * черновите в паметта се изчистват, чакащото изпращане на лоби чата се анулира (закъснял отговор не
+   * пипа новия профил). При нов профил лениво се възстановява лоби черновата и отвореният разговор.
+   */
+  function syncDraftSession(): void {
+    const change = _drafts.syncSession()
+    if (change.changed && change.previousProfileId !== null) {
+      state.chatDraftByFriendshipId = {}
+      state.lobbyChatDraft = ''
+      state.lobbyChatSending = false
+      state.lobbyChatPendingRequestId = null
+      _lobbyChatSendTicket = null
+      clearLiveDraftInputs()
+    }
+    if (change.profileId !== null && _lobbyDraftHydratedGeneration !== _drafts.generation) {
+      _lobbyDraftHydratedGeneration = _drafts.generation
+      if (state.lobbyChatDraft === '') {
+        const restored = _drafts.restore('lobby', LOBBY_DRAFT_ID)
+        if (restored !== null) state.lobbyChatDraft = restored
+      }
+      if (state.activeChatFriendshipId !== null) restorePersonalDraftNow(state.activeChatFriendshipId)
+    }
+  }
+
+  /**
+   * Живите полета може да са същите DOM елементи и след смяна на профил (рендерът не ги заменя, когато
+   * HTML-ът е идентичен) — написаното от стария профил не бива да остане видимо/да влезе в чернова на новия.
+   */
+  function clearLiveDraftInputs(): void {
+    options.root
+      .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('[data-lobby-livechat-input="1"], [data-lobby-chat-message-input="1"]')
+      .forEach((element) => {
+        if (element.value === '') return
+        element.value = ''
+        if (element instanceof HTMLTextAreaElement) element.style.height = ''
+      })
+  }
+
   function updateLobbyChatDraft(value: string): void {
+    syncDraftSession()
     state.lobbyChatDraft = value
+    _drafts.setText('lobby', LOBBY_DRAFT_ID, value)
   }
 
   function setLobbyChatFullscreen(value: boolean): void {
@@ -21543,6 +22491,10 @@ export function createLobbyFlowController(
     }
 
     const requestId = `lc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    // S1В-1: версията на черновата към момента на изпращането; успехът (lobby_chat_message със същия
+    // requestId) изчиства само нея, а не по-нов текст, написан междувременно.
+    syncDraftSession()
+    _lobbyChatSendTicket = { requestId, ticket: _drafts.beginSend('lobby', LOBBY_DRAFT_ID) }
     state.lobbyChatSending = true
     state.lobbyChatErrorText = null
     state.lobbyChatPendingRequestId = requestId
@@ -21586,12 +22538,26 @@ export function createLobbyFlowController(
   })
 
   function render(): void {
+    if (shopBannerHeldLate) {
+      // Закъсняла начална оферта: освобождава се при връщане в лобито от друг екран (след като е била напуснато).
+      if (state.currentScreen !== 'lobby') shopBannerLeftLobbyWhileHeld = true
+      else if (shopBannerLeftLobbyWhileHeld) {
+        shopBannerHeldLate = false
+        shopBannerLeftLobbyWhileHeld = false
+        shopBannerPendingDisplay = true
+      }
+    }
+    if (shopBannerRecheckDue) tryShopBannerRecheck()
+    if (shopBannerPendingDisplay) claimPendingShopBannerOffer()
+    syncDraftSession()
     options.onBeforeRender?.()
     // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
     // рендер (напускането на страницата на Свара минава оттук).
     if (state.currentScreen === 'lobby' || _svaraWaitingCountSupported) syncSvaraTablesSubscription()
     // Известията за частната маса — изолирано от root-а (виж syncPrivateRoomNoticeHost).
     syncPrivateRoomNoticeHost()
+    // Задължително връщане в активна игра на „Свара“ (извън root-а; следва смяната на екрана).
+    syncSvaraMandatoryReturn()
     // „Теми“ — напусната нишка (назад, друга тема, друг екран, изтрит root):
     // изпраща видяното до момента и спира наблюдението.
     if (topicThreadWindow !== null && !isTopicThreadWindowShown(topicThreadWindow)) {
@@ -22893,6 +23859,8 @@ export function createLobbyFlowController(
   }
 
   function resetToLobby(): void {
+    // S1В-1: logout/login минават оттук — черновите на предишния профил се изчистват/анулират първи.
+    syncDraftSession()
     switchToLobby()
     // resetToLobby() се вика и на logout, и на login/register success (виж
     // main.ts) — единствената обща точка за двете. Изчиства stale gift
@@ -22968,6 +23936,8 @@ export function createLobbyFlowController(
       // Етап 1: не и докато профилът играе Белот (виж main.ts) — там Ludo
       // мач е невъзможен, а отговорът „не е намерена“ е чужд за масата.
       if (options.shouldProbeLudoGameStateOnConnect?.() ?? true) options.onLudoGameStateOpen?.()
+      // D14а: изпуснатите `end_ack` — по новата връзка; записът се маха едва при отговора `ludo_match_left` (идемпотентно на сървъра).
+      for (const undeliveredMatchId of _undeliveredLudoEndAckMatchIds) options.onLudoMatchLeave?.(undeliveredMatchId, 'end_ack')
       // Spectator reconnect (Ludo Spectator Mode Phase 2, виж task-а т.7) —
       // ако spectator overlay-ят все още е активен (watch intent survives
       // WS drop), преизпрати explicit watch_ludo_match за СЪЩИЯ matchId.
@@ -23123,10 +24093,17 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'svara_table_left') {
+      // Сървърът потвърждава, че участието в ТОЗИ мач е прекратено — задължителното връщане отпада.
+      clearSvaraMandatoryReturn(message.matchId)
       const currentId = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (currentId && currentId !== message.matchId) return true
       _svaraDismissedMatches.add(message.matchId)
-      if (_svaraReconnect?.matchId === message.matchId) finishSvaraReconnect()
+      _svaraRecoveryMarker.clear(message.matchId)
+      clearSvaraMandatoryReturn(message.matchId)
+      if (_svaraReconnect?.matchId === message.matchId) {
+        _svaraRecoveryDiag.record('dismissed', { code: 'table_left' })
+        finishSvaraReconnect()
+      }
       _svaraLastSnapshotRevision = null
       // Изчистваме и кеша (не само revision tracker-а) — иначе бъдещ mount
       // (друга маса) би reply-нал snapshot/timing данни от ВЕЧЕ напуснатата
@@ -23173,11 +24150,20 @@ export function createLobbyFlowController(
       // Общ отказ (напр. сървърът спира, изгубена сесия) на чакащ подарък —
       // освобождава прозореца за избор на подарък със съобщението.
       if (message.requestId && _svaraLobbyController?.failPendingGift(message.requestId, message.message)) return true
-      if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
+      // `unauthenticated` е преходно (изместена връзка, сесията още не е установена по новия socket) — не е решение
+      // на сървъра за самия мач: изгледът и мачът се пазят, потвърждаването се повтаря ограничено пъти.
+      if (_svaraReconnect && message.code === 'unauthenticated') {
+        scheduleSvaraTransientRetry(message.code)
+        return true
+      }
+      if (_svaraReconnect &&['match_not_found', 'not_a_participant', 'forbidden_role', 'feature_disabled'].includes(message.code)) {
         _svaraDismissedMatches.add(_svaraReconnect.matchId)
+        _svaraRecoveryDiag.record('dismissed', { code: message.code })
+        // Изричен отказ на сървъра: участието не е потвърдено — задължителното връщане отпада.
+        clearSvaraMandatoryReturn(_svaraReconnect.matchId)
         clearSvaraView()
         finishSvaraReconnect()
-        if (['unauthenticated', 'forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
+        if (['forbidden_role', 'feature_disabled'].includes(message.code)) showSvaraPage()
       }
       if (message.code === SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE) {
         // Собствен недостатъчен баланс (отказ или освободено място): прозорец
@@ -23289,6 +24275,7 @@ export function createLobbyFlowController(
     if (message.type === 'svara_match_snapshot') {
       // Сървърът праща snapshot само на участник в собствения му мач.
       autoOpenStartedSvaraMatch(message.matchId, message.phase, message.you.status, null)
+      autoOpenRecoveredFinishedSvaraMatch(message.matchId, message.phase)
       const expected = _svaraReconnect?.matchId ?? _svaraLobbyController?.getMyTableId() ?? _svaraLastSnapshot?.matchId
       if (_svaraDismissedMatches.has(message.matchId) || (expected && expected !== message.matchId)) return true
       // Equal revisions still confirm a fresh connection, without replaying UI.
@@ -23372,8 +24359,11 @@ export function createLobbyFlowController(
       return true
     }
     if (message.type === 'ludo_match_left') {
+      // Отговор на наново изпратен `end_ack`: играчът вече е затворил мача и може да е другаде — без затваряне/навигация.
+      if (_undeliveredLudoEndAckMatchIds.delete(message.matchId)) return true
       closeLudoGameOverlay()
-      if (window.location.pathname !== '/games') history.pushState({}, '', '/games')
+      // Предпазният запис (ако е текущият) се замества, не се трупа нов (S1А-2).
+      _ludoBackGuard.navigateAfterMatch('/games')
       // Explicit "Изход"/forfeit по време на мач — same lifecycle gap като
       // natural finish (виж onGameEndAcknowledged/ensureLudoLobbyControllerAndRefreshGames
       // doc коментара), затова same guaranteed fresh refresh при връщане.
@@ -23457,6 +24447,20 @@ export function createLobbyFlowController(
 
     if (message.type === 'support_message_deleted') {
       applySupportMessageDeleted(message.profileId, message.messageId)
+      return true
+    }
+
+    if (message.type === 'vip_communication_policy_updated') {
+      // „VIP ограничения за общуване“ — промяна на ефективното състояние при вече свързан клиент (без презареждане).
+      // Решението за писане/говорене остава на сървъра; тук само отключваме/заключваме UX и известяваме гласа.
+      state.vipCommunicationOpen = message.open === true
+      options.onVipCommunicationPolicyUpdated?.(state.vipCommunicationOpen)
+      // „Гласов чат“ във „Нова маса“ (Белот/„Свара“/„Човече“): правото за създаване следва същата политика — опцията се
+      // обновява на живо, само ако прозорецът е отворен (иначе се зарежда наново при следващото отваряне).
+      if (state.privateRoomsCreatePopupOpen) void refreshPrivateRoomVoiceCreateOption()
+      _svaraLobbyController?.refreshVoiceCreateOption()
+      _ludoLobbyController?.refreshVoiceCreateOption()
+      render()
       return true
     }
 
@@ -23579,6 +24583,12 @@ export function createLobbyFlowController(
     // пререндерираме, за да не остане остарял бонус след activate/finish/смяна.
     if (message.type === 'active_campaign_theme') {
       render()
+      return true
+    }
+
+    // „Празнични оферти“: банер оферти в реално време (активиране/старт/прекратяване/изтичане).
+    if (message.type === 'shop_banner_offers') {
+      handleShopBannerOffersPush(message)
       return true
     }
 
@@ -24286,6 +25296,8 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_message') {
+      // S1В-1: смяна/изход на профил анулира чакащото изпращане → закъснял отговор не пипа новия профил.
+      syncDraftSession()
       const alreadyHave = state.lobbyChatMessages.some((m) => m.messageId === message.messageId)
       if (!alreadyHave) {
         state.lobbyChatMessages = [
@@ -24306,7 +25318,11 @@ export function createLobbyFlowController(
       }
 
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
-        state.lobbyChatDraft = ''
+        const sendTicket = _lobbyChatSendTicket?.requestId === message.requestId ? _lobbyChatSendTicket.ticket : null
+        _lobbyChatSendTicket = null
+        const draftOutcome = sendTicket === null ? 'cleared' : _drafts.completeSend(sendTicket, 'ok')
+        // „newer“: потребителят е написал нов текст по време на изпращането → остава; „stale“: друг профил → не се пипа.
+        if (draftOutcome === 'cleared') state.lobbyChatDraft = ''
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
         state.lobbyChatErrorText = null
@@ -24323,7 +25339,12 @@ export function createLobbyFlowController(
     }
 
     if (message.type === 'lobby_chat_error') {
+      syncDraftSession()
       if (message.requestId !== undefined && message.requestId === state.lobbyChatPendingRequestId) {
+        if (_lobbyChatSendTicket?.requestId === message.requestId) {
+          if (_lobbyChatSendTicket.ticket !== null) _drafts.completeSend(_lobbyChatSendTicket.ticket, 'failed') // черновата остава
+          _lobbyChatSendTicket = null
+        }
         state.lobbyChatSending = false
         state.lobbyChatPendingRequestId = null
       }
@@ -24498,6 +25519,8 @@ export function createLobbyFlowController(
         if (state.topicsVipGate) {
           state.topicsVipGate = { ...state.topicsVipGate, isActive: false }
         }
+        // Сървърът току-що отказа: временното право (ако клиентът го е кеширал) вече не важи.
+        state.vipCommunicationOpen = false
         void refreshTopicsVipGateStatus()
         state.topicsVipPopupOpen = true
       }
@@ -24695,6 +25718,8 @@ export function createLobbyFlowController(
         if (state.topicsVipGate) {
           state.topicsVipGate = { ...state.topicsVipGate, isActive: false }
         }
+        // Сървърът току-що отказа: временното право (ако клиентът го е кеширал) вече не важи.
+        state.vipCommunicationOpen = false
         void refreshTopicsVipGateStatus()
         state.topicsVipPopupOpen = true
       }
@@ -26108,7 +27133,11 @@ export function createLobbyFlowController(
     if (handleWindowPopstate()) return
     if (handleTopicThreadPopstate()) return
     if (_ludoController) {
-      _ludoController.requestExit()
+      // S1А-2 (D1): играч → само потвърждението за напускане (НИКОГА leave_ludo_match
+      // без потвърждение); предпазният запис е изразходван → връща се на същия адрес
+      // (историята не расте). Вече отворено потвърждение не се дублира (виж
+      // openExitConfirmPopup). Зрител: непроменено — директен изход, без guard.
+      if (_ludoController.handleSystemBack()) _ludoBackGuard.restoreAfterBack()
       return
     }
     if (_ludoLobbyController) {
@@ -26319,6 +27348,9 @@ export function createLobbyFlowController(
     },
     resetToLobby,
     maybeShowCampaignRewardCongratulations: maybeShowNextCampaignRewardCongratulations,
+    maybeShowShopBannerOffers: () => { void maybeShowShopBannerOffers() },
+    markShopBannerOffersStale: () => { shopBannerStateStale = true },
+    flushBufferedShopBannerPush: () => { flushBufferedShopBannerPush() },
     openTournamentBetaAccessModal,
     showTournamentDetail,
     showTournamentInterRoundPendingResult,
@@ -26534,6 +27566,8 @@ export function createLobbyFlowController(
     handleServerMessage,
     beginSvaraReconnect,
     hasPendingSvaraReconnect: () => _svaraReconnect !== null,
+    syncSvaraMandatoryReturn,
+    noteSvaraRecovery: (event, detail) => _svaraRecoveryDiag.record(event, detail),
     requestSvaraTablesList: requestSvaraFullTablesList,
     hasSvaraTableView: () => state.currentScreen === 'svara' && _svaraLobbyController?.getMyTableId() != null,
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
@@ -26562,6 +27596,31 @@ export function createLobbyFlowController(
           && !_svaraDismissedMatches.has(_svaraLastSnapshot.matchId))),
     }),
     hasActiveLudoMatch: () => _ludoController !== null,
+    hasActiveLudoParticipantMatch: () => _ludoController !== null && _ludoSpectatorMatchId === null,
+    hasUnsentDraft: () => state.lobbyChatDraft.trim() !== ''
+      || Object.values(state.chatDraftByFriendshipId).some((draft) => draft.trim() !== ''),
+    flushDrafts: () => { _drafts.flush() },
+    confirmDraftsSaved: () => {
+      _drafts.flush()
+      const unsent: Array<{ kind: 'lobby' | 'personal'; id: string; text: string }> = []
+      if (state.lobbyChatDraft.trim() !== '') unsent.push({ kind: 'lobby', id: LOBBY_DRAFT_ID, text: state.lobbyChatDraft })
+      for (const [friendshipId, text] of Object.entries(state.chatDraftByFriendshipId)) {
+        if (text.trim() !== '') unsent.push({ kind: 'personal', id: friendshipId, text })
+      }
+      if (unsent.length === 0) return 'none'
+      return unsent.every((item) => _drafts.isPersisted(item.kind, item.id, item.text)) ? 'saved' : 'unconfirmed'
+    },
+    getActiveLudoMatchInfo: () => (_ludoController !== null && _ludoSpectatorMatchId === null ? _ludoController.getMatchInfo() : null),
+    presentLudoConfirmedEnd: (winnerProfileId) => {
+      if (_ludoController !== null && _ludoSpectatorMatchId === null) _ludoController.presentConfirmedEnd(winnerProfileId)
+    },
+    exitLudoMatchLocally: () => {
+      if (_ludoController === null || _ludoSpectatorMatchId !== null) return
+      closeLudoGameOverlay()
+      _ludoBackGuard.navigateAfterMatch('/games')
+      options.onLudoRoomsOpen?.()
+      ensureLudoLobbyControllerAndRefreshGames()
+    },
     hasActiveSvaraGameView: () => state.currentScreen === 'svara' && (
       (_svaraLobbyController?.isInActiveMatch() ?? false)
       || (_svaraLobbyController?.isSpectating() ?? false)

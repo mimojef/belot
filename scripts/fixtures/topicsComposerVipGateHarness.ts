@@ -68,7 +68,19 @@ function makeReply(topicId: string, seq: number, parentMessageId: string, body: 
   }
 }
 
-let vipGate = { isActive: false, hasClaimedLaunchGift: false, launchGiftDays: 30 }
+let vipGate = { isActive: false, hasClaimedLaunchGift: false, launchGiftDays: 30, communicationOpen: false }
+const policyUpdateLog: boolean[] = []
+// „Настройки“ в админ панела (само за проверката на „VIP ограничения за общуване“).
+let adminSettingsSnapshot: any = {
+  signupBonusYellowCoins: 1000, profileNameChangePrice: 5000,
+  vipPrice30DaysCents: 789, vipPrice180DaysCents: 3989, vipPrice365DaysCents: 6989,
+  pikaTeamDailyGiftLimit: 5000, marketingDailyGiftLimit: 5000, freeTopicsVipDays: 30,
+  registrationVerificationMode: 'direct', antiBadLuckThreshold: 5, physicalShuffleMode: 'RANDOM_INSERT',
+  belotRandomTableWaitSeconds: 180, svaraAnteIncreaseIntervalMinutes: 10,
+  svaraPublicAccessEnabled: false, svaraBotStrategy: 'aggressive', svaraBotRulesEnabled: false,
+  vipCommunicationRestrictionsEnabled: true, vipCommunicationRestoreAt: null,
+}
+const adminSubmitLog: any[] = []
 let claimResult: { ok: true; isActive: boolean; activeUntil?: string | null } | { ok: false; alreadyClaimed: boolean; giftDisabled: boolean } = { ok: true, isActive: true, activeUntil: null }
 let nextMessagesResult: { ok: true; messages: TopicMessageSnapshot[]; hasMore: boolean; oldestSeq: number | null } = {
   ok: true,
@@ -181,7 +193,16 @@ const controller = createLobbyFlowController({
   },
   onGetTopicsVipGateStatus: async () => {
     vipGateCallCount++
-    return { ok: true, isActive: vipGate.isActive, hasClaimedLaunchGift: vipGate.hasClaimedLaunchGift, launchGiftDays: vipGate.launchGiftDays }
+    return { ok: true, isActive: vipGate.isActive, hasClaimedLaunchGift: vipGate.hasClaimedLaunchGift, launchGiftDays: vipGate.launchGiftDays, communicationOpen: vipGate.communicationOpen }
+  },
+  onAdminSettingsLoad: async () => ({ ok: true as const, settings: adminSettingsSnapshot }),
+  onAdminSettingsSubmit: async (settings: any) => {
+    adminSubmitLog.push(JSON.parse(JSON.stringify(settings)))
+    adminSettingsSnapshot = settings
+    return { ok: true as const, settings }
+  },
+  onVipCommunicationPolicyUpdated: (open: boolean) => {
+    policyUpdateLog.push(open)
   },
   onClaimTopicsLaunchGift: async () => {
     claimCallCount++
@@ -197,9 +218,17 @@ function q<T extends Element>(selector: string): T | null {
   controller,
   openTopicsScreen: () => controller.navigateToTopics(),
   clickTopicChip: (topicId: string) => q<HTMLButtonElement>(`[data-topic-chip="${topicId}"]`)?.click(),
-  setVipGate: (isActive: boolean, hasClaimedLaunchGift: boolean, launchGiftDays = 30) => {
-    vipGate = { isActive, hasClaimedLaunchGift, launchGiftDays }
+  setVipGate: (isActive: boolean, hasClaimedLaunchGift: boolean, launchGiftDays = 30, communicationOpen = false) => {
+    vipGate = { isActive, hasClaimedLaunchGift, launchGiftDays, communicationOpen }
   },
+  getPolicyUpdateLog: () => [...policyUpdateLog],
+  setAuthRole: (role: 'player' | 'admin') => {
+    authSession = { account: { role }, profile: authSession.profile }
+  },
+  setAdminSettings: (settings: any) => {
+    adminSettingsSnapshot = settings
+  },
+  getAdminSubmitLog: () => adminSubmitLog.map((entry) => JSON.parse(JSON.stringify(entry))),
   setClaimResult: (result: typeof claimResult) => {
     claimResult = result
   },

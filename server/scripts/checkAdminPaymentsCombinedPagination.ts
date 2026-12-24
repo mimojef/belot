@@ -34,6 +34,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { TEST_REGISTRATION_SECRET, configureDirectRegistrationForTest, prepareDirectRegistration } from './fixtures/directRegistrationTestEnv.js'
 import { cp, mkdir, mkdtemp, rm, symlink } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { DatabaseSync } from 'node:sqlite'
@@ -147,6 +148,7 @@ function startSrv(serverDir: string, port: number): { child: ChildProcessWithout
         BELOT_GAME_WORKER_COUNT: '1',
         STRIPE_SECRET_KEY: '',
         STRIPE_WEBHOOK_SECRET: '',
+        PASSWORD_RESET_RATE_LIMIT_SECRET: TEST_REGISTRATION_SECRET,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     },
@@ -208,16 +210,17 @@ try {
   }, SERVER_READY_TIMEOUT_MS)
   console.log('  Сървърът е готов.\n')
 
+  configureDirectRegistrationForTest(join(iso.serverDir, 'database', 'data', 'belot-v2.sqlite'))
   const runId = `${Date.now()}-${process.pid}`
   const adminEmail = `admin-pag-${runId}@example.test`
   const playerEmail = `player-pag-${runId}@example.test`
 
   const regAdmin = await httpJson(port, 'POST', '/api/auth/register', {
-    body: { email: adminEmail, password: PASSWORD, displayName: 'PagAdmin', gender: 'male' },
+    body: { email: adminEmail, password: PASSWORD, displayName: 'PagAdmin', gender: 'male', ...prepareDirectRegistration() },
   })
   assert(regAdmin.status === 200, `admin register status=${regAdmin.status}`)
   const regPlayer = await httpJson(port, 'POST', '/api/auth/register', {
-    body: { email: playerEmail, password: PASSWORD, displayName: 'PagPlayer', gender: 'male' },
+    body: { email: playerEmail, password: PASSWORD, displayName: 'PagPlayer', gender: 'male', ...prepareDirectRegistration() },
   })
   assert(regPlayer.status === 200, `player register status=${regPlayer.status}`)
 

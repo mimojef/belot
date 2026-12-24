@@ -239,6 +239,8 @@ function buildSchema(db: DatabaseSync): void {
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE,
       FOREIGN KEY (package_id) REFERENCES coin_packages(package_id) ON DELETE SET NULL
     );
+    ALTER TABLE coin_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE coin_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_coin_purchase_ledger_pending_package
       ON coin_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)
@@ -271,6 +273,8 @@ function buildSchema(db: DatabaseSync): void {
       hidden_at TEXT, -- 20261019_001 (остарели pending VIP поръчки)
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE
     );
+    ALTER TABLE vip_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE vip_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_vip_purchase_ledger_pending_package
       ON vip_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)
@@ -321,6 +325,8 @@ function buildSchema(db: DatabaseSync): void {
       FOREIGN KEY (package_id) REFERENCES shop_bundle_packages(package_id) ON DELETE SET NULL,
       FOREIGN KEY (vip_grant_id) REFERENCES vip_grants(grant_id) ON DELETE SET NULL
     );
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE bundle_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
 
     CREATE UNIQUE INDEX IF NOT EXISTS idx_bundle_purchase_ledger_pending_package
       ON bundle_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)

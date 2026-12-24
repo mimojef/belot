@@ -10,8 +10,20 @@ let lastRegistrationUpdateCheckAt = 0
 
 const REGISTRATION_UPDATE_CHECK_THROTTLE_MS = 45_000
 
-export function initPwa(onUpdateAvailable: (applyFn: PwaUpdateCallback) => void): void {
+export type PwaInitOptions = {
+  /**
+   * S2В: новият Service Worker пое контрола над страницата (`controlling` на vite-plugin-pwa) — собствено прилагане ИЛИ друг таб
+   * е приложил update-а. Подава се на `onNeedReload`; обработващият решава дали и кога да презареди (main.ts → ReloadGate).
+   * Без този обратен извик библиотеката сама вика `window.location.reload()` във ВСЕКИ таб, получил `waiting` (D10).
+   * Вика се и по-често от веднъж за една смяна: библиотеката добавя нов слушател при всяко `waiting` — обработващият е идемпотентен.
+   */
+  onControllerChanged?: () => void
+}
+
+export function initPwa(onUpdateAvailable: (applyFn: PwaUpdateCallback) => void, options: PwaInitOptions = {}): void {
+  const onControllerChanged = options.onControllerChanged
   const updateSW = registerSW({
+    ...(onControllerChanged === undefined ? {} : { onNeedReload: onControllerChanged }),
     onRegisteredSW(_swScriptUrl, registration) {
       swRegistration = registration ?? null
     },

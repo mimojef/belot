@@ -568,6 +568,10 @@ export type AdminSettingsSnapshot = {
   svaraBotStrategy: 'cautious' | 'normal' | 'aggressive'
   /** „Свара — нови правила със заместващи ботове“ — изключвател, default false. SERVER-AUTHORITATIVE; важи само за НОВОзапочнати мачове (започнатите пазят правилата си). */
   svaraBotRulesEnabled: boolean
+  /** „VIP ограничения за общуване“ — ЕФЕКТИВНА стойност, default true. false = регистрираните без VIP пишат в Лафче/Теми и говорят в гласови маси (създаването на гласова маса и „Гледай“ остават VIP). SERVER-AUTHORITATIVE; важи веднага. */
+  vipCommunicationRestrictionsEnabled: boolean
+  /** UTC ISO на автоматичното възстановяване (само при изключени ограничения); null = до ръчно включване. SERVER-AUTHORITATIVE (бъдеще, най-много 365 дни напред). */
+  vipCommunicationRestoreAt: string | null
 }
 
 export type AdminPaymentPeriodStats = {
@@ -1118,7 +1122,8 @@ export type ClientMessage =
   | { type: 'kick_from_ludo_room'; profileId: string }
   | { type: 'start_ludo_room' }
   | { type: 'ludo_game_state_request' }
-  | { type: 'leave_ludo_match'; matchId: string }
+  | { type: 'ludo_match_status_request'; matchId: string }
+  | { type: 'leave_ludo_match'; matchId: string; source?: LudoLeaveSource }
   | { type: 'ludo_roll_request'; matchId: string; expectedRevision: number }
   | { type: 'ludo_move_request'; matchId: string; expectedRevision: number; slot: LudoPieceSlot }
   | { type: 'ludo_reclaim_request'; matchId: string; expectedRevision: number }
@@ -1270,6 +1275,9 @@ export type ClientMessage =
     }
   | {
       type: 'request_pending_ad_campaigns'
+    }
+  | {
+      type: 'request_shop_banner_offers'
     }
   | {
       type: 'ack_mute_end_notice'
@@ -1937,6 +1945,23 @@ export type ConnectedMessage = {
    * клиентът запазва стария абонамент за пълния списък.
    */
   svaraWaitingTablesCount?: true
+  /**
+   * net-recovery S1Φ (A§10.2): състоянието на netFlags при тази връзка. Липсва, когато няма нищо
+   * включено (или при стар сървър) — клиентът го чете като „всичко изключено“.
+   */
+  netFlags?: NetFlagsPayload
+}
+
+export type NetFlagsPayload = {
+  rev: number
+  flags: Record<string, number>
+}
+
+/** net-recovery S1Φ: live промяна на netFlags (само при реална промяна на ефективните флагове). */
+export type NetFlagsMessage = {
+  type: 'net_flags'
+  rev: number
+  flags: Record<string, number>
 }
 
 export type PongMessage = {
@@ -2734,7 +2759,23 @@ export type LudoMatchSpectatorsMessage = {
   matchId: string
   spectators: LudoMatchSpectatorSnapshot[]
 }
+/**
+ * Откъде идва потвърденото напускане на Ludo мач (S1А-2, само диагностика — сървърът
+ * го записва в [ludo-leave], но не влияе на leave()): `back_confirm` — системен Back,
+ * потвърден в диалога; `exit_confirm` — бутон „Изход“, потвърден в диалога;
+ * `end_ack` — „ОК“ след приключил мач.
+ */
+export type LudoLeaveSource = 'back_confirm' | 'exit_confirm' | 'end_ack'
 export type LudoMatchLeftMessage = { type: 'ludo_match_left'; matchId: string }
+// B3 (net-recovery S1Б; A§8.2) — авторитетно състояние на мач по matchId; `unknown` е единственият отговор за
+// липсващ мач / не-участник / без профил / лимит / грешка. winnerProfileId/finishedAt — само при `ended`.
+export type LudoMatchStatusMessage = {
+  type: 'ludo_match_status'
+  matchId: string
+  state: 'active' | 'left' | 'ended' | 'pending' | 'unknown'
+  winnerProfileId?: string | null
+  finishedAt?: number | null
+}
 // Realtime social reaction — transient presentation only, никога не се
 // персистира в LudoGameStateSnapshot/state (виж task-а §9 "restart/
 // reconnect: не replay-вай стари emoji animations"). color е sender-ът,
@@ -3847,6 +3888,7 @@ export type TopicThreadSeenUpdatedMessage = {
 export type ServerMessage =
   | VoiceServerMessage
   | ConnectedMessage
+  | NetFlagsMessage
   | PongMessage
   | ErrorMessage
   | GuestTrialErrorMessage
@@ -3915,6 +3957,7 @@ export type ServerMessage =
   | LudoSpectatorEndedMessage
   | LudoMatchSpectatorsMessage
   | LudoMatchLeftMessage
+  | LudoMatchStatusMessage
   | LudoEmojiReactionMessage
   | LudoPhraseReactionMessage
   | LudoGiftSentMessage
@@ -3967,6 +4010,7 @@ export type ServerMessage =
   | PendingPaidGiftNotificationsMessage
   | PendingCampaignRewardNotificationsMessage
   | ActiveCampaignThemeMessage
+  | ShopBannerOffersMessage
   | TournamentPartnerInviteReceivedMessage
   | TournamentPartnerInvitePopupDismissedMessage
   | TournamentPartnerInviteResolvedMessage
@@ -4012,6 +4056,7 @@ export type ServerMessage =
   | AdCampaignManagementDispatchedMessage
   | AdCampaignManagementDeletedMessage
   | AdminAggregateDataChangedMessage
+  | VipCommunicationPolicyUpdatedMessage
   | SupportMessageDeletedMessage
 
 // --- "Рекламни кампании" (ad campaigns) — delivery push + management realtime sync ---
@@ -4081,6 +4126,17 @@ export type AdminAggregateDataChangedMessage = {
 }
 
 /**
+ * „VIP ограничения за общуване“ — сменено е ефективното състояние (ръчно от администратор или по дата).
+ * open=true: регистрираните без VIP пишат в Лафче/Теми и говорят в гласови маси; open=false: ограниченията
+ * действат. Само сигнал към вече свързани клиенти (без презареждане) — сървърът остава авторитет при всяко
+ * писане/говорене (виж vip_communication_policy_updated в server/src/index.ts, syncVipCommunicationPolicy).
+ */
+export type VipCommunicationPolicyUpdatedMessage = {
+  type: 'vip_communication_policy_updated'
+  open: boolean
+}
+
+/**
  * „Поддръжка“ — собственикът е изтрил (hard delete) свое admin съобщение.
  * Получават го потребителят на разговора и пълните admin-и (виж
  * broadcastSupportMessageDeleted в server/src/index.ts). Без данни за автора.
@@ -4121,8 +4177,25 @@ export type GameServerClient = {
    * Връща false, ако няма текущ socket.
    */
   abandonUnresponsiveSocket: (reason: string) => boolean
+  /**
+   * net-recovery S1Φ (адитивен; Белот и Свара не го викат): прекратява текущия socket САМО ако е
+   * CONNECTING (висящо свързване). При OPEN/CLOSING/липсващ socket — no-op (false). Затваря през
+   * обичайния път (close 1000): ако нов connect() е стартиран преди 'close' събитието, то се
+   * игнорира от защитата за собственост (socket !== thisSocket); иначе onClose се вика веднъж.
+   */
+  abortConnecting: (reason?: string) => boolean
+  /**
+   * net-recovery S1Φ: само за четене — състояние на текущия socket, епоха (нараства при всеки нов
+   * socket) и кога е започнало свързването (Date.now()); null без socket.
+   */
+  getConnectionInfo: () => { state: 'connecting' | 'open' | 'closing' | 'closed'; epoch: number; startedAt: number | null }
   /** Милисекунди от последното съобщение (или open) на текущия OPEN socket; null без такъв. */
   getMsSinceLastServerMessage: () => number | null
+  /**
+   * S1В-2: Date.now() на последното съобщение (или open) по текущия или последния socket — остава известно и след затваряне
+   * (за дълбочината на синхронизацията по отсъствие). null — още не е получавано нищо.
+   */
+  getLastServerMessageAt: () => number | null
   isConnected: () => boolean
   /** Неизпратени байтове в текущия socket (само за диагностика). */
   getBufferedAmount: () => number
@@ -4163,7 +4236,10 @@ export type GameServerClient = {
   kickFromLudoRoom: (profileId: string) => void
   startLudoRoom: () => void
   requestLudoGameState: () => void
-  leaveLudoMatch: (matchId: string) => void
+  /** true — кадърът е изпратен (сокетът е OPEN); false — изпуснат (net-recovery S1Б: end_ack при затворен сокет). */
+  leaveLudoMatch: (matchId: string, source?: LudoLeaveSource) => boolean
+  /** B3 (net-recovery S1Б; A§8.2): само четене. true — изпратено; false — сокетът не е OPEN. */
+  requestLudoMatchStatus: (matchId: string) => boolean
   requestLudoRoll: (matchId: string, expectedRevision: number) => void
   requestLudoMove: (matchId: string, expectedRevision: number, slot: LudoPieceSlot) => void
   requestLudoReclaim: (matchId: string, expectedRevision: number) => void
@@ -4239,6 +4315,8 @@ export type GameServerClient = {
   subscribeAdCampaignManagement: () => void
   unsubscribeAdCampaignManagement: () => void
   requestPendingAdCampaigns: () => void
+  /** „Празнични оферти“: пита сървъра за допустима банер оферта (отговорът е `shop_banner_offers`). */
+  requestShopBannerOffers: () => void
   ackMuteEndNotice: (noticeId: string) => void
   markAdCampaignDispatchShown: (dispatchId: string) => void
   dismissAdCampaignDispatch: (dispatchId: string) => void
@@ -4286,14 +4364,23 @@ export function createGameServerClient(
   // Последен признак на живот (open или съобщение) на ТЕКУЩИЯ socket — за
   // liveness проверката (createConnectionLivenessMonitor).
   let lastServerMessageAt = 0
+  // net-recovery S1Φ: епоха на сокетите (нараства при всеки нов socket) и началото на текущото свързване.
+  let socketEpoch = 0
+  let socketStartedAt: number | null = null
 
   function send(message: ClientMessage): void {
+    trySend(message)
+  }
+
+  /** Като send(), но съобщава дали кадърът е изпратен (net-recovery S1Б). */
+  function trySend(message: ClientMessage): boolean {
     if (!socket || socket.readyState !== WebSocket.OPEN) {
       console.warn('[game-server] socket is not open')
-      return
+      return false
     }
 
     socket.send(JSON.stringify(message))
+    return true
   }
 
   function connect(): void {
@@ -4320,6 +4407,8 @@ export function createGameServerClient(
     // връзка, ако B вече е поела тази роля.
     const thisSocket = new WebSocket(url)
     socket = thisSocket
+    socketEpoch += 1
+    socketStartedAt = Date.now()
 
     thisSocket.addEventListener('open', () => {
       if (socket !== thisSocket) return
@@ -4440,11 +4529,43 @@ export function createGameServerClient(
     return true
   }
 
+  function abortConnecting(reason?: string): boolean {
+    const pending = socket
+    if (pending === null || pending.readyState !== WebSocket.CONNECTING) {
+      return false
+    }
+    // Същият затварящ път като disconnect(): close 1000 (+ ограничена диагностична причина).
+    try {
+      if (reason !== undefined) {
+        pending.close(1000, boundCloseReasonBytes(reason))
+      } else {
+        pending.close(1000)
+      }
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  function getConnectionInfo(): { state: 'connecting' | 'open' | 'closing' | 'closed'; epoch: number; startedAt: number | null } {
+    if (socket === null) return { state: 'closed', epoch: socketEpoch, startedAt: null }
+    const readyState = socket.readyState
+    const state = readyState === WebSocket.CONNECTING ? 'connecting'
+      : readyState === WebSocket.OPEN ? 'open'
+        : readyState === WebSocket.CLOSING ? 'closing'
+          : 'closed'
+    return { state, epoch: socketEpoch, startedAt: socketStartedAt }
+  }
+
   function getMsSinceLastServerMessage(): number | null {
     if (socket?.readyState !== WebSocket.OPEN) {
       return null
     }
     return Math.max(0, Date.now() - lastServerMessageAt)
+  }
+
+  function getLastServerMessageAt(): number | null {
+    return lastServerMessageAt > 0 ? lastServerMessageAt : null
   }
 
   function isConnected(): boolean {
@@ -4655,7 +4776,12 @@ export function createGameServerClient(
   function kickFromLudoRoom(profileId: string): void { send({ type: 'kick_from_ludo_room', profileId }) }
   function startLudoRoom(): void { send({ type: 'start_ludo_room' }) }
   function requestLudoGameState(): void { send({ type: 'ludo_game_state_request' }) }
-  function leaveLudoMatch(matchId: string): void { send({ type: 'leave_ludo_match', matchId }) }
+  // `source` е само диагностичен (сървърът го логва, но не влияе на leave()); без него
+  // кадърът е същият като преди (стар backend също го игнорира).
+  function leaveLudoMatch(matchId: string, source?: LudoLeaveSource): boolean {
+    return trySend(source === undefined ? { type: 'leave_ludo_match', matchId } : { type: 'leave_ludo_match', matchId, source })
+  }
+  function requestLudoMatchStatus(matchId: string): boolean { return trySend({ type: 'ludo_match_status_request', matchId }) }
   function requestLudoRoll(matchId: string, expectedRevision: number): void { send({ type: 'ludo_roll_request', matchId, expectedRevision }) }
   function requestLudoMove(matchId: string, expectedRevision: number, slot: LudoPieceSlot): void { send({ type: 'ludo_move_request', matchId, expectedRevision, slot }) }
   function requestLudoReclaim(matchId: string, expectedRevision: number): void { send({ type: 'ludo_reclaim_request', matchId, expectedRevision }) }
@@ -4851,6 +4977,10 @@ export function createGameServerClient(
     send({ type: 'request_pending_ad_campaigns' })
   }
 
+  function requestShopBannerOffers(): void {
+    send({ type: 'request_shop_banner_offers' })
+  }
+
   function ackMuteEndNotice(noticeId: string): void {
     send({ type: 'ack_mute_end_notice', noticeId })
   }
@@ -4871,7 +5001,10 @@ export function createGameServerClient(
     connect,
     disconnect,
     abandonUnresponsiveSocket,
+    abortConnecting,
+    getConnectionInfo,
     getMsSinceLastServerMessage,
+    getLastServerMessageAt,
     isConnected,
     getBufferedAmount: () => socket?.bufferedAmount ?? 0,
     sendVoicePresence: (message: VoicePresenceClientMessage): boolean => {
@@ -4910,6 +5043,7 @@ export function createGameServerClient(
     startLudoRoom,
     requestLudoGameState,
     leaveLudoMatch,
+    requestLudoMatchStatus,
     requestLudoRoll,
     requestLudoMove,
     requestLudoReclaim,
@@ -4975,9 +5109,118 @@ export function createGameServerClient(
     subscribeAdCampaignManagement,
     unsubscribeAdCampaignManagement,
     requestPendingAdCampaigns,
+    requestShopBannerOffers,
     ackMuteEndNotice,
     markAdCampaignDispatchShown,
     dismissAdCampaignDispatch,
     clickAdCampaignDispatch,
   }
+}
+
+// ─── „Празнични оферти“ (Етап 4): публични изгледи на промоциите ─────────────
+// Огледало на server/src/shopPromotions/shopPromotionService.ts (ShopDiscountView,
+// BannerOfferView) и на GET /api/shop/promotions[/banner-offers]. Клиентът само
+// ПОКАЗВА тези стойности — цената, която се таксува, се определя на сървъра;
+// клиентът праща `expectedPriceCents` единствено като потвърждение.
+
+export type ShopPromoCategory = 'coins' | 'vip' | 'bundle'
+
+/**
+ * Сравнение за показване (зачертана цена + процент) — определя се САМО на
+ * сървъра и присъства само при потвърдена 30-дневна история преди старта на
+ * кампанията и реално намаление спрямо нея. null = без сравнителна цена.
+ */
+export type ShopPromoComparison = {
+  referencePriceCents: number
+  percent: number | null
+}
+
+export type ShopPromoDiscountItem = {
+  category: ShopPromoCategory
+  productId: string
+  /** Текущата редовна цена на каталога (за съгласуваност; не е сравнителна цена). */
+  regularPriceCents: number
+  /** Таксуваната цена. */
+  salePriceCents: number
+  currency: string
+  comparison: ShopPromoComparison | null
+}
+
+export type ShopPromoDiscount = {
+  campaignId: string
+  /** true = непубликувана кампания, видима само на администратора в режим „Преглед“. */
+  isPreview: boolean
+  /** Абсолютен URL (клиентът добавя API базата); null = без изображение. */
+  imageUrl: string | null
+  startsAt: string | null
+  endsAt: string | null
+  items: ShopPromoDiscountItem[]
+}
+
+export type ShopPromotionsSnapshot = {
+  enabled: boolean
+  discount: ShopPromoDiscount | null
+}
+
+export type ShopBannerOffer = {
+  offerId: string
+  isPreview: boolean
+  /** Абсолютен URL (клиентът добавя API базата). */
+  imageUrl: string
+  coinsAmount: number
+  vipDays: number
+  priceCents: number
+  currency: 'EUR'
+  frequency: 'once_per_profile' | 'daily' | 'every_session' | 'hourly' | 'session_hourly'
+  priority: number
+  /** Само session_hourly: общият часов интервал още тече — допустима е само при ново зареждане на страницата. */
+  intervalBlocked?: boolean
+}
+
+/** WS push (сървърът → онлайн профил): персонален списък банер оферти в реално време. imageUrl е относителен до обработката в main.ts. */
+export type ShopBannerOffersMessage = {
+  type: 'shop_banner_offers'
+  offers: ShopBannerOffer[]
+  /** Всички публично активни оферти — показан банер, чиято оферта липсва тук, се затваря (прекратена/изтекла). */
+  liveOfferIds: string[]
+  /** Профилът е в игра: офертите се искат при връщане в лобито. */
+  deferred: boolean
+  /** „На всеки час“: след колко ms най-рано оферта, още недопустима по интервал, става допустима (null = няма). */
+  recheckInMs: number | null
+}
+
+export type ShopOfferPurchaseStatus = 'pending' | 'paid' | 'canceled' | 'failed'
+
+export type ShopOfferPurchaseSnapshot = {
+  purchaseId: string
+  offerId: string
+  offerName: string
+  yellowCoinsAmount: number
+  vipDays: number
+  priceCents: number
+  currency: string
+  provider: string
+  providerCheckoutSessionId: string | null
+  status: ShopOfferPurchaseStatus
+  creditedAt: string | null
+  vipGrantId: string | null
+  hiddenAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+/** Кодовете на отказ от платежните маршрути, които клиентът обработва специално. */
+export type ShopPurchaseFailureCode =
+  | 'price_changed'
+  | 'preview_mode'
+  | 'offer_unavailable'
+  | 'checkout_session_not_recorded'
+
+/** Резултат на старт на покупка (монети/VIP/пакет/оферта) към контролера. */
+export type ShopPurchaseStartFailure = {
+  ok: false
+  message: string
+  code?: ShopPurchaseFailureCode
+  /** Сумата, която сървърът би таксувал сега (само при price_changed). */
+  currentPriceCents?: number
 }

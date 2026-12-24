@@ -1,4 +1,5 @@
 // Свара — наддаване в едно раздаване (чиста логика, Етап 2Б.2Б/2Б.3.7.0).
+import { isSvaraBetSizeAllowed } from './svaraBetSizes.js'
 //
 // Потвърдени правила (спецификация 2Б.2Б, раздели 4–6):
 //   • Първи действа следващият след дилъра; дилърът е последен.
@@ -42,6 +43,11 @@
 // право да видят собствените си карти, без изрично „Погледни“.
 //
 // Суми: total = общият ДОБРОВОЛЕН залог на играча в раздаването (без Входа).
+//
+// Допустими целеви суми на нов залог/повишаване (svaraBetSizes.ts — единственият източник, общ със сървъра, ботовете
+// и бутоните на клиента): min, ×5, ×10, ×20, ×50 от минимума на хода (min само когато няма „Плати“) или целият остатък
+// (= Ол-ин). Проверява се ЦЕЛЕВИЯТ размер; действително удържаните чипове (цел − вече внесеното) не се проверяват за
+// кратност и не се закръгляват — възстановени мачове с некръгли наличности продължават непроменени.
 
 // Решение на собственика (27.11.2026) — тъмният залог се брои двойно:
 //   • Залогът на играч, който е залагал на тъмно и още не е погледнал, се
@@ -126,6 +132,7 @@ export type SvaraBettingErrorCode =
   | 'insufficient-chips'
   | 'look-required'
   | 'blind-not-allowed'
+  | 'bet-size-not-allowed'
 
 export class SvaraBettingError extends Error {
   constructor(readonly code: SvaraBettingErrorCode, message: string) {
@@ -283,7 +290,15 @@ export type SvaraBettingResult = { state: SvaraBettingState; added: number }
  * Прилага действие на играча, който е на ход. stack = свободните му чипове.
  * Не променя входа; връща ново състояние и колко чипа да се преместят в банката.
  */
-export function applySvaraBettingAction(input: SvaraBettingState, playerId: string, action: SvaraBettingAction, stack: number): SvaraBettingResult {
+export type SvaraBettingRules = {
+  /**
+   * Сървърният режим: новите залози/повишавания са само от допустимите суми (svaraBetSizes.ts). Включва го runtime-ът
+   * за всяка команда (човек, бот, клиент); чистите тестове на двигателя го пропускат и проверяват правилата за минимум.
+   */
+  strictBetSizes?: boolean
+}
+
+export function applySvaraBettingAction(input: SvaraBettingState, playerId: string, action: SvaraBettingAction, stack: number, rules: SvaraBettingRules = {}): SvaraBettingResult {
   if (input.complete) fail('betting-complete', 'betting is complete')
   if (input.folded.includes(playerId)) fail('player-folded', `${playerId} has folded`)
   if (input.toAct !== playerId) fail('not-your-turn', `it is ${String(input.toAct)}'s turn, not ${playerId}'s`)
@@ -309,6 +324,15 @@ export function applySvaraBettingAction(input: SvaraBettingState, playerId: stri
     added = total - voluntary
     state.voluntary[playerId] = total
     if (added === stack) state.allIn.push(playerId)
+  }
+  // Размерът на новия залог/повишаване е допустим само ако е на стълбата на хода (svaraBetSizes.ts) или е целият
+  // остатък (= Ол-ин). Вика се след специфичните проверки (поглеждане, тъмно, минимум, заключено повишаване), така че
+  // съществуващите кодове за грешка не се променят; само „междинните“ суми получават bet-size-not-allowed.
+  const requireAllowedBetSize = (kind: 'bet' | 'blind-bet', total: number) => {
+    if (!rules.strictBetSizes || total === maxTotal) return
+    if (!isSvaraBetSizeAllowed(describeSvaraBettingOptions(input, playerId, stack), kind, total)) {
+      fail('bet-size-not-allowed', `${total} is not an allowed ${kind} size; use the minimum, ×5, ×10, ×20, ×50 of it or all-in`)
+    }
   }
 
   switch (action.kind) {
@@ -372,6 +396,7 @@ export function applySvaraBettingAction(input: SvaraBettingState, playerId: stri
         // първоначалния и за всеки следващ (отменя старото Решение №4).
         if (total < minimum) fail('below-minimum', `blind bet must be at least ${minimum}; a player without enough free chips may not bet blind`)
         if (state.raiseLocked.includes(playerId)) fail('raise-not-allowed', `${playerId} may only call or fold after an incomplete all-in raise`)
+        requireAllowedBetSize('blind-bet', total)
         commitTotal(total)
         markBlindBettor(state, playerId)
         // Тъмният залог се брои двойно: текущият залог става 2 × total.
@@ -396,6 +421,7 @@ export function applySvaraBettingAction(input: SvaraBettingState, playerId: stri
           state.blind.status = 'closed'
           break
         }
+        requireAllowedBetSize('bet', total)
         commitTotal(total)
         applyFullRaise(state, playerId, total)
         state.blind.status = 'closed'
@@ -411,6 +437,7 @@ export function applySvaraBettingAction(input: SvaraBettingState, playerId: stri
         applyShortRaise(state, playerId, total)
         break
       }
+      requireAllowedBetSize('bet', total)
       commitTotal(total)
       applyFullRaise(state, playerId, total)
       break

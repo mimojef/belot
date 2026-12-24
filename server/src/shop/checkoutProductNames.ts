@@ -64,6 +64,21 @@ export function buildBundleCheckoutProductName(purchase: {
 }
 
 /**
+ * Банер оферта („Празнични оферти“): само жълтици, само VIP или и двете —
+ * „Празнична оферта — 500 000 жълтици + 30 дни VIP“.
+ */
+export function buildShopOfferCheckoutProductName(purchase: {
+  offerName: string
+  yellowCoinsAmount: number
+  vipDays: number
+}): string {
+  const parts: string[] = []
+  if (purchase.yellowCoinsAmount > 0) parts.push(formatCoins(purchase.yellowCoinsAmount))
+  if (purchase.vipDays > 0) parts.push(`${formatDays(purchase.vipDays)} VIP`)
+  return composeProductName(purchase.offerName, parts.join(' + '))
+}
+
+/**
  * Персонализация на профила (всичко от snapshot-а на поръчката):
  * „Pika.bg — Цвят на никнейма: Тъмночервено (#C2101C) — 90 дни“
  * „Pika.bg — Емоджи пред никнейма: 🦋 — 30 дни“

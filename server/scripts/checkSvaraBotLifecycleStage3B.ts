@@ -36,6 +36,7 @@ import type { SvaraMatchRuntime } from '../src/games/svara/runtime/svaraMatchRun
 import type { SvaraStoredMatch } from '../src/games/svara/runtime/svaraPersistence.js'
 import { parseSvaraLobbyMessage } from '../src/games/svara/protocol/svaraLobbyProtocol.js'
 import { chipTotal } from './lib/svaraBotSimDriver.js'
+import { svaraAffordableBetTotals, svaraBetSizeLadder } from '../src/games/svara/engine/svaraBetSizes.js'
 import { FakeClock } from './lib/svaraLifecycleHarness.js'
 
 let passed = 0
@@ -105,7 +106,7 @@ await scenario('2. „Върни се“ не нулира срока; при п
     check('играчът е върнат, ходът му остава планиран (resumed), без ново време', !h.state().botControlled!.includes(A) && h.state().botTurn?.playerId === A && !h.deadline('turn'))
     const before = botCalls(h).length
     h.advanceTo(planned.deadlineAt)
-    check('не е действал навреме → при повторно изтичане ботът отново поема управлението', botCalls(h).length === before + 1 && h.state().botControlled!.includes(A))
+    check('не е действал навреме → ботът довършва само този ход, без да поема управлението отново', botCalls(h).length === before + 1 && !h.state().botControlled!.includes(A))
     check('чиповете са запазени; няма грешки', chipsConserved(h) && h.errors.length === 0, h.errors.map(String))
   } finally { h.close() }
   const g = await Harness.open({ seed: 5 })
@@ -744,8 +745,11 @@ await scenario('13. С5 — фъз с истински lifecycle и SQLite: бо
       if (o.noBet) list.push({ kind: 'no-bet' })
       if (o.stayBlind) list.push({ kind: 'stay-blind' })
       if (o.call !== null) list.push({ kind: 'call' }, { kind: 'call' })
-      if (o.bet) list.push({ kind: 'bet', total: o.bet.min })
-      if (o.blindBet) list.push({ kind: 'blind-bet', total: o.blindBet.min })
+      // Само допустимите размери (строгият режим на сървъра): най-малкият от единната стълба.
+      const ladder = svaraBetSizeLadder(o)
+      const smallest = ladder ? svaraAffordableBetTotals(ladder)[0] : undefined
+      if (o.bet && smallest !== undefined) list.push({ kind: 'bet', total: smallest })
+      if (o.blindBet && smallest !== undefined) list.push({ kind: 'blind-bet', total: smallest })
       if (o.allIn !== null && rnd() < 0.3) list.push({ kind: 'all-in' })
       if (o.fold && rnd() < 0.5) list.push({ kind: 'fold' })
       return { kind: 'act', action: (list.length ? list[Math.floor(rnd() * list.length)]! : { kind: 'fold' }) as never }
@@ -886,11 +890,11 @@ await scenario('15. Многократно поемане и връщане в �
     check('след връщане 1: срокът на бота е непокътнат (същото поколение и момент); няма нов таймер', JSON.stringify(h.deadline('bot-action')) === JSON.stringify(planned) && noTurnTimer())
     check('след връщане 1: старата команда пак → stale-action (периодът на управление е прекъсван)', old('old-2') === 'stale-action')
     check('многократно връщане е неограничено и идемпотентно (още 3 пъти)', [1, 2, 3].every((n) => h.user(A, { type: 'request-return' }, { revision: R0, id: `ret-x${n}` }).ok) && JSON.stringify(h.deadline('bot-action')) === JSON.stringify(planned))
-    // Цикъл 2: срокът на бота изтича → ботът отново поема (поглежда).
+    // Цикъл 2: срокът на бота изтича → ботът довършва само този ход (поглежда), но НЕ поема отново.
     h.advanceTo(planned.deadlineAt)
     const second = h.deadline('bot-action')!
-    check('поемане 2: ботът поема отново в същата команда (поглеждане); следващото действие е 1–2 s след поглеждането, не след връщането', h.state().botControlled!.includes(A) && h.state().botTurn?.botMoves === 1 && second.deadlineAt - planned.deadlineAt >= 1000 && second.deadlineAt - planned.deadlineAt <= 2000 && noTurnTimer())
-    check('поемане 2: старата команда → stale-action', old('old-3') === 'stale-action')
+    check('довършване: ботът поглежда в планирания момент БЕЗ да поема отново; следващото действие е 1–2 s след поглеждането, не след връщането', !h.state().botControlled!.includes(A) && h.state().botTurn?.botMoves === 1 && second.deadlineAt - planned.deadlineAt >= 1000 && second.deadlineAt - planned.deadlineAt <= 2000 && noTurnTimer())
+    check('довършване: старата команда → stale-action', old('old-3') === 'stale-action')
     check('връщане 2 (стара ревизия) се приема; срокът на бота е същият', h.user(A, { type: 'request-return' }, { revision: R0, id: 'ret-2' }).ok && JSON.stringify(h.deadline('bot-action')) === JSON.stringify(second))
     const ctx1 = h.lateContext()
     const staleNow = h.runtime.getMatchRevision(h.matchId) - 1
@@ -974,7 +978,9 @@ await scenario('17. Детерминизъм и неясен COMMIT: същот�
     const list: Array<{ kind: string; total?: number }> = []
     if (o.noBet) list.push({ kind: 'no-bet' })
     if (o.call !== null) list.push({ kind: 'call' })
-    if (o.bet) list.push({ kind: 'bet', total: o.bet.min })
+    const ladder = svaraBetSizeLadder(o)
+    const smallest = ladder ? svaraAffordableBetTotals(ladder)[0] : undefined
+    if (o.bet && smallest !== undefined) list.push({ kind: 'bet', total: smallest })
     if (o.fold) list.push({ kind: 'fold' })
     return { kind: 'act', action: (list.length ? list[Math.floor(rnd() * list.length)]! : { kind: 'fold' }) as never }
   }

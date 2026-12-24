@@ -307,6 +307,9 @@ type Harness = {
   banned: Set<string>
   /** profileId -> mutedUntil (ISO) за активно mute наказание. */
   muted: Map<string, string | null>
+  /** „VIP ограничения за общуване“ изключени за профила (временно право за говорене, основание 'open'). */
+  communicationOpen: Set<string>
+  failCommunicationLookup: { value: boolean }
   failMuteLookup: { value: boolean }
   sent: Array<{ connectionId: string; message: VoiceServerMessage }>
   logs: string[]
@@ -346,6 +349,8 @@ async function createHarness(options: {
   const vip = new Set<string>()
   const banned = new Set<string>()
   const muted = new Map<string, string | null>()
+  const communicationOpen = new Set<string>()
+  const failCommunicationLookup = { value: false }
   const failMuteLookup = { value: false }
   const sent: Harness['sent'] = []
   const logs: string[] = []
@@ -369,6 +374,10 @@ async function createHarness(options: {
     isConnectionOpen: (connectionId) => open.has(connectionId),
     sendToConnection: (connectionId, message) => { sent.push({ connectionId, message }) },
     isVipActive: (profileId) => vip.has(profileId),
+    isCommunicationOpen: (profileId) => {
+      if (failCommunicationLookup.value) throw new Error('communication policy lookup unavailable')
+      return communicationOpen.has(profileId)
+    },
     isBanned: (profileId) => banned.has(profileId),
     getChatMuteStatus: (profileId) => {
       if (failMuteLookup.value) throw new Error('mute lookup unavailable')
@@ -401,6 +410,8 @@ async function createHarness(options: {
     vip,
     banned,
     muted,
+    communicationOpen,
+    failCommunicationLookup,
     failMuteLookup,
     sent,
     logs,
@@ -2068,6 +2079,195 @@ try {
     assertEqual(t.h.store.getLiveGeneration(t.table)?.generation, 2, 'нова страница -> ротация')
     assertEqual(t.h.service.stats().rotationsByReason.session_displaced, 1, 'причина session_displaced')
     assert(!t.h.logs.some((l) => l.includes('rotation_hold')), 'прозорецът е само за напускания')
+  })
+
+
+  // ─── „VIP ограничения за общуване“ (временно право за говорене, основание 'open') ───
+  const speakNotices = (h: Harness, connectionId: string): Array<{ canSpeak: boolean; blockedReason: string | null }> =>
+    messagesOf(h, connectionId, 'voice_speak_access_updated').map((m) => (m as unknown as { speak: { canSpeak: boolean; blockedReason: string | null } }).speak)
+
+  await check('[VC1] Изключени ограничения: non-VIP говори (подкана/токен с publish), но правото НЕ се записва като придобито; затваряне -> отново само слушане', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const host = h.seedProfile('Host')
+    const guest = h.seedProfile('PlainUser')
+    const table = h.createTable(host, 'c1')
+    h.seat(table, guest, 'c2')
+    assertEqual(h.service.describeSpeakPreview(table, guest)?.canSpeak, false, 'по подразбиране (ограниченията действат): без право')
+    assertEqual(h.service.describeSpeakPreview(table, guest)?.blockedReason, 'vip_required', 'причина vip_required')
+    h.communicationOpen.add(guest)
+    assertEqual(h.service.describeSpeakPreview(table, guest)?.canSpeak, true, 'отворено: решението за подканата е „може да говори“')
+    const joined = await joinWithToken(h, table, guest, 'c2', 'inst_plain_0000000001', fake)
+    const video = decodeJwt(joined.token).video as Record<string, unknown>
+    assert(video.canPublish === true && video.canSubscribe === true, 'токен с publish (микрофонът се включва само с изрично действие на клиента)')
+    assertEqual(h.store.getActiveMembership(table, guest)?.speakingEntitledAt ?? null, null, 'временното право НЕ е записано като придобито')
+    assertEqual(h.service.debug.getMembership(table, guest)?.entitled, false, 'в паметта също без придобито право')
+    h.communicationOpen.delete(guest)
+    assertEqual(h.service.describeSpeakPreview(table, guest)?.canSpeak, false, 'след затваряне: отново без право')
+    assertEqual((await h.token(guest, table, 'inst_plain_0000000001')).body.canSpeak, false, 'след затваряне токенът е само за слушане')
+  })
+
+  await check('[VC2] Създаване на гласова маса: при изключени ограничения — регистриран без VIP може (опцията е като за VIP), при включени — отказ; лимитът и бан не се променят', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const plain = h.seedProfile('PlainUser')
+    const other = h.seedProfile('OtherPlain')
+    const vipUser = h.seedProfile('VipUser')
+    h.vip.add(vipUser)
+    // Ограниченията действат.
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false })), JSON.stringify({ visible: true, canCreate: false, reason: 'vip_required' }), 'опция: заключена')
+    const refused = h.service.reserveVoiceTableForPrivateRoom({ profileId: plain, isFullAdmin: false })
+    assert(!refused.ok && refused.code === 'voice_chat_vip_required', `резервацията е отказана: ${JSON.stringify(refused)}`)
+    // Изключени ограничения: същата опция като за VIP; създаването минава през общата резервация (всички игри).
+    h.communicationOpen.add(plain)
+    h.communicationOpen.add(other)
+    const vipOption = h.service.describeCreationOption({ profileId: vipUser, isFullAdmin: false })
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false })), JSON.stringify(vipOption), 'опцията е като за VIP')
+    assertEqual(JSON.stringify(vipOption), JSON.stringify({ visible: true, canCreate: true, reason: null }), 'отключена, без причина')
+    const created = h.service.reserveVoiceTableForPrivateRoom({ profileId: plain, isFullAdmin: false })
+    assert(created.ok, `създаването минава: ${JSON.stringify(created)}`)
+    // Лимитът на слотовете не се заобикаля.
+    assert(h.store.setMaxTables(1, { profileId: null }).ok, 'лимит 1')
+    const capped = h.service.reserveVoiceTableForPrivateRoom({ profileId: other, isFullAdmin: false })
+    assert(!capped.ok && capped.code === 'voice_chat_capacity_reached', `лимитът важи: ${JSON.stringify(capped)}`)
+    // Банът не се заобикаля.
+    h.banned.add(other)
+    assertEqual(JSON.stringify(h.service.describeCreationOption({ profileId: other, isFullAdmin: false })), JSON.stringify({ visible: false, canCreate: false, reason: null }), 'баннат: без опция')
+    // Грешка при четене на политиката -> заключено.
+    h.failCommunicationLookup.value = true
+    assertEqual(h.service.describeCreationOption({ profileId: plain, isFullAdmin: false }).canCreate, false, 'fail-closed')
+    h.failCommunicationLookup.value = false
+  })
+
+  await check('[VC2в] Създадена от обикновен профил маса: временното право за говорене не се записва; при възстановяване масата продължава, създателят слуша; нови маси се отказват', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const creator = h.seedProfile('PlainCreator')
+    const newcomer = h.seedProfile('PlainNewcomer')
+    h.communicationOpen.add(creator)
+    h.communicationOpen.add(newcomer)
+    const reserved = h.service.reserveVoiceTableForPrivateRoom({ profileId: creator, isFullAdmin: false })
+    assert(reserved.ok, `резервация: ${JSON.stringify(reserved)}`)
+    const table = (reserved as { ok: true; voiceTableId: string }).voiceTableId
+    h.service.attachPrivateRoom(table, `private-${randomUUID()}`, creator)
+    h.seats.set(`${table}|${creator}`, { relation: 'player', permanentlyLeft: false, seatConnectionId: 'c1' })
+    h.open.add('c1')
+    const joined = await joinWithToken(h, table, creator, 'c1', 'inst_creator_0000000001', fake)
+    assert((decodeJwt(joined.token).video as Record<string, unknown>).canPublish === true, 'докато е отворено, създателят говори')
+    assertEqual(h.service.debug.getMembership(table, creator)?.entitled, false, 'в паметта: без придобито право')
+    assertEqual(h.store.getActiveMembership(table, creator)?.speakingEntitledAt ?? null, null, 'в базата: без придобито право')
+    // Възстановяване.
+    h.communicationOpen.clear()
+    h.service.onCommunicationPolicyChanged()
+    await sleep(100)
+    assertEqual(h.store.getVoiceTable(table)?.status, 'active', 'масата не е прекратена')
+    assert(h.service.debug.getMembership(table, creator) !== null && h.service.debug.getBinding(table, creator) !== null, 'създателят остава на масата')
+    assertEqual(h.service.describeSpeakPreview(table, creator)?.canSpeak, false, 'временното право е отнето')
+    assertEqual(h.store.getActiveMembership(table, creator)?.speakingEntitledAt ?? null, null, 'и след възстановяването няма трайно право')
+    const refused = h.service.reserveVoiceTableForPrivateRoom({ profileId: newcomer, isFullAdmin: false })
+    assert(!refused.ok && refused.code === 'voice_chat_vip_required', `нова маса се отказва: ${JSON.stringify(refused)}`)
+    assertEqual(h.service.describeCreationOption({ profileId: newcomer, isFullAdmin: false }).canCreate, false, 'опцията се заключва')
+  })
+
+  await check('[VC3] Възстановяване: говорещият non-VIP губи publish (микрофонът спира, слуша), не е изваден; VIP и придобитите права не се пипат; точно една ротация', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const host = h.seedProfile('Host')
+    const plain = h.seedProfile('PlainUser')
+    const formerVip = h.seedProfile('FormerVip')
+    const table = h.createTable(host, 'c1')
+    h.communicationOpen.add(plain)
+    h.vip.add(formerVip)
+    h.seat(table, plain, 'c2')
+    h.seat(table, formerVip, 'c3')
+    await joinWithToken(h, table, host, 'c1', 'inst_host_00000000001', fake)
+    const plainJoin = await joinWithToken(h, table, plain, 'c2', 'inst_plain_0000000001', fake)
+    await joinWithToken(h, table, formerVip, 'c3', 'inst_former_000000001', fake)
+    h.vip.delete(formerVip) // VIP изтича, но правото е придобито в участието (основание membership)
+    assertEqual(h.service.debug.getMembership(table, formerVip)?.entitled, true, 'предусловие: придобито право')
+    fake.calls.length = 0
+    h.communicationOpen.delete(plain)
+    h.service.onCommunicationPolicyChanged()
+    await sleep(100)
+    const revokes = fake.calls.filter((c) => c.method === 'UpdateParticipant')
+    assertEqual(revokes.length, 1, 'точно един отнет publish (само non-VIP)')
+    assertEqual(String(revokes[0]!.body.identity), plainJoin.identity, 'отнето е на non-VIP')
+    const permission = revokes[0]!.body.permission as Record<string, unknown>
+    assert(permission.canSubscribe === true && permission.canPublish !== true, 'без publish, слушането остава')
+    assert(!fake.calls.some((c) => c.method === 'RemoveParticipant'), 'никой не е изхвърлен')
+    assertEqual(h.store.getLiveGeneration(table)?.generation, 2, 'точно една ротация на масата')
+    assertEqual(h.store.getGeneration(plainJoin.roomName)?.retireReason, 'speak_revoked', 'причина speak_revoked')
+    assert(h.service.debug.getMembership(table, plain) !== null && h.service.debug.getBinding(table, plain) !== null, 'мястото и сесията на non-VIP се пазят')
+    assertEqual(h.service.stats().counters.policyRevocations, 1, 'брояч policyRevocations')
+    assertEqual(h.service.stats().counters.muteRevocations ?? 0, 0, 'мют брояч непроменен')
+    assertEqual(speakNotices(h, 'c2').at(-1)?.canSpeak, false, 'известие към non-VIP: без право')
+    assertEqual(speakNotices(h, 'c2').at(-1)?.blockedReason, 'vip_required', 'причина vip_required')
+    assertEqual(speakNotices(h, 'c3').at(-1)?.canSpeak, true, 'придобилият право пази говоренето')
+    assertEqual(h.service.debug.getMembership(table, formerVip)?.entitled, true, 'придобитото право не е засегнато')
+    await h.reconcile()
+    const relisten = await h.token(plain, table, 'inst_plain_0000000001')
+    const video = decodeJwt(String(relisten.body.token)).video as Record<string, unknown>
+    assert(relisten.status === 200 && video.canPublish === false && video.canSubscribe === true, 'нов токен само за слушане')
+  })
+
+  await check('[VC4] Отваряне (ИЗКЛ. на ограниченията): известие към седналите без глас и към слушателите; без отнемане и без ротация; слушател може да поиска право (микрофонът не се включва сам)', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const host = h.seedProfile('Host')
+    const listener = h.seedProfile('Listener')
+    const waiting = h.seedProfile('Waiting')
+    const table = h.createTable(host, 'c1')
+    h.seat(table, listener, 'c2')
+    h.seat(table, waiting, 'c3')
+    await joinWithToken(h, table, host, 'c1', 'inst_host_00000000001', fake)
+    const listenerJoin = await joinWithToken(h, table, listener, 'c2', 'inst_listen_00000000001', fake)
+    assert((decodeJwt(listenerJoin.token).video as Record<string, unknown>).canPublish === false, 'предусловие: слуша')
+    fake.calls.length = 0
+    h.communicationOpen.add(listener)
+    h.communicationOpen.add(waiting)
+    h.service.onCommunicationPolicyChanged()
+    await sleep(50)
+    assertEqual(speakNotices(h, 'c2').at(-1)?.canSpeak, true, 'известие към слушателя: може да говори')
+    assertEqual(speakNotices(h, 'c3').at(-1)?.canSpeak, true, 'известие към седналия без включен глас (подканата преди включване)')
+    assert(!fake.calls.some((c) => c.method === 'RemoveParticipant'), 'никой не е изхвърлен')
+    assertEqual(h.store.getLiveGeneration(table)?.generation, 1, 'без ротация при отваряне')
+    assertEqual(h.service.stats().counters.policyRevocations, 0, 'без отнемане')
+    const upgrade = await h.speak(listener, table, 'inst_listen_00000000001')
+    assertEqual(upgrade.body.canSpeak, true, 'слушателят може да поиска право за говорене')
+    assertEqual(h.store.getActiveMembership(table, listener)?.speakingEntitledAt ?? null, null, 'и тук правото не е придобито')
+  })
+
+  await check('[VC5] Мутът има приоритет пред временното право; банът отказва дори слушането', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const host = h.seedProfile('Host')
+    const plain = h.seedProfile('PlainUser')
+    const table = h.createTable(host, 'c1')
+    h.communicationOpen.add(plain)
+    h.seat(table, plain, 'c2')
+    h.muted.set(plain, '2027-05-01T12:00:00.000Z')
+    const preview = h.service.describeSpeakPreview(table, plain)
+    assertEqual(preview?.canSpeak, false, 'мют: не може да говори')
+    assertEqual(preview?.blockedReason, 'muted', 'причина muted')
+    const joined = await joinWithToken(h, table, plain, 'c2', 'inst_muted_0000000001', fake)
+    assert((decodeJwt(joined.token).video as Record<string, unknown>).canPublish === false, 'токен само за слушане при мют')
+    h.muted.delete(plain)
+    h.banned.add(plain)
+    assert((await h.token(plain, table, 'inst_muted_0000000001')).status !== 200, 'банът отказва достъпа')
+  })
+
+  await check('[VC6] Грешка при четене на политиката -> ограниченията действат (fail-closed)', async () => {
+    fake.reset()
+    const h = await createHarness({ fake })
+    const host = h.seedProfile('Host')
+    const plain = h.seedProfile('PlainUser')
+    const table = h.createTable(host, 'c1')
+    h.communicationOpen.add(plain)
+    h.seat(table, plain, 'c2')
+    assertEqual(h.service.describeSpeakPreview(table, plain)?.canSpeak, true, 'предусловие: отворено')
+    h.failCommunicationLookup.value = true
+    assertEqual(h.service.describeSpeakPreview(table, plain)?.canSpeak, false, 'грешка -> без право')
+    h.failCommunicationLookup.value = false
   })
 
 } finally {

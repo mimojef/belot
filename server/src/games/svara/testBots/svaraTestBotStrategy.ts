@@ -12,6 +12,7 @@
 // „винаги плащай/бягай/ол-ин“.
 
 import type { SvaraBettingOptions } from '../engine/svaraBetting.js'
+import { svaraAffordableBetTotals, svaraBetSizeLadder } from '../engine/svaraBetSizes.js'
 import { parseSvaraCardCode } from '../engine/svaraCards.js'
 import { evaluateSvaraHand } from '../engine/svaraHandEvaluation.js'
 import type { SvaraMatchSnapshotMessage } from '../protocol/svaraSnapshotProtocol.js'
@@ -55,10 +56,10 @@ function pickWeighted<T>(entries: Array<[T, number]>, random: () => number): T |
   return usable[usable.length - 1]![0]
 }
 
-function raiseTotal(range: { min: number; max: number }, strength: Strength, random: () => number): number {
-  const spread = strength === 'strong' ? 1.5 : strength === 'good' ? 0.75 : 0.35
-  const total = range.min + Math.floor(random() * range.min * spread)
-  return Math.max(range.min, Math.min(range.max, total))
+/** Само допустимите размери (engine/svaraBetSizes.ts — същите като бутоните на човека); по-силната ръка клони към по-големите. */
+function raiseTotal(totals: number[], strength: Strength, random: () => number): number {
+  const reach = strength === 'strong' ? 1 : strength === 'good' ? 0.5 : 0.2
+  return totals[Math.min(totals.length - 1, Math.floor(random() * totals.length * reach))]!
 }
 
 function decideBetting(snapshot: SvaraMatchSnapshotMessage, options: SvaraBettingOptions, random: () => number): SvaraTestBotCommand | null {
@@ -83,20 +84,22 @@ function decideBetting(snapshot: SvaraMatchSnapshotMessage, options: SvaraBettin
     strong: { fold: 0, noBet: 0.05, call: 0.3, bet: 0.5, allIn: 0.15 },
   }
   const w = weights[strength]
+  const ladder = svaraBetSizeLadder(options)
+  const betTotals = options.bet && ladder?.kind === 'bet' ? svaraAffordableBetTotals(ladder) : []
   type Choice = 'fold' | 'noBet' | 'call' | 'bet' | 'allIn'
   const choice = pickWeighted<Choice>([
     // Да бяга, когато може безплатно „без залог“, е безсмислено.
     ['fold', options.fold ? (options.noBet ? 0.02 : w.fold + (expensive && strength !== 'strong' ? 0.2 : 0)) : 0],
     ['noBet', options.noBet ? w.noBet : 0],
     ['call', options.call !== null ? w.call : 0],
-    ['bet', options.bet ? w.bet : 0],
+    ['bet', betTotals.length > 0 ? w.bet : 0],
     ['allIn', options.allIn !== null ? (allInOnly ? (strength === 'weak' ? 0.1 : 0.45) : w.allIn) : 0],
   ], random)
   switch (choice) {
     case 'fold': return { type: 'act', action: { kind: 'fold' } }
     case 'noBet': return { type: 'act', action: { kind: 'no-bet' } }
     case 'call': return { type: 'act', action: { kind: 'call' } }
-    case 'bet': return { type: 'act', action: { kind: 'bet', total: raiseTotal(options.bet!, strength, random) } }
+    case 'bet': return { type: 'act', action: { kind: 'bet', total: raiseTotal(betTotals, strength, random) } }
     case 'allIn': return { type: 'act', action: { kind: 'all-in' } }
     default:
       if (options.fold) return { type: 'act', action: { kind: 'fold' } }

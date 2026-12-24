@@ -109,6 +109,31 @@ async function seedFakeServerRootWithRealMigrations(
   }
 }
 
+// „Production-еквивалентно pre-bundle“ състояние = миграциите, които са
+// съществували ПРЕДИ bundle функцията. Не може да се строи от днешния пълен
+// набор минус 6-те bundle файла: по-късни миграции (напр. 20261012_001 —
+// прекроява vip_grants и ползва bundle_purchase_id) вече зависят от bundle
+// таблиците. Затова pre-bundle = само файловете преди първия bundle файл, а
+// bundle фазата добавя точно 6-те файла (без по-късните).
+async function seedPreBundleServerRoot(fakeServerRoot: string): Promise<void> {
+  const firstBundleFile = BUNDLE_FEATURE_MIGRATION_FILENAMES[0] as string
+  const destMigrationsDir = join(fakeServerRoot, 'database', 'migrations')
+  await mkdir(destMigrationsDir, { recursive: true })
+  const entries = await readdir(REAL_MIGRATIONS_DIR, { withFileTypes: true })
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.sql')) continue
+    if (entry.name >= firstBundleFile) continue
+    await cp(join(REAL_MIGRATIONS_DIR, entry.name), join(destMigrationsDir, entry.name))
+  }
+}
+
+async function addBundleFeatureMigrations(fakeServerRoot: string): Promise<void> {
+  const destMigrationsDir = join(fakeServerRoot, 'database', 'migrations')
+  for (const name of BUNDLE_FEATURE_MIGRATION_FILENAMES) {
+    await cp(join(REAL_MIGRATIONS_DIR, name), join(destMigrationsDir, name))
+  }
+}
+
 function seedProfile(db: DatabaseSync, profileId: string, displayName: string): void {
   const accountId = `acc_${profileId}`
   db.prepare(`INSERT OR IGNORE INTO accounts (account_id, email) VALUES (?, ?)`).run(accountId, `${profileId}@example.test`)
@@ -448,9 +473,9 @@ await withTempDir(async (dir) => {
 
 await withTempDir(async (dir) => {
   const fakeServerRoot = join(dir, 'prod-equivalent')
-  // Точно текущото production състояние (потвърдено read-only на
-  // 185.203.117.14): всичките 6 bundle/paid-gift migration файла ОТСЪСТВАТ.
-  await seedFakeServerRootWithRealMigrations(fakeServerRoot, BUNDLE_FEATURE_MIGRATION_FILENAMES)
+  // Състоянието преди bundle функцията (потвърдено read-only на production по
+  // време на оригиналния deploy): всичките 6 bundle/paid-gift файла ОТСЪСТВАТ.
+  await seedPreBundleServerRoot(fakeServerRoot)
   const dbPath = join(fakeServerRoot, 'database', 'data', 'belot-v2.sqlite')
 
   await check('[8 setup] Production-еквивалентна pre-bundle DB апликва чисто', async () => {
@@ -476,8 +501,8 @@ await withTempDir(async (dir) => {
   `).run()
   dbPre.close()
 
-  // Реалният бъдещ deploy — всичките 6 файла пристигат ЗАЕДНО.
-  await seedFakeServerRootWithRealMigrations(fakeServerRoot, [])
+  // Реалният deploy — всичките 6 файла пристигат ЗАЕДНО.
+  await addBundleFeatureMigrations(fakeServerRoot)
 
   await check('[8] Migration chain (всичките 6 bundle/paid-gift файла заедно) апликва чисто от production-еквивалентно състояние', async () => {
     const result = await ensureServerDatabaseReady({ serverRootOverride: fakeServerRoot, databaseFilePathOverride: dbPath })

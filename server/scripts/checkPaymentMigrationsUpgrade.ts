@@ -138,6 +138,13 @@ async function main(): Promise<void> {
     })
 
     await check('[6] store-овете работят върху надградената база', async () => {
+      // Продукционният runner прилага ВСИЧКИ чакащи миграции при старт, преди
+      // store-овете да се отворят (сега store-овете четат и по-късни колони, напр.
+      // promotion_id от „Празнични оферти“). Затова пускаме и останалите.
+      for (const file of await readdir(migrationsSource)) {
+        if (file.endsWith('.sql')) await cp(join(migrationsSource, file), join(migrationsDir, file))
+      }
+      await ensureServerDatabaseReady({ serverRootOverride: root, databaseFilePathOverride: dbPath })
       const vip = await createVipPurchaseStore(dbPath)
       const issues = await createPaymentReviewIssueStore(dbPath)
       try {

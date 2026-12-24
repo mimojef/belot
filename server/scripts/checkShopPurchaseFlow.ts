@@ -195,6 +195,8 @@ function buildTestDb(dbPath: string): void {
       FOREIGN KEY (profile_id) REFERENCES profiles(profile_id) ON DELETE CASCADE,
       FOREIGN KEY (package_id) REFERENCES coin_packages(package_id) ON DELETE SET NULL
     );
+    ALTER TABLE coin_purchase_ledger ADD COLUMN promotion_id TEXT NULL;
+    ALTER TABLE coin_purchase_ledger ADD COLUMN regular_price_cents INTEGER NULL;
     CREATE UNIQUE INDEX idx_coin_purchase_ledger_pending_package
       ON coin_purchase_ledger(profile_id, package_id, COALESCE(recipient_profile_id, profile_id), status)
       WHERE status = 'pending' AND package_id IS NOT NULL;

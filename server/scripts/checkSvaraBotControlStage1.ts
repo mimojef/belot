@@ -349,7 +349,7 @@ scenario('4. „Върни се“ на собствен ход: само до �
   check('следващият му редовен ход е с таймера на масата (R16)', sim.deadline('turn')?.playerId === actor && sim.deadline('turn')!.deadlineAt - sim.now === 15_000, sim.deadlines)
 })
 
-scenario('5. Върнат, но не действал навреме: ботът поема отново (R15)', () => {
+scenario('5. Върнат, но не действал навреме: ботът довършва само планирания ход и НЕ поема отново (едно натискане стига)', () => {
   const sim = new Sim()
   const actor = sim.takeOver()
   sim.decide = (s, id) => (s.looked(id) ? { kind: 'act', action: s.legalActions(id, () => 0)[0]! } : { kind: 'look' })
@@ -358,45 +358,57 @@ scenario('5. Върнат, но не действал навреме: ботът
   sim.advanceTo(planned.deadlineAt - 1)
   check('до момента човекът управлява', !sim.controlled(actor) && !sim.looked(actor))
   sim.advance(1)
-  check('в планирания момент ботът действа и поема отново', sim.controlled(actor) && sim.looked(actor))
-  check('и остава заместен до следващо изрично „Върни се“', sim.request({ type: 'act', playerId: actor, action: { kind: 'fold' } }) === 'player-bot-controlled')
+  check('в планирания момент ботът действа (поглежда), но не поема управлението отново', !sim.controlled(actor) && sim.looked(actor))
   const second = sim.deadline('bot-action')!
-  check('ново „Върни се“ пак дава само до следващия момент на бота', sim.request({ type: 'request-return', playerId: actor }) === 'ok' && sim.deadline('bot-action')!.deadlineAt === second.deadlineAt)
-  sim.humanMove(actor)
-  check('този път човекът успява', sim.turn() !== actor && !sim.controlled(actor))
+  check('довършването на хода остава с момента на бота (без нов таймер за човека)', !!second && !sim.deadline('turn'), sim.deadlines)
+  sim.advanceTo(second.deadlineAt)
+  check('ботът е довършил хода; човекът не е заместен и не е нужно второ „Върни се“', sim.turn() !== actor && !sim.controlled(actor))
+  check('в журнала няма второ връщане', sim.log.filter((e) => e.command.type === 'request-return').length === 1)
+  sim.until(() => sim.turn() === actor || sim.state.phase !== 'in-progress')
+  if (sim.state.phase === 'in-progress') {
+    check('на следващия си ход човекът получава пълното стандартно време (15 s) и ходът му не е на бота',
+      sim.deadline('turn')?.playerId === actor && sim.deadline('turn')!.deadlineAt - sim.now === 15_000 && !sim.state.botTurn, sim.deadlines)
+  }
 })
 
-scenario('6. Колкото и връщания да има, моментите на бота са същите (R13/R14)', () => {
+scenario('5б. Бот на ход на ДРУГ участник: връщането е веднага и човекът получава пълното време на своя ход', () => {
+  const sim = new Sim({ seed: 17, players: 3 })
+  const actor = sim.takeOver()
+  // Изчакваме ходът да мине към друг участник; заместеният остава в botControlled.
+  sim.decide = (s, id) => (s.looked(id) ? { kind: 'act', action: s.legalActions(id, () => 0)[0]! } : { kind: 'look' })
+  sim.until(() => sim.turn() !== null && sim.turn() !== actor)
+  check('заместеният още е под бота, а ходът е на друг', sim.controlled(actor) && sim.turn() !== actor)
+  check('връщането е веднага', sim.request({ type: 'request-return', playerId: actor }) === 'ok' && !sim.controlled(actor))
+  sim.until(() => sim.turn() === actor || sim.state.phase !== 'in-progress')
+  if (sim.state.phase === 'in-progress') {
+    check('на своя ход човекът има пълното време и няма ход на бота', sim.deadline('turn')?.playerId === actor && sim.deadline('turn')!.deadlineAt - sim.now === 15_000 && !sim.state.botTurn && !sim.controlled(actor), sim.deadlines)
+  }
+})
+
+scenario('6. Колкото и връщания да има, планираният момент на текущия ход не се мести (R13/R14)', () => {
   for (const seed of [3, 11, 29, 47, 101]) {
-    const run = (returns: boolean) => {
-      const sim = new Sim({ seed, players: 3 })
-      const moves: string[] = []
-      const press = mulberry32(seed + 5)
-      let count = 0
-      // Никой не действа: хората са неактивни, всичко водят сроковете.
-      for (let step = 0; step < 4000 && sim.state.phase === 'in-progress'; step++) {
-        const next = sim.nextAt()!
-        const turn = sim.state.botTurn
-        // Натискане само на собствения ход: извън него връщането законно дава таймера на масата.
-        if (returns && turn && sim.deadline('bot-action')?.playerId === turn.playerId && press() < 0.7 && next - sim.now > 2) {
-          sim.now += 1 + Math.floor(press() * (next - sim.now - 2))
-          for (let i = 0; i < 1 + Math.floor(press() * 3); i++) { sim.request({ type: 'request-return', playerId: turn.playerId }); count++ }
-        }
-        sim.now = sim.nextAt()!
-        sim.settle()
+    const sim = new Sim({ seed, players: 3 })
+    const press = mulberry32(seed + 5)
+    let count = 0
+    let moved = 0
+    let botActsAfterReturn = 0
+    // Никой не действа: хората са неактивни, всичко водят сроковете.
+    for (let step = 0; step < 4000 && sim.state.phase === 'in-progress'; step++) {
+      const next = sim.nextAt()!
+      const turn = sim.state.botTurn
+      const planned = turn ? sim.deadline('bot-action') : null
+      // Натискане само на собствения ход: извън него връщането законно дава таймера на масата.
+      if (turn && planned && planned.playerId === turn.playerId && press() < 0.7 && next - sim.now > 2) {
+        sim.now += 1 + Math.floor(press() * (next - sim.now - 2))
+        for (let i = 0; i < 1 + Math.floor(press() * 3); i++) { sim.request({ type: 'request-return', playerId: turn.playerId }); count++ }
+        const after = sim.deadline('bot-action')
+        if (!after || after.deadlineAt !== planned.deadlineAt || after.generation !== planned.generation) moved++
+        else botActsAfterReturn++
       }
-      for (const entry of sim.log) {
-        if (entry.command.type === 'request-return') continue
-        const { commandId: _id, ...command } = entry.command
-        moves.push(JSON.stringify([entry.at, command]))
-      }
-      return { moves, count, winner: sim.state.winnerId, stacks: JSON.stringify(sim.state.stacks), finished: sim.state.phase === 'finished' }
+      sim.now = sim.nextAt()!
+      sim.settle()
     }
-    const plain = run(false)
-    const pressed = run(true)
-    check(`seed ${seed}: ${pressed.count} връщания не променят нито един момент и ход`,
-      pressed.count > 0 && plain.finished && pressed.finished && plain.moves.join('\n') === pressed.moves.join('\n') && plain.winner === pressed.winner && plain.stacks === pressed.stacks,
-      { count: pressed.count, plain: plain.moves.length, pressed: pressed.moves.length })
+    check(`seed ${seed}: ${count} връщания не преместват нито един планиран момент`, count > 0 && moved === 0 && botActsAfterReturn > 0, { count, moved, botActsAfterReturn })
   }
 })
 
@@ -545,7 +557,7 @@ scenario('10. Човек и бот за една възможност: прие�
 
   const late = setup()
   late.sim.now = late.planned.deadlineAt // заявката идва точно на срока, преди таймерът да е стрелял
-  check('човекът на/след срока: сървърът изпълнява бота и отказва човека', late.sim.request({ type: 'act', playerId: late.actor, action: { kind: 'fold' } }) === 'player-bot-controlled')
+  check('човекът на/след срока: сървърът изпълнява бота и отказва човека', late.sim.request({ type: 'act', playerId: late.actor, action: { kind: 'fold' } }) !== 'ok')
   check('приет е само ходът на бота', late.sim.log.filter((e) => (e.command.type === 'act' || e.command.type === 'bot-act') && e.command.playerId === late.actor).map((e) => e.command.type).join() === 'bot-act')
   check('без удължаване: изпълнен точно в планирания момент', late.sim.log.find((e) => e.command.type === 'bot-act')!.at === late.planned.deadlineAt)
 
@@ -557,7 +569,7 @@ scenario('10. Човек и бот за една възможност: прие�
   const duplicate = engine.applySvaraMatchCommand(afterBot, { ...raw.botCommand, commandId: 'b1' } as never, env)
   check('повторена същата команда на бота е duplicate', duplicate.status === 'duplicate' && duplicate.state === afterBot)
   check('нова команда на бота за същата възможност се отказва', errorOf(() => engine.applySvaraMatchCommand(afterBot, { ...raw.botCommand, commandId: 'b2' } as never, env)) === 'not-allowed')
-  check('човекът след бота се отказва', errorOf(() => engine.applySvaraMatchCommand(afterBot, { type: 'act', commandId: 'h1', playerId: raw.actor, action: { kind: 'fold' } }, env)) === 'player-bot-controlled')
+  check('човекът след бота се отказва (ходът вече е изигран)', errorOf(() => engine.applySvaraMatchCommand(afterBot, { type: 'act', commandId: 'h1', playerId: raw.actor, action: { kind: 'fold' } }, env)) !== null)
 
   // Последователни законни действия не се блокират: човек поглежда → бот залага.
   const mixed = setup()

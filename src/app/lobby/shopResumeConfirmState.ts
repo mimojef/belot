@@ -4,6 +4,11 @@ export type ShopResumeConfirmInput = {
   purchases: CoinPurchaseSnapshot[]
   shopPackages: CoinPackageSnapshot[]
   lobbyPackages: CoinPackageSnapshot[]
+  /**
+   * Цената, която се ПОКАЗВА за пакета (промоционална, ако има кампания). Поръчка, създадена по
+   * промоционална цена, е „актуална“, докато показваната цена е същата. Без функция → редовната цена.
+   */
+  getEffectivePriceCents?: (coinPackage: CoinPackageSnapshot) => number
 }
 
 export type ShopResumeConfirmOpenResult =
@@ -39,7 +44,7 @@ export function computeShopResumeConfirmOpen(
   // така или иначе отказва resume на остаряла оферта (409).
   if (
     coinPackage.yellowCoinsAmount !== purchase.yellowCoinsAmount ||
-    coinPackage.priceCents !== purchase.priceCents ||
+    (input.getEffectivePriceCents?.(coinPackage) ?? coinPackage.priceCents) !== purchase.priceCents ||
     coinPackage.currency !== purchase.currency
   ) {
     return { ok: false, reason: 'offer-changed' }

@@ -615,7 +615,7 @@ function renderInlineReplyComposer(state: LobbyScreenState, rootMessageId: strin
   const isSending = Boolean(state.topicReplyComposerPendingRequestIdByRootId[rootMessageId])
   const errorText = state.topicReplyComposerErrorTextByRootId[rootMessageId] ?? null
   const pendingImage = state.topicReplyComposerPendingImageByRootId[rootMessageId] ?? null
-  const isVip = state.topicsVipGate?.isActive ?? false
+  const isVip = (state.topicsVipGate?.isActive ?? false) || state.vipCommunicationOpen
   const isThread = options.variant === 'thread'
   // Телефон, отворена нишка: светло писало (същото като в "Общи"/"Лафче").
   const light = isThread && isPhoneLayoutViewport()
@@ -1391,7 +1391,7 @@ function renderTopicThreadView(state: LobbyScreenState): string {
 //   състоянието за renderLobbyScreen.ts да прикачи pointerdown interception
 //   (preventDefault ПРЕДИ focus/mobile keyboard) вместо нормален focus.
 function renderTopicsComposer(state: LobbyScreenState, topicId: string): string {
-  const isVip = state.topicsVipGate?.isActive ?? false
+  const isVip = (state.topicsVipGate?.isActive ?? false) || state.vipCommunicationOpen
   // Active section-wide "Теми" mute — mirror на isLocallyKnownTopicsSectionMuted
   // (createLobbyFlowController.ts), тук чисто за render decision (readonly +
   // click-intercept маркер), не за authority. Приоритет пред VIP-lock-а: ако
