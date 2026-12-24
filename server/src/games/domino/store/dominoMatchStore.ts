@@ -22,6 +22,7 @@
 import { createHash } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { DatabaseSync } from 'node:sqlite'
+import { types as utilTypes } from 'node:util'
 import { commitTransaction, failStopProcess, rollbackAfterFailure, type FailStop } from '../../../db/sqliteTransactionGuard.js'
 import { withBusyTimeout } from '../../../db/sqliteBusyTimeout.js'
 import { classifySqliteError, type SqliteErrorKind } from '../../../diagnostics/sqliteErrorDiagnostics.js'
@@ -302,6 +303,12 @@ function failedFromError(error: unknown, outcome: 'not-written' | 'unknown'): Do
 
 // ── Валидация на данните на масата ─────────────────────────────────────────
 
+// Върната стойност на ефект (Етап 4Ж3, N2a): `Promise.prototype.then` на средата, взет при зареждане — обработката на отказа на вградено обещание никога не минава
+// през `then` на чужд обект; най-дълга обхождана верига от прототипи (по-дълга е отказана като подозрителна).
+const NATIVE_PROMISE_THEN = Promise.prototype.then
+const NOOP = (): void => { /* продължението е отказано от манипулатора */ }
+const EFFECT_RESULT_MAX_CHAIN = 64
+
 const SETTING_KEY = /^[a-zA-Z][a-zA-Z0-9_]{0,31}$/
 const MAX_SETTINGS = 16
 const MAX_SETTINGS_JSON_CHARS = 2048
@@ -555,24 +562,36 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
   }
 
   /**
-   * Асинхронен ефект (върнал обещание): продължението му би писало след края на транзакцията. Грешката на обещанието се поглъща, за да не излезе като необработена.
+   * Асинхронен ефект: върната стойност, която е (или може да бъде) обещание или `thenable` — продължението му би писало след края на транзакцията.
    *
-   * ВНИМАНИЕ (Етап 4Ж3, N2a): проверката на чужд `thenable` ИЗПЪЛНЯВА ЧУЖД КОД — геттерът `then` при четенето и самият метод при извикването. Затова викащият ТРЯБВА да я
-   * изпълни ПРЕДИ проверките на транзакцията и на преградата, иначе такъв код би приключил или подменил транзакцията СЛЕД проверките и отказът би докладвал невярно
-   * „не е записано“. `then` се чете точно веднъж (без повторно четене между проверката на типа и извикването) и се вика точно веднъж.
+   * Етап 4Ж3, N2a (уточнение 24.12.2026): инспекцията НИКОГА не изпълнява чужд код. Не се вика чужд `then`, не се чете геттер `then`, не се задействат капани на `Proxy`,
+   * не се вика чужд конструктор (species). Решава се само по вътрешни слотове и описатели на свойствата (`util.types`, `Object.getOwnPropertyDescriptor`,
+   * `Object.getPrototypeOf` върху обекти, които не са `Proxy`):
+   *   - примитив, `null` → синхронен;
+   *   - `Proxy` (и отменен) → отказан: не може да бъде доказан безопасен без капан;
+   *   - собствено `then` като данни: функция → отказан, друго → синхронен; като аксесор с геттер → отказан (геттерът не се вика); аксесор само със сетер → синхронен;
+   *   - търсене по веригата на прототипите със същите правила; прекалено дълга верига → отказан.
+   * Единствено ВГРАДЕНО (native) обещание без собствени свойства и с прототип точно `Promise.prototype` получава обработка на отказа (`Promise.prototype.then`
+   * на средата, не `then` на обекта) — за да не излезе необработен отказ от обикновена `async` функция. Екзотично вградено обещание (подклас, собствени свойства) се
+   * отказва без да бъде докосвано: ефектите са синхронни (договорът на `DominoStoreEffect`), а техният отказ не се обработва от store-а.
    */
-  function isThenable(value: unknown): boolean {
-    try {
-      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
-      const then = (value as { then?: unknown }).then
-      if (typeof then !== 'function') return false
-      try {
-        then.call(value, undefined, () => { /* продължението е отказано от манипулатора */ })
-      } catch { /* необичайно обещание */ }
+  function isAsynchronousEffectResult(value: unknown): boolean {
+    if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
+    if (utilTypes.isProxy(value)) return true
+    if (utilTypes.isPromise(value)) {
+      if (Object.getPrototypeOf(value) === Promise.prototype && Reflect.ownKeys(value).length === 0) {
+        try { NATIVE_PROMISE_THEN.call(value, undefined, NOOP) } catch { /* вграденото обещание не може да хвърли тук */ }
+      }
       return true
-    } catch {
-      return true // `then` не може да се прочете: не е безопасен синхронен ефект
     }
+    let current: object | null = value
+    for (let depth = 0; current !== null; depth += 1) {
+      if (depth >= EFFECT_RESULT_MAX_CHAIN || utilTypes.isProxy(current)) return true
+      const descriptor = Object.getOwnPropertyDescriptor(current, 'then')
+      if (descriptor !== undefined) return 'value' in descriptor ? typeof descriptor.value === 'function' : descriptor.get !== undefined
+      current = Object.getPrototypeOf(current) as object | null
+    }
+    return false
   }
 
   /**
@@ -608,9 +627,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         throw refusal('effect-failed')
       }
       scoped.close()
-      // N2a: инспекцията на върнатата стойност може да изпълни чужд код (геттер/метод `then`) — тя е ПРЕДИ проверките на транзакцията и преградата, за да бъде
-      // всяка подмяна или приключване на транзакцията от този код открита като нарушение (а не докладвана като отказан ефект с „не е записано“).
-      const asynchronous = isThenable(returned)
+      // N2a: инспекцията на върнатата стойност не изпълнява чужд код (виж isAsynchronousEffectResult); `then` на чужд обект никога не се вика.
+      const asynchronous = isAsynchronousEffectResult(returned)
       if (!database.isTransaction || !fenceHolds(index + 1 < effects.length)) throw new TxViolation('effect')
       // Асинхронен ефект е отказан (пълно връщане): синхронната му част е във валидна транзакция, а продължението му няма как да е в нея.
       if (asynchronous) throw refusal('effect-failed')

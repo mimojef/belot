@@ -1665,7 +1665,7 @@ await check('[19] изолация: store-ът ползва само двига�
   const storeDir = resolve(__dirname, '../src/games/domino/store')
   eq(readdirSync(storeDir).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
   eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store'])
-  const allowed = new Set(['../engine/index.js', '../persistence/index.js', '../../../db/sqliteTransactionGuard.js', '../../../db/sqliteBusyTimeout.js', '../../../diagnostics/sqliteErrorDiagnostics.js', 'node:crypto', 'node:perf_hooks', 'node:sqlite'])
+  const allowed = new Set(['../engine/index.js', '../persistence/index.js', '../../../db/sqliteTransactionGuard.js', '../../../db/sqliteBusyTimeout.js', '../../../diagnostics/sqliteErrorDiagnostics.js', 'node:crypto', 'node:perf_hooks', 'node:sqlite', 'node:util'])
   for (const file of readdirSync(storeDir)) {
     const source = readFileSync(join(storeDir, file), 'utf8')
     const code = stripComments(source)

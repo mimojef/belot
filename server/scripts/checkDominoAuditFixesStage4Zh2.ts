@@ -5,7 +5,7 @@
  *   [1] N1  След отложена навременна клиентска команда, чийто запис е блокиран (BUSY) или с неясен COMMIT, #runDue не изпълнява системно действие (1а контрола, 1б BUSY, 1в неясен COMMIT):
  *           без бот вместо човека, без запис върху старо състояние, без runtime-inconsistency, без загубено command-resolved
  *   [2] N2  Транзакционни ефекти: манипулатор само докато ефектът върви, без асинхронни ефекти, подменена транзакция (ROLLBACK/COMMIT + BEGIN) се открива преди COMMIT,
- *           без невярно committed или not-written; 2з (N2a) — чужд thenable: геттерът и методът `then` се изпълняват ПРЕДИ проверките на транзакцията
+ *           без невярно committed или not-written; 2з (N2a) — чужд thenable: `then` (метод, геттер, наследен, Proxy) НЕ се изпълнява никога
  *   [3] N3  Повредена контролна сума + повредена колона `format_version`: доказана повреда в познатия формат не е вечно чакащ мач; истински по-нова версия и недоказана повреда се пазят
  *   [4] N4  Неприложените отложени команди при спиране получават окончателен отказ `command-resolved`; команда с неразрешен COMMIT не получава отказ
  *   [5] Изолация и документация
@@ -466,128 +466,148 @@ await check('[2ж] N2: обикновените ефекти работят ка
   })
 })
 
-await check('[2з] N2a: чужд thenable — кодът му (геттерът и методът `then`) се изпълнява ПРЕДИ проверките на транзакцията; никога невярно not-written', async () => {
-  // N2a (одит, 24.12.2026): проверките на транзакцията и на преградата ставаха ПРЕДИ `isThenable`, а той чете `then` и го вика — чужд код СЛЕД проверките.
-  // Чужд `then`, приключил транзакцията, даваше „effect-failed / not-written“, докато данните вече бяха в базата.
-  const foreign = (body: () => void): DominoStoreEffect => (() => ({ then() { body() } })) as unknown as DominoStoreEffect
+await check('[2з] N2a: чужд thenable — `then` НЕ се изпълнява (метод, геттер, наследен, Proxy); ефектът е отказан с пълно връщане, без нарушение и без невярно написано', async () => {
+  // N2a (одит, 24.12.2026; уточнение преди 5А): инспекцията на върнатата стойност не бива да изпълнява чужд код. На стария код `then` се викаше СЛЕД проверките на транзакцията
+  // (чужд `then`, приключил транзакцията, даваше „effect-failed / not-written“ при записан мач); на междинния код се викаше преди проверките (нарушение). Сега изобщо не се вика.
+  const effectReturning = (make: () => unknown): DominoStoreEffect => (() => make()) as unknown as DominoStoreEffect
   const commitAndReopen = (rig: StoreRig) => (): void => { rig.fault.real.exec('COMMIT;'); rig.fault.real.exec('BEGIN IMMEDIATE;') }
 
-  // (а) `then()` приключва транзакцията и открива нова — частта до приключването е трайна → violation / written (не „not-written“)
-  await withDb(async (db) => {
-    const rig = storeRig(db)
-    try {
-      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, foreign(commitAndReopen(rig))])))
-      eq(violation.durable, 'written', 'the database holds the committed part, which the violation reports as written')
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn)], [1, 2], 'the database holds exactly what the violation reports')
-      eq([rig.stops.length, rig.fault.real.isTransaction], [1, false], 'fail-stop once; the replaced transaction was rolled back')
-      let after: unknown
-      try { rig.store.createMatch(createInput('g2', 't-g2', [], ['c', 'd'])) } catch (error) { after = error }
-      ok(after instanceof DominoStoreError && after.code === 'transaction-violation', 'the store accepts no further writes after a violation')
-    } finally {
-      rig.close()
-    }
-  })
+  /** Отказан ефект: пълно връщане, нищо ново в базата, никакво нарушение, store-ът е здрав (всяко викане ползва нови идентификатори). */
+  let probe = 0
+  async function expectRefused(rig: StoreRig, effects: DominoStoreEffect[], label: string): Promise<void> {
+    probe += 1
+    const id = `r${probe}`
+    const ledgerBefore = ledgerRows(rig.conn)
+    const refused = rig.store.createMatch(createInput(id, `t-${id}`, effects, [`a${probe}`, `b${probe}`])) as Loose
+    eq([refused.status, refused.reason, refused.outcome], ['failed', 'effect-failed', 'not-written'], `${label}: the effect is refused`)
+    eq([snapshotRows(rig.conn, id), ledgerRows(rig.conn) - ledgerBefore, rig.stops.length, rig.fault.real.isTransaction], [0, 0, 0, false], `${label}: nothing written, no violation, no open transaction`)
+    const healthy = `h${probe}`
+    eq(rig.store.createMatch(createInput(healthy, `t-${healthy}`, [debit], [`p${probe}`, `q${probe}`])).status, 'committed', `${label}: the store stays healthy`)
+  }
 
-  // (б) `then()` само COMMIT (без BEGIN): транзакцията вече я няма → violation / written
+  // (а) метод `then`, който би приключил транзакцията (COMMIT + BEGIN): никога не се вика; ефектите след него не тръгват
   await withDb(async (db) => {
     const rig = storeRig(db)
     try {
-      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, foreign(() => { rig.fault.real.exec('COMMIT;') })])))
-      eq(violation.durable, 'written')
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), rig.stops.length], [1, 2, 1])
-    } finally {
-      rig.close()
-    }
-  })
-
-  // (б2) `then()` с ROLLBACK + BEGIN: на стария код „not-written“ излизаше вярно само по стечение (без fail-stop); сега е последователно нарушение с проверено трайно състояние
-  await withDb(async (db) => {
-    const rig = storeRig(db)
-    try {
-      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, foreign(() => { rig.fault.real.exec('ROLLBACK;'); rig.fault.real.exec('BEGIN IMMEDIATE;') })])))
-      eq(violation.durable, 'not-written')
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), rig.stops.length, rig.fault.real.isTransaction], [0, 0, 1, false])
-    } finally {
-      rig.close()
-    }
-  })
-
-  // (в) ГЕТТЕРЪТ `then` изпълнява чужд код: приключва транзакцията и връща undefined (изглежда като обикновен синхронен резултат) → пак violation, не committed
-  await withDb(async (db) => {
-    const rig = storeRig(db)
-    try {
-      const getterEffect = (() => {
-        const result = {}
-        Object.defineProperty(result, 'then', { get() { commitAndReopen(rig)(); return undefined } })
-        return result
-      }) as unknown as DominoStoreEffect
-      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, getterEffect])))
-      eq(violation.durable, 'written')
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), rig.stops.length], [1, 2, 1])
-    } finally {
-      rig.close()
-    }
-  })
-
-  // (г) thenable в СРЕДАТА на списъка: следващите ефекти не се изпълняват
-  await withDb(async (db) => {
-    const rig = storeRig(db)
-    try {
+      let calls = 0
       let laterRan = false
-      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, foreign(commitAndReopen(rig)), () => { laterRan = true }])))
-      eq(violation.durable, 'written')
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), laterRan], [1, 2, false])
+      const reopen = commitAndReopen(rig)
+      await expectRefused(rig, [debit, effectReturning(() => ({ then() { calls += 1; reopen() } })), () => { laterRan = true }], 'method')
+      eq([calls, laterRan], [0, false], 'the foreign then() was never called and later effects did not run')
     } finally {
       rig.close()
     }
   })
 
-  // (д) контрола: чужд `then`, който само пише в СЪЩАТА транзакция (без да я приключва), и безобиден thenable — пълно връщане, без violation
+  // (б) геттерът `then` (аксесор), който би приключил транзакцията: никога не се чете
   await withDb(async (db) => {
     const rig = storeRig(db)
     try {
-      const writing = rig.store.createMatch(createInput('g1', 't-g1', [debit, foreign(() => { rig.fault.real.prepare("INSERT INTO test_ledger (match_id, profile_id, amount) VALUES ('g1', 'foreign', 1)").run() })])) as Loose
-      eq([writing.status, writing.reason, writing.outcome], ['failed', 'effect-failed', 'not-written'])
-      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), rig.stops.length, rig.fault.real.isTransaction], [0, 0, 0, false], 'the foreign write was in the managed transaction and was rolled back with it')
-      const harmless = rig.store.createMatch(createInput('g2', 't-g2', [foreign(() => { /* нищо */ })], ['c', 'd'])) as Loose
-      eq([harmless.status, harmless.reason, harmless.outcome], ['failed', 'effect-failed', 'not-written'])
-      eq(rig.store.createMatch(createInput('g3', 't-g3', [debit], ['e', 'f'])).status, 'committed', 'the store stays healthy')
-      eq([snapshotRows(rig.conn, 'g3'), ledgerRows(rig.conn)], [1, 2])
+      let reads = 0
+      const reopen = commitAndReopen(rig)
+      const accessor = (): unknown => {
+        const result = {}
+        Object.defineProperty(result, 'then', { get() { reads += 1; reopen(); return () => { /* никога */ } } })
+        return result
+      }
+      await expectRefused(rig, [debit, effectReturning(accessor)], 'accessor')
+      eq(reads, 0, 'the foreign getter was never invoked')
     } finally {
       rig.close()
     }
   })
 
-  // (е) `then` се чете точно веднъж и се вика точно веднъж (без повторно четене между проверката на типа и извикването); грешка при четене или при извикване — отказан ефект, не violation
+  // (в) `then` в прототипа (клас, Object.create, аксесор в прототипа): никога не се вика и не се чете
+  await withDb(async (db) => {
+    const rig = storeRig(db)
+    try {
+      let touched = 0
+      const reopen = commitAndReopen(rig)
+      class Delayed { then(): void { touched += 1; reopen() } }
+      const viaPrototype = Object.create({ then() { touched += 1; reopen() } })
+      const viaPrototypeAccessor = Object.create(Object.defineProperty({}, 'then', { get() { touched += 1; reopen(); return () => { /* никога */ } } }))
+      const deep = Object.create(Object.create(Object.create(new Delayed())))
+      for (const [label, value] of [['class', new Delayed()], ['Object.create', viaPrototype], ['prototype accessor', viaPrototypeAccessor], ['deep chain', deep]] as const) {
+        await expectRefused(rig, [effectReturning(() => value)], label)
+      }
+      eq(touched, 0, 'no inherited then was called or read')
+    } finally {
+      rig.close()
+    }
+  })
+
+  // (г) Proxy: нито един капан не се задейства (get, has, getPrototypeOf, getOwnPropertyDescriptor, ownKeys, …); отменен Proxy също се отказва
+  await withDb(async (db) => {
+    const rig = storeRig(db)
+    try {
+      let traps = 0
+      const reopen = commitAndReopen(rig)
+      const trap = (): never => { traps += 1; reopen(); throw new Error('trap') }
+      const handler = new Proxy({}, { get: () => trap })
+      await expectRefused(rig, [effectReturning(() => new Proxy({}, handler))], 'proxy (all traps)')
+      await expectRefused(rig, [effectReturning(() => new Proxy(function () { /* функция */ }, handler))], 'proxy of a function')
+      const revocable = Proxy.revocable({}, {})
+      revocable.revoke()
+      await expectRefused(rig, [effectReturning(() => revocable.proxy)], 'revoked proxy')
+      eq(traps, 0, 'no proxy trap was triggered')
+    } finally {
+      rig.close()
+    }
+  })
+
+  // (д) вградено обещание: `async` ефект е отказан и необработен отказ не излиза; екзотично обещание (собствен `then`, подклас) — без докосване на кода му
   await withDb(async (db) => {
     const rig = storeRig(db)
     const unhandled: unknown[] = []
     const onUnhandled = (reason: unknown): void => { unhandled.push(reason) }
     process.on('unhandledRejection', onUnhandled)
     try {
-      let reads = 0
-      let calls = 0
-      const counted = (() => {
-        const result = {}
-        Object.defineProperty(result, 'then', { get() { reads += 1; return () => { calls += 1 } } })
-        return result
-      }) as unknown as DominoStoreEffect
-      const once = rig.store.createMatch(createInput('g1', 't-g1', [counted])) as Loose
-      eq([once.status, once.reason, reads, calls], ['failed', 'effect-failed', 1, 1], 'then is read once and called once')
-      const throwingGetter = (() => {
-        const result = {}
-        Object.defineProperty(result, 'then', { get() { throw new Error('unreadable') } })
-        return result
-      }) as unknown as DominoStoreEffect
-      const throwingMethod = (() => ({ then() { throw new Error('refuses') } })) as unknown as DominoStoreEffect
-      for (const [index, effect] of [throwingGetter, throwingMethod].entries()) {
-        const refused = rig.store.createMatch(createInput(`h${index}`, `t-h${index}`, [debit, effect], [`x${index}`, `y${index}`])) as Loose
-        eq([refused.status, refused.reason, refused.outcome], ['failed', 'effect-failed', 'not-written'])
-      }
+      let touched = 0
+      const rejecting = (async (): Promise<void> => { throw new Error('async effect failed') }) as unknown as DominoStoreEffect
+      await expectRefused(rig, [rejecting], 'native async')
+      const withOwnThen = Promise.resolve()
+      Object.defineProperty(withOwnThen, 'then', { value() { touched += 1 }, configurable: true })
+      class Derived<T> extends Promise<T> { constructor(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: unknown) => void) => void) { touched += 1; super(executor) } }
+      const derived = Derived.resolve()
+      touched = 0 // създаването на самото обещание викa конструктора — броим само докосванията от store-а
+      await expectRefused(rig, [effectReturning(() => withOwnThen)], 'native promise with an own then')
+      await expectRefused(rig, [effectReturning(() => derived)], 'promise subclass')
       await new Promise((resolveTick) => setImmediate(resolveTick))
-      eq([snapshotRows(rig.conn, 'h0'), snapshotRows(rig.conn, 'h1'), ledgerRows(rig.conn), rig.stops.length, unhandled], [0, 0, 0, 0, []])
+      await new Promise((resolveTick) => setImmediate(resolveTick))
+      eq([touched, unhandled], [0, []], 'neither the own then nor the subclass constructor ran; no unhandled rejection from the plain async effect')
     } finally {
       process.off('unhandledRejection', onUnhandled)
+      rig.close()
+    }
+  })
+
+  // (е) контроли: върната стойност без `then` функция е обикновен синхронен ефект — приема се и нищо не се вика
+  await withDb(async (db) => {
+    const rig = storeRig(db)
+    try {
+      let touched = 0
+      const setterOnly = {}
+      Object.defineProperty(setterOnly, 'then', { set() { touched += 1 } })
+      const values: unknown[] = [undefined, null, 7, 'text', { ok: true }, { then: 5 }, { then: undefined }, { then: null }, Object.create({ then: 'not a function' }), setterOnly]
+      for (const [index, value] of values.entries()) {
+        const result = rig.store.createMatch(createInput(`c${index}`, `t-c${index}`, [effectReturning(() => value)], [`x${index}`, `y${index}`])) as Loose
+        eq(result.status, 'committed', `a non-thenable result (#${index}) is a plain synchronous effect`)
+      }
+      eq(touched, 0, 'the setter was never called')
+      eq([snapshotRows(rig.conn, 'c0'), snapshotRows(rig.conn, 'c9'), rig.stops.length], [1, 1, 0])
+    } finally {
+      rig.close()
+    }
+  })
+
+  // (ж) контрола: ефект, който сам подменя транзакцията (не чрез върнатата стойност), остава открит като нарушение — защитата от 2а–2в е непроменена
+  await withDb(async (db) => {
+    const rig = storeRig(db)
+    try {
+      const violation = violationOf(() => rig.store.createMatch(createInput('g1', 't-g1', [debit, () => { commitAndReopen(rig)() }])))
+      eq(violation.durable, 'written')
+      eq([snapshotRows(rig.conn, 'g1'), ledgerRows(rig.conn), rig.stops.length], [1, 2, 1])
+    } finally {
       rig.close()
     }
   })
@@ -737,7 +757,7 @@ await check('[5] изолация и документация: без нови �
   for (const phrase of [
     '## 34. Етап 4Ж2', 'check:domino-audit-fixes-stage4zh2', 'N1', 'N2', 'N3', 'N4', 'N5', 'declaresSupportedSnapshotFormat', 'candidateIntact', 'domino_effects_fence', 'runtime-stopped',
     'R2', 'R3', 'R4', 'без блокиращо изчакване', 'maxWaitMs',
-    '## 36. Етап 4Ж3', 'N2a', 'isThenable', 'ПРЕДИ проверките',
+    '## 36. Етап 4Ж3', 'N2a', 'isAsynchronousEffectResult', 'не изпълнява чужд код',
     '## 37. Подновяване на разработката', '## 38. План за Етап 5', 'D1', 'D5', '5А', '5Ж', 'Етап 5 НЕ е започнат',
   ]) ok(doc.includes(phrase), `docs/domino-architecture.md: missing "${phrase}"`)
 })
