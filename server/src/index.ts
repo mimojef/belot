@@ -16740,9 +16740,9 @@ async function handleVipCheckoutRequest(
 }
 
 // ─── „VIP ограничения за общуване“ ─────────────────────────────────────────
-// Админ превключвател (Настройки): изключен → всички РЕГИСТРИРАНИ профили без VIP пишат в Лафче/Теми (публикация,
-// отговор, нова тема) и говорят в гласови маси. Гостите, „Гледай“, създаването на гласова маса, мутовете, баните,
-// модерацията и защитите от спам не се променят. Липсващ/невалиден ред → ограниченията действат. Ефективното
+// Админ превключвател (Настройки): изключен → всички РЕГИСТРИРАНИ профили без VIP пишат в Лафче/Теми (публикация и
+// отговор) и говорят в гласови маси. Гостите, „Гледай“, създаването на гласова маса, създаването на нова тема (остава
+// VIP — интерфейсът не я ползва), мутовете, баните, модерацията и защитите от спам не се променят. Липсващ/невалиден ред → ограниченията действат. Ефективното
 // състояние се изчислява при всяко четене (изтекла дата = ограниченията отново действат, без таймер/deploy).
 function isVipCommunicationOpenForProfile(profileId: string): boolean {
   try {
@@ -16753,7 +16753,7 @@ function isVipCommunicationOpenForProfile(profileId: string): boolean {
   }
 }
 
-/** Писане в „Теми“/Лафче: активен VIP ИЛИ временно отворено общуване за регистриран профил. */
+/** Публикация и отговор в „Теми“/Лафче: активен VIP ИЛИ временно отворено общуване за регистриран профил. НЕ важи за create_topic. */
 function canWriteInTopicsSection(profileId: string): boolean {
   return vipStore.getStatus(profileId).isActive || isVipCommunicationOpenForProfile(profileId)
 }
@@ -34468,7 +34468,9 @@ function handleWsConnectionAuthenticated(
         // guard като send_topic_message/send_topic_reply (виж CLAUDE.md /
         // Топикс брифовете) — server е source of truth, "+" клик на клиента е
         // само UX, не security boundary.
-        if (!canWriteInTopicsSection(creatorProfileId)) {
+        // Създаването на нова тема остава ВИНАГИ VIP привилегия (дори при изключени „VIP ограничения за общуване“):
+        // интерфейсът не го ползва — публикациите се правят през полето за писане (send_topic_message/send_topic_reply).
+        if (!vipStore.getStatus(creatorProfileId).isActive) {
           sendTopicCreateError('vip_required', 'Създаването на теми изисква активен VIP.')
           return
         }

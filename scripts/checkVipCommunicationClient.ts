@@ -187,7 +187,7 @@ try {
     assertEqual(await page.inputValue(DATE), '', 'без дата')
     const text = (await page.textContent('[data-admin-vip-communication-section="1"]')) ?? ''
     assert(text.includes('ДЕЙСТВАТ'), `статус „ограниченията действат“: ${text.slice(0, 200)}`)
-    assert(text.includes('Създаването на гласова маса, „Гледай“ и останалите VIP привилегии остават само за VIP'), 'пояснението за непроменените привилегии')
+    assert(text.includes('Създаването на гласова маса, създаването на нова тема, „Гледай“ и останалите VIP привилегии остават само за VIP'), 'пояснението за непроменените привилегии')
   })
 
   await check('[C11] изключване с дата 28.12.2026 00:00 (Europe/Sofia) праща точно 2026-12-27T22:00:00.000Z; формата показва същия час след записа', async () => {
@@ -242,7 +242,10 @@ await check('[C6] „Гледай“ остава само по VIP: споде�
   const gateType = controller.match(/topicsVipGate: \{ isActive: boolean; hasClaimedLaunchGift: boolean; launchGiftDays: number \} \| null/)
   assert(gateType !== null, 'topicsVipGate е със същата форма (isActive остава истинският VIP статус)')
   const writeGates = controller.match(/canWriteInTopicsSection\(\)/g) ?? []
-  assertEqual(writeGates.length, 4, 'дефиниция + три места за писане (отговор, нова тема, публикация)')
+  assertEqual(writeGates.length, 3, 'дефиниция + две места за писане (отговор и публикация)')
+  const createStart = controller.indexOf('function handleTopicCreateClick')
+  const createClick = controller.slice(createStart, createStart + 700)
+  assert(createStart > 0 && createClick.includes('state.topicsVipGate?.isActive') && !createClick.includes('canWriteInTopicsSection'), 'нова тема остава само за VIP (по истинския статус)')
 })
 
 await check('[C7] подканата за микрофона: същият вариант като при VIP при отворено общуване; след възстановяване — без подкана', () => {

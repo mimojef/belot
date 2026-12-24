@@ -7,7 +7,8 @@
  *
  * [R1]  по подразбиране (нова база): ВКЛ., без дата; non-VIP получава vip_required за Лафче, Общи, отговор и нова тема
  * [R2]  само пълен администратор сменя настройката (403 за играч); валидацията връща 400 и нищо не се променя
- * [R3]  изключване: свързаният non-VIP получава WS известие БЕЗ презареждане; пише в Лафче, Общи, отговаря, създава тема
+ * [R3]  изключване: свързаният non-VIP получава WS известие БЕЗ презареждане; пише в Лафче, Общи, отговаря; нова тема остава
+ *       само за VIP (create_topic -> vip_required; VIP я създава)
  * [R4]  VIP статусът НЕ се променя (status.isActive=false, без ред във vip_status); /api/vip/status носи communicationOpen
  * [R5]  късно свързан потребител вижда същото; административният лог е записан
  * [R6]  рестарт: настройката остава в сила
@@ -319,7 +320,7 @@ try {
     assertEqual(rawSetting(iso0.dbFile, FLAG), null, 'без запис в базата')
   })
 
-  await check('[R3] изключване: свързаният non-VIP получава известие без презареждане и пише в Лафче, Общи, отговаря и създава тема', async () => {
+  await check('[R3] изключване: свързаният non-VIP получава известие без презареждане и пише в Лафче, Общи, отговаря; нова тема остава само за VIP', async () => {
     const res = await patch(admin.cookie, { vipCommunicationRestrictionsEnabled: false, vipCommunicationRestoreAt: null })
     assertEqual(res.status, 200, `PATCH: ${JSON.stringify(res.body)}`)
     const notice = await waitFor(wsA, (m) => m.type === 'vip_communication_policy_updated')
@@ -328,7 +329,8 @@ try {
     assertEqual((await postTopicMessage(wsA, 'topic-lafche', 'Лафче без VIP')).result, 'ok', 'Лафче')
     assertEqual((await postTopicMessage(wsA, 'topic-general', 'Общи без VIP')).result, 'ok', 'Общи')
     assertEqual(await postTopicReply(wsA, 'topic-general', root.messageId!, 'отговор без VIP'), 'ok', 'отговор')
-    assertEqual(await createTopic(wsA, 'Тема без VIP'), 'ok', 'нова тема')
+    assertEqual(await createTopic(wsA, 'Тема без VIP'), 'vip_required', 'нова тема остава VIP привилегия (интерфейсът не я ползва)')
+    assertEqual(await createTopic(wsV, 'Тема на VIP при отворено общуване'), 'ok', 'VIP създава тема както досега')
   })
 
   await check('[R4] VIP статусът не се променя: isActive остава false, няма ред във vip_status; communicationOpen=true', async () => {
@@ -345,7 +347,7 @@ try {
     assert(log.includes('[vip-communication] effective state changed source=admin restrictions=OFF'), 'лог за смяна на ефективното състояние')
   })
 
-  await check('[R5м] мутът остава в сила при изключени ограничения: topic_muted за Лафче, отговор и нова тема; след края на мута пише отново', async () => {
+  await check('[R5м] мутът остава в сила при изключени ограничения: topic_muted за Лафче, Общи и отговор (нова тема остава VIP -> vip_required); след края на мута пише отново', async () => {
     const wsMuted = await openWs(port, userB.cookie); openSockets.push(wsMuted)
     const db = new DatabaseSync(iso0.dbFile)
     db.exec('PRAGMA journal_mode = WAL;')
@@ -354,7 +356,7 @@ try {
     assertEqual((await postTopicMessage(wsMuted, 'topic-lafche', 'мутнат пише')).result, 'topic_muted', 'Лафче')
     assertEqual((await postTopicMessage(wsMuted, 'topic-general', 'мутнат пише в Общи')).result, 'topic_muted', 'Общи')
     assertEqual(await postTopicReply(wsMuted, 'topic-general', root.messageId!, 'мутнат отговаря'), 'topic_muted', 'отговор')
-    assertEqual(await createTopic(wsMuted, 'Тема на мутнат'), 'topic_muted', 'нова тема')
+    assertEqual(await createTopic(wsMuted, 'Тема на мутнат'), 'vip_required', 'нова тема: VIP проверката е преди мута')
     const cleanup = new DatabaseSync(iso0.dbFile)
     cleanup.exec('PRAGMA journal_mode = WAL;')
     cleanup.prepare('DELETE FROM topic_section_mutes WHERE profile_id = ?').run(userB.profileId)
@@ -436,7 +438,10 @@ try {
     const helper = source.slice(source.indexOf('function isVipCommunicationOpenForProfile'), source.indexOf('function canWriteInTopicsSection'))
     assert(helper.includes('isTemporaryProfile(profileId)'), 'гостите/временните профили са изключени от политиката')
     const used = source.match(/canWriteInTopicsSection\(/g) ?? []
-    assertEqual(used.length, 4, 'дефиниция + три места за писане (публикация, отговор, нова тема)')
+    assertEqual(used.length, 3, 'дефиниция + две места за писане (публикация и отговор)')
+    const createStart = source.indexOf("if (message.type === 'create_topic')")
+    const createHandler = source.slice(createStart, createStart + 2500)
+    assert(createStart > 0 && createHandler.includes('vipStore.getStatus(creatorProfileId).isActive') && !createHandler.includes('canWriteInTopicsSection'), 'create_topic остава само по истинския VIP статус')
     assert(source.includes("'ludo_match_watch_vip_required'"), 'Човече: наблюдението остава VIP')
   })
 } catch (error) {

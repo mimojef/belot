@@ -13007,8 +13007,9 @@ export function createLobbyFlowController(
   function handleTopicCreateClick(): void {
     // Reuse на established composer non-VIP tap логиката (виж
     // handleTopicComposerNonVipTap) — server е source of truth, "+" клик е
-    // само UX gating, не security boundary.
-    if (!canWriteInTopicsSection()) {
+    // само UX gating, не security boundary. Нова тема остава само за VIP (временното право при изключени
+    // „VIP ограничения за общуване“ важи за публикация и отговор, не и за създаване на тема).
+    if (!(state.topicsVipGate?.isActive ?? false)) {
       openTopicsVipPopup()
       return
     }
