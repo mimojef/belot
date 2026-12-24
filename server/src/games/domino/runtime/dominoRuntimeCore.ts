@@ -1535,8 +1535,11 @@ class DominoMatchRuntime implements DominoRuntime {
       entry.lastEvents = []
     }
     this.#overdue.length = 0
-    // Отложените команди не се изпълняват след спиране (нямат трайна следа; клиентите вече нямат връзка) — Етап 4Ж, R1.
-    for (const entry of this.#deferred) entry.deferred = null
+    // Отложените команди не се изпълняват след спиране (Етап 4Ж, R1). Етап 4Ж2, N4: всяка получава ОКОНЧАТЕЛЕН отказ `command-resolved` ('runtime-stopped', в реда на получаване) —
+    // доказано е, че не е изпълнена (опит за запис не е правен, затова няма неясен COMMIT). Команда със започнал, но неразрешен запис не е в тази опашка: нейният изход идва
+    // от проверката на кандидата (`settleForStop`) или остава неразрешен до възстановяването — отказ за нея не се дава.
+    const dropped: Pending[] = []
+    for (const entry of [...this.#deferred]) this.#dropDeferred(entry, dropped, 'runtime-stopped')
     this.#deferred.length = 0
     this.#cancelDrain()
     const reset = this.#turnReset
@@ -1544,6 +1547,7 @@ class DominoMatchRuntime implements DominoRuntime {
     if (reset !== null) this.#cancelSoon(reset)
     this.#turnTouched.clear()
     this.#turnActors.clear()
+    for (const item of dropped) this.#deliverOutside(item.entry, item.notification)
   }
 
   // ── Контролирано спиране (Етап 4Д) ──
@@ -2403,10 +2407,12 @@ class DominoMatchRuntime implements DominoRuntime {
   #runDue(entry: MatchEntry, fired: GameTimer): void {
     // Етап 4Ж, R1: командата, получена ПРЕДИ срока (сървърният момент на получаване е ≤ срока), се изпълнява първа — изчерпаният бюджет не води до заместване от бот.
     // Ако преходът е сменил срока, новият таймер вече е планиран; ако командата е отказана, срокът продължава.
+    // Етап 4Ж2, N1: ако записът на командата остави мача БЛОКИРАН (BUSY — нищо не е записано) или с НЕЯСЕН COMMIT, системното действие НЕ се изпълнява: нито бот вместо човека,
+    // нито запис върху старо състояние (мачът чака проверка/компенсация на времето, след които срокът се насрочва наново от повторението).
     if (entry.deferred !== null && entry.deferred.receivedAt <= fired.dueAt) {
       const deferred = this.#takeDeferred(entry)
       if (deferred !== null) this.#executeDeferred(entry, deferred)
-      if (lifecycleOf(entry) !== 'active' || entry.timer !== null) return
+      if (lifecycleOf(entry) !== 'active' || entry.timer !== null || entry.persist.blockedSince !== null || entry.persist.unconfirmed !== null) return
     }
     let due: DominoDueAction | null
     try {

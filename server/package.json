@@ -36,6 +36,7 @@
     "check:domino-shutdown-stage4d": "tsx scripts/checkDominoShutdownStage4D.ts",
     "check:domino-crash-stage4e": "tsx scripts/checkDominoCrashStage4E.ts",
     "check:domino-audit-fixes-stage4zh": "tsx scripts/checkDominoAuditFixesStage4Zh.ts",
+    "check:domino-audit-fixes-stage4zh2": "tsx scripts/checkDominoAuditFixesStage4Zh2.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "bench:domino-runtime": "tsx scripts/benchDominoRuntime.ts",
     "bench:domino-store": "tsx scripts/benchDominoStore.ts",

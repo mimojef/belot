@@ -433,7 +433,7 @@ await check('[3] D3: контролната сума преди колоната
     // newer: истински запис от по-нова версия (текст версия 2 със съвпадаща сума).
     const newerText = textOf('newer').replace('"version":1', '"version":2')
     raw.prepare("UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = 'newer'").run(newerText, computeDominoSnapshotSha256(newerText))
-    // cs2: подправен текст (сумата не съвпада) при колона 2 — неразличим от запис на по-нов код.
+    // cs2: подправен текст (сумата не съвпада) при колона 2, но самият текст заявява версия 1 — от Етап 4Ж2 (N3) това е ДОКАЗАНА повреда (запис на по-нов код пише по-нова версия в текста си).
     raw.prepare("UPDATE domino_match_snapshots SET snapshot_json = ?, format_version = 2 WHERE match_id = 'cs2'").run(textOf('cs2').replace('"revision":', '"revision" :'))
     // cs1: подправен текст при колона 1 — доказана повреда.
     raw.prepare("UPDATE domino_match_snapshots SET snapshot_json = ? WHERE match_id = 'cs1'").run(textOf('cs1').replace('"revision":', '"revision" :'))
@@ -441,7 +441,7 @@ await check('[3] D3: контролната сума преди колоната
     try {
       const loadedCol = second.store.loadMatch('col') as Loose
       eq([loadedCol.status, loadedCol.versionColumnMismatch], ['loaded', true], 'a valid checksum: the version of the record itself')
-      eq([(second.store.loadMatch('newer') as Loose).category, (second.store.loadMatch('cs2') as Loose).category, (second.store.loadMatch('cs1') as Loose).category], ['newer-version', 'newer-version', 'corrupted'])
+      eq([(second.store.loadMatch('newer') as Loose).category, (second.store.loadMatch('cs2') as Loose).category, (second.store.loadMatch('cs1') as Loose).category], ['newer-version', 'corrupted', 'corrupted'])
       const audit = second.store.auditStore()
       eq(audit.status === 'ok' && audit.value.problems.includes('format-version-column:col'), true, 'the audit sees the mismatch')
       const recovery = startRecovery(second)
@@ -451,11 +451,11 @@ await check('[3] D3: контролната сума преди колоната
       ok(byId['col']!.reconciled.includes('format-version-column-differs'))
       eq(column('col'), 1, 'the mismatch was removed by the recovery write')
       eq([byId['newer']!.status, byId['newer']!.reason], ['waiting', 'newer-version'])
-      eq([byId['cs2']!.status, byId['cs2']!.reason], ['waiting', 'newer-version'])
+      eq([byId['cs2']!.status, byId['cs2']!.reason], ['cancelled', 'snapshot-checksum-mismatch'], 'N3: a damaged checksum and column over a version-1 text is no longer an eternally waiting match')
       eq([byId['cs1']!.status, byId['cs1']!.reason], ['cancelled', 'snapshot-checksum-mismatch'])
-      eq([statusOf(raw, 'newer'), statusOf(raw, 'cs2')], ['in-progress', 'in-progress'], 'a real newer version is never cancelled')
+      eq([statusOf(raw, 'newer'), statusOf(raw, 'cs2')], ['in-progress', 'cancelled'], 'a real newer version is never cancelled')
       eq(textOf('newer'), newerText, 'untouched')
-      eq([commitments(raw, 'newer'), commitments(raw, 'cs2')], [2, 2], 'their participants stay protected')
+      eq([commitments(raw, 'newer'), commitments(raw, 'cs2')], [2, 0], 'the participants of a newer version stay protected; the proven-corrupted match is released')
     } finally {
       second.close()
       raw.close()

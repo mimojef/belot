@@ -607,8 +607,15 @@ await check('[4] контролна сума: SHA-256 на точния текс
     ctx.raw.prepare('UPDATE domino_match_snapshots SET format_version = 2 WHERE match_id = ?').run(matchId)
     result = ctx.store.loadMatch(matchId)
     eq([result.status, (result as Loose).versionColumnMismatch], ['loaded', true], 'a valid checksum: the version of the record itself is used, the column is only flagged')
-    // Невалидна сума при колона > 1 е неразличима от запис на по-нов код: по-нова версия (не повреда, не се анулира).
+    // Етап 4Ж2, N3: невалидна сума при колона > 1, когато САМИЯТ текст заявява познатия формат и версия 1, е ДОКАЗАНА повреда (запис на по-нов код пише по-нова версия в текста).
     ctx.raw.prepare('UPDATE domino_match_snapshots SET snapshot_sha256 = ? WHERE match_id = ?').run('f'.repeat(64), matchId)
+    result = ctx.store.loadMatch(matchId)
+    eq([result.status, (result as Loose).category, (result as Loose).reason], ['rejected', 'corrupted', 'checksum-mismatch'])
+    ok(isDominoLoadProvenUnrecoverable(result), 'a damaged checksum and column over a version-1 text is a proven corruption')
+    restore()
+    // Невалидна сума при колона > 1 върху текст от по-нова версия (чужда сума) е неразличима от запис на по-нов код: по-нова версия (не повреда, не се анулира).
+    const foreign = text.replace('"version":1', '"version":2')
+    ctx.raw.prepare('UPDATE domino_match_snapshots SET snapshot_json = ?, snapshot_sha256 = ?, format_version = 2 WHERE match_id = ?').run(foreign, 'f'.repeat(64), matchId)
     result = ctx.store.loadMatch(matchId)
     eq([result.status, (result as Loose).category, (result as Loose).reason], ['rejected', 'newer-version', 'unsupported-version'])
     ok(!isDominoLoadProvenUnrecoverable(result), 'a newer version is not a ground for cancellation')

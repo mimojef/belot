@@ -27,8 +27,10 @@ import { withBusyTimeout } from '../../../db/sqliteBusyTimeout.js'
 import { classifySqliteError, type SqliteErrorKind } from '../../../diagnostics/sqliteErrorDiagnostics.js'
 import { DOMINO_MAX_PLAYER_ID_LENGTH, type DominoMatchState } from '../engine/index.js'
 import {
+  DOMINO_SNAPSHOT_MAX_CHARS,
   DOMINO_SNAPSHOT_VERSION,
   DominoSnapshotError,
+  checkDominoSnapshotVersion,
   parseDominoMatchSnapshot,
   serializeDominoMatchSnapshot,
   type DominoSnapshotInput,
@@ -58,6 +60,7 @@ import type {
   DominoStoreMatchStatus,
   DominoStoreRead,
   DominoStoreRow,
+  DominoStoreSqlParam,
   DominoStoreStats,
   DominoStoreTransaction,
   DominoStoreUnavailable,
@@ -351,6 +354,20 @@ type StoredSnapshotRow = {
 
 const SELECT_SNAPSHOT = 'SELECT match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256 FROM domino_match_snapshots WHERE match_id = ?'
 
+/**
+ * Етап 4Ж2, N3: текстът, чиято контролна сума НЕ съвпада, сам заявява познатия формат и поддържаната версия (`format` = 'domino-match', `version` = 1)? Само това
+ * доказва, че повредата не е от запис на по-нов код. Нечетим текст, друг формат или по-нова версия НЕ доказват нищо (запис, чиято повреда не е доказана, се пази).
+ * Ограничена дължина преди разбора; не хвърля.
+ */
+function declaresSupportedSnapshotFormat(text: string): boolean {
+  if (text.length > DOMINO_SNAPSHOT_MAX_CHARS) return false
+  try {
+    return checkDominoSnapshotVersion(JSON.parse(text) as unknown).status === 'supported'
+  } catch {
+    return false
+  }
+}
+
 // ── Фабрики ─────────────────────────────────────────────────────────────────
 
 /** Отваря собствена връзка към файла на базата (схемата трябва да е приложена — иначе `schema-missing`). */
@@ -414,7 +431,12 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     | { status: 'violation'; context: string }
   type ExecResult<T> = Exclude<Exec<T>, { status: 'violation' }>
 
-  function executeUnscoped<T>(context: string, body: () => T): Exec<T> {
+  /**
+   * `intact` (Етап 4Ж2, N2): проверка ВЪТРЕ в още отворената транзакция непосредствено преди COMMIT, че записът на store-а е още там (кандидат с очакваната ревизия и
+   * контролна сума). Ефект, който е подменил транзакцията (ROLLBACK + BEGIN през суровата връзка), оставя `isTransaction` истина, но записът е изчезнал — такъв
+   * COMMIT би върнал невярно „записано“. Проверката не пише; нарушението се връща като `violation` (транзакцията се връща назад, трайното състояние се проверява).
+   */
+  function executeUnscoped<T>(context: string, body: () => T, intact: (() => boolean) | null): Exec<T> {
     try {
       database.exec('BEGIN IMMEDIATE;')
     } catch (error) {
@@ -434,13 +456,30 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     }
     // Преди COMMIT транзакцията ТРЯБВА още да е отворена (Етап 4Ж, D4): иначе COMMIT би хвърлил „няма активна транзакция“, а викащият би взел това за „не е записано“.
     if (!database.isTransaction) return { status: 'violation', context }
+    if (intact !== null) {
+      let present: boolean
+      try {
+        present = intact()
+      } catch (error) {
+        rollbackAfterFailure(database, context, failStop)
+        if (infraReason(error) === null) throw error
+        return { status: 'failed', failed: failedFromError(error, 'not-written') }
+      }
+      if (!present) {
+        rollbackAfterFailure(database, context, failStop) // отворената (подменена) транзакция се връща назад; нищо не се претендира преди проверката на трайното състояние
+        return { status: 'violation', context }
+      }
+    }
     const commit = commitTransaction(database, context, failStop)
     if (commit.status === 'committed') return { status: 'committed', value }
     if (commit.status === 'not_committed') return { status: 'failed', failed: failedFromError(commit.error, 'not-written') }
     return { status: 'unknown', error: commit.error }
   }
 
-  function execute<T>(context: string, options: DominoWriteOptions | undefined, body: () => T, candidate: PendingWrite | null = null): ExecResult<T> {
+  function execute<T>(
+    context: string, options: DominoWriteOptions | undefined, body: () => T, candidate: PendingWrite | null = null,
+    intact: (() => boolean) | null = candidate === null ? null : () => candidateIntact(candidate),
+  ): ExecResult<T> {
     assertOpen()
     if (violated) throw new DominoStoreError('transaction-violation')
     if (inside) throw new DominoStoreError('reentrant-call')
@@ -450,7 +489,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     const started = performance.now()
     let result: Exec<T>
     try {
-      result = waitMs > 0 ? withBusyTimeout(database, waitMs, busyTimeoutMs, context, failStop, () => executeUnscoped(context, body)) : executeUnscoped(context, body)
+      result = waitMs > 0 ? withBusyTimeout(database, waitMs, busyTimeoutMs, context, failStop, () => executeUnscoped(context, body, intact)) : executeUnscoped(context, body, intact)
     } finally {
       inside = false
       const elapsed = performance.now() - started
@@ -485,36 +524,103 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
   const assertEffectSql = (sql: string): void => {
     if (!inspectDominoEffectSql(sql).ok) throw new Error('an effect may run only one data statement; transaction control is owned by the domino store')
   }
-  const transactionHandle: DominoStoreTransaction = {
-    run: (sql, ...params) => {
-      assertEffectSql(sql)
-      const result = database.prepare(sql).run(...params)
-      return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) }
-    },
-    get: (sql, ...params) => {
-      assertEffectSql(sql)
-      return database.prepare(sql).get(...params) as DominoStoreRow | undefined
-    },
-    all: (sql, ...params) => {
-      assertEffectSql(sql)
-      return database.prepare(sql).all(...params) as DominoStoreRow[]
-    },
+  /**
+   * Манипулатор на ЕДИН ефект (Етап 4Ж2, N2): валиден само докато ефектът действително се изпълнява. Запазен и ползван по-късно (след края на ефекта, след COMMIT,
+   * в следващ запис или след `await`) хвърля, вместо да пише извън управляваната транзакция.
+   */
+  function createEffectHandle(): { handle: DominoStoreTransaction; close(): void } {
+    let open = true
+    const guard = (): void => {
+      if (!open) throw new Error('the transaction handle of an effect is valid only while that effect runs')
+    }
+    const handle: DominoStoreTransaction = Object.freeze({
+      run: (sql: string, ...params: DominoStoreSqlParam[]) => {
+        guard()
+        assertEffectSql(sql)
+        const result = database.prepare(sql).run(...params)
+        return { changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid) }
+      },
+      get: (sql: string, ...params: DominoStoreSqlParam[]) => {
+        guard()
+        assertEffectSql(sql)
+        return database.prepare(sql).get(...params) as DominoStoreRow | undefined
+      },
+      all: (sql: string, ...params: DominoStoreSqlParam[]) => {
+        guard()
+        assertEffectSql(sql)
+        return database.prepare(sql).all(...params) as DominoStoreRow[]
+      },
+    })
+    return { handle, close: () => { open = false } }
+  }
+
+  /** Асинхронен ефект (върнал обещание): продължението му би писало след края на транзакцията. Грешката на обещанието се поглъща, за да не излезе като необработена. */
+  function isThenable(value: unknown): boolean {
+    try {
+      if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return false
+      if (typeof (value as { then?: unknown }).then !== 'function') return false
+      try {
+        ;(value as PromiseLike<unknown>).then(undefined, () => { /* продължението е отказано от манипулатора */ })
+      } catch { /* необичайно обещание */ }
+      return true
+    } catch {
+      return true // `then` не може да се прочете: не е безопасен синхронен ефект
+    }
+  }
+
+  /**
+   * Преграда около ефектите: SAVEPOINT в управляваната транзакция. Ефект, който я е приключил и открил наново (COMMIT + BEGIN, ROLLBACK + BEGIN през суровата връзка),
+   * е унищожил и преградата — `isTransaction` е пак истина, но RELEASE вече не може да я намери. Освобождаването не е разрушително (за разлика от ROLLBACK TO).
+   */
+  const EFFECT_FENCE = 'domino_effects_fence'
+  function fenceHolds(reopen: boolean): boolean {
+    try {
+      database.exec(`RELEASE ${EFFECT_FENCE};`)
+      if (reopen) database.exec(`SAVEPOINT ${EFFECT_FENCE};`)
+      return true
+    } catch {
+      return false
+    }
   }
 
   function runEffects(effects: readonly DominoStoreEffect[] | undefined, context: DominoStoreEffectContext): void {
-    if (effects === undefined) return
-    for (const effect of effects) {
+    if (effects === undefined || effects.length === 0) return
+    database.exec(`SAVEPOINT ${EFFECT_FENCE};`)
+    for (let index = 0; index < effects.length; index += 1) {
+      const effect = effects[index]!
+      const scoped = createEffectHandle()
+      let returned: unknown
       try {
-        effect(transactionHandle, context)
+        returned = effect(scoped.handle, context)
       } catch (error) {
-        // Ефект, който е приключил транзакцията и после е хвърлил, НЕ е „отказан ефект с пълно връщане“: състоянието е неясно (D4).
-        if (!database.isTransaction) throw new TxViolation('effect')
+        scoped.close()
+        // Ефект, който е приключил или подменил транзакцията и после е хвърлил, НЕ е „отказан ефект с пълно връщане“: състоянието е неясно (D4, N2).
+        if (!database.isTransaction || !fenceHolds(false)) throw new TxViolation('effect')
         const classified = classifySqliteError(error)
         if (classified !== null && INFRA_KINDS.has(classified.kind)) throw error
         throw refusal('effect-failed')
       }
-      if (!database.isTransaction) throw new TxViolation('effect')
+      scoped.close()
+      if (!database.isTransaction || !fenceHolds(index + 1 < effects.length)) throw new TxViolation('effect')
+      // Асинхронен ефект е отказан (пълно връщане): синхронната му част е във валидна транзакция, а продължението му няма как да е в нея.
+      if (isThenable(returned)) throw refusal('effect-failed')
     }
+  }
+
+  /**
+   * Записът на store-а още е в текущата (отворена) транзакция: кандидатът с очакваната ревизия и контролна сума (или анулирането със събитието си). Четене без запис;
+   * НЕ гълта грешки (грешка на четене се класифицира от викащия като инфраструктурна).
+   */
+  function candidateIntact(candidate: PendingWrite): boolean {
+    if (candidate.kind === 'cancel') {
+      const current = row<{ match_status: string }>('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?', candidate.matchId)
+      return current?.match_status === 'cancelled' && row('SELECT 1 AS x FROM domino_outbox WHERE idempotency_key = ?', `domino:match-cancelled:${candidate.matchId}`) !== undefined
+    }
+    // Без текста на snapshot-а (само ревизия, статус и контролна сума): евтина индексирана проверка, различна от пълното четене на проверката след неясен COMMIT.
+    const current = row<{ revision: number; match_status: string; snapshot_sha256: string }>('SELECT revision, match_status, snapshot_sha256 FROM domino_match_snapshots WHERE match_id = ?', candidate.matchId)
+    if (current === undefined || current.revision !== candidate.revision || current.snapshot_sha256 !== candidate.sha256) return false
+    if (candidate.finished && (current.match_status !== 'finished' || row('SELECT 1 AS x FROM domino_match_results WHERE match_id = ?', candidate.matchId) === undefined)) return false
+    return true
   }
 
   // ── Кандидати ─────────────────────────────────────────────────────────────
@@ -781,7 +887,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       const ids = participants.map((item) => item.profile_id)
       runEffects(input.effects, { kind: 'cancel', matchId, revision: current.revision, participants: ids, result: null, at })
       return { participants: ids, outboxId }
-    }, cancelCandidate)
+    }, cancelCandidate, () => alreadyCancelled || candidateIntact(cancelCandidate)) // вече анулиран мач не е пипан в тази транзакция
     switch (exec.status) {
       case 'committed':
         if (alreadyCancelled) return { status: 'already-cancelled', matchId }
@@ -851,6 +957,11 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       if (changes !== 1) throw refusal('revision-conflict')
       recordFinish(state, current.revision, at)
       runEffects(input.effects, { kind: 'finish', matchId, revision: current.revision, participants: state.playerOrder, result: state.result, at: state.updatedAt })
+    }, null, () => {
+      // Етап 4Ж2, N2: преди COMMIT приключването още е в транзакцията (вече приключен мач не е пипан).
+      if (already) return true
+      return row<{ match_status: string }>('SELECT match_status FROM domino_match_snapshots WHERE match_id = ?', matchId)?.match_status === 'finished'
+        && row('SELECT 1 AS x FROM domino_match_results WHERE match_id = ?', matchId) !== undefined
     })
     switch (exec.status) {
       case 'committed':
@@ -1023,11 +1134,14 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     }
     if (stored === undefined) return { status: 'not-found', matchId }
     // Етап 4Ж, D3: колоната `format_version` е ИЗВЪН контролната сума и не е доверена, докато целостта на текста не е доказана. Валидна сума → версията е тази
-    // от самия запис (колоната се поправя при следващия запис; `versionColumnMismatch`); невалидна сума при колона > 1 е неразличима от запис на по-нов код →
-    // по-нова версия (не се анулира); невалидна сума иначе → повреда.
+    // от самия запис (колоната се поправя при следващия запис; `versionColumnMismatch`). Невалидна сума при колона > 1 е неразличима от запис на по-нов код →
+    // по-нова версия (не се анулира) — освен ако САМИЯТ текст доказва, че е в познатия формат и версия (Етап 4Ж2, N3): запис на по-нов код пише по-нова версия
+    // в текста си, така че повредена сума + повредена колона върху текст от версия 1 е доказана повреда, а не вечно чакащ мач. Невалидна сума иначе → повреда.
     const sha256 = sha256Hex(stored.snapshot_json)
     if (sha256 !== stored.snapshot_sha256) {
-      if (stored.format_version > DOMINO_SNAPSHOT_VERSION) return { status: 'rejected', matchId, category: 'newer-version', reason: 'unsupported-version', rejection: null }
+      if (stored.format_version > DOMINO_SNAPSHOT_VERSION && !declaresSupportedSnapshotFormat(stored.snapshot_json)) {
+        return { status: 'rejected', matchId, category: 'newer-version', reason: 'unsupported-version', rejection: null }
+      }
       return { status: 'rejected', matchId, category: 'corrupted', reason: 'checksum-mismatch', rejection: null }
     }
     const parsed = parseDominoMatchSnapshot(stored.snapshot_json, { matchId, revision: stored.revision })
