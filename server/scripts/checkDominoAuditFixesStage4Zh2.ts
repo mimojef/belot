@@ -738,6 +738,7 @@ await check('[5] изолация и документация: без нови �
     '## 34. Етап 4Ж2', 'check:domino-audit-fixes-stage4zh2', 'N1', 'N2', 'N3', 'N4', 'N5', 'declaresSupportedSnapshotFormat', 'candidateIntact', 'domino_effects_fence', 'runtime-stopped',
     'R2', 'R3', 'R4', 'без блокиращо изчакване', 'maxWaitMs',
     '## 36. Етап 4Ж3', 'N2a', 'isThenable', 'ПРЕДИ проверките',
+    '## 37. Подновяване на разработката', '## 38. План за Етап 5', 'D1', 'D5', '5А', '5Ж', 'Етап 5 НЕ е започнат',
   ]) ok(doc.includes(phrase), `docs/domino-architecture.md: missing "${phrase}"`)
 })
 
