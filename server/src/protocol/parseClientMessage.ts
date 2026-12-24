@@ -11,6 +11,7 @@ import {
 import { SERVER_SEAT_ORDER, type Seat } from '../core/serverTypes.js'
 import type { ClientBidAction, ClientMessage, PrivateRoomWaitMinutes } from './messageTypes.js'
 import { parseSvaraLobbyMessage, SVARA_LOBBY_MESSAGE_TYPES } from '../games/svara/protocol/svaraLobbyProtocol.js'
+import { DOMINO_LOBBY_MESSAGE_TYPES, parseDominoLobbyMessage } from '../games/domino/protocol/dominoLobbyProtocol.js'
 import {
   DEFAULT_HUMAN_TURN_TIMEOUT_MS,
   isHumanTurnTimeoutMs,
@@ -185,6 +186,7 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     }
 
     if (SVARA_LOBBY_MESSAGE_TYPES.has(parsed.type)) return parseSvaraLobbyMessage(parsed)
+    if (DOMINO_LOBBY_MESSAGE_TYPES.has(parsed.type)) return parseDominoLobbyMessage(parsed)
 
     if (parsed.type === 'ping') {
       return { type: 'ping' }

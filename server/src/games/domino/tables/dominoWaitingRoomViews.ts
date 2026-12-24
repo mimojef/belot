@@ -36,8 +36,8 @@ export type DominoRoomListView = Readonly<{
   entryFee: number
   startMode: DominoStartMode
   turnSeconds: DominoTurnSeconds
-  waitMinutes: TableWaitMinutes | null
-  expiresAt: number | null
+  waitMinutes: TableWaitMinutes
+  expiresAt: number
   createdAt: number
   locked: boolean
   voice: boolean

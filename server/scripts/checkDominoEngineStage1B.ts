@@ -1647,7 +1647,7 @@ check('[10] двигателят има само вътрешни зависим
   const dominoRoot = resolve(__dirname, '../src/games/domino')
   // Етап 3Ж добавя отделната папка runtime (проверява се от check:domino-engine-stage3g); двигателят остава в engine.
   // Етап 4А добавя отделната папка persistence (проверява се от check:domino-persistence-stage4a).
-  eq(readdirSync(dominoRoot).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'], 'src/games/domino contains the engine, persistence, runtime and store folders')
+  eq(readdirSync(dominoRoot).sort(), ['engine', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'], 'src/games/domino contains the engine, persistence, runtime and store folders')
   const engineDir = join(dominoRoot, 'engine')
   eq(readdirSync(engineDir).sort(), [...expectedFiles].sort(), 'exactly the approved engine files')
   const allowedBuiltins = new Set(['node:crypto'])
@@ -1677,7 +1677,8 @@ check('[10] двигателят има само вътрешни зависим
       const path = join(dir, entry.name)
       if (entry.isDirectory()) { if (!path.startsWith(join(gamesDir, 'domino'))) stack.push(path) } else if (entry.name.endsWith('.ts')) {
         scanned += 1
-        ok(!/games\/domino\//.test(readFileSync(path, 'utf8')), `${path}: must not reference the domino engine yet`)
+        // Домино се свързва със сървъра поетапно: от 5В лобито (integration, protocol, tables) е в index.ts; двигателят и всичко над него — не.
+        ok(!/games\/domino\/(engine|runtime|persistence|store|recovery|shutdown)\b/.test(readFileSync(path, 'utf8')), `${path}: must not reference the domino engine yet`)
       }
     }
   }

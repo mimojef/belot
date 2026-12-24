@@ -7,10 +7,11 @@
 //   - началният брой играчи е само 2 или 4 и мачът стартира САМО при пълна маса (капацитет = брой играчи при старта);
 //   - автоматичен старт: при запълване на масата стартовото действие се претендира в същата стъпка като последното сядане;
 //   - ръчен старт: само създателят стартира и само при пълна маса; само при ръчен старт създателят може да премахва седнали играчи (D4);
-//   - мястото е по ПРОФИЛ, не по връзка: изходът от изгледа на чакалнята и затварянето на връзката не освобождават мястото; връщането (reconnectMember) го запазва;
+//   - мястото е по ПРОФИЛ, не по връзка: изходът от изгледа на чакалнята и затварянето на връзката НЕ са напускане и не освобождават мястото; то се пази до края на общия срок за изчакване на масата
+//     (решение на собственика от 25.12.2026; отделен таймер за отсъствие няма); връщането (reconnectMember) го запазва;
 //   - създателят, който напусне (или бъде освободен), закрива масата (като Свара): останалите се освобождават без наказание;
 //   - заключена маса: сяда само създателят и профилите с право (приета покана); правото е за живота на масата; премахнатият губи правото и не може да сяда пак на ТАЗИ маса;
-//   - срокът за изчакване тече от създаването, не от последното сядане; изтекла маса не стартира; задържан/претендиран старт не изтича;
+//   - срокът за изчакване (5/10/15/30 min, същите опции като при останалите игри) е ЗАДЪЛЖИТЕЛЕН — няма маси без краен срок; тече от създаването, не от последното сядане; изтекла маса не стартира; задържан/претендиран старт не изтича;
 //   - защита срещу двойно стартиране: един старт е „претенция“ (DominoStartClaim) с един matchId; докато тя е жива, масата е заключена за сядане, напускане, премахване и изтичане;
 //   - неясен резултат на старта → задържане (held) със същия matchId; решава се само с finalizeStart (доказано записан) или releaseStartHold (доказано незаписан);
 //   - общата защита срещу участие в различни игри и допустимостта на входа минават през порта checkParticipation непосредствено преди заемането на мястото;
@@ -74,8 +75,8 @@ export type DominoWaitingRoom = Readonly<{
   entryFee: number
   startMode: DominoStartMode
   turnSeconds: DominoTurnSeconds
-  waitMinutes: TableWaitMinutes | null
-  expiresAt: number | null
+  waitMinutes: TableWaitMinutes
+  expiresAt: number
   createdAt: number
   locked: boolean
   voiceEnabled: boolean
@@ -190,8 +191,8 @@ type RoomState = {
   entryFee: number
   startMode: DominoStartMode
   turnSeconds: DominoTurnSeconds
-  waitMinutes: TableWaitMinutes | null
-  expiresAt: number | null
+  waitMinutes: TableWaitMinutes
+  expiresAt: number
   createdAt: number
   locked: boolean
   voiceEnabled: boolean
@@ -289,7 +290,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     expiryTimers.delete(roomId)
   }
   function scheduleExpiry(room: RoomState): void {
-    if (room.expiresAt === null || stopped) return
+    if (stopped) return
     cancelExpiry(room.id)
     expiryTimers.set(room.id, deps.clock.schedule(() => {
       expiryTimers.delete(room.id)
@@ -304,7 +305,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
   /** true — срокът е изтекъл и масата е закрита сега. Вика се синхронно преди всяко действие по масата, затова закъснял таймер не позволява старт след срока. */
   function expireIfDue(roomId: string): boolean {
     const room = rooms.get(roomId)
-    if (room === undefined || room.expiresAt === null || deps.clock.now() < room.expiresAt) return false
+    if (room === undefined || deps.clock.now() < room.expiresAt) return false
     if (room.start !== null) return false // претендиран/задържан старт не изтича
     closeRoom(room, 'expired')
     return true
@@ -382,7 +383,6 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     for (const key of Reflect.ownKeys(request)) {
       const descriptor = Object.getOwnPropertyDescriptor(request, key)
       if (typeof key !== 'string' || descriptor === undefined || !('value' in descriptor)) return { ok: false, field: null }
-      if (key === 'waitMinutes' && descriptor.value === null) continue // „без срок“ в разбраната заявка; парсерът го приема като липса
       raw[key] = descriptor.value
     }
     // Разбраната заявка съдържа ВСИЧКИ полета; непълна/допълнена заявка се нормализира от парсера или се отказва (unknown_field).
@@ -441,7 +441,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
         startMode: request.startMode,
         turnSeconds: request.turnSeconds,
         waitMinutes: request.waitMinutes,
-        expiresAt: request.waitMinutes === null ? null : now + tableWaitMs(request.waitMinutes),
+        expiresAt: now + tableWaitMs(request.waitMinutes),
         createdAt: now,
         locked: request.locked,
         voiceEnabled: request.voiceEnabled,

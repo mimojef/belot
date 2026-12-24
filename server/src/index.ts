@@ -168,6 +168,10 @@ import { createShopBannerOffersBroadcaster } from './shopPromotions/shopBannerOf
 import { isShopPromotionsEnabled } from './shopPromotions/shopPromotionsFeatureFlag.js'
 import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
+import { createDominoCrossGameFinder, isKnownCrossGameLocation } from './games/domino/integration/dominoCrossGame.js'
+import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
+import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
+import { createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
 import { formatSvaraStuckLine } from './games/svara/svaraTakeoverDiagnostics.js'
@@ -1190,6 +1194,13 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'dismiss_private_room_partner_notice':
     case 'respond_private_room_invite':
     case 'request_private_rooms_list':
+    // Домино (Етап 5В): маршрутизира се ПРЕДИ тази защита (като Свара); dominoLobby.handle получава флага за спиране и отговаря server_unavailable.
+    case 'request_domino_rooms_list':
+    case 'create_domino_room':
+    case 'join_domino_room':
+    case 'leave_domino_room':
+    case 'start_domino_room':
+    case 'remove_domino_room_player':
     case 'request_svara_tables_list':
     case 'subscribe_svara_waiting_tables_count':
     case 'create_svara_table':
@@ -6832,6 +6843,8 @@ const privateTableNotices = createPrivateTableCreatedNotifier({
     ludo: {},
     // Ограничен тестов достъп: само получатели със сървърно право за „Свара“.
     svara: { canReceive: (recipient) => svaraLobby.canConnectionAccess(recipient.connectionId) },
+    // Домино (Етап 5В): затворен тестов достъп (флаг + роли) — само получатели със сървърно право; известие само за ОТКЛЮЧЕНА маса.
+    domino: { canReceive: (recipient) => dominoLobby.canConnectionAccess(recipient.connectionId) },
   },
   listRecipients: () => Object.values(serverState.connections).flatMap((conn) =>
     conn.status === 'connected' && conn.profileId !== null ? [{ connectionId: conn.id, profileId: conn.profileId }] : []),
@@ -7497,7 +7510,13 @@ const ludoGameTableAdapter: GameTableAdapter = {
   chatDelivery: 'table',
   findMembership: (connectionId) => ludoComm.findChatMembership(connectionId),
 }
-const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter, ludoGameTableAdapter])
+// Домино (Етап 5В): членство само в чакащата маса (затворена връзка/без достъп → няма членство → чатът се отказва); разпращане с общите table_chat_*.
+const dominoGameTableAdapter: GameTableAdapter = {
+  gameId: 'domino',
+  chatDelivery: 'table',
+  findMembership: (connectionId) => dominoLobby.findChatMembership(connectionId),
+}
+const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter, ludoGameTableAdapter, dominoGameTableAdapter])
 const tableChat = createTableChatService({
   registry: gameTableRegistry,
   store: privateRoomChatStore,
@@ -8564,6 +8583,66 @@ const attemptLudoRoomStart = createAttemptLudoRoomStart({
   },
 })
 
+// ─── Домино (Етап 5В): лоби и чакални в паметта (games/domino/integration/dominoLobby.ts) ───
+// Затворен тестов достъп: флаг DOMINO_TEST_ENABLED + роли admin/subadmin/pika_team/marketing/top_chat_admin (publicен режим няма).
+// Преградата срещу платени мачове (Етап 5А) остава ЗАТВОРЕНА: тук НЕ се подава шев → до Етап 6 в production маса не може да се създаде или заеме.
+// Тестовете ползват изолирана конструкция (scripts/dominoLobbyTestHarness.ts), никога този код.
+const dominoSessionGetters = new Map<ConnectionId, () => ReturnType<typeof authStore.getSession>>()
+// Участие в ДРУГА игра за порта на масите — fail-closed („недостъпно“ ≠ „свободен“): активен Белот мач, чакаща маса/опашка в Белот, Човече (маса/мач), Свара (маса/мач; недостъпно хранилище →
+// „недостъпно“). Обратната посока (другите игри → Домино) и разширяването на CrossGameCommitmentLocation са Етап 5Е.
+const findDominoCrossGameFinding = createDominoCrossGameFinder([
+  (profileId) => (findProfileInGameSession(profileId) !== null || isProfileInActiveGame(profileId) ? { gameType: 'belot', kind: 'active_match' } : null),
+  (profileId) => findActiveBelotCommitment(profileId),
+  (profileId) => findActiveLudoCommitment(profileId),
+  (profileId) => {
+    const svara = findSvaraCommitmentResult(profileId)
+    return svara === null ? null : toSvaraCommitmentLocation(svara) ?? 'unavailable'
+  },
+])
+const dominoLobby = createDominoLobby({
+  createStore: (hooks) => createDominoWaitingRoomsStore({
+    clock: {
+      now: () => Date.now(),
+      schedule: (callback, delayMs) => {
+        const timer = setTimeout(timedTimerCallback('dominoRoomExpiry', () => {
+          if (!isServerShuttingDown) callback()
+        }), delayMs)
+        return () => clearTimeout(timer)
+      },
+    },
+    createId: () => randomUUID(),
+    isAdmissionOpen: () => isDominoTestFeatureEnabled() && !isServerShuttingDown,
+    checkParticipation: createDominoParticipationCheck({
+      crossGame: findDominoCrossGameFinding,
+      getPlayerLevel: (profileId) => playerProgressStore.getPublicProfile(profileId)?.level ?? null,
+      admission: {
+        catalog: entryLevelCatalogReader,
+        eligibility: {
+          getRoom: (value) => matchRoomsStore.getRoom(value),
+          hasEnoughBalance: (id, value) => matchEconomyStore.hasEnoughBalance(id, value),
+        },
+      },
+    }),
+    ...hooks,
+  }),
+  getConnection: (connectionId) => getConnectionById(serverState, connectionId),
+  getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
+  getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
+  getProfile: (profileId) => {
+    const profile = playerProgressStore.getPublicProfile(profileId)
+    return profile === null ? null : { displayName: profile.displayName, avatarUrl: profile.avatarUrl ?? null }
+  },
+  send: (connectionId, message) => safeSendToConnection(connectionId, message),
+  sendCrossGameBlocked: (connectionId, location) => isKnownCrossGameLocation(location) && sendCrossGameCommitmentBlockedIfNeeded(connectionId, location as CrossGameCommitmentLocation),
+  onRoomCreated: (room) => notifyPrivateTableCreated('domino', room.id, room.creatorProfileId),
+  // Масата не е вече в чакалнята (старт, изтичане, затваряне) → поканите и чатът ѝ приключват.
+  onRoomClosed: (room) => {
+    tableInvites.clearTable('domino', room.id)
+    tableChat.clearTable('domino', room.id)
+  },
+  onError: (error) => console.error('[domino-lobby] failed', error instanceof Error ? error.message : String(error)),
+})
+
 // ─── Общи покани за заключени маси (Етап 3А, tables/tableInviteService.ts) ───
 // Свара и Човече. Белот остава със своите *_private_room_invite (без промяна).
 // Адаптерите отговарят САМО от авторитетното състояние на играта; правото за
@@ -8605,6 +8684,8 @@ const tableInvites = createTableInviteService({
       authorize: (tableId, profileId) => ludoRoomsStore.authorizeProfile(tableId, profileId),
       listTables: () => ludoRoomsStore.listRooms().map(buildLudoInviteTableView),
     },
+    // Домино (Етап 5В): само чакащи заключени маси; поканата не заобикаля тестовия достъп (canAccessGame).
+    dominoLobby.inviteAdapter,
   ],
   areFriends: (profileId, otherProfileId) =>
     friendshipStore.listForProfile(profileId).friends.some((friend) => friend.profile.profileId === otherProfileId),
@@ -29400,6 +29481,16 @@ function handleWsConnectionAuthenticated(
     },
   })
 
+  // Домино (Етап 5В): авторитетната сесия на ТАЗИ връзка (като при Свара) — валидна, неотменена, същият профил, без активна забрана.
+  dominoSessionGetters.set(connection.id, () => {
+    const live = getConnectionById(serverState, connection.id)
+    if (live?.status !== 'connected' || live.profileId === null) return null
+    const session = authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie))
+    if (session === null || session.sessionId !== live.sessionId || session.profile.profileId !== live.profileId) return null
+    if (profileBanStore.getActiveBan(live.profileId) !== null || pendingProfileModerationStore.getPending(live.profileId) !== null) return null
+    return session
+  })
+
   if (authSession === null) {
     const guestId = getGuestIdFromCookieHeader(request.headers.cookie)
     if (guestId !== null) {
@@ -29716,10 +29807,17 @@ function handleWsConnectionAuthenticated(
       if (message === null) {
         // Preserve the generic protocol response for other games; Svara has a typed error.
         let invalidSvaraMessage = false
+        let invalidDominoMessage = false
         try {
           const rawMessage: unknown = JSON.parse(rawText)
           invalidSvaraMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && SVARA_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
+          invalidDominoMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
         } catch { /* malformed JSON uses the existing generic error */ }
+        // Познат тип на Домино със грешна форма → типизиран отказ (след проверка на достъпа и връзката), без промяна.
+        if (invalidDominoMessage) {
+          dominoLobby.rejectInvalid(connection.id, JSON.parse(rawText))
+          return
+        }
         if (invalidSvaraMessage) {
           // Reuse live authentication and the bounded typed error path, even
           // for recognized Svara envelopes rejected by the network parser.
@@ -29762,6 +29860,26 @@ function handleWsConnectionAuthenticated(
               sendCrossGameCommitmentBlockedIfNeeded(connection.id, findCrossGameCommitment(profileId, 'svara')))) return
         }
         svaraLobby.handle(connection.id, message as SvaraLobbyClientMessage, isServerShuttingDown)
+        return
+      }
+
+      if (DOMINO_LOBBY_MESSAGE_TYPES.has(message.type)) {
+        // Домино (Етап 5В): влизане в маса при активен Белот мач → възстановяване (session_in_game); заявка за изтриване на профила → отказ.
+        // Останалото участие в друга игра (чакаща маса/мач в Белот, Човече, Свара) се решава от порта за участие на масите (fail-closed).
+        if (message.type === 'create_domino_room' || message.type === 'join_domino_room') {
+          const dominoProfileId = getConnectionById(serverState, connection.id)?.profileId
+          if (dominoProfileId && dominoLobby.canConnectionAccess(connection.id)) {
+            if (profileDeletionRequestStore.getPendingRequest(dominoProfileId) !== null) {
+              safeSendToConnection(connection.id, {
+                type: 'error', code: 'profile_deletion_pending',
+                message: 'Профилът ви е подаден за изтриване. Не можете да влезете в игра, докато заявката е активна.',
+              })
+              return
+            }
+            if (sendSessionInGameIfNeeded(connection.id, dominoProfileId)) return
+          }
+        }
+        dominoLobby.handle(connection.id, message as DominoLobbyClientMessage, isServerShuttingDown)
         return
       }
 
@@ -34613,6 +34731,9 @@ function handleWsConnectionAuthenticated(
     // Гласов чат — загубена игрова връзка: 120 s таймер само за активни
     // гласови участници (in-memory, без запис в базата).
     voiceChatService.onGameConnectionClosed(connection.id)
+    // Домино: затворена връзка НЕ е напускане — мястото се пази до края на срока на масата (само връзката се освобождава).
+    dominoSessionGetters.delete(connection.id)
+    dominoLobby.onConnectionClosed(connection.id)
 
     try {
       if (isServerShuttingDown) {
@@ -35618,6 +35739,7 @@ function clearMutationTimersForShutdown(): void {
   clearPrivateRoomInviteTimers()
   tableInvites.shutdown()
   ludoRoomsStore.shutdown()
+  dominoLobby.shutdown()
   tournamentScheduler?.stop()
   tournamentCoordinator?.stop()
   monitoringSampler?.stop()

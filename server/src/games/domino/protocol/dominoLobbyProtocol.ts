@@ -1,0 +1,106 @@
+// Домино — протокол на лобито и чакалните (Етап 5В). Само типове, константи и строг парсер; без състояние, без връзки, без запис.
+//
+// Модел: като Свара (собствено семейство съобщения, закачено в общия парсер с един ред) и Човече (съобщения за чакалня). Общите услуги се преизползват БЕЗ нови типове:
+//   текстов чат на масата → общите `subscribe_table_chat` / `send_table_chat_message` / `table_chat_*` (gameId 'domino'),
+//   покани за заключени маси → общите `invite_to_table` / `cancel_table_invite` / `respond_table_invite` / `request_table_invite_state` / `table_invite_*` (gameId 'domino'),
+//   известие „[Никнейм] създаде маса за [Игра]“ → общото `private_room_created_notice` (gameId 'domino'),
+//   участие в друга игра → общите `session_in_game` и `cross_game_commitment_blocked`.
+//
+// Недоверен вход: всяко съобщение има точен набор от ключове (непознат ключ → отказ), идентификаторите са низове до 128 знака, `requestId` е по избор (до 64 знака). Заявката за
+// създаване на маса се разглежда ДВА пъти: тук само по форма (≤ 16 полета), а съдържанието — от общия парсер на Етап 5А (никога тихо коригиране; точен код и поле).
+// Команда към конкретна маса носи `roomId`: закъсняла/остаряла команда към друга маса не засяга сегашната (оценява се спрямо авторитетното участие на връзката).
+
+import type { DominoRoomListView } from '../tables/dominoWaitingRoomViews.js'
+
+export const DOMINO_REQUEST_ID_MAX_LENGTH = 64
+export const DOMINO_LOBBY_ID_MAX_LENGTH = 128
+/** Най-много полета на заявката за създаване (без `type` и `requestId`); 5А допуска 7 известни, останалите се отказват като непознати. */
+export const DOMINO_CREATE_ROOM_MAX_FIELDS = 16
+
+export const DOMINO_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+  'request_domino_rooms_list',
+  'create_domino_room',
+  'join_domino_room',
+  'leave_domino_room',
+  'start_domino_room',
+  'remove_domino_room_player',
+])
+
+export type DominoLobbyClientMessage =
+  /** Списък на масите (отговор веднага + при всяка промяна, докато връзката е жива и има достъп). Връща мястото на профила към тази връзка (reconnect) — като при „Човече“. */
+  | { type: 'request_domino_rooms_list'; requestId?: string }
+  /** `fields` са всички полета освен `type` и `requestId`; съдържанието се валидира от `parseDominoTableRequest` (capacity, entryFee, startMode, turnSeconds, waitMinutes, locked, voiceEnabled). */
+  | { type: 'create_domino_room'; requestId?: string; fields: Readonly<Record<string, unknown>> }
+  | { type: 'join_domino_room'; requestId?: string; roomId: string }
+  /** Изрично напускане на масата (не затваряне на връзка, не излизане от изгледа). Създателят закрива масата. */
+  | { type: 'leave_domino_room'; requestId?: string; roomId: string }
+  | { type: 'start_domino_room'; requestId?: string; roomId: string }
+  | { type: 'remove_domino_room_player'; requestId?: string; roomId: string; targetProfileId: string }
+
+/** Защо масата вече не е на играча: `left` — сам напусна; `removed` — премахнат от създателя; `released` — освободен от системата без наказание (друга игра/несъответствие); `closed` — създателят напусна; `expired` — изтече срокът; `started` — мачът започна. */
+export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
+
+export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: readonly DominoRoomListView[]; ownRoomId: string | null }
+/** Състоянието на масата за седнал участник (същият изглед като в списъка, но с неговите права: `viewer`). Праща се при всяка промяна на масата. */
+export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomListView }
+export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason }
+export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null }
+
+export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+
+function validId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= DOMINO_LOBBY_ID_MAX_LENGTH && value.trim() === value
+}
+
+/** Липсващ `requestId` → без; невалиден (не низ, празен, дълъг) → грешка (null). */
+function readRequestId(input: Record<string, unknown>): { ok: true; requestId?: string } | { ok: false } {
+  const value = input.requestId
+  if (value === undefined) return { ok: true }
+  if (typeof value !== 'string' || value.length === 0 || value.length > DOMINO_REQUEST_ID_MAX_LENGTH || value.trim() !== value) return { ok: false }
+  return { ok: true, requestId: value }
+}
+
+/** Само собствени изброими ключове от очаквания набор; всеки друг (вкл. `__proto__`, `constructor`) → отказ. */
+function hasOnlyKeys(input: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Object.keys(input).every((key) => allowed.includes(key))
+}
+
+/**
+ * Разбира входящо съобщение на лобито. null — не е съобщение на лобито или е със грешна форма (извикващият отговаря с типизиран отказ, ако типът е познат).
+ * Не хвърля и не променя входа.
+ */
+export function parseDominoLobbyMessage(input: Record<string, unknown>): DominoLobbyClientMessage | null {
+  if (typeof input.type !== 'string' || !DOMINO_LOBBY_MESSAGE_TYPES.has(input.type)) return null
+  const request = readRequestId(input)
+  if (!request.ok) return null
+  const withId = request.requestId === undefined ? {} : { requestId: request.requestId }
+
+  switch (input.type) {
+    case 'request_domino_rooms_list':
+      return hasOnlyKeys(input, ['type', 'requestId']) ? { type: input.type, ...withId } : null
+    case 'create_domino_room': {
+      const keys = Object.keys(input).filter((key) => key !== 'type' && key !== 'requestId')
+      if (keys.length > DOMINO_CREATE_ROOM_MAX_FIELDS) return null
+      const fields: Record<string, unknown> = Object.create(null) as Record<string, unknown>
+      for (const key of keys) fields[key] = input[key]
+      return { type: input.type, ...withId, fields: Object.freeze(fields) }
+    }
+    case 'join_domino_room':
+    case 'leave_domino_room':
+    case 'start_domino_room':
+      return hasOnlyKeys(input, ['type', 'requestId', 'roomId']) && validId(input.roomId) ? { type: input.type, ...withId, roomId: input.roomId } : null
+    case 'remove_domino_room_player':
+      return hasOnlyKeys(input, ['type', 'requestId', 'roomId', 'targetProfileId']) && validId(input.roomId) && validId(input.targetProfileId)
+        ? { type: input.type, ...withId, roomId: input.roomId, targetProfileId: input.targetProfileId }
+        : null
+    default:
+      return null
+  }
+}
+
+/** Типизиран `requestId` от суров вход (за отказ на познат тип с грешна форма); невалиден → без. */
+export function readDominoRequestId(input: unknown): string | undefined {
+  if (typeof input !== 'object' || input === null) return undefined
+  const request = readRequestId(input as Record<string, unknown>)
+  return request.ok ? request.requestId : undefined
+}

@@ -1437,7 +1437,7 @@ check('[27] изолация: runtime ползва само двигателя; 
   const runtimeDir = resolve(__dirname, '../src/games/domino/runtime')
   eq(readdirSync(runtimeDir).sort(), ['dominoRuntime.ts', 'dominoRuntimeCore.ts', 'dominoRuntimeTime.ts', 'index.ts'])
   // Етап 4А добавя отделната папка persistence (проверява се от check:domino-persistence-stage4a), Етап 4Б — папката store (check:domino-store-stage4b).
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   for (const file of readdirSync(runtimeDir)) {
     const source = readFileSync(join(runtimeDir, file), 'utf8')
     const imports = [...source.matchAll(/from\s*['"]([^'"]+)['"]/g)].map((match) => match[1]!)
@@ -1458,7 +1458,8 @@ check('[27] изолация: runtime ползва само двигателя; 
   for (const file of sources) {
     const code = stripComments(readFileSync(file, 'utf8'))
     const relative = file.slice(srcDir.length + 1).replace(/\\/g, '/')
-    if (!relative.startsWith('games/domino/')) ok(!/games\/domino|domino\/runtime|createDominoRuntime/.test(code), `${relative}: does not wire the domino runtime`)
+    if (!relative.startsWith('games/domino/')) // От 5В лобито на масата е свързано със сървъра (integration, protocol, tables); runtime, двигателят и store остават несвързани.
+    ok(!/games\/domino\/(engine|runtime|persistence|store|recovery|shutdown)\b|domino\/runtime|createDominoRuntime/.test(code), `${relative}: does not wire the domino runtime`)
     if (relative !== 'games/domino/runtime/dominoRuntime.ts' && relative !== 'games/domino/runtime/dominoRuntimeCore.ts') ok(!/createDominoRuntimeWithDependencies/.test(code), `${relative}: does not use the internal runtime entry`)
   }
   const engineIndex = readFileSync(resolve(__dirname, '../src/games/domino/engine/index.ts'), 'utf8')

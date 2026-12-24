@@ -4,7 +4,8 @@
 //   - начален брой играчи САМО 2 или 4 (3 играчи се получават единствено след елиминиране в мач от 4 — не са избор при създаване);
 //   - без отбори и без „случайни“ маси: няма полета за отбори, режим или подбор; всяко непознато поле се отказва;
 //   - време за ход 5/10/15/20/30 s, по подразбиране 15 s (собствен списък на Домино; общият tableTurnTime.ts на Свара и Човече не се променя);
-//   - срок за изчакване — общият tableWaitTimeout.ts (5/10/15/30 min; само изрично подаден, липса → без срок — като Свара и Човече);
+//   - срок за изчакване — общият tableWaitTimeout.ts (5/10/15/30 min) и ЗАДЪЛЖИТЕЛЕН: решение на собственика от 25.12.2026 — Домино няма маси без краен срок
+//     (мястото при прекъсната връзка се пази до този срок; отделен таймер за отсъствие няма). Липса, null или друга стойност → отказ (не се подава мълчаливо по подразбиране);
 //   - старт ръчен или автоматичен — задължителен избор (без мълчаливо по подразбиране);
 //   - заключване и гласов чат — само булеви (липса → false); правото за глас (VIP/режим/лимит/„VIP ограничения за общуване“) решава общата гласова услуга, не тук;
 //   - вход — цяло число, структурно валидно по общия каталог; дали е АКТИВЕН вход от match_rooms, нивото и балансът се решават в dominoEntryCatalog.ts.
@@ -13,7 +14,7 @@
 
 import { types as utilTypes } from 'node:util'
 import { validateEntryLevelInput } from '../../../economy/entryLevelCatalog.js'
-import { parseTableWaitMinutes, type TableWaitMinutes } from '../../../tables/tableWaitTimeout.js'
+import { isTableWaitMinutes, type TableWaitMinutes } from '../../../tables/tableWaitTimeout.js'
 import { DOMINO_DEFAULT_TURN_SECONDS, DOMINO_TURN_SECONDS_OPTIONS, type DominoTurnSeconds } from '../engine/index.js'
 
 /** Идентификатор на играта в общите регистри (gameTableRegistry, покани, известия, глас): малки латински букви. */
@@ -35,13 +36,13 @@ const FIELD_ECHO_MAX_LENGTH = 64
 export { DOMINO_DEFAULT_TURN_SECONDS, DOMINO_TURN_SECONDS_OPTIONS }
 export type { DominoTurnSeconds }
 
-/** Валидираната заявка. Всички полета са налице; `waitMinutes: null` значи „без срок“. */
+/** Валидираната заявка. Всички полета са налице; срокът е задължителен (няма маси без краен срок). */
 export type DominoTableRequest = Readonly<{
   capacity: DominoTableCapacity
   entryFee: number
   startMode: DominoStartMode
   turnSeconds: DominoTurnSeconds
-  waitMinutes: TableWaitMinutes | null
+  waitMinutes: TableWaitMinutes
   locked: boolean
   voiceEnabled: boolean
 }>
@@ -120,9 +121,9 @@ export function parseDominoTableRequest(raw: unknown): DominoTableRequestResult 
   if (turnSecondsRaw !== undefined && !isDominoTurnSeconds(turnSecondsRaw)) return fail('invalid_turn_seconds', 'turnSeconds')
   const turnSeconds: DominoTurnSeconds = turnSecondsRaw === undefined ? DOMINO_DEFAULT_TURN_SECONDS : turnSecondsRaw
 
-  // waitMinutes: липса → без срок (като Свара и Човече); друга стойност извън 5/10/15/30 → отказ.
-  const wait = parseTableWaitMinutes(input.waitMinutes)
-  if (wait === null) return fail('invalid_wait_minutes', 'waitMinutes')
+  // waitMinutes: ЗАДЪЛЖИТЕЛЕН, само 5/10/15/30 (същите опции като при останалите игри); липса, null или друга стойност → отказ.
+  const waitMinutes = input.waitMinutes
+  if (!isTableWaitMinutes(waitMinutes)) return fail('invalid_wait_minutes', 'waitMinutes')
 
   if (input.locked !== undefined && typeof input.locked !== 'boolean') return fail('invalid_locked', 'locked')
   if (input.voiceEnabled !== undefined && typeof input.voiceEnabled !== 'boolean') return fail('invalid_voice_enabled', 'voiceEnabled')
@@ -134,7 +135,7 @@ export function parseDominoTableRequest(raw: unknown): DominoTableRequestResult 
       entryFee,
       startMode,
       turnSeconds,
-      waitMinutes: wait.minutes ?? null,
+      waitMinutes,
       locked: input.locked === true,
       voiceEnabled: input.voiceEnabled === true,
     }),

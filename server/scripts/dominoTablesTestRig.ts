@@ -112,7 +112,7 @@ export const P = (i: number): string => `p${i}`
 export const C = (i: number): string => `c${i}`
 
 export function request(extra: Record<string, unknown> = {}): DominoTableRequest {
-  const parsed = parseDominoTableRequest({ capacity: 2, entryFee: 5000, startMode: 'manual', ...extra })
+  const parsed = parseDominoTableRequest({ capacity: 2, entryFee: 5000, startMode: 'manual', waitMinutes: 15, ...extra })
   if (!parsed.ok) throw new Error(`bad test request ${JSON.stringify(extra)}: ${parsed.code}`)
   return parsed.request
 }

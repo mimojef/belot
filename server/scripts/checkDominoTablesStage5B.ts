@@ -106,23 +106,23 @@ await check('[1] създаване: само от потребител; 2 и 4 
   // Всички комбинации на настройките от 5А: 2 × 2 × 2 × 5 × 5 = 200.
   let combinations = 0
   for (const capacity of [2, 4] as const) for (const startMode of ['manual', 'auto'] as const) for (const locked of [false, true]) {
-    for (const turnSeconds of DOMINO_TURN_SECONDS_OPTIONS) for (const waitMinutes of [undefined, ...TABLE_WAIT_MINUTES]) {
+    for (const turnSeconds of DOMINO_TURN_SECONDS_OPTIONS) for (const waitMinutes of TABLE_WAIT_MINUTES) {
       const ctx = makeCtx()
-      const created = good(create(ctx, 1, { capacity, startMode, locked, turnSeconds, ...(waitMinutes === undefined ? {} : { waitMinutes }) })).room
-      eq([created.capacity, created.startMode, created.locked, created.turnSeconds, created.waitMinutes, created.entryFee], [capacity, startMode, locked, turnSeconds, waitMinutes ?? null, 5000])
-      eq(created.expiresAt, waitMinutes === undefined ? null : ctx.clock.now() + waitMinutes * 60_000, 'the deadline runs from creation')
+      const created = good(create(ctx, 1, { capacity, startMode, locked, turnSeconds, waitMinutes })).room
+      eq([created.capacity, created.startMode, created.locked, created.turnSeconds, created.waitMinutes, created.entryFee], [capacity, startMode, locked, turnSeconds, waitMinutes, 5000])
+      eq(created.expiresAt, ctx.clock.now() + waitMinutes * 60_000, 'the deadline runs from creation')
       eq(created.createdAt, ctx.clock.now())
       eq(created.creatorProfileId, P(1))
       eq(created.members, [{ profileId: P(1), displayName: 'Player 1', avatarUrl: null, connectionId: C(1), joinedAt: ctx.clock.now() }], 'the creator is the only member, in seat order 1')
       eq(created.authorizedProfileIds, locked ? [P(1)] : [], 'only a locked table records the right to sit; it starts with the creator')
       eq([created.removedProfileIds, created.startState, created.startMatchId, created.voiceEnabled, created.voiceTableId], [[], 'idle', null, false, null])
       ok(Object.isFrozen(created) && Object.isFrozen(created.members) && Object.isFrozen(created.members[0]) && Object.isFrozen(created.authorizedProfileIds), 'the snapshot is frozen: the caller never holds internal state')
-      eq(ctx.store.stats(), { rooms: 1, seatedProfiles: 1, boundConnections: 1, expiryTimers: waitMinutes === undefined ? 0 : 1 })
+      eq(ctx.store.stats(), { rooms: 1, seatedProfiles: 1, boundConnections: 1, expiryTimers: 1 })
       eq(ctx.take(), ['created:p1'])
       combinations += 1
     }
   }
-  eq(combinations, 200)
+  eq(combinations, 2 * 2 * 2 * 5 * 4)
   eq(good(create(makeCtx(), 1)).room.turnSeconds, 15, 'the default turn time is 15 s')
 
   // Дублирано създаване: същият профил (нова връзка) и същата връзка (друг профил) — без следа.
@@ -145,6 +145,7 @@ await check('[1] създаване: само от потребител; 2 и 4 
     ['entryFee 50', { ...valid, entryFee: 50 }, 'entryFee'], ['entryFee string', { ...valid, entryFee: '5000' }, 'entryFee'],
     ['startMode missing', { ...valid, startMode: undefined }, 'startMode'], ['startMode other', { ...valid, startMode: 'random' }, 'startMode'],
     ['turnSeconds 7', { ...valid, turnSeconds: 7 }, 'turnSeconds'], ['waitMinutes 7', { ...valid, waitMinutes: 7 }, 'waitMinutes'],
+    ['waitMinutes missing — no table without a deadline', { ...valid, waitMinutes: undefined }, 'waitMinutes'], ['waitMinutes null', { ...valid, waitMinutes: null }, 'waitMinutes'],
     ['locked string', { ...valid, locked: 'yes' }, 'locked'], ['voiceEnabled number', { ...valid, voiceEnabled: 1 }, 'voiceEnabled'],
     ['null', null, null], ['array', [], null], ['string', 'x', null], ['number', 5, null],
   ]
@@ -281,7 +282,7 @@ await check('[3] сядане: ред на проверките; заключе�
     eq(results.map((result) => result.ok), [true, false, false, false], `arrival ${arrival.join(',')}: only the first wins`)
     results.slice(1).forEach((result) => bad(result, 'domino_room_full'))
     eq(memberIds(race.store.getRoomById(target)), [P(1), P(arrival[0]!)])
-    eq(race.store.stats(), { rooms: 1, seatedProfiles: 2, boundConnections: 2, expiryTimers: 0 }, 'the losers left no trace')
+    eq(race.store.stats(), { rooms: 1, seatedProfiles: 2, boundConnections: 2, expiryTimers: 1 }, 'the losers left no trace (and the table keeps its single deadline timer)')
   }
   // Същото при автоматичен старт: победителят получава претенцията; никой друг.
   for (const arrival of orders) {
@@ -450,7 +451,7 @@ await check('[7] напускане: участникът освобождава
   eq(memberIds(closed.room), [P(1), P(3), P(4)], 'the result shows the table as it was when closed')
   eq(ctx.take(), ['left:p1:left', 'left:p3:room_closed', 'left:p4:room_closed', 'closed:creator_left'])
   eq(ctx.store.getRoomById(t.id), null)
-  eq(ctx.store.stats(), { rooms: 1, seatedProfiles: 1, boundConnections: 1, expiryTimers: 0 }, 'the closed table left no index and no timer')
+  eq(ctx.store.stats(), { rooms: 1, seatedProfiles: 1, boundConnections: 1, expiryTimers: 1 }, 'the closed table left no index and no timer (only the other table keeps its deadline)')
   for (const i of [1, 3, 4]) { eq(ctx.store.getRoomByProfileId(P(i)), null); eq(ctx.store.getRoomByConnectionId(C(i)), null) }
   bad(join(ctx, t.id, 5), 'domino_room_not_found')
   bad(ctx.store.leaveRoom(C(1)), 'domino_room_not_found')
@@ -545,11 +546,24 @@ await check('[9] срок за изчакване: точна граница; з
   eq(ctx.store.stats(), { rooms: 0, seatedProfiles: 0, boundConnections: 0, expiryTimers: 0 }, 'the deadline freed every seat, index and timer')
   bad(join(ctx, t.id, 4), 'domino_room_not_found')
   good(create(ctx, 1, { capacity: 2 }))   // освободеният профил може да създаде нова маса
-  // Без срок: не изтича никога.
-  const forever = makeCtx()
-  const ft = table(forever, { capacity: 2, startMode: 'manual' }, 1)
-  forever.clock.advance(400 * 24 * 3_600_000)
-  eq(forever.store.getRoomById(ft.id)?.id, ft.id, 'a table without a deadline never expires (like the other games)')
+  // Няма маси без краен срок (решение на собственика от 25.12.2026) — всяка маса изтича най-късно след максималния срок, без изключения.
+  const bounded = makeCtx()
+  for (const [index, waitMinutes] of TABLE_WAIT_MINUTES.entries()) good(create(bounded, index + 1, { capacity: 4, waitMinutes }))
+  eq(bounded.store.stats().expiryTimers, 4, 'one deadline timer per table, nothing else')
+  bounded.clock.advance(Math.max(...TABLE_WAIT_MINUTES) * 60_000)
+  eq(bounded.store.stats(), { rooms: 0, seatedProfiles: 0, boundConnections: 0, expiryTimers: 0 }, 'every table is gone at the longest deadline')
+  // Прекъсване на връзката не е напускане: мястото се пази ТОЧНО до общия срок на масата, без отделен таймер за отсъствие.
+  const absent = makeCtx()
+  const at0 = table(absent, { capacity: 4, startMode: 'manual', waitMinutes: 10 }, 3).id
+  absent.take()
+  absent.store.detachConnection(C(2))
+  absent.store.detachConnection(C(1))
+  eq(absent.clock.pending(), 1, 'no absence timer: the only timer is the table deadline')
+  absent.clock.advance(10 * 60_000 - 1)
+  eq(memberIds(absent.store.getRoomById(at0)), [P(1), P(2), P(3)], 'the seats of the absent members are kept until the deadline')
+  eq(absent.take(), [], 'nothing was announced while the table waited')
+  absent.clock.advance(1)
+  eq(absent.take(), ['left:p1:room_closed', 'left:p2:room_closed', 'left:p3:room_closed', 'closed:expired'], 'at the common deadline the table closes for everyone')
   // Независими срокове: изтича само дължимата маса.
   const two = makeCtx()
   const short = good(create(two, 1, { waitMinutes: 5 })).room.id
@@ -1056,10 +1070,11 @@ await check('[14] модел-базиран тест: случайни посл�
           ok(!room.removedProfileIds.includes(member.profileId), `${label}: a removed profile is seated`)
           if (room.locked) ok(room.authorizedProfileIds.includes(member.profileId), `${label}: seated without the right to sit`)
         }
+        ok(typeof room.expiresAt === 'number' && TABLE_WAIT_MINUTES.includes(room.waitMinutes), `${label}: every table has a deadline`)
         if (room.startState === 'idle') eq(room.startMatchId, null)
         else { eq(room.members.length, room.capacity, `${label}: a live start needs a full table`); ok(room.startMatchId !== null) }
         ok(room.removedProfileIds.length <= 3 && room.authorizedProfileIds.length <= 6, `${label}: per-table limits`)
-        if (room.expiresAt !== null && room.startState === 'idle') timers += 1
+        if (room.startState === 'idle') timers += 1
         eq([...(shadow.get(room.id) ?? new Set<string>())].sort(), room.members.map((member) => member.profileId).sort(), `${label}: the notification stream matches the table`)
       }
       eq(shadow.size, rooms.length, `${label}: the stream announced a table that is gone`)
@@ -1080,7 +1095,7 @@ await check('[14] модел-базиран тест: случайни посл�
       if (roll < 0.14) {
         label = 'create'
         const extra: Record<string, unknown> = { capacity: pick([2, 4]), startMode: pick(['manual', 'auto']), locked: rand() < 0.3 }
-        if (rand() < 0.4) extra.waitMinutes = pick(TABLE_WAIT_MINUTES)
+        extra.waitMinutes = pick(TABLE_WAIT_MINUTES)
         const result = ctx.store.createRoom({ connectionId: connection(i), profileId: P(i), displayName: `Player ${i}`, avatarUrl: null, request: request(extra) })
         requireKnown(result, label)
       } else if (roll < 0.36) {
@@ -1096,7 +1111,12 @@ await check('[14] модел-базиран тест: случайни посл�
         if (result.ok && result.closed) bump('closed-by-leave')
       } else if (roll < 0.50) {
         label = 'kick'
-        requireKnown(ctx.store.kickMember(connection(i), P(j)), label)
+        // Най-често създателят премахва някого от СОБСТВЕНАТА си маса (иначе случайни двойки почти никога не са валидни).
+        const tables = ctx.store.listRooms()
+        const table = tables.length > 0 && rand() < 0.7 ? pick(tables) : null
+        const actor = table === null ? i : Number(table.creatorProfileId.slice(1))
+        const target = table === null ? P(j) : pick(table.members).profileId
+        requireKnown(ctx.store.kickMember(connection(actor), target), label)
       } else if (roll < 0.58) {
         label = 'start'
         const result = ctx.store.startRoom(connection(i))
@@ -1161,6 +1181,9 @@ await check('[14] модел-базиран тест: случайни посл�
       for (const roomId of [...claims.keys()]) if (ctx.store.getRoomById(roomId) === null) claims.delete(roomId)
       invariants(`seed ${seed} step ${step} ${label}`)
     }
+    // Нищо не надживява срока: след най-дългия срок остават само маси с жив старт (претенция/задържане), никога чакаща маса.
+    ctx.clock.advance(31 * 60_000)
+    ok(ctx.store.listRooms().every((room) => room.startState !== 'idle'), `seed ${seed}: a waiting table outlived the longest deadline`)
     ctx.store.shutdown()
     eq(ctx.clock.pending(), 0, `seed ${seed}: shutdown leaves no timer`)
   }
@@ -1195,9 +1218,9 @@ await check('[15] изолация и документация: чисти мо�
     ok(!/\.\.\/(store|runtime|recovery|shutdown|persistence)\//.test(code), `${file}: not tied to the store, runtime, recovery or shutdown`)
   }
   ok(/from 'node:util'/.test(readFileSync(joinPath(tablesDir, 'dominoWaitingRoomsStore.ts'), 'utf8')) && !/node:util/.test(readFileSync(joinPath(tablesDir, 'dominoWaitingRoomViews.ts'), 'utf8')), 'only the store inspects an untrusted request')
-  // Нищо извън Домино не споменава играта: регистър на масите, покани, известия, глас и index.ts на сървъра не са докоснати (свързването е 5В+).
+  // Свързването е Етап 5В: извън Домино играта се споменава само от сървърния вход и двете протоколни куки; регистърът на масите, поканите, известията, гласът и икономиката не са докосвани.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(joinPath('games', 'domino')))
-  eq(outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')), [], 'no shared module, registry or the server entry mentions Domino yet')
+  eq(outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(), ['index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'only the server entry and the two protocol hooks mention Domino (5V)')
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-tables-stage5b'], 'tsx scripts/checkDominoTablesStage5B.ts')

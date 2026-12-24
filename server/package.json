@@ -40,6 +40,8 @@
     "check:domino-tables-stage5a": "tsx scripts/checkDominoTablesStage5A.ts",
     "check:domino-tables-stage5b": "tsx scripts/checkDominoTablesStage5B.ts",
     "check:domino-table-invites-stage5b": "tsx scripts/checkTableInviteAdapterStage5B.ts",
+    "check:domino-lobby-stage5v": "tsx scripts/checkTableLobbyStage5V.ts",
+    "check:domino-lobby-real-stage5v": "tsx scripts/checkTableLobbyRealStage5V.ts",
     "bench:domino-engine": "tsx scripts/benchDominoEngine.ts",
     "bench:domino-runtime": "tsx scripts/benchDominoRuntime.ts",
     "bench:domino-store": "tsx scripts/benchDominoStore.ts",

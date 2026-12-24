@@ -1116,6 +1116,8 @@ export type ClientMessage =
       type: 'request_private_rooms_list'
     }
   | { type: 'request_ludo_rooms_list' }
+  // Домино (Етап 5В; затворен тестов достъп): лоби и чакални. Чатът и поканите са общите table_chat_* / table_invite_* с gameId 'domino'.
+  | DominoLobbyOutgoingMessage
   | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption; voiceEnabled?: true }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
@@ -2673,6 +2675,54 @@ export type TableInviteServerMessage =
   | TableInviteAnsweredMessage
   | TableInviteAcceptConfirmedMessage
 
+// ── Домино — лоби и чакални (Етап 5В; сървър: server/src/games/domino/protocol/dominoLobbyProtocol.ts). Само мрежови типове; екраните са Етап 7. ──
+/** Идентификаторът на играта в общите услуги за чат и покани. (TableInviteGameId се разширява с екрана на Етап 7.) */
+export type DominoGameId = 'domino'
+export type DominoRoomViewer = {
+  seated: boolean
+  isCreator: boolean
+  /** Създателят го е премахнал от тази маса. */
+  removed: boolean
+  /** Има право да седне на заключената маса (създател или приета покана). */
+  authorized: boolean
+  canStart: boolean
+  canRemovePlayers: boolean
+}
+export type DominoRoomPlayerView = { profileId: string; displayName: string; avatarUrl: string | null; isCreator: boolean }
+/** Изгледът на масата за зрителя (в списъка и за седнал участник); без връзки, права за сядане, премахнати, гласова маса и претенция. */
+export type DominoRoomView = {
+  id: string
+  capacity: 2 | 4
+  entryFee: number
+  startMode: 'manual' | 'auto'
+  turnSeconds: 5 | 10 | 15 | 20 | 30
+  waitMinutes: 5 | 10 | 15 | 30
+  /** Абсолютният краен срок на масата (ms); мястото се пази до него (затворена връзка не е напускане). */
+  expiresAt: number
+  createdAt: number
+  locked: boolean
+  voice: boolean
+  freeSeats: number
+  state: 'waiting' | 'starting'
+  players: DominoRoomPlayerView[]
+  viewer: DominoRoomViewer
+}
+/** requestId е по избор (до 64 знака) и се връща в отказите. Създаването носи полетата на заявката плоско (непознато поле → отказ). */
+export type DominoLobbyOutgoingMessage =
+  | { type: 'request_domino_rooms_list'; requestId?: string }
+  | { type: 'create_domino_room'; requestId?: string; capacity: 2 | 4; entryFee: number; startMode: 'manual' | 'auto'; waitMinutes: 5 | 10 | 15 | 30; turnSeconds?: 5 | 10 | 15 | 20 | 30; locked?: boolean; voiceEnabled?: boolean }
+  | { type: 'join_domino_room'; requestId?: string; roomId: string }
+  | { type: 'leave_domino_room'; requestId?: string; roomId: string }
+  | { type: 'start_domino_room'; requestId?: string; roomId: string }
+  | { type: 'remove_domino_room_player'; requestId?: string; roomId: string; targetProfileId: string }
+/** Защо масата вече не е на играча (left — сам напусна; removed — премахнат от създателя; released — освободен без наказание; closed — създателят напусна; expired — изтече срокът; started — мачът започна). */
+export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
+export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: DominoRoomView[]; ownRoomId: string | null }
+export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomView }
+export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason }
+export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null }
+export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
 /** Етап 7: решението за говорене преди включване (само към участник на стая/мач с глас). */
 export type LudoVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
@@ -3945,6 +3995,7 @@ export type ServerMessage =
   | SvaraTableExpiredMessage
   | TableInviteServerMessage
   | SvaraMatchSnapshotMessage
+  | DominoLobbyServerMessage
   | LudoRoomsListMessage
   | LudoRoomUpdatedMessage
   | LudoRoomLeftMessage

@@ -97,7 +97,7 @@ function withFlag<T>(value: string | undefined, fn: () => T): T {
 
 const session = (role: string, profileId: string | null = 'p1'): DominoAccessSession => ({ account: { role }, profile: { profileId } })
 
-const BASE = { capacity: 2, entryFee: 5000, startMode: 'manual' } as const
+const BASE = { capacity: 2, entryFee: 5000, startMode: 'manual', waitMinutes: 15 } as const
 
 const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')
 const srcDir = resolve(__dirname, '../src')
@@ -150,28 +150,27 @@ await check('[2] валидна конфигурация: 2 и 4 играча, �
   eq([...DOMINO_TURN_SECONDS_OPTIONS], [5, 10, 15, 20, 30])
   eq(DOMINO_DEFAULT_TURN_SECONDS, 15)
   eq([...TABLE_WAIT_MINUTES], [5, 10, 15, 30], 'the shared wait options are reused')
-  // Минимална заявка: подразбиращи се стойности.
+  // Минимална заявка: подразбиращи се стойности (срокът е задължителен — решение на собственика от 25.12.2026: няма маси без краен срок).
   const minimal = parseDominoTableRequest({ ...BASE })
-  eq(minimal, { ok: true, request: { capacity: 2, entryFee: 5000, startMode: 'manual', turnSeconds: 15, waitMinutes: null, locked: false, voiceEnabled: false } })
+  eq(minimal, { ok: true, request: { capacity: 2, entryFee: 5000, startMode: 'manual', turnSeconds: 15, waitMinutes: 15, locked: false, voiceEnabled: false } })
   ok(minimal.ok && Object.isFrozen(minimal.request), 'the result is frozen')
   // Пълна комбинация.
   let combinations = 0
   for (const capacity of [2, 4]) {
     for (const startMode of ['manual', 'auto']) {
       for (const turnSeconds of [undefined, 5, 10, 15, 20, 30]) {
-        for (const waitMinutes of [undefined, 5, 10, 15, 30]) {
+        for (const waitMinutes of [5, 10, 15, 30]) {
           for (const locked of [undefined, true, false]) {
             for (const voiceEnabled of [undefined, true, false]) {
-              const input: Record<string, unknown> = { capacity, entryFee: 10_000, startMode }
+              const input: Record<string, unknown> = { capacity, entryFee: 10_000, startMode, waitMinutes }
               if (turnSeconds !== undefined) input.turnSeconds = turnSeconds
-              if (waitMinutes !== undefined) input.waitMinutes = waitMinutes
               if (locked !== undefined) input.locked = locked
               if (voiceEnabled !== undefined) input.voiceEnabled = voiceEnabled
               const before = JSON.stringify(input)
               const result = parseDominoTableRequest(input)
               eq(result, {
                 ok: true,
-                request: { capacity, entryFee: 10_000, startMode, turnSeconds: turnSeconds ?? 15, waitMinutes: waitMinutes ?? null, locked: locked === true, voiceEnabled: voiceEnabled === true },
+                request: { capacity, entryFee: 10_000, startMode, turnSeconds: turnSeconds ?? 15, waitMinutes, locked: locked === true, voiceEnabled: voiceEnabled === true },
               })
               eq(JSON.stringify(input), before, 'the input is not modified')
               if (result.ok) ok((result.request as unknown) !== input, 'a new object, not the input')
@@ -182,7 +181,7 @@ await check('[2] валидна конфигурация: 2 и 4 играча, �
       }
     }
   }
-  eq(combinations, 2 * 2 * 6 * 5 * 3 * 3)
+  eq(combinations, 2 * 2 * 6 * 4 * 3 * 3)
   // Граници на входа (структурна валидност; активен вход от каталога се решава в [6]).
   for (const entryFee of [ENTRY_FEE_TECHNICAL_MIN, 101, 5000, 20_000, ENTRY_FEE_TECHNICAL_MAX]) eq(parseDominoTableRequest({ ...BASE, entryFee }).ok, true, `entryFee ${entryFee}`)
   // Обект с null прототип (напр. от JSON парсер) е допустим; JSON.parse е основният вход.
@@ -210,6 +209,8 @@ await check('[3] невалидна конфигурация (таблично):
   cases.push(['capacity missing', {}, 'invalid_capacity', 'capacity', 'capacity'])
   cases.push(['entryFee missing', {}, 'invalid_entry_fee', 'entryFee', 'entryFee'])
   cases.push(['startMode missing', {}, 'invalid_start_mode', 'startMode', 'startMode'])
+  cases.push(['waitMinutes missing (a table without a deadline is refused)', {}, 'invalid_wait_minutes', 'waitMinutes', 'waitMinutes'])
+  cases.push(['waitMinutes undefined', { waitMinutes: undefined }, 'invalid_wait_minutes', 'waitMinutes'])
   for (const [label, patch, code, field, remove] of cases) {
     const input: Record<string, unknown> = { ...BASE, ...patch }
     if (remove !== undefined) delete input[remove]
@@ -229,8 +230,9 @@ await check('[3] невалидна конфигурация (таблично):
     progressive[field] = value
   }
   eq(parseDominoTableRequest(progressive).ok, true, 'after all fixes the request is valid')
-  // Явна стойност undefined за незадължително поле = липса (JSON не може да го съдържа; вътрешни извикващи могат).
-  eq(parseDominoTableRequest({ ...BASE, turnSeconds: undefined, waitMinutes: undefined, locked: undefined, voiceEnabled: undefined }).ok, true)
+  // Явна стойност undefined за НЕзадължително поле = липса (JSON не може да го съдържа; вътрешни извикващи могат); срокът е задължителен.
+  eq(parseDominoTableRequest({ ...BASE, turnSeconds: undefined, locked: undefined, voiceEnabled: undefined }).ok, true)
+  eq(parseDominoTableRequest({ ...BASE, waitMinutes: undefined }), { ok: false, code: 'invalid_wait_minutes', field: 'waitMinutes' }, 'the deadline is mandatory')
 })
 
 // ── [4] Без отбори и без случайни маси ──────────────────────────────────────
@@ -520,7 +522,7 @@ await check('[8] общите регистри: идентификаторът �
   // 5А не регистрира нищо в общите услуги (това е 5В–5Е): нито един файл извън Домино не споменава играта.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(`${join('games', 'domino')}`))
   const mentions = outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
-  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')), [], 'no shared module, registry or the server entry mentions Domino yet')
+  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V only the server entry and the two protocol hooks mention Domino (no shared registry, service, notice or voice module)')
 })
 
 // ── [9] Изолация и документация ─────────────────────────────────────────────
@@ -528,7 +530,7 @@ await check('[8] общите регистри: идентификаторът �
 await check('[9] изолация и документация: само чисти модули в tables/; без база, WebSocket, runtime, store; без миграции; раздел 39', () => {
   // 5А добавя първите шест файла; 5Б добавя още три (dominoParticipation, dominoWaitingRoomViews, dominoWaitingRoomsStore) — всички подлежат на същите правила по-долу.
   eq(readdirSync(tablesDir).sort(), ['dominoAccess.ts', 'dominoEntryCatalog.ts', 'dominoFeatureFlag.ts', 'dominoPaidMatchGate.ts', 'dominoParticipation.ts', 'dominoTableConfig.ts', 'dominoWaitingRoomViews.ts', 'dominoWaitingRoomsStore.ts', 'index.ts'])
-  eq(readdirSync(resolve(srcDir, 'games/domino')).sort(), ['engine', 'persistence', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
+  eq(readdirSync(resolve(srcDir, 'games/domino')).sort(), ['engine', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   const allowedImports = new Set([
     'node:util', '../../../economy/entryLevelCatalog.js', '../../../economy/entryLevelCatalogReader.js', '../../../economy/privateRoomStakeEligibility.js',
     '../../../tables/tableWaitTimeout.js', '../engine/index.js',
