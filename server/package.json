@@ -514,7 +514,8 @@
     "check:domino-channel-real-stage5e": "tsx scripts/checkTableChannelRealStage5E.ts",
     "check:domino-deletion-stage5j": "tsx scripts/checkDominoDeletionStage5J.ts",
     "check:domino-deletion-real-stage5j": "tsx scripts/checkTableProfileDeletionStage5J.ts --server-root=.",
-    "check:domino-cross-game-real-stage5j": "tsx scripts/checkTableCrossGameRealStage5J.ts"
+    "check:domino-cross-game-real-stage5j": "tsx scripts/checkTableCrossGameRealStage5J.ts",
+    "check:domino-finance-stage6": "tsx scripts/checkDominoFinanceStage6.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

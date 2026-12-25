@@ -1084,7 +1084,9 @@ await check('[11] изолация и документация', () => {
   const awaitAt = index.indexOf('await dominoStopPromise')
   ok(awaitAt > wsCloseAt && awaitAt < index.indexOf('closeActiveRoomSnapshotStore()', awaitAt), 'the markers are awaited before the stores close')
   const wiring = index.slice(index.indexOf('Домино (Етап 5Д): модулът на мачовете'), index.indexOf('Общи покани за заключени маси'))
-  for (const forbidden of ['paidMatchesAvailable', 'startEffects', 'finishEffects', 'recoveryEffects', 'process.exit']) ok(!wiring.includes(forbidden), `the production wiring does not mention ${forbidden}`)
+  // Етап 6: финансовите ефекти се свързват САМО през порта `dominoFinancePort` (ефекти в транзакцията на store-а); преградата за платени мачове и излизането от процеса остават забранени тук.
+  ok(wiring.includes('dominoFinancePort.startEffects') && wiring.includes('dominoFinancePort.finishEffects') && wiring.includes('dominoFinancePort.recoveryEffectsForCancel'), 'Stage 6: the effects come only from the finance port')
+  for (const forbidden of ['paidMatchesAvailable', 'process.exit']) ok(!wiring.includes(forbidden), `the production wiring does not mention ${forbidden}`)
   ok(wiring.includes('failStop:') && wiring.includes('dominoMatchModuleRef.failStop(error)'), 'fail-stop goes to the module, not to the process')
   ok(wiring.includes('enabled: () => dominoModuleEnabled') && wiring.includes('startsAllowed: () => isDominoTestFeatureEnabled()'), '5Z: the module runs while the flag is on OR the schema exists; the flag closes only new matches (disabled only with the flag off and no schema)')
   ok(index.includes('listRestoredTables: () => dominoMatchModule.restoreVoiceFromStore()'), 'the voice adapter restores from the durable store')

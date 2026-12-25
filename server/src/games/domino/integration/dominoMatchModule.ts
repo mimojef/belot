@@ -27,6 +27,8 @@ import { createDominoMatchOrchestrator, type DominoMatchOrchestrator, type Domin
 import type { DominoCommunicationMatch, DominoTableCommunication } from './dominoTableCommunication.js'
 import { readDominoVoiceTableId } from './dominoVoiceSettings.js'
 import { findDominoActiveMatchInSharedDatabase, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
+import { createDominoFinanceSettlementHandler, createDominoOutboxProcessor, type DominoOutboxHandler, type DominoOutboxProcessor } from '../finance/dominoOutboxProcessor.js'
+import type { DominoOutboxEvent } from '../store/dominoStoreTypes.js'
 
 
 /**
@@ -85,6 +87,21 @@ export type DominoMatchModuleDeps = {
    * (`isStartOpen`) е затворена: няма нови претенции за старт; възстановяването, runtime и ангажиментите по профил работят. По подразбиране — true.
    */
   startsAllowed?: () => boolean
+  /**
+   * Етап 6: потребителят на outbox. Липсва → няма потребител (досегашното поведение на тестовете). Присъства → терминалните събития се обработват от ВСИЧКИ обработчици и
+   * се маркират като доставени САМО когато всеки е 'done' (недоставеното блокира изтриването на профил — 5Ж). По подразбиране се включва вграденият обработчик на финансите
+   * (доказателство от ledger-а през независимия четец; `financeVerification: false` го изключва); `handlers` са допълнителни (напр. за бъдещи етапи).
+   */
+  outbox?: {
+    handlers?: readonly DominoOutboxHandler[]
+    financeVerification?: boolean
+    now?: () => number
+    pollMs?: number
+    batchSize?: number
+    retryDelaysMs?: readonly number[]
+    /** Сигнал за терминално събитие, чийто финансов край не е доказан (кодове на разминаванията; без суми). */
+    onUnsettled?: (event: DominoOutboxEvent, codes: readonly string[]) => void
+  }
 }
 
 export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
@@ -96,6 +113,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   let recovery: DominoRecovery | null = null
   let shutdown: DominoShutdown | null = null
   let orchestrator: DominoMatchOrchestrator | null = null
+  let outboxProcessor: DominoOutboxProcessor | null = null
   let stopPromise: Promise<DominoShutdownReport | null> | null = null
   let lastShutdownReport: DominoShutdownReport | null = null
   /** Независимият четец (по заявка); след окончателното спиране не се отваря наново. */
@@ -147,12 +165,31 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
         admission: 'closed',
         onNotification: (note) => {
           orchestrator?.onNotification(note)
+          if (note.kind === 'match-finished') outboxProcessor?.kick()
           try { deps.onMatchNotification?.(note) } catch (cause) { report(cause) }
         },
         ...(deps.limits?.runtime === undefined ? {} : { limits: deps.limits.runtime }),
       }
       const createdRuntime = (deps.createRuntime ?? createDominoRuntime)(runtimeOptions)
       runtime = createdRuntime
+      if (deps.outbox !== undefined) {
+        const options = deps.outbox
+        const handlers: DominoOutboxHandler[] = []
+        if (options.financeVerification !== false) {
+          handlers.push(createDominoFinanceSettlementHandler({ openReader: financeReader, ...(options.onUnsettled === undefined ? {} : { onUnsettled: options.onUnsettled }) }))
+        }
+        handlers.push(...(options.handlers ?? []))
+        outboxProcessor = createDominoOutboxProcessor({
+          store: () => (state === 'failed' || state === 'stopped' ? null : store),
+          handlers,
+          scheduler: deps.scheduler,
+          now: options.now ?? Date.now,
+          onError: report,
+          ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
+          ...(options.batchSize === undefined ? {} : { batchSize: options.batchSize }),
+          ...(options.retryDelaysMs === undefined ? {} : { retryDelaysMs: options.retryDelaysMs }),
+        })
+      }
       orchestrator = createDominoMatchOrchestrator({
         runtime: createdRuntime,
         store: openedStore,
@@ -186,6 +223,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       recovery = null
       shutdown = null
       orchestrator = null
+      outboxProcessor = null
       fail(cause instanceof Error && typeof (cause as { code?: unknown }).code === 'string' ? `open-${String((cause as { code?: unknown }).code)}` : 'open-failed', cause)
     }
   }
@@ -198,6 +236,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     log(`[domino-match] readiness=${readiness} matches=${recoveryReport.total} recovered=${recoveryReport.recovered} cancelled=${recoveryReport.cancelled} waiting=${recoveryReport.waiting} closed=${recoveryReport.closed}`)
     if (readiness === 'failed') { fail(`recovery-${recoveryReport.failureCode ?? 'failed'}`); return }
     if (readiness === 'ready') {
+      outboxProcessor?.kick() // терминалните събития от преди рестарта и автоматичните анулирания на възстановяването
       // Бариерата е отворена: пълните автоматични маси, които са чакали готовност, започват. Грешка тук не бива да засяга възстановяването.
       try { orchestrator?.kickAutoStarts() } catch (cause) { report(cause) }
     }
@@ -233,7 +272,9 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       recovery.start()
     } catch (cause) {
       fail('recovery-start-failed', cause)
+      return
     }
+    try { outboxProcessor?.start() } catch (cause) { report(cause) }
   }
 
   /**
@@ -243,6 +284,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   function stop(): Promise<DominoShutdownReport | null> {
     if (stopPromise !== null) return stopPromise
     try { orchestrator?.stop() } catch (cause) { report(cause) }
+    try { outboxProcessor?.stop() } catch (cause) { report(cause) }
     if (shutdown === null || state === 'failed' || state === 'disabled') {
       closeIndependentReader(true)
       // Повреденият модул няма какво да записва: хранилището (ако е отворено) се затваря от общото спиране на сървъра; runtime се спира, за да не тече игрово време.
@@ -334,6 +376,18 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       return { status: 'unavailable' }
     }
   }
+  /** Четецът за доказателството на финансите: независимата връзка на споделената база (само четене); без четец → null (събитието остава недоставено). */
+  function financeReader(): DominoDeletionDatabase | null {
+    if (deps.openIndependentReader === undefined || readerClosedForGood) return null
+    try {
+      independentReader ??= deps.openIndependentReader()
+      return independentReader
+    } catch (cause) {
+      report(cause)
+      closeIndependentReader(false)
+      return null
+    }
+  }
   const rejectedCommand = (reason: 'module-not-ready' | 'server-unavailable'): DominoRuntimeCommandResult => ({ status: 'rejected', reason })
 
   return {
@@ -381,9 +435,10 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       shutdown: lastShutdownReport,
       orchestrator: safe(() => orchestrator?.stats() ?? null, null),
       runtime: safe(() => runtime?.getStats() ?? null, null),
+      outbox: safe(() => outboxProcessor?.stats() ?? null, null),
     }),
     /** Вътрешни части за тестове и диагностика (не за продукционен код). */
-    parts: () => ({ store, runtime, recovery, shutdown, orchestrator }),
+    parts: () => ({ store, runtime, recovery, shutdown, orchestrator, outbox: outboxProcessor }),
   }
 }
 

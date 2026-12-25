@@ -173,6 +173,7 @@ import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
 import { createDominoMatchModule, openDominoMatchStoreForServer, type DominoMatchModule } from './games/domino/integration/dominoMatchModule.js'
 import { probeDominoSchema } from './games/domino/integration/dominoProfileDeletion.js'
 import { createDominoCommitmentFinder } from './games/domino/integration/dominoCommitment.js'
+import { createDominoFinancePort } from './games/domino/finance/dominoFinanceEffects.js'
 import { createDominoMatchChannel } from './games/domino/integration/dominoMatchChannel.js'
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
@@ -8736,8 +8737,20 @@ if (dominoModuleEnabled) {
     dominoOpenError = error
   }
 }
+// Етап 6: финансите на Домино — ефекти В транзакцията на store-а (удръжка при старта, награда при края, връщане при автоматично анулиране; общите портфейли и каталог) и потребител на outbox
+// (маркира доставено само при доказан финансов край). Платен мач остава невъзможен: преградата DOMINO_PAID_MATCHES_AVAILABLE е затворена (не се подава оттук).
+const dominoFinancePort = createDominoFinancePort({
+  onRefused: (diagnostic) => console.warn(`[domino-finance] refused kind=${diagnostic.kind} code=${diagnostic.code} match=${diagnostic.matchId}`),
+})
 const dominoMatchModule = createDominoMatchModule({
   enabled: () => dominoModuleEnabled,
+  startEffects: dominoFinancePort.startEffects,
+  finishEffects: dominoFinancePort.finishEffects,
+  recoveryEffectsForCancel: dominoFinancePort.recoveryEffectsForCancel,
+  recoveryEffectsForFinish: dominoFinancePort.recoveryEffectsForFinish,
+  outbox: {
+    onUnsettled: (event, codes) => console.error(`[domino-finance] unsettled outbox event=${event.outboxId} type=${event.eventType} match=${event.matchId} codes=${codes.join(',')}`),
+  },
   // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
   startsAllowed: () => isDominoTestFeatureEnabled(),
   openIndependentReader: openDominoIndependentReader,

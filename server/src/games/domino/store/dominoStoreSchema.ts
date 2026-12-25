@@ -134,6 +134,110 @@ CREATE INDEX IF NOT EXISTS idx_domino_players_profile ON domino_match_players(pr
 ${buildAnonymizationAwareTriggersSql(false)}
 `
 
+/**
+ * Финансовите регистри на Домино (Етап 6) — в СЪЩИЯ файл и в СЪЩАТА транзакция на store-а (ефектите пишат в тях заедно със snapshot-а).
+ * Основа на всяка сума е ledger-ът (R3): удръжка, награда и връщане се четат от неговите редове, не от участниците, snapshot-а или входа на масата.
+ *   • domino_match_financial_terms — фиксираните при старта условия (вход, брой платени входове, комисиона, фонд, награда) и състоянието
+ *     collected → paid | refunded (еднопосочно; тригер). Ред има само за платен мач.
+ *   • domino_match_economy_ledger — по ред за удръжка / награда / връщане; UNIQUE(мач, профил, вид) прави всяка операция еднократна;
+ *     най-много една награда на мач; награда и връщане се изключват взаимно; сумите се пазят от тригери (връщане = удръжка, награда = фиксираната награда).
+ *   • Собствената колона deleted_profile_id_snapshot (R4/R3): при изтриване на профил редът се анонимизира (само профилът), оригиналът остава тук.
+ * Доказателствата не се изтриват; редовете не се променят освен анонимизацията и прехода на състоянието. Без външни ключове към таблици извън Домино
+ * (profile_wallets и match_rooms се пипат само от ефектите). Не е production миграция — виж заглавието на файла.
+ */
+export const DOMINO_FINANCE_TABLES = ['domino_match_financial_terms', 'domino_match_economy_ledger'] as const
+
+export const DOMINO_FINANCE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS domino_match_financial_terms (
+  match_id TEXT PRIMARY KEY REFERENCES domino_match_snapshots(match_id),
+  rules_version TEXT NOT NULL CHECK (length(rules_version) BETWEEN 1 AND 64),
+  entry_fee INTEGER NOT NULL CHECK (entry_fee > 0),
+  paid_entries INTEGER NOT NULL CHECK (paid_entries IN (2, 4)),
+  site_commission_bps INTEGER NOT NULL CHECK (site_commission_bps >= 0 AND site_commission_bps < 10000),
+  pot INTEGER NOT NULL CHECK (pot > 0),
+  prize_amount INTEGER NOT NULL CHECK (prize_amount > 0),
+  site_commission INTEGER NOT NULL CHECK (site_commission >= 0),
+  state TEXT NOT NULL CHECK (state IN ('collected', 'paid', 'refunded')),
+  collected_at_ms INTEGER NOT NULL CHECK (collected_at_ms >= 0),
+  settled_at_ms INTEGER NULL CHECK (settled_at_ms IS NULL OR settled_at_ms >= 0),
+  CHECK ((state = 'collected') = (settled_at_ms IS NULL)),
+  CHECK (pot = entry_fee * paid_entries AND prize_amount + site_commission = pot)
+);
+
+CREATE TABLE IF NOT EXISTS domino_match_economy_ledger (
+  ledger_id TEXT PRIMARY KEY CHECK (length(ledger_id) BETWEEN 1 AND 128),
+  match_id TEXT NOT NULL REFERENCES domino_match_financial_terms(match_id),
+  profile_id TEXT NOT NULL CHECK (length(profile_id) BETWEEN 1 AND 128),
+  entry_type TEXT NOT NULL CHECK (entry_type IN ('domino_stake_debit', 'domino_winner_payout', 'domino_stake_refund')),
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  balance_after INTEGER NOT NULL CHECK (balance_after >= 0),
+  created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
+  deleted_profile_id_snapshot TEXT NULL CHECK (deleted_profile_id_snapshot IS NULL OR length(deleted_profile_id_snapshot) BETWEEN 1 AND 128),
+  UNIQUE (match_id, profile_id, entry_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_domino_ledger_profile ON domino_match_economy_ledger(profile_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_domino_ledger_one_payout
+  ON domino_match_economy_ledger(match_id) WHERE entry_type = 'domino_winner_payout';
+
+CREATE TRIGGER IF NOT EXISTS trg_domino_terms_state_machine
+BEFORE UPDATE ON domino_match_financial_terms
+WHEN NEW.match_id IS NOT OLD.match_id OR NEW.rules_version IS NOT OLD.rules_version OR NEW.entry_fee IS NOT OLD.entry_fee OR NEW.paid_entries IS NOT OLD.paid_entries
+  OR NEW.site_commission_bps IS NOT OLD.site_commission_bps OR NEW.pot IS NOT OLD.pot OR NEW.prize_amount IS NOT OLD.prize_amount OR NEW.site_commission IS NOT OLD.site_commission
+  OR NEW.collected_at_ms IS NOT OLD.collected_at_ms OR OLD.state <> 'collected' OR NEW.state NOT IN ('paid', 'refunded') OR NEW.settled_at_ms IS NULL
+BEGIN
+  SELECT RAISE(ABORT, 'domino: the financial terms are fixed at the start; only collected -> paid | refunded is allowed, once');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domino_terms_no_delete
+BEFORE DELETE ON domino_match_financial_terms
+BEGIN
+  SELECT RAISE(ABORT, 'domino: financial evidence is never deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domino_ledger_no_delete
+BEFORE DELETE ON domino_match_economy_ledger
+BEGIN
+  SELECT RAISE(ABORT, 'domino: financial evidence is never deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domino_ledger_insert_rules
+BEFORE INSERT ON domino_match_economy_ledger
+WHEN NEW.deleted_profile_id_snapshot IS NOT NULL
+  OR (SELECT state FROM domino_match_financial_terms WHERE match_id = NEW.match_id) IS NOT 'collected'
+  OR (NEW.entry_type = 'domino_stake_debit' AND (
+        NEW.amount IS NOT (SELECT entry_fee FROM domino_match_financial_terms WHERE match_id = NEW.match_id)
+        OR (SELECT COUNT(*) FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND entry_type = 'domino_stake_debit') >= (SELECT paid_entries FROM domino_match_financial_terms WHERE match_id = NEW.match_id)
+        OR EXISTS (SELECT 1 FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND entry_type <> 'domino_stake_debit')))
+  OR (NEW.entry_type = 'domino_winner_payout' AND (
+        NEW.amount IS NOT (SELECT prize_amount FROM domino_match_financial_terms WHERE match_id = NEW.match_id)
+        OR NOT EXISTS (SELECT 1 FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND profile_id = NEW.profile_id AND entry_type = 'domino_stake_debit')
+        OR EXISTS (SELECT 1 FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND entry_type = 'domino_stake_refund')))
+  OR (NEW.entry_type = 'domino_stake_refund' AND (
+        NEW.amount IS NOT (SELECT amount FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND profile_id = NEW.profile_id AND entry_type = 'domino_stake_debit')
+        OR EXISTS (SELECT 1 FROM domino_match_economy_ledger WHERE match_id = NEW.match_id AND entry_type = 'domino_winner_payout')))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: a ledger row violates the financial rules of the match (state, amount, duplicate, payout/refund exclusion)');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_domino_ledger_immutable
+BEFORE UPDATE ON domino_match_economy_ledger
+WHEN NEW.ledger_id IS NOT OLD.ledger_id OR NEW.match_id IS NOT OLD.match_id OR NEW.entry_type IS NOT OLD.entry_type OR NEW.amount IS NOT OLD.amount
+  OR NEW.balance_after IS NOT OLD.balance_after OR NEW.created_at_ms IS NOT OLD.created_at_ms
+  OR ((NEW.profile_id IS NOT OLD.profile_id OR NEW.deleted_profile_id_snapshot IS NOT OLD.deleted_profile_id_snapshot) AND NOT (
+    OLD.deleted_profile_id_snapshot IS NULL AND OLD.profile_id NOT GLOB 'deleted-*'
+    AND NEW.deleted_profile_id_snapshot IS OLD.profile_id AND NEW.profile_id GLOB '${DOMINO_DELETED_ALIAS_GLOB}'
+    AND EXISTS (SELECT 1 FROM domino_match_players ap WHERE ap.match_id = OLD.match_id AND ap.deleted_profile_id_snapshot = OLD.profile_id AND ap.profile_id = NEW.profile_id)
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: a ledger row is immutable (only anonymization of a deleted profile)');
+END;
+`
+
+/** Надграждане на изолирана база от Етап 5 до финансовата схема на Етап 6: само нови обекти (идемпотентно); не е миграция и не се прилага никъде в production. */
+export const DOMINO_STORE_UPGRADE_6_SQL = DOMINO_FINANCE_SCHEMA_SQL
+
 export const DOMINO_STORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS domino_match_snapshots (
   match_id TEXT PRIMARY KEY CHECK (length(match_id) BETWEEN 1 AND 128),
@@ -256,4 +360,4 @@ BEFORE DELETE ON domino_outbox
 BEGIN
   SELECT RAISE(ABORT, 'domino: financial evidence is never deleted');
 END;
-`
+${DOMINO_FINANCE_SCHEMA_SQL}`

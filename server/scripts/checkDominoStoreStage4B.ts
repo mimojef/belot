@@ -1664,7 +1664,7 @@ const stripComments = (source: string): string => source.replace(/\/\*[\s\S]*?\*
 await check('[19] изолация: store-ът ползва само двигателя, snapshot модула и общите SQLite защити; не е свързан с runtime и сървъра; без production миграция; документацията', () => {
   const storeDir = resolve(__dirname, '../src/games/domino/store')
   eq(readdirSync(storeDir).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
-  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
+  eq(readdirSync(resolve(__dirname, '../src/games/domino')).sort(), ['engine', 'finance', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   const allowed = new Set(['../engine/index.js', '../persistence/index.js', '../../../db/sqliteTransactionGuard.js', '../../../db/sqliteBusyTimeout.js', '../../../diagnostics/sqliteErrorDiagnostics.js', 'node:crypto', 'node:perf_hooks', 'node:sqlite', 'node:util'])
   for (const file of readdirSync(storeDir)) {
     const source = readFileSync(join(storeDir, file), 'utf8')
@@ -1691,6 +1691,8 @@ await check('[19] изолация: store-ът ползва само двига�
     if (relative.startsWith('games/domino/recovery/')) continue
     // Етап 4Д: контролираното спиране ползва само типа на `markStopped` (структурно) — също допустим потребител; runtime не ползва store-а.
     if (relative.startsWith('games/domino/shutdown/')) continue
+    // Етап 6: финансовият слой (`finance/`) ползва само типовете на store-а (ефекти в неговата транзакция, четене на outbox през порт) и чете таблиците на Домино само за сверяване (само четене).
+    if (relative.startsWith('games/domino/finance/')) continue
     // Етап 5Д: модулът на мачовете и оркестраторът (integration/) са единствените потребители на store-а извън Етап 4 — те свързват лобито с runtime, възстановяването и спирането.
     if (relative === 'games/domino/integration/dominoMatchModule.ts' || relative === 'games/domino/integration/dominoMatchOrchestrator.ts' || relative === 'games/domino/integration/dominoMatchChannel.ts' || relative === 'games/domino/integration/dominoProfileDeletion.ts') continue
     ok(!/domino\/store|\.\.\/store\/|dominoMatchStore|domino_match_snapshots/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the domino store`)

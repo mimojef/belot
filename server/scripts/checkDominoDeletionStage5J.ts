@@ -23,7 +23,7 @@ import {
   findDominoActiveMatchInSharedDatabase, replaceExactIdentity, type DominoDeletionDatabase, type DominoDeletionEvidence,
 } from '../src/games/domino/integration/dominoProfileDeletion.js'
 import { createDominoMatchStoreForDatabase } from '../src/games/domino/store/dominoMatchStore.js'
-import { DOMINO_STORE_SCHEMA_SQL, DOMINO_STORE_UPGRADE_5J_SQL } from '../src/games/domino/store/dominoStoreSchema.js'
+import { DOMINO_STORE_SCHEMA_SQL, DOMINO_STORE_UPGRADE_5J_SQL, DOMINO_STORE_UPGRADE_6_SQL } from '../src/games/domino/store/dominoStoreSchema.js'
 import { createDominoHistoryFixture, type DominoHistoryFixture } from './dominoHistoryFixture.js'
 import { createIsolatedDominoTestDb, type DominoTestDb } from './dominoTestDb.js'
 
@@ -159,6 +159,7 @@ await check('[1] схема: колона-снимка, индекс по про
     // Надграждане (върху изолирано копие; НЕ е миграция).
     oldConnection.exec('BEGIN IMMEDIATE;')
     oldConnection.exec(DOMINO_STORE_UPGRADE_5J_SQL)
+    oldConnection.exec(DOMINO_STORE_UPGRADE_6_SQL) // Етап 6: финансовите таблици и тригери (добавя само нови обекти; идемпотентно)
     oldConnection.exec('COMMIT;')
     const upgradedSchema = (c: DatabaseSync): Record<string, string> => Object.fromEntries((c.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'index') AND name LIKE '%domino%' ORDER BY name").all() as Array<{ type: string; name: string; sql: string | null }>).map((row) => [`${row.type}:${row.name}`, (row.sql ?? '').replace(/\s+/g, ' ').trim()]))
     eq(upgradedSchema(oldConnection), upgradedSchema(connection), 'the upgraded triggers and indexes are identical to the fresh schema')

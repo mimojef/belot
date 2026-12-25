@@ -164,6 +164,9 @@ export function anonymizeDominoProfileHistory(database: DominoDeletionDatabase, 
   const updateOutbox = database.prepare('UPDATE domino_outbox SET payload_json = ?1 WHERE outbox_id = ?2')
   const selectResidualResult = database.prepare('SELECT 1 AS x FROM domino_match_results WHERE match_id = ?1 AND winner_profile_id = ?2')
   const selectResidualTable = database.prepare('SELECT 1 AS x FROM domino_match_tables WHERE match_id = ?1 AND creator_profile_id = ?2')
+  // Етап 6: финансовият ledger на Домино (ако схемата го има) носи собствена колона-снимка; редът му се анонимизира със същия заместител (сумите и редът остават).
+  const hasLedger = (database.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'domino_match_economy_ledger'").get() as { n: number }).n === 1
+  const updateLedger = hasLedger ? database.prepare('UPDATE domino_match_economy_ledger SET profile_id = ?1, deleted_profile_id_snapshot = ?2 WHERE match_id = ?3 AND profile_id = ?2') : null
 
   // Фаза 1 — само проверка на ВСИЧКИ мачове (нищо не се пише, докато някой мач не позволява анонимизация): активното участие има предимство пред недоставеното събитие.
   const plans: Array<{ matchId: string; snapshotJson: string; outbox: Array<{ outbox_id: number; payload_json: string; delivered_at_ms: number | null }> }> = []
@@ -189,6 +192,7 @@ export function anonymizeDominoProfileHistory(database: DominoDeletionDatabase, 
     // 2. резултат и маса (само ако са на профила — точно заместителят на същия участник);
     updateResult.run(alias, matchId, profileId)
     updateTable.run(alias, matchId, profileId)
+    updateLedger?.run(alias, profileId, matchId)
     // 3. snapshot: стойности и ключове; контролната сума се преизчислява върху новия точен текст;
     const parsed = JSON.parse(snapshotJson) as unknown
     if (containsExactIdentity(parsed, profileId)) {
@@ -210,5 +214,6 @@ export function anonymizeDominoProfileHistory(database: DominoDeletionDatabase, 
   }
   // Последна защита: нито един ред на участниците не сочи към оригинала (индексирано четене).
   if ((database.prepare('SELECT COUNT(*) AS n FROM domino_match_players WHERE profile_id = ?1').get(profileId) as { n: number }).n !== 0) throw new Error('profile_deletion_domino_residual_id')
+  if (hasLedger && (database.prepare('SELECT COUNT(*) AS n FROM domino_match_economy_ledger WHERE profile_id = ?1').get(profileId) as { n: number }).n !== 0) throw new Error('profile_deletion_domino_residual_id')
   return { matches: participations.length, outboxEvents }
 }

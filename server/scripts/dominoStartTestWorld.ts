@@ -10,6 +10,10 @@ import { createDominoCommitmentFinder, type DominoCommitmentFinder } from '../sr
 import { createDominoCrossGameFinder } from '../src/games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby, type DominoLobby } from '../src/games/domino/integration/dominoLobby.js'
 import { createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { createDominoFinancePort, type DominoFinanceDiagnostic } from '../src/games/domino/finance/dominoFinanceEffects.js'
+import { reconcileDominoFinance } from '../src/games/domino/finance/dominoFinanceReconcile.js'
+import type { DominoOutboxHandler } from '../src/games/domino/finance/dominoOutboxProcessor.js'
+import { evaluatePrivateRoomStakeEligibility } from '../src/economy/privateRoomStakeEligibility.js'
 import { createDominoMatchModule, type DominoMatchModule, type DominoMatchModuleDeps } from '../src/games/domino/integration/dominoMatchModule.js'
 import { createDominoTableCommunication, type DominoTableCommunication, type DominoVoiceHooks } from '../src/games/domino/integration/dominoTableCommunication.js'
 import { createDominoRecoveryWithDependencies } from '../src/games/domino/recovery/dominoRecovery.js'
@@ -17,6 +21,7 @@ import { createDominoRuntimeWithDependencies } from '../src/games/domino/runtime
 import { createDominoShutdownWithDependencies } from '../src/games/domino/shutdown/dominoShutdown.js'
 import { createDominoMatchStoreForDatabase, type DominoMatchStore } from '../src/games/domino/store/dominoMatchStore.js'
 import type { DominoStoreEffect } from '../src/games/domino/store/index.js'
+import type { DominoStartClaim } from '../src/games/domino/tables/dominoWaitingRoomsStore.js'
 import { checkDominoCrossGame, createDominoWaitingRoomsStore, type DominoParticipationInput, type DominoParticipationVerdict } from '../src/games/domino/tables/index.js'
 import { createIsolatedDominoTestDb, type DominoTestDb } from './dominoTestDb.js'
 import { FaultDb } from './dominoTestFaultDb.js'
@@ -98,6 +103,8 @@ export class Ports {
   /** Профил → решение; липсва → `{ ok: true }`. 'throw' — портът хвърля. */
   readonly verdicts = new Map<string, DominoParticipationVerdict | 'throw'>()
   readonly denied = new Set<string>()
+  /** Етап 6: профили, чиято проверка на баланс/ниво в порта се пропуска (старо решение: балансът се е променил след проверката) — ефектът на удръжката е последната защита. */
+  readonly skipFinanceCheck = new Set<string>()
   /** Профили без роля в Домино (отказ „няма достъп“ в канала). */
   readonly noRole = new Set<string>()
   /** Профили, чиято проверка за собствен активен мач се пропуска (състезание между проверката и старта). */
@@ -124,6 +131,8 @@ export type StartWorldOptions = {
   seed?: number
   /** Тестови финансов ефект на старта и на края (запис в `test_ledger` в САМАТА транзакция). */
   ledger?: boolean
+  /** Етап 6: РЕАЛНИТЕ финансови ефекти (портфейли `profile_wallets`, каталог `match_rooms`, ledger на Домино) + потребител на outbox върху изолираната база. */
+  finance?: boolean
   /** Пускане на модула без `start()` (за проверки на готовността). */
   limits?: Partial<DominoMatchModuleDeps['limits'] & object>
 }
@@ -141,6 +150,11 @@ export type Proc = {
   frames: Map<string, Frame[]>
   errors: unknown[]
   failures: string[]
+  /** Етап 6: отказаните финансови ефекти (код + мач) и неизпълнените терминални събития. */
+  refusals: DominoFinanceDiagnostic[]
+  /** Всички претенции за старт, подадени към модула (за повторени известия). */
+  claims: DominoStartClaim[]
+  unsettled: Array<{ outboxId: number; codes: readonly string[] }>
   conns: Map<string, { profileId: string; status: string }>
   state: { open: boolean }
   stopped: boolean
@@ -156,6 +170,42 @@ export function createStartWorld(options: StartWorldOptions = {}) {
   if (options.ledger === true) {
     peek.exec('CREATE TABLE IF NOT EXISTS test_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, match_id TEXT NOT NULL, kind TEXT NOT NULL, profile_id TEXT NOT NULL, amount INTEGER NOT NULL)')
   }
+  // Етап 6: минимален образ на общите таблици (профилните портфейли и каталогът на входовете) — както в production, без външни ключове.
+  if (options.finance === true) {
+    peek.exec(`
+      CREATE TABLE IF NOT EXISTS profile_wallets (profile_id TEXT PRIMARY KEY, yellow_coins_balance INTEGER NOT NULL DEFAULT 0 CHECK (yellow_coins_balance >= 0), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE IF NOT EXISTS match_rooms (stake_amount INTEGER PRIMARY KEY, min_level INTEGER NOT NULL DEFAULT 1, prize_amount INTEGER NOT NULL, is_enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, site_commission_bps INTEGER NULL DEFAULT NULL);
+      INSERT OR IGNORE INTO match_rooms (stake_amount, min_level, prize_amount, is_enabled, site_commission_bps) VALUES (5000, 1, 8000, 1, NULL), (8000, 3, 12000, 1, 3000), (10000, 1, 15000, 0, 2000), (20000, 1, 30000, 1, 99999);
+    `)
+  }
+  /** Нивата на играчите за проверката на допустимостта (липсва → ниво 1). */
+  const levels = new Map<string, number>()
+  const balanceOfProfile = (profileId: string): number => {
+    const row = peek.prepare('SELECT yellow_coins_balance AS b FROM profile_wallets WHERE profile_id = ?').get(profileId) as { b: number } | undefined
+    return row?.b ?? 0
+  }
+  /** Истинската обща проверка на допустимостта (каталог → ниво → баланс) върху изолираните таблици. */
+  const financeEligibility = (input: DominoParticipationInput): DominoParticipationVerdict => {
+    const verdict = evaluatePrivateRoomStakeEligibility({
+      getRoom: (stake) => {
+        const row = peek.prepare('SELECT stake_amount, min_level, is_enabled FROM match_rooms WHERE stake_amount = ?').get(stake) as { stake_amount: number; min_level: number; is_enabled: number } | undefined
+        return row === undefined ? null : { stakeAmount: row.stake_amount, minLevel: row.min_level, isEnabled: row.is_enabled === 1 }
+      },
+      hasEnoughBalance: (profileId, stake) => balanceOfProfile(profileId) >= stake,
+    }, input.profileId, levels.get(input.profileId) ?? 1, input.entryFee)
+    return verdict.ok ? { ok: true } : ({ ok: false, code: verdict.code, message: verdict.message } as unknown as DominoParticipationVerdict)
+  }
+  /** Допълнителен обработчик на outbox (тест на „не маркирай неизпълнено като доставено“): 'done' | 'retry' | 'throw'. */
+  const outboxExtra = { mode: 'done' as 'done' | 'retry' | 'throw', calls: 0 }
+  const extraHandler: DominoOutboxHandler = {
+    name: 'test-extra',
+    handle: () => {
+      outboxExtra.calls += 1
+      if (outboxExtra.mode === 'throw') throw new Error('the outbox handler failed')
+      return outboxExtra.mode
+    },
+  }
+  const financePort = options.finance === true ? createDominoFinancePort({ onRefused: (diagnostic) => { proc.refusals.push(diagnostic) } }) : null
   let tick = 1_800_000_000_000
   let idSeq = 0
   let processNo = 0
@@ -205,7 +255,9 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     const participation = (input: DominoParticipationInput): DominoParticipationVerdict => {
       // `skipOwnMatchCheck`: симулира състезание — проверката е минала точно преди мачът на профила да започне по друг път.
       const own = ports.skipOwnMatchCheck.has(input.profileId) ? ({ ok: true } as const) : checkDominoCrossGame(ownMatchFinder, input.profileId)
-      return own.ok ? ports.check(input) : own
+      if (!own.ok) return own
+      const injected = ports.check(input)
+      return injected.ok && options.finance === true && input.entryFee > 0 && !ports.skipFinanceCheck.has(input.profileId) ? financeEligibility(input) : injected
     }
     const comm = createDominoTableCommunication({
       ...(options.voice === false ? {} : { voice: voice.hooks() }),
@@ -234,7 +286,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       isFeatureEnabled: () => true,
       // Общият попъп „Вече участвате в друга игра“ (с местоположение) — записва се като кадър към връзката.
       sendCrossGameBlocked: (connectionId, location) => { const list = frames.get(connectionId) ?? []; list.push({ type: 'cross_game_commitment_blocked', location }); frames.set(connectionId, list); return true },
-      onStartClaimed: (claim) => module.onStartClaimed(claim),
+      onStartClaimed: (claim) => { proc.claims.push(claim); module.onStartClaimed(claim) },
       onError,
     })
     module = createDominoMatchModule({
@@ -260,6 +312,13 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       scheduler: { setTimer: (callback, delayMs) => scheduler.setTimer(callback, delayMs), clearTimer: (handle) => scheduler.clearTimer(handle as never) },
       onError,
       ...(options.ledger === true ? { startEffects, finishEffects, recoveryEffectsForFinish: () => [(transaction) => { transaction.run("INSERT INTO test_ledger (match_id, kind, profile_id, amount) VALUES ('recovered', 'payout', 'winner', 1)") }] as readonly DominoStoreEffect[] } : {}),
+      ...(financePort === null ? {} : {
+        startEffects: financePort.startEffects,
+        finishEffects: financePort.finishEffects,
+        recoveryEffectsForCancel: financePort.recoveryEffectsForCancel,
+        recoveryEffectsForFinish: financePort.recoveryEffectsForFinish,
+        outbox: { now: () => clock.value, handlers: [extraHandler], onUnsettled: (event, codes) => { proc.unsettled.push({ outboxId: event.outboxId, codes }) } },
+      }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
       createRuntime: (runtimeOptions) => createDominoRuntimeWithDependencies({ clock, scheduler, random: seeded(seed), seedSource: seeded(seed + 1), seatRandom: seeded(seed + 2) }, runtimeOptions),
       createRecovery: (dependencies, recoveryOptions) => createDominoRecoveryWithDependencies({ ...dependencies, scheduler, workClock: () => 0 }, recoveryOptions),
@@ -282,7 +341,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       isFeatureEnabled: () => !ports.flagOff,
       onError,
     })
-    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, conns, state, stopped: false }
+    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, refusals: [], claims: [], unsettled: [], conns, state, stopped: false }
   }
 
   let proc = startProcess()
@@ -291,6 +350,24 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     db, clock, voice, ports, peek, effects,
     get proc(): Proc { return proc },
     ledgerRows,
+    // ── Етап 6: финанси върху изолираните общи таблици ──
+    levels,
+    outboxExtra,
+    /** Задава баланса (портфейлът се създава при нужда). */
+    setBalance(i: number, amount: number): void { peek.prepare('INSERT INTO profile_wallets (profile_id, yellow_coins_balance) VALUES (?, ?) ON CONFLICT(profile_id) DO UPDATE SET yellow_coins_balance = excluded.yellow_coins_balance').run(P(i), amount) },
+    balance: (i: number): number => balanceOfProfile(P(i)),
+    balanceOfProfile,
+    /** Редовете на ledger-а на Домино (по ред на вписване). */
+    dominoLedger: (matchId?: string): Array<{ match_id: string; profile_id: string; entry_type: string; amount: number; balance_after: number; deleted_profile_id_snapshot: string | null }> =>
+      (matchId === undefined
+        ? peek.prepare('SELECT match_id, profile_id, entry_type, amount, balance_after, deleted_profile_id_snapshot FROM domino_match_economy_ledger ORDER BY rowid').all()
+        : peek.prepare('SELECT match_id, profile_id, entry_type, amount, balance_after, deleted_profile_id_snapshot FROM domino_match_economy_ledger WHERE match_id = ? ORDER BY rowid').all(matchId)) as never,
+    dominoTerms: (matchId: string): Record<string, unknown> | null => (peek.prepare('SELECT * FROM domino_match_financial_terms WHERE match_id = ?').get(matchId) as Record<string, unknown> | undefined) ?? null,
+    reconcile: (matchId?: string) => reconcileDominoFinance(peek as never, matchId === undefined ? {} : { matchId }),
+    outboxRows: (): Array<{ outbox_id: number; match_id: string; event_type: string; delivered_at_ms: number | null }> =>
+      peek.prepare('SELECT outbox_id, match_id, event_type, delivered_at_ms FROM domino_outbox ORDER BY outbox_id').all() as never,
+    /** Сумата на всички портфейли (за запазване на парите: удръжки = награди + комисиона). */
+    totalWallets: (): number => (peek.prepare('SELECT COALESCE(SUM(yellow_coins_balance), 0) AS s FROM profile_wallets').get() as { s: number }).s,
     /** Движи времето (изпълнява всички таймери по пътя). */
     pump(ms = 0): void { proc.scheduler.advanceBy(ms) },
     /** Състояние на готовността. */

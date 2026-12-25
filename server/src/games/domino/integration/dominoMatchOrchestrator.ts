@@ -276,10 +276,21 @@ export function createDominoMatchOrchestrator(deps: DominoMatchOrchestratorDeps)
       case 'runtime-stopped':
         abortClaim(state, { notify: true, retry: false })
         return
+      case 'start-refused': {
+        // Етап 6: ефектът на удръжката отказа (недостатъчен баланс в самия момент на удръжката, изключено/невалидно ниво в каталога): нищо не е записано, никой не е удържан
+        // (цялата транзакция е върната). Новата проверка на всеки участник освобождава този, който вече не е допустим (баланс/ниво); масата остава да чака.
+        const release: Array<{ profileId: string; cause: DominoReleaseCause }> = []
+        for (const profileId of state.claim.profileIds) {
+          const verdict = precheck(profileId, state.claim.entryFee)
+          if (verdict.kind === 'release') release.push({ profileId, cause: verdict.cause })
+        }
+        abortClaim(state, { notify: true, retry: false, release })
+        return
+      }
       default:
         // Всички останали откази са ДОКАЗАНО незаписани (неясният COMMIT е `unconfirmed`). Преходните се повтарят; детерминираните (отказан ефект, невалидна заявка, заета маса) — не.
         // `start-refused` (отказан ефект на старта, напр. недостатъчен баланс в бъдещия порт) е очакван бизнес изход, не грешка; всичко останало непреходно е неочаквано и се докладва.
-        if (!TRANSIENT_REJECTIONS.has(reason) && reason !== 'start-refused') report(new Error(`domino start: rejected (${reason})`))
+        if (!TRANSIENT_REJECTIONS.has(reason)) report(new Error(`domino start: rejected (${reason})`))
         // Бюджетът на трайните записи на цикъла е изчерпан (много старта в един цикъл): нищо не е записано, а бюджетът се подновява със следващия цикъл — повторение веднага, не след секунда.
         abortClaim(state, { notify: reason !== 'overloaded', retry: TRANSIENT_REJECTIONS.has(reason), ...(reason === 'overloaded' ? { retryDelayMs: OVERLOADED_RETRY_MS } : {}) })
     }
