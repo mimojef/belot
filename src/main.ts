@@ -150,6 +150,7 @@ import { createPwaReloadController, type PwaReloadVia } from './app/network/reco
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createDominoReconnect, type DominoReconnect } from './app/network/reconnect/dominoReconnect'
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
+import { sharedServerClock } from './app/network/serverClock'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
 import { createLobbyConnectionBar } from './app/network/reconnect/lobbyConnectionBar'
@@ -8399,7 +8400,10 @@ lobby = createLobbyFlowController({
   onLudoCommunicationRendered: (input) => syncLudoCommunication(input),
   // Етап 7А: текстовият чат и гласът на „Домино“ — чакалнята, след всяко рендериране; гласовият контекст следва авторитетните събития.
   onDominoCommunicationRendered: (input) => syncDominoCommunication(input),
-  onDominoRoomEvent: (event) => { try { trackDominoVoice(event) } catch { /* гласът никога не прекъсва лобито */ } },
+  onDominoRoomEvent: (event) => {
+    try { trackDominoVoice(event) } catch { /* гласът никога не прекъсва лобито */ }
+    try { rememberDominoProfiles(event) } catch { /* имената са само за показване */ }
+  },
   onLudoGameRendered: () => syncLudoGameVoiceButton(),
   // Играта на „Човече“ се отваря асинхронно (lazy модули) — известието за маси
   // следва отварянето/затварянето ѝ веднага, без да чака следващо съобщение.
@@ -9329,11 +9333,67 @@ dominoRecoveryRef = createDominoReconnect({
     client.requestDominoMatchState(matchId ?? undefined)
     return true
   },
+  // Игровото поле (Етап 7Б): защитеното състояние, известието за активен мач, изходът на команда и непоказаните резултати. Екранът се зарежда динамично (само при мач) и получава съобщенията по ред.
+  onState: (message) => { void withDominoMatchScreen((screen) => screen.applyState(message)) },
+  onActiveMatch: (message) => { void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)) },
+  onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
+  onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
 })
 netRecovery.adapters.register(dominoRecoveryRef.adapter)
 /** Етап 5Е: активен мач на Домино при ефективен `dominoCtx` (следен от известието за активен мач и от защитеното състояние). */
 function isDominoRecoveryContext(): boolean {
   return dominoRecoveryRef?.isContextActive() === true
+}
+
+// ── Домино: игрово поле (Етап 7Б) ──
+/** Известните имена/аватари на участниците (от чакалнята и от профилите) — за таблото и местата. */
+const dominoKnownProfiles = new Map<string, { displayName: string; avatarUrl: string | null }>()
+let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
+let dominoMatchScreenLoading: Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> | null = null
+let dominoMatchScreenQueue: Promise<void> = Promise.resolve()
+
+async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {
+  if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
+  dominoMatchScreenLoading ??= import('./app/games/domino/board/createDominoMatchScreen').then(({ createDominoMatchScreen }) => {
+    const localProfileId = currentAuthSession?.profile.profileId ?? ''
+    const screen = createDominoMatchScreen({
+      localProfileId,
+      getServerNow: () => sharedServerClock.getServerNow(),
+      knownProfiles: () => {
+        const self = currentAuthSession
+        if (self?.profile.profileId) dominoKnownProfiles.set(self.profile.profileId, { displayName: self.profile.displayName, avatarUrl: self.profile.avatarUrl ?? null })
+        return dominoKnownProfiles
+      },
+      loadProfile: async (profileId) => {
+        const result = await loadProfileById(profileId)
+        return result.ok ? { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null } : null
+      },
+      sendCommand: (matchId, command, requestId) => {
+        if (!client.isConnected()) return false
+        client.submitDominoCommand(matchId, command, requestId)
+        return true
+      },
+      requestState: (matchId) => { if (client.isConnected()) client.requestDominoMatchState(matchId) },
+      acknowledgeResult: (matchId) => { if (client.isConnected()) client.acknowledgeDominoResult(matchId) },
+      onWalletRefresh: () => refreshAuthSessionInBackground(),
+      onClose: (reason) => {
+        refreshAuthSessionInBackground()
+        // След края/напускането — обратно в лобито на Домино (списъкът се опреснява от сървъра).
+        if (reason !== 'closed') lobby.navigateToDominoLobby()
+      },
+    })
+    dominoMatchScreenRef = screen
+    return screen
+  })
+  return dominoMatchScreenLoading
+}
+
+/** Подава съобщение на екрана по ред (динамичното зареждане не размества съобщенията). Грешка в екрана никога не спира останалото приложение. */
+function withDominoMatchScreen(action: (screen: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen) => void): Promise<void> {
+  dominoMatchScreenQueue = dominoMatchScreenQueue.then(async () => {
+    try { action(await loadDominoMatchScreen()) } catch (error) { console.error('[domino-board] failed', error instanceof Error ? error.message : String(error)) }
+  })
+  return dominoMatchScreenQueue
 }
 
 /**
@@ -9844,6 +9904,8 @@ function navigateToCrossGameCommitment(location: CrossGameCommitmentLocation): v
     // Етап 7А: чакаща маса → лобито на Домино (същата маса се възстановява по профил; нова не се създава). Започнал мач: игровото поле още не е изградено (следващ етап) —
     // мрежовият слой вече следи мача (domino_active_match / domino_match_state), затова тук няма какво да се отвори.
     if (location.kind === 'waiting_room') lobby.navigateToDominoLobby()
+    // Етап 7Б: активен мач → игровото поле (състоянието се иска наново; затворен мач се отваря пак).
+    else void withDominoMatchScreen((screen) => screen.reopen(location.matchId))
     return
   }
   if (location.gameType === 'svara') {
@@ -12868,6 +12930,12 @@ function syncDominoCommunication(input: DominoLobbyCommunicationInput): void {
     isVoiceContextSyncQueued = true
     queueMicrotask(syncVoiceContext)
   }
+}
+
+/** Етап 7Б: имената и аватарите на участниците от чакалнята — игровото поле ги ползва веднага (без заявка); непознатите се зареждат по профил. */
+function rememberDominoProfiles(event: DominoLobbyEvent): void {
+  const rooms = event.kind === 'room' ? [event.room] : event.kind === 'list' ? event.rooms : []
+  for (const room of rooms) for (const player of room.players) dominoKnownProfiles.set(player.profileId, { displayName: player.displayName, avatarUrl: player.avatarUrl })
 }
 
 /** Етап 7А: гласовата маса на „Домино“ от авторитетните събития на лобито (от createLobbyFlowController). Само следене; нищо не се изпраща. */

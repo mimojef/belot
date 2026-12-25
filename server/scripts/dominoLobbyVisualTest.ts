@@ -43,6 +43,7 @@ const USERS: readonly TestUser[] = [
   { key: 'beta', email: 'domino-beta@example.test', displayName: 'Beta', role: 'admin', vip: true, balance: 100_000, note: 'достъп до Домино, VIP' },
   { key: 'gama', email: 'domino-gama@example.test', displayName: 'Gama', role: 'admin', vip: false, balance: 100_000, note: 'достъп до Домино, без VIP (заключен ред „Гласов чат“)' },
   { key: 'delta', email: 'domino-delta@example.test', displayName: 'Delta', role: 'admin', vip: false, balance: 1_000, note: 'достъп до Домино, МАЛЪК баланс (1 000) — „Недостатъчен баланс“' },
+  { key: 'epsilon', email: 'domino-epsilon@example.test', displayName: 'Epsilon', role: 'admin', vip: false, balance: 100_000, note: 'достъп до Домино, пълен баланс (четвърти играч за маса от 4)' },
   { key: 'plain', email: 'domino-plain@example.test', displayName: 'Plain', role: 'user', vip: false, balance: 100_000, note: 'обикновен профил — картата „Домино“ НЕ се вижда' },
 ]
 

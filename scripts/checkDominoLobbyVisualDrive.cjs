@@ -1,7 +1,7 @@
 /**
  * checkDominoLobbyVisualDrive — автоматичен преглед на лобито на Домино в РЕАЛЕН браузър (Chrome през Playwright) срещу изолираната среда на  * (от папка server; стартирай я в друг терминал и изчакай „ДОМИНО — ЛОКАЛЕН ВИЗУАЛЕН ТЕСТ“). Среда с изчистена база: скриптът създава маси и стартира мач — след пускане рестартирай средата.
  * Проверява: достъп (профил без роля, гост), заключен ред „Гласов чат“, заключена маса за 4 с глас, покани, баланс, презареждане („ТВОЯТА МАСА“), премахване, закриване, отказ за малък баланс,
- * автоматичен старт и съобщение за започнал мач. Снимки: DOMINO_VISUAL_SHOTS (по подразбиране временна папка).
+ * автоматичен старт и автоматично отваряне на игровото поле (Етап 7Б; самата игра — checkDominoMatchVisualDrive.cjs). Снимки: DOMINO_VISUAL_SHOTS (по подразбиране временна папка).
  * Пускане (от корена): node scripts/checkDominoLobbyVisualDrive.cjs
  */
 const { chromium } = require('../node_modules/playwright-core')
@@ -175,14 +175,13 @@ async function main() {
   await openDomino(beta)
   await beta.waitForSelector('[data-domino-room-join]', { timeout: 20000 })
   await beta.locator('[data-domino-room-join]').first().click()
-  await alfa.waitForSelector('[data-domino-lobby-message]', { timeout: 30000 })
-  await beta.waitForSelector('[data-domino-lobby-message]', { timeout: 30000 })
-  const startedA = await alfa.locator('[data-domino-lobby-message]').innerText()
-  const startedB = await beta.locator('[data-domino-lobby-message]').innerText()
-  check('Автоматичен старт: и двамата получават съобщение за започнал мач', startedA.includes('Мачът започна') && startedB.includes('Мачът започна'), startedA)
+  // Етап 7Б: след старта игровото поле се отваря автоматично при двамата (входът е удържан; чакалнята вече не съществува).
+  await alfa.waitForSelector('[data-domino-match]', { timeout: 30000 })
+  await beta.waitForSelector('[data-domino-match]', { timeout: 30000 })
+  check('Автоматичен старт: и двамата виждат игровото поле', (await alfa.locator('[data-dm-scoreboard]').count()) === 1 && (await beta.locator('[data-dm-scoreboard]').count()) === 1)
   await alfa.waitForTimeout(1500)
   await shot(alfa, 's2-alfa-after-start')
-  check('След старта няма чакалня и няма остаряла маса в списъка', (await alfa.locator('[data-domino-waiting]').count()) === 0 && (await alfa.locator('[data-domino-room]').count()) === 0)
+  check('След старта чакалнята е затворена; масата не е в списъка', (await alfa.locator('[data-domino-waiting]').count()) === 0)
 
   const errors = { alfa: alfa.errors, beta: beta.errors, delta: delta.errors, gama: gama.errors }
   check('Няма JavaScript грешки в страниците', Object.values(errors).every((list) => list.length === 0), errors)

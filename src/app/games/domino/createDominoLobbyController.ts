@@ -84,7 +84,7 @@ export function describeDominoRoomLeft(reason: DominoRoomLeftReason): { text: st
     case 'closed': return { text: 'Създателят закри масата.', kind: 'warning' }
     case 'expired': return { text: 'Времето за изчакване изтече — масата беше закрита. Входът не е удържан.', kind: 'warning' }
     case 'released': return { text: 'Бяхте освободен от масата — вече не отговаряте на условията (баланс, ниво или участие в друга игра). Входът не е удържан.', kind: 'warning' }
-    case 'started': return { text: 'Мачът започна. Входът е удържан. Игровото поле още не е готово в тази версия — мачът се води от сървъра.', kind: 'info' }
+    case 'started': return { text: 'Мачът започна. Входът е удържан.', kind: 'info' }
     default: return null
   }
 }

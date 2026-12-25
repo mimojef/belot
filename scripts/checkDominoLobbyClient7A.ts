@@ -104,7 +104,7 @@ check('[5] освобождаване от масата и мач без пол�
   }
   assert.equal(describeDominoRoomLeft('left'), null, 'доброволното напускане е без съобщение')
   assert.ok(describeDominoRoomLeft('expired')!.text.includes('Входът не е удържан'))
-  assert.ok(describeDominoRoomLeft('started')!.text.includes('поле'), 'мачът започва, а игровото поле още не е изградено — казва се ясно')
+  assert.ok(describeDominoRoomLeft('started')!.text.includes('започна'), 'мачът започна — игровото поле се отваря от екрана на мача (Етап 7Б)')
 })
 
 check('[6] регистри: известие, покани и общият чат познават „Домино“', () => {

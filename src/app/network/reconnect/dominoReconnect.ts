@@ -10,7 +10,7 @@
 //     който идва от сървъра със следващо `domino_command_result`;
 //   • `server_unavailable` (сървърът още се възстановява) → ограничени повторения на заявката на състояние (неблокиращи); накрая — „нужен е reload“ (изричен избор на потребителя).
 
-import type { DominoActiveMatchMessage, DominoMatchServerMessage, DominoMatchStateMessage } from '../createGameServerClient'
+import type { DominoActiveMatchMessage, DominoCommandResultMessage, DominoMatchServerMessage, DominoMatchStateMessage, DominoResultsMessage } from '../createGameServerClient'
 import type { NetFlagsStore } from '../netFlags'
 import type { AdapterRestoreResult, Handshake, LostInfo, ReconnectAdapter } from './reconnectAdapter'
 
@@ -39,6 +39,9 @@ export type DominoReconnectDeps = {
   /** Екранът на Етап 7: защитеното състояние / известието за връщане (по избор). Грешка не пречи на възстановяването. */
   onState?: (message: DominoMatchStateMessage) => void
   onActiveMatch?: (message: DominoActiveMatchMessage) => void
+  /** Игровото поле (Етап 7Б): изходът на команда и непоказаните резултати (по избор; грешка не пречи на възстановяването). */
+  onCommandResult?: (message: DominoCommandResultMessage) => void
+  onResults?: (message: DominoResultsMessage) => void
   onOutageBegin?: () => void
   onRecovered?: () => void
 }
@@ -154,8 +157,12 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
         const key = message.requestId ?? '*'
         if (message.status === 'pending') pendingCommands.add(key)
         else pendingCommands.delete(key)
+        safe(() => deps.onCommandResult?.(message))
         return
       }
+      case 'domino_results':
+        safe(() => deps.onResults?.(message))
+        return
       default:
         return
     }
