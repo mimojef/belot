@@ -7848,7 +7848,9 @@ function hasProfileActiveGameCommitment(profileId: string): boolean {
     findProfileInGameSession(profileId) !== null ||
     findActiveBelotCommitment(profileId) !== null ||
     findActiveLudoCommitment(profileId) !== null ||
-    svaraLobby.findCommitment(profileId) !== null
+    svaraLobby.findCommitment(profileId) !== null ||
+    // Домино (Етап 5Ж, R4): чакаща маса (паметта на процеса) или активен мач. „Недостъпно“ тук НЕ е „има ангажимент“ — трайният запис се чете и от споделената база (assessPersistedActiveGame), fail-closed.
+    dominoCommitments.find(profileId).status === 'committed'
   )
 }
 
@@ -8716,8 +8718,20 @@ if (isDominoTestFeatureEnabled()) {
     dominoOpenError = error
   }
 }
+// Етап 5Ж: НЕЗАВИСИМ четец на споделената база — втора връзка САМО за четене (`query_only`), за ангажимента по профил, когато собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне).
+// Зарежда се само при включен флаг (изключен флаг → базата не се пипа).
+let openDominoIndependentReader: (() => { prepare: (sql: string) => never; close: () => void }) | undefined
+if (isDominoTestFeatureEnabled()) {
+  const sqliteForDomino = await import('node:sqlite')
+  openDominoIndependentReader = () => {
+    const connection = new sqliteForDomino.DatabaseSync(databaseBootstrap.databaseFilePath)
+    try { connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;') } catch (error) { connection.close(); throw error }
+    return connection as never
+  }
+}
 const dominoMatchModule = createDominoMatchModule({
   enabled: () => isDominoTestFeatureEnabled(),
+  ...(openDominoIndependentReader === undefined ? {} : { openIndependentReader: openDominoIndependentReader }),
   openStore: () => {
     if (dominoOpenedStore === null) throw dominoOpenError ?? new Error('the domino match store is not open')
     return dominoOpenedStore
@@ -8742,7 +8756,6 @@ dominoMatchModuleRef = dominoMatchModule
 // Ангажиментът е по ПРОФИЛ (чакаща маса в паметта + активен мач в трайното хранилище): независимо от браузър, устройство и стара сесия. „Недостъпно“ ≠ „няма“ (fail-closed).
 const dominoCommitments = createDominoCommitmentFinder({
   isFeatureEnabled: () => isDominoTestFeatureEnabled(),
-  canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId),
   getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)?.id ?? null,
   findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId),
 })
@@ -15305,10 +15318,12 @@ async function handleAdminProfileHardDeleteRequest(
         active_tournament_dependency: 409,
         invalid_support_request_message: 400,
         campaign_gift_sender_protected: 409,
+        active_domino_participation: 409,
         forbidden: 403,
       }
       const messageByCode: Record<string, string> = {
         forbidden: 'Само администратор може да трие профили.',
+        active_domino_participation: 'Профилът участва в незавършен мач на Домино (или резултатът му още не е предаден) — изтриването ще е възможно след приключването.',
         not_found: 'Профилът не беше намерен.',
         self: 'Не можеш да изтриеш себе си.',
         invalid_reason: 'Причината е задължителна.',

@@ -1,13 +1,14 @@
-// Домино — ангажимент на профила за общата защита между игрите (Етап 5Е): чакаща маса или активен мач. Чисти функции над портове; без състояние, без часовник, без база.
+// Домино — ангажимент на профила за общата защита между игрите (Етап 5Е, допълнен в 5Ж): чакаща маса или активен мач. Чисти функции над портове; без състояние, без часовник, без база.
 //
 // Правила (D1 на собственика, двупосочно и fail-closed):
 //   • активният мач има приоритет пред чакалнята; мач никога не се анулира заради конфликт — конфликтът само отказва нова маса/сядане/търсене в другите игри (и в самото Домино);
-//   • „липсва ангажимент“ (`free`) е ПО ДОКАЗАН ПЪТ различно от „временно недостъпна информация“ (`unavailable`): недостъпно хранилище отказва, никога не разрешава;
+//   • „липсва ангажимент“ (`free`) е ПО ДОКАЗАН ПЪТ различно от „временно недостъпна информация“ (`unavailable`): недостъпното хранилище отказва, никога не разрешава;
 //   • активният мач се открива по ПРОФИЛ в трайното хранилище (независимо от браузър, устройство, стара сесия и продължителност на прекъсването);
-//   • при изключен флаг няма как профил да е в Домино — `free`, без достъп до базата; при липсваща схема (production без миграция) също няма мачове — `free`, а повреда на хранилището — `unavailable`
+//   • при изключен флаг няма как профил да е в Домино — `free`, без достъп до базата; при липсваща схема (production без миграция) също няма мачове — `free`
 //     (решава се от модула през `findActiveMatchOf`);
-//   • ГРЕШКА В ДОМИНО НЕ БЛОКИРА ДРУГИТЕ ИГРИ: „недостъпно“ важи само за профил с достъп до Домино (флаг + роля) — само той може да има ангажимент; за всички останали повреден модул на Домино е `free`
-//     (иначе недостъпно хранилище би отказало Белот, „Човече“ и „Свара“ на всички потребители).
+//   • ДОСТЪПЪТ НЕ Е УСЛОВИЕ ЗА АНГАЖИМЕНТА (Етап 5Ж, решение на собственика от 25.12.2026): профил, загубил тестовия си достъп до Домино по време на мач, остава обвързан — търсенето е по профил
+//     в трайното хранилище, не по роля; „недостъпно“ отказва за ВСИЧКИ профили. Повредата само на Домино не блокира другите игри, защото модулът отговаря и през втори, независим четец на споделената
+//     база (при fail-stop или повредено отваряне): `unavailable` остава само когато и независимото четене е невъзможно (тогава е недостъпна самата база — за всички игри).
 
 export type DominoCommitmentLocation =
   | { gameType: 'domino'; kind: 'waiting_room'; roomId: string }
@@ -20,8 +21,6 @@ export type DominoCommitmentFinding =
 
 export type DominoCommitmentDeps = {
   isFeatureEnabled: () => boolean
-  /** Може ли профилът изобщо да е в Домино (флаг + роля): само за такъв „недостъпно“ отказва; иначе повредата на Домино не засяга профила. */
-  canProfileAccess: (profileId: string) => boolean
   /** Чакаща маса на профила (в паметта); null — няма. */
   getWaitingRoomId: (profileId: string) => string | null
   /** Активният мач по профил от трайното хранилище; `unavailable` ≠ „няма“. */
@@ -36,19 +35,12 @@ export function createDominoCommitmentFinder(deps: DominoCommitmentDeps) {
     try { return deps.isFeatureEnabled() === true } catch { return false }
   }
 
-  /** „Недостъпно“ е отказ само за профил, който може да е в Домино; за останалите — свободен (грешка в Домино не блокира другите игри). */
-  function unavailableFor(profileId: string): DominoCommitmentFinding {
-    let access = true // при съмнение — fail-closed
-    try { access = deps.canProfileAccess(profileId) === true } catch { access = true }
-    return access ? UNAVAILABLE : FREE
-  }
-
   /** Само активният мач (за проверката на самото Домино при създаване/сядане/старт: седналите в тази чакалня не са „друг“ ангажимент). */
   function findActiveMatch(profileId: string): DominoCommitmentFinding {
     if (!enabled()) return FREE
     let found: ReturnType<DominoCommitmentDeps['findActiveMatchOf']>
-    try { found = deps.findActiveMatchOf(profileId) } catch { return unavailableFor(profileId) }
-    if (found.status !== 'ok') return unavailableFor(profileId)
+    try { found = deps.findActiveMatchOf(profileId) } catch { return UNAVAILABLE }
+    if (found.status !== 'ok') return UNAVAILABLE
     return found.matchId === null ? FREE : { status: 'committed', location: { gameType: 'domino', kind: 'active_match', matchId: found.matchId } }
   }
 
@@ -58,7 +50,7 @@ export function createDominoCommitmentFinder(deps: DominoCommitmentDeps) {
     const active = findActiveMatch(profileId)
     if (active.status === 'committed') return active
     let roomId: string | null = null
-    try { roomId = deps.getWaitingRoomId(profileId) } catch { return unavailableFor(profileId) }
+    try { roomId = deps.getWaitingRoomId(profileId) } catch { return UNAVAILABLE }
     if (roomId !== null) return { status: 'committed', location: { gameType: 'domino', kind: 'waiting_room', roomId } }
     return active
   }

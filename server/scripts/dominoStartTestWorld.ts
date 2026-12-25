@@ -102,6 +102,11 @@ export class Ports {
   readonly noRole = new Set<string>()
   /** Профили, чиято проверка за собствен активен мач се пропуска (състезание между проверката и старта). */
   readonly skipOwnMatchCheck = new Set<string>()
+  /** Етап 5Ж: независимият четец на ангажимента е недостъпен (отварянето хвърля) — двойна повреда. */
+  readerFails = false
+  /** Колко независими четци са отворени (и колко са затворени) — доказва, че четецът се ползва само при нужда и се затваря със спирането. */
+  readersOpened = 0
+  readersClosed = 0
   roleOf = (profileId: string): string => (this.noRole.has(profileId) ? 'player' : 'admin')
   readonly calls: string[] = []
   check = (input: DominoParticipationInput): DominoParticipationVerdict => {
@@ -152,6 +157,8 @@ export function createStartWorld(options: StartWorldOptions = {}) {
   let tick = 1_800_000_000_000
   let idSeq = 0
   let processNo = 0
+  /** Независимите четци на всички „процеси“ на света (затварят се при dispose — на Windows отворена връзка не позволява изтриване на файла). */
+  const independentReaders: DatabaseSync[] = []
   const ledgerRows = (): Array<{ match_id: string; kind: string; profile_id: string; amount: number }> =>
     options.ledger === true ? (peek.prepare('SELECT match_id, kind, profile_id, amount FROM test_ledger ORDER BY id').all() as never) : []
 
@@ -235,6 +242,17 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       communication: comm,
       checkParticipation: participation,
       canProfileAccess: (profileId) => !ports.denied.has(profileId),
+      openIndependentReader: () => {
+        if (ports.readerFails) throw new Error('the independent reader is unavailable')
+        const connection = new DatabaseSync(db.file)
+        connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;')
+        ports.readersOpened += 1
+        independentReaders.push(connection)
+        return {
+          prepare: (sql: string) => { if (ports.readerFails) throw new Error('the independent reader is unavailable'); return connection.prepare(sql) as never },
+          close: () => { ports.readersClosed += 1; if (connection.isOpen) connection.close() },
+        }
+      },
       notifyStartFailure: (roomId) => { failures.push(roomId); lobby.notifyStartFailure(roomId) },
       scheduler: { setTimer: (callback, delayMs) => scheduler.setTimer(callback, delayMs), clearTimer: (handle) => scheduler.clearTimer(handle as never) },
       onError,
@@ -250,7 +268,6 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     })
     commitments = createDominoCommitmentFinder({
       isFeatureEnabled: () => true,
-      canProfileAccess: (profileId) => !ports.noRole.has(profileId) && !ports.denied.has(profileId),
       getWaitingRoomId: (profileId) => lobby.store.getRoomByProfileId(profileId)?.id ?? null,
       findActiveMatchOf: (profileId) => module.findActiveMatchOf(profileId),
     })
@@ -403,6 +420,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     },
     dispose(): void {
       try { proc.fault.close() } catch { /* затворена */ }
+      for (const reader of independentReaders) { try { if (reader.isOpen) reader.close() } catch { /* затворен */ } }
       db.dispose()
     },
   }

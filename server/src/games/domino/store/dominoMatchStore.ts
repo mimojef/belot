@@ -401,6 +401,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     (database.prepare("SELECT type || ':' || name AS id FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')").all() as Array<{ id: string }>).map((row) => row.id),
   )
   if (DOMINO_STORE_REQUIRED_OBJECTS.some((item) => !present.has(`${item.type}:${item.name}`))) throw new DominoStoreError('schema-missing')
+  // Етап 5Ж (R4): колоната-снимка на анонимизацията е част от схемата (стара изолирана база без нея → `schema-missing`; в production Домино още няма схема).
+  if (database.prepare("SELECT 1 AS x FROM pragma_table_info('domino_match_players') WHERE name = 'deleted_profile_id_snapshot'").get() === undefined) throw new DominoStoreError('schema-missing')
 
   let closed = false
   let inside = false

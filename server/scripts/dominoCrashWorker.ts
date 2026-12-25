@@ -5,6 +5,8 @@
  *   • server     — продукционните входове (createDominoRuntime, createDominoRecovery, createDominoShutdown) върху РЕАЛНА изолирана SQLite база;
  *                  управлява се от процеса-родител през IPC (JSON съобщения); може да бъде прекратен принудително;
  *   • lockholder — друг процес, който държи РЕАЛЕН SQLite write lock (BEGIN IMMEDIATE) върху същата база, докато не получи „release“ или не бъде убит.
+ *   • external   — (Етап 5Ж, R2) модел на ВЪНШЕН писател/четец на платформата върху същата база: кратки или дълги записи, периодичен checkpoint, дълъг читател (като резервното копие).
+ *                  Връзката е с `busy_timeout = 5000` (като платформата); измерва изчакването за lock, BUSY и размера на WAL; управлява се с `run` и връща статистика.
  *
  * ПЛАН ЗА ПРЕКРАТЯВАНЕ (`arm`): процесът се самоубива с `process.kill(process.pid, 'SIGKILL')` в ТОЧНО определен момент:
  *   • before-commit        — в транзакцията на операцията, непосредствено ПРЕДИ `COMMIT`;
@@ -16,6 +18,7 @@
  * захранването се осигурява само от fsync (synchronous = FULL) и не се доказва тук.
  */
 import { performance, monitorEventLoopDelay } from 'node:perf_hooks'
+import { statSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { chooseDominoFallbackBotDecision, type DominoRoundView } from '../src/games/domino/engine/index.js'
 import { createDominoRuntime } from '../src/games/domino/runtime/dominoRuntime.js'
@@ -76,6 +79,67 @@ if (role === 'lockholder') {
       }
     } catch (error) {
       send({ id: message.id, ok: false, error: String(error) })
+    }
+  })
+  send({ ready: true, role, pid: process.pid })
+} else if (role === 'external') {
+  const database = new DatabaseSync(dbFile, { enableForeignKeyConstraints: true })
+  database.exec('PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS ext_load (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, payload TEXT NOT NULL);')
+  const holdFor = (ms: number): void => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } // държи реалния lock; блокира САМО този процес
+  const quantile = (values: number[], p: number): number => { if (values.length === 0) return 0; const sorted = [...values].sort((a, b) => a - b); return sorted[Math.min(sorted.length - 1, Math.ceil((p / 100) * sorted.length) - 1)]! }
+  const walSize = (): number => { try { return statSync(`${dbFile}-wal`).size } catch { return 0 } }
+  type Pattern = { kind: 'writes' | 'checkpoint' | 'reader'; periodMs: number; holdMs?: number; durationMs: number; mode?: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' }
+  const runPattern = async (pattern: Pattern): Promise<Loose> => {
+    const waits: number[] = []
+    const totals: number[] = []
+    let busy = 0
+    let maxWal = walSize()
+    let checkpointBusy = 0
+    const payload = 'x'.repeat(3000)
+    const insert = database.prepare('INSERT INTO ext_load (at, payload) VALUES (?, ?)')
+    const stopAt = performance.now() + pattern.durationMs
+    while (performance.now() < stopAt) {
+      const began = performance.now()
+      try {
+        if (pattern.kind === 'writes') {
+          database.exec('BEGIN IMMEDIATE;')
+          const got = performance.now()
+          waits.push(got - began)
+          insert.run(Date.now(), payload)
+          holdFor(pattern.holdMs ?? 0)
+          database.exec('COMMIT;')
+        } else if (pattern.kind === 'checkpoint') {
+          const row = database.prepare(`PRAGMA wal_checkpoint(${pattern.mode ?? 'PASSIVE'})`).get() as { busy: number }
+          if (Number(row.busy) !== 0) checkpointBusy += 1
+          waits.push(performance.now() - began)
+        } else {
+          database.exec('BEGIN;')
+          database.prepare('SELECT COUNT(*) AS n FROM domino_match_snapshots').get()
+          waits.push(performance.now() - began)
+          holdFor(pattern.holdMs ?? 0)
+          database.exec('COMMIT;')
+        }
+      } catch (error) {
+        busy += 1
+        try { database.exec('ROLLBACK;') } catch { /* няма транзакция */ }
+        void error
+      }
+      totals.push(performance.now() - began)
+      maxWal = Math.max(maxWal, walSize())
+      const rest = pattern.periodMs - (performance.now() - began)
+      if (rest > 0) await new Promise((done) => setTimeout(done, rest))
+    }
+    return { n: totals.length, busyErrors: busy, checkpointBusy, waitP50: quantile(waits, 50), waitP95: quantile(waits, 95), waitP99: quantile(waits, 99), waitMax: waits.length === 0 ? 0 : Math.max(...waits), totalP95: quantile(totals, 95), totalMax: totals.length === 0 ? 0 : Math.max(...totals), maxWalBytes: maxWal, finalWalBytes: walSize() }
+  }
+  process.on('message', (message: Loose) => {
+    if (message.cmd === 'run') {
+      void runPattern(message.pattern as Pattern).then(
+        (result) => send({ id: message.id, ok: true, result }),
+        (error) => send({ id: message.id, ok: false, error: String(error) }),
+      )
+    } else if (message.cmd === 'exit') {
+      try { database.close() } catch { /* затворена */ }
+      send({ id: message.id, ok: true, result: {} }, () => process.exit(0))
     }
   })
   send({ ready: true, role, pid: process.pid })
@@ -202,6 +266,8 @@ function serverMain(): void {
     },
     persistence: persistence as never,
     admission: args.admission === 'closed' ? 'closed' : 'open',
+    // САМО за измерването (Етап 5Ж, N5): продукционната граница е 2000 едновременни мача; по-голям брой се измерва с изрично вдигнат лимит.
+    ...(args.maxMatches === undefined || args.maxMatches === '' ? {} : { limits: { maxMatches: Number(args.maxMatches) } }),
   })
   let recovery: DominoRecovery | null = null
 
@@ -306,7 +372,7 @@ function serverMain(): void {
       return { readiness: recovery.getReadiness(), report: recovery.getReport(), recoverMs: performance.now() - began, clockNow: runtime.trustedNow() }
     },
     shutdown: async (message) => {
-      const shutdown = createDominoShutdown({ runtime, store: wrapped as never, recovery: recovery ?? { stop(): void { /* възстановяване не е стартирано */ } } }, { ...(message?.maxStopMs === undefined ? {} : { limits: { maxStopMs: message.maxStopMs } }) })
+      const shutdown = createDominoShutdown({ runtime, store: wrapped as never, recovery: recovery ?? { stop(): void { /* възстановяване не е стартирано */ } } }, { ...(message?.maxStopMs === undefined && message?.maxMarkersPerTransaction === undefined ? {} : { limits: { ...(message?.maxStopMs === undefined ? {} : { maxStopMs: message.maxStopMs }), ...(message?.maxMarkersPerTransaction === undefined ? {} : { maxMarkersPerTransaction: message.maxMarkersPerTransaction }) } }) })
       const began = performance.now()
       const report = await shutdown.stop()
       return { report, stopMs: performance.now() - began }

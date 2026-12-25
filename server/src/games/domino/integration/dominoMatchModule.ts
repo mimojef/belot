@@ -26,6 +26,7 @@ import type { DominoStartClaim, DominoWaitingRoomsStore } from '../tables/domino
 import { createDominoMatchOrchestrator, type DominoMatchOrchestrator, type DominoOrchestratorScheduler } from './dominoMatchOrchestrator.js'
 import type { DominoCommunicationMatch, DominoTableCommunication } from './dominoTableCommunication.js'
 import { readDominoVoiceTableId } from './dominoVoiceSettings.js'
+import { findDominoActiveMatchInSharedDatabase, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
 
 /**
  * Отваря трайното хранилище на мачовете върху общия файл на базата (асинхронно: `node:sqlite` се зарежда динамично). Собствена връзка с неблокиращо изчакване на заключване (busy_timeout 0): Домино никога не
@@ -73,6 +74,11 @@ export type DominoMatchModuleDeps = {
   onMatchNotification?: (note: DominoRuntimeNotification) => void
   /** Мачът е доказано записан и масата е затворена (Етап 5Е). */
   onMatchStarted?: (matchId: string) => void
+  /**
+   * Етап 5Ж: НЕЗАВИСИМ четец на споделената база (отделна връзка само за четене, `query_only`; в production — втора връзка към същия файл). Ползва се САМО за ангажимента по профил, когато
+   * собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне): така „недостъпно хранилище на Домино“ не прави профил с мач „неизвестен“ и не блокира профили без мач.
+   */
+  openIndependentReader?: () => DominoDeletionDatabase & { close: () => void }
 }
 
 export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
@@ -86,6 +92,15 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   let orchestrator: DominoMatchOrchestrator | null = null
   let stopPromise: Promise<DominoShutdownReport | null> | null = null
   let lastShutdownReport: DominoShutdownReport | null = null
+  /** Независимият четец (по заявка); след окончателното спиране не се отваря наново. */
+  let independentReader: (DominoDeletionDatabase & { close: () => void }) | null = null
+  let readerClosedForGood = false
+  function closeIndependentReader(forGood: boolean): void {
+    if (forGood) readerClosedForGood = true
+    const reader = independentReader
+    independentReader = null
+    try { reader?.close() } catch (cause) { report(cause) }
+  }
 
   function report(cause: unknown): void {
     try { deps.onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
@@ -223,6 +238,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     if (stopPromise !== null) return stopPromise
     try { orchestrator?.stop() } catch (cause) { report(cause) }
     if (shutdown === null || state === 'failed' || state === 'disabled') {
+      closeIndependentReader(true)
       // Повреденият модул няма какво да записва: хранилището (ако е отворено) се затваря от общото спиране на сървъра; runtime се спира, за да не тече игрово време.
       try { runtime?.stop() } catch (cause) { report(cause) }
       stopPromise = Promise.resolve(null)
@@ -234,11 +250,13 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
         const result = await controller.stop()
         lastShutdownReport = result
         state = 'stopped'
+        closeIndependentReader(true)
         log(`[domino-match] stop status=${result.status} marked=${result.marked} skipped=${result.skipped} active=${result.active} timedOut=${result.timedOut} elapsedMs=${Math.round(result.elapsedMs)}`)
         return result
       } catch (cause) {
         report(cause)
         state = 'stopped'
+        closeIndependentReader(true)
         return null
       }
     })()
@@ -285,12 +303,28 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
    */
   function findActiveMatchOf(profileId: string): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } {
     if (state === 'disabled') return { status: 'ok', matchId: null }
-    if (store === null) return failure === 'open-schema-missing' ? { status: 'ok', matchId: null } : { status: 'unavailable' }
+    if (store === null) return failure === 'open-schema-missing' ? { status: 'ok', matchId: null } : lookupIndependently(profileId)
+    // Повреден/спрян модул: собствената връзка на Домино е затворена — не се опитва (без шум в дневника), пряко към независимия четец.
+    if (state === 'failed' || state === 'stopped') return lookupIndependently(profileId)
     try {
       const found = store.findActiveMatchForProfile(profileId)
-      return found.status === 'ok' ? { status: 'ok', matchId: found.value } : { status: 'unavailable' }
+      return found.status === 'ok' ? { status: 'ok', matchId: found.value } : lookupIndependently(profileId)
     } catch (cause) {
       report(cause)
+      return lookupIndependently(profileId)
+    }
+  }
+  /** Вторият източник (Етап 5Ж): независим четец на споделената база. Без четец или при неуспех — `unavailable` (fail-closed: липсата на данни не е „няма мач“). */
+  function lookupIndependently(profileId: string): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } {
+    if (deps.openIndependentReader === undefined || readerClosedForGood) return { status: 'unavailable' }
+    try {
+      independentReader ??= deps.openIndependentReader()
+      const found = findDominoActiveMatchInSharedDatabase(independentReader, profileId)
+      if (found.status !== 'ok') closeIndependentReader(false) // следващото извикване отваря нова връзка
+      return found
+    } catch (cause) {
+      report(cause)
+      closeIndependentReader(false)
       return { status: 'unavailable' }
     }
   }

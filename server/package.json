@@ -51,6 +51,8 @@
     "bench:domino-runtime-persistence": "tsx scripts/benchDominoRuntimePersistence.ts",
     "bench:domino-recovery": "tsx scripts/benchDominoRecovery.ts",
     "bench:domino-reliability": "tsx scripts/benchDominoReliability.ts",
+    "bench:domino-contention": "tsx scripts/benchDominoContention.ts",
+    "bench:domino-scale": "tsx scripts/benchDominoScale.ts",
     "check:svara-chips-2b2a": "tsx scripts/checkSvaraChips2B2A.ts",
     "check:svara-match-2b2b": "tsx scripts/checkSvaraMatch2B2B.ts",
     "check:svara-match-optimization": "tsx scripts/checkSvaraMatchOptimization.ts",
@@ -509,7 +511,10 @@
     "check:domino-start-voice-stage5d": "tsx scripts/checkTableStartVoiceStage5D.ts",
     "check:domino-start-real-stage5d": "tsx scripts/checkTableStartRealStage5D.ts",
     "check:domino-channel-stage5e": "tsx scripts/checkDominoChannelStage5E.ts",
-    "check:domino-channel-real-stage5e": "tsx scripts/checkTableChannelRealStage5E.ts"
+    "check:domino-channel-real-stage5e": "tsx scripts/checkTableChannelRealStage5E.ts",
+    "check:domino-deletion-stage5j": "tsx scripts/checkDominoDeletionStage5J.ts",
+    "check:domino-deletion-real-stage5j": "tsx scripts/checkTableProfileDeletionStage5J.ts --server-root=.",
+    "check:domino-cross-game-real-stage5j": "tsx scripts/checkTableCrossGameRealStage5J.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

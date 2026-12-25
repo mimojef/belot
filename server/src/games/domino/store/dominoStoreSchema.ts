@@ -10,8 +10,15 @@
 //   • Крайният резултат и данните за масата са ИЗВЪН игровия snapshot (четими и при повреден snapshot).
 //   • Outbox с два вида краен ефект (`match-finished`, `match-cancelled`) и най-много един краен ефект на мач (частичен UNIQUE индекс).
 //   • Доказателствата не се изтриват и крайните редове не се променят — тригери на ниво база (втора защита след кода).
+//   • Изтриване на профил (Етап 5Ж, R4): единственото разрешено изменение на приключен мач е АНОНИМИЗАЦИЯ — профилът се заменя с несвързан заместител `deleted-` + 32 hex (нов за всеки мач, като
+//     `ludo_room_matches`), а оригиналният идентификатор остава само в `domino_match_players.deleted_profile_id_snapshot` (атрибуция на доказателствата, като `deleted_profile_id_snapshot` на
+//     финансовите регистри). Тригерите допускат точно тази форма (приключен мач, непразна снимка, заместител в точния формат, същият заместител във всички редове на мача) и нищо друго.
 
 export const DOMINO_STORE_SCHEMA_VERSION = 1
+
+/** Форматът на несвързания заместител на изтрит профил (както `ludo_room_matches`: `deleted-` + 32 hex). */
+export const DOMINO_DELETED_ALIAS_PREFIX = 'deleted-'
+export const DOMINO_DELETED_ALIAS_GLOB = `deleted-${'[0-9a-f]'.repeat(32)}`
 
 /** Таблиците на Домино. */
 export const DOMINO_STORE_TABLES = [
@@ -30,6 +37,7 @@ export const DOMINO_STORE_REQUIRED_OBJECTS: readonly DominoStoreRequiredObject[]
   { type: 'index', name: 'idx_domino_match_snapshots_active' },
   { type: 'index', name: 'ux_domino_players_active_profile' },
   { type: 'index', name: 'idx_domino_players_unseen' },
+  { type: 'index', name: 'idx_domino_players_profile' },
   { type: 'index', name: 'idx_domino_outbox_pending' },
   { type: 'index', name: 'ux_domino_outbox_terminal_per_match' },
   { type: 'trigger', name: 'trg_domino_snapshots_terminal_immutable' },
@@ -44,6 +52,87 @@ export const DOMINO_STORE_REQUIRED_OBJECTS: readonly DominoStoreRequiredObject[]
   { type: 'trigger', name: 'trg_domino_results_no_delete' },
   { type: 'trigger', name: 'trg_domino_outbox_no_delete' },
 ])
+
+/** Условие „в мача има анонимизиран участник“ — вратата на останалите тригери (анонимизацията започва от таблицата на участниците). */
+const MATCH_HAS_ANONYMIZED_PLAYER = (matchIdExpr: string): string =>
+  `EXISTS (SELECT 1 FROM domino_match_players ap WHERE ap.match_id = ${matchIdExpr} AND ap.deleted_profile_id_snapshot IS NOT NULL)`
+
+/**
+ * Петте тригера, които допускат САМО анонимизация (Етап 5Ж, R4). Генерират се от един източник — и за свежата схема (`CREATE TRIGGER IF NOT EXISTS`), и за надграждането на стара изолирана база
+ * (`DROP TRIGGER IF EXISTS` + `CREATE TRIGGER`) — за да са идентични. Всяко друго изменение на тези редове е `RAISE(ABORT)`, както преди.
+ */
+export function buildAnonymizationAwareTriggersSql(ifNotExists: boolean, only?: readonly string[]): string {
+  const create = (name: string): string => (ifNotExists ? `CREATE TRIGGER IF NOT EXISTS ${name}` : `DROP TRIGGER IF EXISTS ${name};\nCREATE TRIGGER ${name}`)
+  const wanted = (name: string): boolean => only === undefined || only.includes(name)
+  const parts: string[] = []
+  // Приключен/анулиран мач: само `snapshot_json` + `snapshot_sha256`, и само когато мачът има анонимизиран участник (редът на анонимизацията — участниците първи).
+  if (wanted('trg_domino_snapshots_terminal_immutable')) parts.push(`${create('trg_domino_snapshots_terminal_immutable')}
+BEFORE UPDATE ON domino_match_snapshots
+WHEN OLD.match_status <> 'in-progress' AND NOT (
+  NEW.match_id IS OLD.match_id AND NEW.format_version IS OLD.format_version AND NEW.revision IS OLD.revision AND NEW.match_status IS OLD.match_status
+  AND NEW.created_at_ms IS OLD.created_at_ms AND NEW.updated_at_ms IS OLD.updated_at_ms AND NEW.finished_at_ms IS OLD.finished_at_ms AND NEW.cancelled_at_ms IS OLD.cancelled_at_ms
+  AND ${MATCH_HAS_ANONYMIZED_PLAYER('OLD.match_id')}
+)
+BEGIN
+  SELECT RAISE(ABORT, 'domino: a finished or cancelled match is immutable (only anonymization of a deleted profile may rewrite the snapshot text)');
+END;`)
+  // Краен резултат: само `winner_profile_id`, и само в заместителя на същия участник (редът на участниците е с `deleted_profile_id_snapshot` = старата стойност).
+  if (wanted('trg_domino_results_immutable')) parts.push(`${create('trg_domino_results_immutable')}
+BEFORE UPDATE ON domino_match_results
+WHEN NEW.match_id IS NOT OLD.match_id OR NEW.reason IS NOT OLD.reason OR NEW.winner_controlled_by_bot IS NOT OLD.winner_controlled_by_bot
+  OR NEW.initial_player_count IS NOT OLD.initial_player_count OR NEW.final_revision IS NOT OLD.final_revision OR NEW.finished_at_ms IS NOT OLD.finished_at_ms
+  OR (NEW.winner_profile_id IS NOT OLD.winner_profile_id AND NOT (
+    OLD.winner_profile_id NOT GLOB 'deleted-*' AND NEW.winner_profile_id GLOB '${DOMINO_DELETED_ALIAS_GLOB}'
+    AND EXISTS (SELECT 1 FROM domino_match_players wp WHERE wp.match_id = OLD.match_id AND wp.deleted_profile_id_snapshot = OLD.winner_profile_id AND wp.profile_id = NEW.winner_profile_id)
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: a fixed result is immutable (only the winner of a deleted profile may be replaced by its anonymous alias)');
+END;`)
+  // Масата на мача: само `creator_profile_id`, по същото правило.
+  if (wanted('trg_domino_tables_immutable')) parts.push(`${create('trg_domino_tables_immutable')}
+BEFORE UPDATE ON domino_match_tables
+WHEN NEW.match_id IS NOT OLD.match_id OR NEW.table_id IS NOT OLD.table_id OR NEW.entry_fee IS NOT OLD.entry_fee OR NEW.capacity IS NOT OLD.capacity
+  OR NEW.turn_seconds IS NOT OLD.turn_seconds OR NEW.target_score IS NOT OLD.target_score OR NEW.settings_json IS NOT OLD.settings_json OR NEW.started_at_ms IS NOT OLD.started_at_ms
+  OR (NEW.creator_profile_id IS NOT OLD.creator_profile_id AND NOT (
+    OLD.creator_profile_id NOT GLOB 'deleted-*' AND NEW.creator_profile_id GLOB '${DOMINO_DELETED_ALIAS_GLOB}'
+    AND EXISTS (SELECT 1 FROM domino_match_players cp WHERE cp.match_id = OLD.match_id AND cp.deleted_profile_id_snapshot = OLD.creator_profile_id AND cp.profile_id = NEW.creator_profile_id)
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: the table record of a started match is immutable (only the creator of a deleted profile may be replaced by its anonymous alias)');
+END;`)
+  // Участниците: самоличността (match_id, seat) е неизменна; `profile_id` → заместител САМО при приключен мач без активно участие, и СЪЩАТА заявка записва старата стойност в снимката.
+  if (wanted('trg_domino_players_identity_immutable')) parts.push(`${create('trg_domino_players_identity_immutable')}
+BEFORE UPDATE OF match_id, profile_id, seat, deleted_profile_id_snapshot ON domino_match_players
+WHEN NEW.match_id IS NOT OLD.match_id OR NEW.seat IS NOT OLD.seat
+  OR ((NEW.profile_id IS NOT OLD.profile_id OR NEW.deleted_profile_id_snapshot IS NOT OLD.deleted_profile_id_snapshot) AND NOT (
+    OLD.commitment = 0 AND OLD.deleted_profile_id_snapshot IS NULL AND OLD.profile_id NOT GLOB 'deleted-*'
+    AND NEW.deleted_profile_id_snapshot IS OLD.profile_id AND NEW.profile_id GLOB '${DOMINO_DELETED_ALIAS_GLOB}'
+    AND EXISTS (SELECT 1 FROM domino_match_snapshots ms WHERE ms.match_id = OLD.match_id AND ms.match_status <> 'in-progress')
+  ))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: the participants of a match are immutable (only anonymization of a deleted profile in a finished match)');
+END;`)
+  // Outbox: полезният товар се пренаписва само за ДОСТАВЕНО събитие на мач с анонимизиран участник; ключовете и редът са неизменни.
+  if (wanted('trg_domino_outbox_payload_immutable')) parts.push(`${create('trg_domino_outbox_payload_immutable')}
+BEFORE UPDATE OF match_id, event_type, idempotency_key, payload_json, created_at_ms ON domino_outbox
+WHEN NEW.match_id IS NOT OLD.match_id OR NEW.event_type IS NOT OLD.event_type OR NEW.idempotency_key IS NOT OLD.idempotency_key OR NEW.created_at_ms IS NOT OLD.created_at_ms
+  OR (NEW.payload_json IS NOT OLD.payload_json AND NOT (OLD.delivered_at_ms IS NOT NULL AND ${MATCH_HAS_ANONYMIZED_PLAYER('OLD.match_id')}))
+BEGIN
+  SELECT RAISE(ABORT, 'domino: an outbox event is immutable (only the delivery columns change; a delivered payload may be anonymized)');
+END;`)
+  return parts.join('\n\n')
+}
+
+/**
+ * Надграждане на стара ИЗОЛИРАНА база (Етап 4Б–5Е) до схемата на Етап 5Ж: колоната-снимка, индексът по профил и новите тригери. Подготвено и тествано върху изолирано копие с данни
+ * (`check:domino-deletion-stage5j`); **не е миграция и не се прилага никъде** — в production Домино още няма схема, а първата миграция пренася `DOMINO_STORE_SCHEMA_SQL` (вече с всичко това).
+ * НЕ е идемпотентно: `ALTER TABLE ADD COLUMN` се изпълнява веднъж — извикващият проверява `pragma_table_info`.
+ */
+export const DOMINO_STORE_UPGRADE_5J_SQL = `
+ALTER TABLE domino_match_players ADD COLUMN deleted_profile_id_snapshot TEXT NULL CHECK (deleted_profile_id_snapshot IS NULL OR length(deleted_profile_id_snapshot) BETWEEN 1 AND 128);
+CREATE INDEX IF NOT EXISTS idx_domino_players_profile ON domino_match_players(profile_id);
+${buildAnonymizationAwareTriggersSql(false)}
+`
 
 export const DOMINO_STORE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS domino_match_snapshots (
@@ -85,6 +174,7 @@ CREATE TABLE IF NOT EXISTS domino_match_players (
   final_score INTEGER NULL,
   result_due INTEGER NOT NULL DEFAULT 0 CHECK (result_due IN (0, 1)),
   result_seen_at_ms INTEGER NULL,
+  deleted_profile_id_snapshot TEXT NULL CHECK (deleted_profile_id_snapshot IS NULL OR length(deleted_profile_id_snapshot) BETWEEN 1 AND 128),
   PRIMARY KEY (match_id, profile_id),
   CHECK (commitment = 0 OR status = 'active'),
   CHECK (result_seen_at_ms IS NULL OR result_due = 1)
@@ -95,6 +185,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_domino_players_active_profile
 
 CREATE INDEX IF NOT EXISTS idx_domino_players_unseen
   ON domino_match_players(profile_id) WHERE result_due = 1 AND result_seen_at_ms IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_domino_players_profile
+  ON domino_match_players(profile_id);
 
 CREATE TABLE IF NOT EXISTS domino_match_results (
   match_id TEXT PRIMARY KEY REFERENCES domino_match_snapshots(match_id),
@@ -123,12 +216,7 @@ CREATE INDEX IF NOT EXISTS idx_domino_outbox_pending
 CREATE UNIQUE INDEX IF NOT EXISTS ux_domino_outbox_terminal_per_match
   ON domino_outbox(match_id) WHERE event_type IN ('match-finished', 'match-cancelled');
 
-CREATE TRIGGER IF NOT EXISTS trg_domino_snapshots_terminal_immutable
-BEFORE UPDATE ON domino_match_snapshots
-WHEN OLD.match_status <> 'in-progress'
-BEGIN
-  SELECT RAISE(ABORT, 'domino: a finished or cancelled match is immutable');
-END;
+${buildAnonymizationAwareTriggersSql(true, ["trg_domino_snapshots_terminal_immutable"])}
 
 CREATE TRIGGER IF NOT EXISTS trg_domino_snapshots_revision_monotonic
 BEFORE UPDATE ON domino_match_snapshots
@@ -137,29 +225,7 @@ BEGIN
   SELECT RAISE(ABORT, 'domino: the revision never decreases and the identity never changes');
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_domino_results_immutable
-BEFORE UPDATE ON domino_match_results
-BEGIN
-  SELECT RAISE(ABORT, 'domino: a fixed result is immutable');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_domino_tables_immutable
-BEFORE UPDATE ON domino_match_tables
-BEGIN
-  SELECT RAISE(ABORT, 'domino: the table record of a started match is immutable');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_domino_players_identity_immutable
-BEFORE UPDATE OF match_id, profile_id, seat ON domino_match_players
-BEGIN
-  SELECT RAISE(ABORT, 'domino: the participants of a match are immutable');
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_domino_outbox_payload_immutable
-BEFORE UPDATE OF match_id, event_type, idempotency_key, payload_json, created_at_ms ON domino_outbox
-BEGIN
-  SELECT RAISE(ABORT, 'domino: an outbox event is immutable (only the delivery columns change)');
-END;
+${buildAnonymizationAwareTriggersSql(true, ["trg_domino_results_immutable", "trg_domino_tables_immutable", "trg_domino_players_identity_immutable", "trg_domino_outbox_payload_immutable"])}
 
 CREATE TRIGGER IF NOT EXISTS trg_domino_snapshots_no_delete
 BEFORE DELETE ON domino_match_snapshots

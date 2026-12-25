@@ -12,6 +12,8 @@
 //
 // Всички JSON проверки са fail-closed: нечетим snapshot = "има активна игра".
 
+import { assessDominoProfileParticipation, createDominoParticipationBatch } from '../games/domino/integration/dominoProfileDeletion.js'
+
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
 /** Mirror на ACTIVE_TOURNAMENT_STATUSES / ACTIVE_ENTRY_STATUSES в profileHardDeleteService.ts. */
@@ -26,7 +28,7 @@ const ACTIVE_ENTRY_STATUS_SQL = `'confirmed', 'finalist'`
 export type PersistedActiveGameEvidence = 'present' | 'absent' | 'unknown'
 
 export type ProfileDeletionParticipationChecks = {
-  /** Белот (active_room_snapshots), Не се сърди човече (active_ludo_match_snapshots), Свара (svara_match_snapshots). */
+  /** Белот (active_room_snapshots), Не се сърди човече (active_ludo_match_snapshots), Свара (svara_match_snapshots), Домино (domino_match_players/snapshots/outbox; Етап 5Ж, R4). */
   hasPersistedActiveGame: (profileId: string) => boolean
   assessPersistedActiveGame: (profileId: string) => PersistedActiveGameEvidence
   /** Създател на незавършен турнир или активно участие в такъв. */
@@ -188,7 +190,8 @@ export function createProfileDeletionParticipationChecks(database: SqliteDatabas
   }
 
   function assessPersistedActiveGame(profileId: string): PersistedActiveGameEvidence {
-    const all = [assessBelotGame(profileId), assessLudoGame(profileId), assessSvaraGame(profileId)]
+    // Етап 5Ж (R4): Домино чете САМО споделената база; липсваща схема = 'absent', нечетима/частична = 'unknown', активно участие = 'present' (виж dominoProfileDeletion.ts).
+    const all = [assessBelotGame(profileId), assessLudoGame(profileId), assessSvaraGame(profileId), assessDominoProfileParticipation(database, profileId)]
     if (all.includes('present')) return 'present'
     return all.includes('unknown') ? 'unknown' : 'absent'
   }
@@ -281,6 +284,7 @@ export function createProfileDeletionParticipationChecks(database: SqliteDatabas
     let belot: Read | null = null
     let ludo: Read | null = null
     let svara: Read | null = null
+    const domino = createDominoParticipationBatch(database)
     const readRows = (statement: ReturnType<SqliteDatabase['prepare']>): Read => {
       try {
         return { ok: true, rows: (statement.all() as Array<{ snapshot_json: string }>).map((r) => ({ raw: r.snapshot_json })) }
@@ -307,6 +311,7 @@ export function createProfileDeletionParticipationChecks(database: SqliteDatabas
           combineRows(ludo.rows, profileId, ludoRowEvidence),
           // Недостъпна схема/четене на Свара → 'unknown' (както assessSvaraGame).
           svara.ok ? combineRows(svara.rows, profileId, svaraRowEvidence) : 'unknown' as const,
+          domino.assess(profileId),
         ]
         if (all.includes('present')) return 'present'
         return all.includes('unknown') ? 'unknown' : 'absent'

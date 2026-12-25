@@ -868,7 +868,7 @@ await check('[12] изолация и документация: единстве
   const all = walk(srcDir).filter((file) => file.endsWith('.ts'))
   const dominoDir = joinPath('games', 'domino')
   // Единствените файлове извън games/domino, които споменават Домино: сървърният вход и протоколът (по един ред типове/парсер) + (5Е) името на флага `dominoCtx` в списъка на диагностичното резюме на net-recovery.
-  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
+  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
   for (const file of ['protocol/messageTypes.ts', 'protocol/parseClientMessage.ts']) {
     const lines = stripComments(readFileSync(joinPath(srcDir, file), 'utf8')).split('\n').filter((line) => /domino/i.test(line))
     ok(lines.length <= 12, `${file}: only the type/parser hooks (5E added the match messages and the two commitment locations) (${lines.length} lines)`)
@@ -876,7 +876,8 @@ await check('[12] изолация и документация: единстве
   // Общите услуги, регистри и мрежови услуги не са променяни да знаят за Домино (регистрациите са в index.ts).
   for (const shared of ['tables', 'notifications', 'voice', 'economy', 'db', 'game']) {
     const files = all.filter((file) => rel(file).startsWith(`${shared}/`)).filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
-    eq(files.map(rel), [], `src/${shared} does not mention Domino`)
+    // Етап 5Ж (R4): единственото допустимо споменаване в db/ е интеграцията с изтриването на профил (проверки за участие, анонимизация, отказ на администратора).
+    eq(files.map(rel), shared === 'db' ? ['db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts'] : [], `src/${shared} does not mention Domino (5J: only the profile deletion integration in db/)`)
   }
   // Шевът на преградата за платени мачове е само в tables/ (и в тестовете); никога в протокола, лобито и index.ts.
   for (const file of all.filter((item) => !item.includes(joinPath(dominoDir, 'tables')))) {

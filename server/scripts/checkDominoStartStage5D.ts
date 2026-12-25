@@ -849,15 +849,18 @@ await check('[9] грешка в Домино не блокира другите
         let storeClosed = false
         try { w.proc.store.listActiveMatchIds() } catch { storeClosed = true }
         ok(storeClosed, 'the connection of Domino was closed (an open transaction cannot keep the shared file locked)')
-        // 5Е: след fail-stop ангажиментът на профил с достъп до Домино е „недостъпно“ (fail-closed — нова маса не се отваря на сляпо), а за профил БЕЗ достъп — свободен (грешка в Домино не блокира другите игри).
-        eq(w.proc.commitments.find(P(1)), { status: 'unavailable' }, '5E: a profile with Domino access cannot be proven free while the store is down')
+        // 5Ж (решение на собственика): след fail-stop собствената връзка на Домино е затворена, но ангажиментът се доказва от НЕЗАВИСИМ четец на споделената база. ДВОЙНА повреда (и четецът е недостъпен) →
+        // „недостъпно“ за ВСИЧКИ профили (fail-closed, без изключение по роля — загубилият достъп участник не се освобождава); щом четецът оздравее, профилите без мач са свободни и масите се създават.
+        w.ports.readerFails = true
+        eq(w.proc.commitments.find(P(1)), { status: 'unavailable' }, '5J: both sources down → unavailable')
         w.ports.noRole.add(P(9))
-        eq(w.proc.commitments.find(P(9)), { status: 'free' }, '5E: a profile without Domino access is not affected by the failed module')
+        eq(w.proc.commitments.find(P(9)), { status: 'unavailable' }, '5J: a profile without Domino access is NOT released while nothing can be proven')
         w.ports.noRole.delete(P(9))
-        eq(w.create(1), null, '5E: a table is not opened while the check is unavailable')
+        eq(w.create(1), null, '5J: a table is not opened while the check is unavailable')
         eq(lastError(w, 1), 'cross_game_check_unavailable')
-        // Механизмът на чакалнята сам по себе си не е засегнат: без проверката за участие (тя е добавката на 5Е) масите се създават, сядат и напускат както преди.
-        for (const i of [1, 2, 3, 4]) w.ports.skipOwnMatchCheck.add(P(i))
+        w.ports.readerFails = false
+        eq([w.proc.commitments.find(P(1)), w.proc.commitments.find(P(9))], [{ status: 'free' }, { status: 'free' }], '5J: the independent reader proves that there is no match')
+        ok(w.ports.readersOpened >= 1, 'the independent reader was opened on demand')
         const room = w.fillPair({ startMode: 'auto' })
         eq([w.proc.lobby.store.getRoomById(room)?.members.length, w.proc.lobby.store.getRoomById(room)?.startState], [2, 'idle'], 'the waiting-room machinery is untouched')
         const manual = w.fillPair({ startMode: 'manual' }, 3, 4)

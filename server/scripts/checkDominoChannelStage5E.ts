@@ -365,7 +365,7 @@ await check('[5] ангажимент по профил: активен мач >
   const { createDominoCommitmentFinder } = await import('../src/games/domino/integration/dominoCommitment.js')
   // а) Чистият търсач: приоритет, „недостъпно“, изключен флаг, хвърлящи портове.
   {
-    const base = { isFeatureEnabled: () => true, canProfileAccess: () => true, getWaitingRoomId: (): string | null => null, findActiveMatchOf: (): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } => ({ status: 'ok', matchId: null }) }
+    const base = { isFeatureEnabled: () => true, getWaitingRoomId: (): string | null => null, findActiveMatchOf: (): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } => ({ status: 'ok', matchId: null }) }
     const active = { status: 'ok' as const, matchId: 'm1' }
     eq(createDominoCommitmentFinder(base).find('p'), { status: 'free' })
     eq(createDominoCommitmentFinder({ ...base, getWaitingRoomId: () => 'r1' }).find('p'), { status: 'committed', location: { gameType: 'domino', kind: 'waiting_room', roomId: 'r1' } })
@@ -376,16 +376,12 @@ await check('[5] ангажимент по профил: активен мач >
     eq(createDominoCommitmentFinder({ ...base, findActiveMatchOf: () => { throw new Error('x') } }).find('p'), { status: 'unavailable' })
     eq(createDominoCommitmentFinder({ ...base, getWaitingRoomId: () => 'r1', findActiveMatchOf: () => active }).findActiveMatch('p').status, 'committed')
     eq(createDominoCommitmentFinder({ ...base, getWaitingRoomId: () => 'r1' }).findActiveMatch('p'), { status: 'free' }, 'the own-Domino check ignores the very room the profile sits in')
-    // Грешка в Домино не блокира другите игри: „недостъпно“ важи само за профил с достъп до Домино; без достъп (или при хвърлящ порт за достъпа → fail-closed) — свободен/недостъпен съответно.
+    // Етап 5Ж (решение на собственика): достъпът НЕ е условие за ангажимента — „недостъпно“ отказва за ВСИЧКИ профили; известен ангажимент (чакаща маса) се показва и при недостъпен мач.
     const down = { ...base, findActiveMatchOf: (): { status: 'unavailable' } => ({ status: 'unavailable' }) }
-    eq(createDominoCommitmentFinder({ ...down, canProfileAccess: () => false }).find('p'), { status: 'free' }, 'a profile without Domino access is not blocked by a failed Domino')
-    eq(createDominoCommitmentFinder({ ...down, canProfileAccess: () => false }).findActiveMatch('p'), { status: 'free' })
-    eq(createDominoCommitmentFinder({ ...down, canProfileAccess: () => true }).find('p'), { status: 'unavailable' }, 'a profile with Domino access cannot be proven free')
-    eq(createDominoCommitmentFinder({ ...down, canProfileAccess: () => { throw new Error('x') } }).find('p'), { status: 'unavailable' }, 'a throwing access port fails closed')
-    eq(createDominoCommitmentFinder({ ...down, findActiveMatchOf: () => { throw new Error('x') }, canProfileAccess: () => false }).find('p'), { status: 'free' }, 'a throwing lookup does not block a profile without access')
-    eq(createDominoCommitmentFinder({ ...base, canProfileAccess: () => false, getWaitingRoomId: () => { throw new Error('x') } }).find('p'), { status: 'free' }, 'a throwing room lookup does not block a profile without access')
-    eq(createDominoCommitmentFinder({ ...base, canProfileAccess: () => true, getWaitingRoomId: () => { throw new Error('x') } }).find('p'), { status: 'unavailable' }, 'a throwing room lookup is unavailable for a profile with access')
-    eq(createDominoCommitmentFinder({ ...down, canProfileAccess: () => false, getWaitingRoomId: () => 'r1' }).find('p').status, 'committed', 'a known waiting table still commits a profile whose match lookup is down')
+    eq(createDominoCommitmentFinder(down).find('anyone'), { status: 'unavailable' }, 'unavailable is not free for any profile — the finder has no access exception')
+    eq(createDominoCommitmentFinder(down).findActiveMatch('anyone'), { status: 'unavailable' })
+    eq(createDominoCommitmentFinder({ ...base, getWaitingRoomId: () => { throw new Error('x') } }).find('p'), { status: 'unavailable' }, 'a throwing room lookup is unavailable')
+    eq(createDominoCommitmentFinder({ ...down, getWaitingRoomId: () => 'r1' }).find('p').status, 'committed', 'a known waiting table still commits a profile whose match lookup is down')
   }
   const w = createStartWorld({ ledger: true })
   try {
@@ -413,17 +409,37 @@ await check('[5] ангажимент по профил: активен мач >
     eq(w.proc.lobby.store.getRoomById(room)?.members.length, 1, 'the seat was not taken')
     eq([runtimeOf(w).getMatchInfo(matchId)!.lifecycle, w.activeMatchOf(1), w.activeMatchOf(2)], ['active', matchId, matchId], 'the active match was NOT cancelled by the conflict')
     ok(runtimeOf(w).getMatchInfo(matchId)!.revision >= revision)
-    // д) Недостъпно ≠ няма: недостъпният запис отказва (fail-closed); след възстановяване — свободен.
+    // д) Недостъпно ≠ няма: при отказ на СОБСТВЕНОТО четене на Домино ангажиментът се доказва от независимия четец (повредата на Домино не прави профила „неизвестен“); при двойна повреда — „недостъпно“ (fail-closed).
     const lookup = w.proc.fault.inject(isSql(/FROM domino_match_players WHERE profile_id = \? AND commitment = 1/, 'get'), sqliteError(E_BUSY), { times: 1_000_000 })
-    eq(w.proc.commitments.find(P(9)).status, 'unavailable', 'a failing lookup is NOT “free”')
-    w.create(9)
-    eq([lastOf(w.proc.frames.get(C(9)) ?? [], 'domino_error')?.code, w.proc.lobby.store.getRoomByProfileId(P(9)) === null], ['cross_game_check_unavailable', true], 'Domino refuses while the answer is unknown')
+    eq(w.proc.commitments.find(P(1)), { status: 'committed', location: { gameType: 'domino', kind: 'active_match', matchId } }, '5J: the own lookup fails but the independent reader still proves the match')
+    eq(w.proc.commitments.find(P(9)), { status: 'free' }, '5J: and proves that a profile without a match is free')
+    ok(w.ports.readersOpened >= 1, 'the independent reader was opened on demand')
+    // Загубен достъп по време на мач: ангажиментът остава (търсенето е по профил, не по роля).
+    w.ports.noRole.add(P(1))
+    eq(w.proc.commitments.find(P(1)).status, 'committed', '5J: a participant who lost the test access stays committed')
+    eq(w.proc.commitments.findActiveMatch(P(1)).status, 'committed')
+    w.ports.noRole.delete(P(1))
+    // Двойна повреда: и независимото четене е невъзможно → недостъпно за ВСИЧКИ профили; Домино отказва нова маса.
+    w.ports.readerFails = true
+    eq(w.proc.commitments.find(P(10)).status, 'unavailable', 'a failing lookup is NOT “free”')
+    eq(w.proc.commitments.find(P(1)).status, 'unavailable', 'nor is it “no match” for a participant')
+    w.ports.noRole.add(P(10))
+    eq(w.proc.commitments.find(P(10)).status, 'unavailable', '5J: without a role the answer is still unknown')
+    w.ports.noRole.delete(P(10))
+    w.leave(5, room)
+    w.create(10)
+    eq([lastOf(w.proc.frames.get(C(10)) ?? [], 'domino_error')?.code, w.proc.lobby.store.getRoomByProfileId(P(10)) === null], ['cross_game_check_unavailable', true], 'Domino refuses while the answer is unknown')
+    w.ports.readerFails = false
     lookup.remaining = 0
-    eq(w.proc.commitments.find(P(9)), { status: 'free' })
-    ok(w.create(9) !== null, 'and creates again when the answer is known')
-    // е) Повредено/затворено хранилище след fail-stop: недостъпно за всички.
+    eq(w.proc.commitments.find(P(10)), { status: 'free' })
+    ok(w.create(10) !== null, 'and creates again when the answer is known')
+    // е) Повредено/затворено хранилище след fail-stop: независимият четец отговаря; двойна повреда → недостъпно.
     try { w.proc.module.failStop(new Error('boom')) } catch { /* очаквано */ }
-    eq(w.proc.commitments.find(P(10)).status, 'unavailable')
+    eq(w.proc.commitments.find(P(1)).status, 'committed', 'after the fail-stop the durable rows still commit the participant')
+    eq(w.proc.commitments.find(P(11)).status, 'free', 'and a profile without a match is not blocked by the failed module')
+    w.ports.readerFails = true
+    eq(w.proc.commitments.find(P(11)).status, 'unavailable', 'double failure → unavailable for all')
+    w.ports.readerFails = false
     w.proc.errors.length = 0
   } finally { w.dispose() }
 })
@@ -760,7 +776,8 @@ await check('[11] изолация и документация', () => {
   ok(ownStart > 0 && ownFinder.includes('dominoCommitments.findActiveMatch(profileId)') && ownFinder.includes("'unavailable'"), 'the first source of the Domino participation check is its own active match (unavailable is not free)')
   const commitmentsAt = index.indexOf('const dominoCommitments = createDominoCommitmentFinder({')
   const commitmentsBlock = index.slice(commitmentsAt, index.indexOf('const dominoMatchChannel = createDominoMatchChannel({', commitmentsAt))
-  ok(commitmentsAt > 0 && commitmentsBlock.includes('canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId)') && commitmentsBlock.includes('findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId)') && commitmentsBlock.includes('isFeatureEnabled: () => isDominoTestFeatureEnabled()') && commitmentsBlock.includes('getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)'), 'the commitment finder uses the access check, the durable lookup, the waiting room and the flag')
+  ok(commitmentsAt > 0 && !commitmentsBlock.includes('canProfileAccess') && commitmentsBlock.includes('findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId)') && commitmentsBlock.includes('isFeatureEnabled: () => isDominoTestFeatureEnabled()') && commitmentsBlock.includes('getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)'), 'the commitment finder uses the durable lookup, the waiting room and the flag — and no access exception (5J: access is not a condition of the commitment)')
+  ok(/openIndependentReader: openDominoIndependentReader/.test(index) && index.includes("PRAGMA busy_timeout = 0; PRAGMA query_only = ON;") && /if \(isDominoTestFeatureEnabled\(\)\) \{\s+const sqliteForDomino/.test(index), 'the independent reader of the shared database is wired (read-only, only when the flag is on)')
   ok(index.includes('onMatchStarted: (matchId) => dominoMatchChannel.onMatchStarted(matchId)') && index.includes('onMatchNotification: (note) => dominoMatchChannel.onNotification(note)'), 'the module reports match notifications and the start to the channel')
   ok(index.includes("sendDominoCommitmentBlockedIfNeeded(connection.id, profileId))) return"), 'Svara create/join is guarded as well')
   ok(index.includes('const findDominoCrossGameFinding = createDominoCrossGameFinder([\n  // Етап 5Е'), 'Domino checks its own active match first')
@@ -963,7 +980,7 @@ await check('[12] канал (юнит, фалшив порт): границит
   // з) Търсачът при изключен флаг: свободен дори при остаряла чакалня.
   {
     const { createDominoCommitmentFinder } = await import('../src/games/domino/integration/dominoCommitment.js')
-    const stale = { isFeatureEnabled: () => false, canProfileAccess: () => true, getWaitingRoomId: (): string | null => 'r1', findActiveMatchOf: (): { status: 'ok'; matchId: string | null } => ({ status: 'ok', matchId: 'm1' }) }
+    const stale = { isFeatureEnabled: () => false, getWaitingRoomId: (): string | null => 'r1', findActiveMatchOf: (): { status: 'ok'; matchId: string | null } => ({ status: 'ok', matchId: 'm1' }) }
     eq(createDominoCommitmentFinder(stale).find('p'), { status: 'free' }, 'flag off: no commitment at all, even with a stale room')
     eq(createDominoCommitmentFinder(stale).findActiveMatch('p'), { status: 'free' })
   }
@@ -994,6 +1011,41 @@ await check('[12] канал (юнит, фалшив порт): границит
     eq(await disabled.stop(), null)
     eq(await broken.stop(), null)
     eq(await missing.stop(), null)
+    // Етап 5Ж: независим четец на споделената база — при недостъпно СОБСТВЕНО хранилище ангажиментът пак се доказва; четецът се отваря по заявка, затваря се при неуспех и със спирането и не се отваря наново.
+    const { createIsolatedDominoTestDb } = await import('./dominoTestDb.js')
+    const sharedDb = createIsolatedDominoTestDb()
+    try {
+      const connection = sharedDb.connect()
+      connection.prepare("INSERT INTO domino_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256, created_at_ms, updated_at_ms) VALUES ('mx', 1, 1, 'in-progress', '{}', ?, 1, 1)").run('0'.repeat(64))
+      connection.prepare("INSERT INTO domino_match_players (match_id, profile_id, seat, status, commitment) VALUES ('mx', 'holder', 0, 'active', 1)").run()
+      let opened = 0
+      let closed = 0
+      let failing = false
+      const withReader = createDominoMatchModule({
+        ...base,
+        enabled: () => true,
+        openStore: () => { throw new Error('boom') },
+        openIndependentReader: () => {
+          opened += 1
+          return { prepare: (sql: string) => { if (failing) throw new Error('io'); return connection.prepare(sql) }, close: () => { closed += 1 } }
+        },
+      } as never)
+      withReader.start()
+      eq(withReader.readiness(), 'failed')
+      eq(withReader.findActiveMatchOf('holder'), { status: 'ok', matchId: 'mx' }, 'the own store is down, the independent reader proves the commitment')
+      eq(withReader.findActiveMatchOf('nobody'), { status: 'ok', matchId: null }, 'and proves that there is none')
+      eq(opened, 1, 'the reader is opened once and reused')
+      failing = true
+      eq(withReader.findActiveMatchOf('holder'), { status: 'unavailable' }, 'a failing reader is unavailable, never “free”')
+      eq(closed, 1, 'a failing reader is closed')
+      failing = false
+      eq(withReader.findActiveMatchOf('holder'), { status: 'ok', matchId: 'mx' }, 'the next call opens a fresh reader')
+      eq(opened, 2)
+      eq(await withReader.stop(), null)
+      eq(closed, 2, 'the stop closes the reader')
+      eq(withReader.findActiveMatchOf('holder'), { status: 'unavailable' }, 'after the stop nothing is read (and nothing is reopened)')
+      eq(opened, 2, 'the reader is never reopened after the stop')
+    } finally { sharedDb.dispose() }
   }
   // й) Първото състояние е пратено още при старта — преди всеки такт (оркестраторът съобщава на канала).
   {
@@ -1007,6 +1059,13 @@ await check('[12] канал (юнит, фалшив порт): границит
       w.join(2, room!)
       ok(w.activeMatchOf(1) !== null, 'the match started')
       for (const connectionId of [c1, c2]) ok(framesOn(w, connectionId, 'domino_match_state').length >= 1, 'the first state is delivered at the start, before any tick')
+      // Етап 5Ж: здрав модул, собственото четене отказва → ангажиментът се доказва от независимия четец; нормалното (асинхронно) спиране затваря четеца.
+      const fault = w.proc.fault.inject(isSql(/FROM domino_match_players WHERE profile_id = \? AND commitment = 1/, 'get'), sqliteError(E_BUSY), { times: 1_000_000 })
+      eq(w.proc.commitments.find(P(1)).status, 'committed', 'the own lookup fails, the independent reader proves the match')
+      ok(w.ports.readersOpened >= 1, 'the reader was opened on demand')
+      fault.remaining = 0
+      await w.stop()
+      eq(w.ports.readersClosed, w.ports.readersOpened, 'the normal controlled stop closes the independent reader')
     } finally { w.dispose() }
   }
 })

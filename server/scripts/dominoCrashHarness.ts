@@ -58,7 +58,7 @@ export class WorkerProcess {
   }
 
   /** Стартира нов процес на работника; връща, когато е готов да приема команди. */
-  static async spawn(role: 'server' | 'lockholder', file: string, extra: string[] = []): Promise<WorkerProcess> {
+  static async spawn(role: 'server' | 'lockholder' | 'external', file: string, extra: string[] = []): Promise<WorkerProcess> {
     const child = fork(workerFile, [`--role=${role}`, `--db=${file}`, ...extra], { cwd: serverDir, execArgv: ['--import', 'tsx'], stdio: ['ignore', 'inherit', 'inherit', 'ipc'] })
     const worker = new WorkerProcess(child)
     await new Promise<void>((done, fail) => {

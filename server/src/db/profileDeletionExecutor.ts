@@ -47,6 +47,12 @@
 //     изтрит ID. NULL би извадил мача от reconciliation-а изцяло.
 //   Невалидна структура на архивен запис с профила = грешка (ROLLBACK), не
 //   "успешно" изтриване.
+//   * domino_* (Етап 5Ж, R4) — приключилите мачове на Домино: профилът става
+//     несвързан заместител 'deleted-' + 32 hex (нов за всеки мач) в участниците,
+//     резултата, масата, snapshot-а (стойности И ключове; контролната сума се
+//     преизчислява) и доставените събития на outbox; оригиналът остава само в
+//     domino_match_players.deleted_profile_id_snapshot. Активно участие или
+//     недоставено събитие се отказва по-рано (виж profileDeletionParticipationChecks).
 //
 // Теми и Лафче (Етап 4B, одобрени решения А1 и Б1) — собствените публикации
 // и отговори се изтриват физически (с прикачените файлове):
@@ -130,6 +136,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { ProfileDeletionFileKind } from '../uploads/profileDeletionFileRemoval.js'
 import { createProfileDeletionParticipationChecks } from './profileDeletionParticipationChecks.js'
+import { anonymizeDominoProfileHistory, assessDominoProfileParticipation } from '../games/domino/integration/dominoProfileDeletion.js'
 import { computeProfileDeletionRetryDelayMs } from './profileDeletionSchedule.js'
 import { createProfileVisitLinkReader } from './profileVisitLinks.js'
 import { LAFCHE_TOPIC_ID } from './topicHardDeleteService.js'
@@ -241,6 +248,7 @@ export type AdminHardDeleteResult =
         | 'invalid_support_request_message'
         | 'campaign_gift_sender_protected'
         | 'forbidden'
+        | 'active_domino_participation'
     }
 
 export type AdminFileCleanupFinishResult =
@@ -811,6 +819,11 @@ export async function createProfileDeletionExecutor(
       changed += 1
     }
     return changed
+  }
+
+  /** Етап 5Ж (R4): историята на приключилите мачове на Домино — несвързан заместител (нов за всеки мач), оригиналът само в `domino_match_players.deleted_profile_id_snapshot`. */
+  function anonymizeDominoHistory(profileId: string): number {
+    return anonymizeDominoProfileHistory(database, profileId, () => `deleted-${randomBytes(16).toString('hex')}`).matches
   }
 
   function anonymizeLudoMatches(profileId: string): number {
@@ -1591,6 +1604,7 @@ export async function createProfileDeletionExecutor(
     }
     const privateMatchesAnonymized = anonymizePrivateRoomMatches(profileId)
     const ludoMatchesAnonymized = anonymizeLudoMatches(profileId)
+    anonymizeDominoHistory(profileId)
 
     // Б1: темите на профила — изцяло, вкл. чуждите публикации (каскада от
     // topics: съобщения, отговори, файлови редове, харесвания, read state,
@@ -1679,6 +1693,11 @@ export async function createProfileDeletionExecutor(
       if (selectCampaignGiftSenderStatement.get(target.profile_id) !== undefined) {
         database.exec('ROLLBACK;')
         return { ok: false, code: 'campaign_gift_sender_protected' }
+      }
+      // Етап 5Ж (R4): участие в незавършен мач на Домино (или недоставено събитие на приключил) не може да се анонимизира — snapshot-ът на незавършен мач е на runtime; отказ без частични промени.
+      if (assessDominoProfileParticipation(database, target.profile_id) !== 'absent') {
+        database.exec('ROLLBACK;')
+        return { ok: false, code: 'active_domino_participation' }
       }
 
       // Support заявка: само изрично подадено и валидирано потребителско

@@ -32,6 +32,7 @@ export type HardDeleteProfileResult =
         | 'invalid_support_request_message'
         | 'campaign_gift_sender_protected'
         | 'forbidden'
+        | 'active_domino_participation'
     }
 
 export type AdminFileCleanupRunSummary = {
