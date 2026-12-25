@@ -1,0 +1,140 @@
+/**
+ * checkDominoLobbyClient7A — Етап 7А на Домино: клиентската страна на лобито (чисти модули, без браузър и без мрежа).
+ *
+ *   [1] Достъп: картата в „Игри“ следва само сървърния сигнал session.dominoTestAccess (никога по роля в клиента)
+ *   [2] Картата „Домино“: само за регистриран профил със сигнала; винаги СЛЕД „Свара“ (тъмен и светъл изглед); гост и профил без сигнал — нищо; другите карти са непроменени
+ *   [3] Опции от сървъра (parseDominoCreationOptions): валидни → приети; непълни/невалидни/дублирани → отхвърлени (никога налучкване на входове или награди)
+ *   [4] Общата форма „Нова маса“: „Свара“ и „Човече“ — непроменени (15/20/30); „Домино“ — 5/10/15/20/30 със 15 по подразбиране; без случайни маси (няма поле за подбор)
+ *   [5] Причините за освобождаване от масата (describeDominoRoomLeft): ясен текст; мач без игрово поле → ясно съобщение
+ *   [6] Регистри: известието „създаде маса за Домино“ и поканите познават играта; общият чат е по общия идентификатор
+ *   [7] Изолация: началното лоби и началната страница не споменават Домино (само разрешените места в renderLobbyScreen.ts); гост не вижда нищо; без банер-изображение → заместител
+ *
+ * Пускане (от корена): npx tsx scripts/checkDominoLobbyClient7A.ts
+ */
+import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { renderMoreGamesScreen } from '../src/app/games/ludo/renderMoreGamesScreen'
+import { canShowDominoEntry, parseDominoCreationOptions } from '../src/app/games/domino/dominoAccess'
+import { DOMINO_CARD_BANNER_SRC, DOMINO_LOBBY_BANNER_SRC, renderDominoCardBanner, renderDominoLobbyBanner } from '../src/app/games/domino/dominoBanners'
+import { describeDominoRoomLeft } from '../src/app/games/domino/createDominoLobbyController'
+import { TABLE_CREATE_TURN_SECONDS, createDefaultTableCreateDraft, renderTableCreateForm, type TableCreateFormConfig } from '../src/app/tables/tableCreateForm'
+import { PRIVATE_TABLE_NOTICE_GAMES, findPrivateTableNoticeGame } from '../src/ui/notifications/privateTableNoticeGames'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const source = (...parts: string[]): string => readFileSync(join(root, ...parts), 'utf8')
+let passed = 0
+let failed = 0
+function check(label: string, fn: () => void): void {
+  try { fn(); passed += 1; console.log(`  PASS  ${label}`) } catch (error) { failed += 1; console.error(`  FAIL  ${label}: ${error instanceof Error ? error.message : String(error)}`) }
+}
+
+const VALID_OPTIONS = {
+  entries: [{ entryFee: 5000, minLevel: 1, prizeByCapacity: { 2: 8000, 4: 16000 } }, { entryFee: 8000, minLevel: 3, prizeByCapacity: { 2: 12800, 4: null } }],
+  turnSeconds: { options: [5, 10, 15, 20, 30], default: 15 },
+}
+
+check('[1] картата следва само сървърния сигнал dominoTestAccess', () => {
+  assert.equal(canShowDominoEntry(null), false)
+  assert.equal(canShowDominoEntry({}), false)
+  assert.equal(canShowDominoEntry({ dominoTestAccess: false }), false)
+  assert.equal(canShowDominoEntry({ dominoTestAccess: true }), true)
+  assert.equal(canShowDominoEntry({ account: { role: 'admin' } } as never), false, 'ролята сама не стига — решава сървърът')
+})
+
+check('[2] картата „Домино“: само за регистриран със сигнала; след „Свара“; гост и без сигнал — нищо', () => {
+  for (const [mobile, light] of [[true, true], [false, false], [true, false]] as const) {
+    const withSignal = renderMoreGamesScreen(mobile, true, true, light, true, true)
+    assert.ok(withSignal.includes('data-domino-play-card'), `картата (mobile=${mobile}, light=${light})`)
+    assert.ok(withSignal.indexOf('data-svara-play-card') < withSignal.indexOf('data-domino-play-card'), 'под „Свара“')
+    assert.ok(withSignal.indexOf('data-ludo-play-card') < withSignal.indexOf('data-svara-play-card'), 'редът „Човече“ → „Свара“ → „Домино“')
+    assert.equal(withSignal.split('data-domino-play-button').length - 1, 1, 'един бутон за отваряне')
+    const withoutSignal = renderMoreGamesScreen(mobile, true, true, light, true, false)
+    assert.equal(/domino/i.test(withoutSignal), false, 'без сигнал — никаква следа')
+    const guest = renderMoreGamesScreen(mobile, true, false, light, false, true)
+    assert.equal(/domino/i.test(guest), false, 'гост никога не вижда Домино (дори при подаден сигнал)')
+    assert.ok(guest.includes('data-lobby-guest-game="svara"'), 'гостът продължава да вижда „Свара“ и „Човече“ както преди')
+    // другите карти са непроменени: без Домино изходът е същият като при стария извикване без шестия параметър
+    assert.equal(renderMoreGamesScreen(mobile, true, true, light, true), withoutSignal)
+  }
+})
+
+check('[3] опциите от сървъра: валидни се приемат, невалидните се отхвърлят', () => {
+  const parsed = parseDominoCreationOptions(VALID_OPTIONS)
+  assert.ok(parsed !== null)
+  assert.deepEqual(parsed!.entries.map((entry) => entry.entryFee), [5000, 8000])
+  assert.equal(parsed!.entries[1]!.prizeByCapacity[4], null, 'недостъпна награда (null) е допустима и се показва като „—“')
+  const bad: unknown[] = [
+    null, 'x', {}, { entries: 'x', turnSeconds: VALID_OPTIONS.turnSeconds },
+    { ...VALID_OPTIONS, entries: [{ entryFee: 5000, minLevel: 1, prizeByCapacity: { 2: 1, 4: 1 } }, { entryFee: 5000, minLevel: 1, prizeByCapacity: { 2: 1, 4: 1 } }] },
+    { ...VALID_OPTIONS, entries: [{ entryFee: -5, minLevel: 1, prizeByCapacity: { 2: 1, 4: 1 } }] },
+    { ...VALID_OPTIONS, entries: [{ entryFee: 5000, minLevel: 0, prizeByCapacity: { 2: 1, 4: 1 } }] },
+    { ...VALID_OPTIONS, entries: [{ entryFee: 5000, minLevel: 1, prizeByCapacity: { 2: -1, 4: 1 } }] },
+    { ...VALID_OPTIONS, entries: [{ entryFee: 5000, minLevel: 1, prizeByCapacity: { 2: 1 } }] },
+    { ...VALID_OPTIONS, turnSeconds: { options: [5, 7], default: 5 } },
+    { ...VALID_OPTIONS, turnSeconds: { options: [5, 10], default: 15 } },
+    { ...VALID_OPTIONS, turnSeconds: { options: [], default: 15 } },
+    { entries: VALID_OPTIONS.entries },
+  ]
+  for (const sample of bad) assert.equal(parseDominoCreationOptions(sample), null, JSON.stringify(sample).slice(0, 80))
+})
+
+check('[4] общата форма: „Свара“/„Човече“ непроменени; „Домино“ 5–30 s; без случайни маси', () => {
+  const base: TableCreateFormConfig = {
+    formAttribute: 'data-test-form="1"', theme: 'light', fieldNames: { playerCount: 'capacity', entry: 'entryFee' }, playerCounts: [2, 4], iconUrl: '/x.png',
+    draft: createDefaultTableCreateDraft(2), entries: [{ value: 5000, prizeByPlayerCount: { 2: 8000, 4: 16000 }, minLevel: 1 }], balance: 100000, level: 1,
+    entryPicker: { open: false, pending: null }, voice: 'hidden', pending: false, errorText: null, submitLabel: 'Създай маса', submitClass: '',
+  }
+  const turnValues = (html: string): number[] => [...html.matchAll(/<option value="(\d+)"[^>]*>(\d+) секунди<\/option>/g)].map((match) => Number(match[1]))
+  assert.deepEqual([...TABLE_CREATE_TURN_SECONDS], [15, 20, 30])
+  assert.deepEqual(turnValues(renderTableCreateForm(base).formHtml), [15, 20, 30], 'без опция — досегашните три стойности')
+  const domino = renderTableCreateForm<5 | 10 | 15 | 20 | 30>({ ...base, draft: { ...createDefaultTableCreateDraft(2), turnSeconds: 15 }, turnSecondsOptions: [5, 10, 15, 20, 30] })
+  assert.deepEqual(turnValues(domino.formHtml), [5, 10, 15, 20, 30])
+  assert.ok(/<option value="15" selected>/.test(domino.formHtml), '15 s по подразбиране')
+  assert.ok(/name="waitMinutes"/.test(domino.formHtml) && /data-table-create-locked/.test(domino.formHtml) && /data-table-create-manual-start/.test(domino.formHtml), 'изчакване, заключване, ръчен старт')
+  assert.equal(/random|случайн|matchmaking|teams|отбор/i.test(domino.formHtml), false, 'без случайни маси и отбори')
+  assert.equal([...domino.formHtml.matchAll(/<option value="(\d+)"[^>]*>(\d+) играчи<\/option>/g)].map((match) => Number(match[1])).join(','), '2,4', 'само 2 или 4 играчи')
+})
+
+check('[5] освобождаване от масата и мач без поле: ясни съобщения', () => {
+  for (const reason of ['removed', 'closed', 'expired', 'released', 'started'] as const) {
+    const described = describeDominoRoomLeft(reason)
+    assert.ok(described !== null && described.text.length > 10, reason)
+  }
+  assert.equal(describeDominoRoomLeft('left'), null, 'доброволното напускане е без съобщение')
+  assert.ok(describeDominoRoomLeft('expired')!.text.includes('Входът не е удържан'))
+  assert.ok(describeDominoRoomLeft('started')!.text.includes('поле'), 'мачът започва, а игровото поле още не е изградено — казва се ясно')
+})
+
+check('[6] регистри: известие, покани и общият чат познават „Домино“', () => {
+  assert.ok(PRIVATE_TABLE_NOTICE_GAMES.some((game) => game.id === 'domino'))
+  assert.equal(findPrivateTableNoticeGame('domino')?.name, 'Домино')
+  assert.equal(findPrivateTableNoticeGame('chess'), null)
+  const client = source('src', 'app', 'network', 'createGameServerClient.ts')
+  assert.ok(client.includes("export type TableInviteGameId = 'svara' | 'ludo' | 'domino'"))
+  const invites = source('src', 'app', 'tables', 'createTableInviteController.ts')
+  assert.ok(invites.includes("domino: 'Домино'") && invites.includes('domino: new Set()'))
+  const main = source('src', 'main.ts')
+  assert.ok(main.includes("panel.setTarget({ gameId: 'domino', tableId: room.id })"), 'общият текстов чат по общия идентификатор')
+})
+
+check('[7] изолация: началното лоби не е променено; без банер-изображение — заместител; гласът и чатът са през общите услуги', () => {
+  const lobby = source('src', 'app', 'lobby', 'renderLobbyScreen.ts').split('\n')
+  const allowed = [
+    /'domino-lobby'/, /canShowDominoEntry/, /data-domino-lobby-mount/, /isMobileDominoLobbyView/, /Домино \(\/games\/domino\)/, /Показва картата "Домино"/,
+  ]
+  const unexpected = lobby.map((line, index) => ({ line, index })).filter(({ line }) => /domino|домино/i.test(line) && !allowed.some((pattern) => pattern.test(line)))
+  assert.deepEqual(unexpected.map(({ index, line }) => `${index + 1}: ${line.trim().slice(0, 100)}`), [], 'всяко споменаване на Домино в renderLobbyScreen е в разрешен контекст')
+  for (const name of ['renderGuestMobileLobbySvaraSection', 'renderGuestMobileLobbySvaraPrivateRow']) assert.ok(lobby.join('\n').includes(name), `началните секции (${name}) са запазени`)
+  assert.equal(DOMINO_CARD_BANNER_SRC, null, 'банерът ще бъде предоставен отделно — до тогава заместител')
+  assert.equal(DOMINO_LOBBY_BANNER_SRC, null)
+  assert.ok(renderDominoCardBanner('12px').includes('data-domino-banner-placeholder') && renderDominoLobbyBanner('0').includes('data-domino-banner-placeholder'))
+  const controller = source('src', 'app', 'games', 'domino', 'createDominoLobbyController.ts')
+  for (const forbidden of ['getUserMedia', 'livekit', 'WebSocket', 'fetch(']) assert.equal(controller.includes(forbidden), false, `контролерът няма собствена мрежа/глас: ${forbidden}`)
+  const flow = source('src', 'app', 'lobby', 'createLobbyFlowController.ts')
+  assert.ok(flow.includes('fetchDominoAccess(') && flow.indexOf('fetchDominoAccess(') < flow.indexOf("import('../games/domino/createDominoLobbyController')"), 'контролерът се зарежда едва след 200 от сървъра')
+})
+
+console.log(`\nDomino lobby client 7A (checkDominoLobbyClient7A): ${passed} passed, ${failed} failed`)
+process.exit(failed === 0 ? 0 : 1)

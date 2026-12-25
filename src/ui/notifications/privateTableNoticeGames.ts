@@ -29,6 +29,8 @@ export const PRIVATE_TABLE_NOTICE_GAMES: readonly PrivateTableNoticeGame[] = [
   // Достъпът до „Свара“ се проверява и на сървъра (известие само до получатели с право), и при отваряне на страницата.
   { id: 'svara', name: 'Свара', color: '#4ade80', lightColor: '#16A34A', openTables: (lobby) => lobby.navigateToSvaraTables() },
   { id: 'ludo', name: 'Човече', color: '#c084fc', lightColor: '#7C3AED', openTables: (lobby) => lobby.navigateToLudoLobby(), isAvailable: isLudoFeatureEnabled },
+  // „Домино“ (Етап 7А): сървърът праща известието само до профили с тестов достъп (canReceive) и само за отключена маса; „Виж“ отваря лобито (достъпът се презаверява).
+  { id: 'domino', name: 'Домино', color: '#fb923c', lightColor: '#C2410C', openTables: (lobby) => lobby.navigateToDominoLobby() },
 ]
 
 /** Регистрираната и налична игра за gameId от сървъра; иначе null. */

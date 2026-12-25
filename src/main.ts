@@ -149,6 +149,7 @@ import { isCurrentUrlReload, type ReloadOutcome } from './app/network/reconnect/
 import { createPwaReloadController, type PwaReloadVia } from './app/network/reconnect/pwaReloadController'
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createDominoReconnect, type DominoReconnect } from './app/network/reconnect/dominoReconnect'
+import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
 import { createLobbyConnectionBar } from './app/network/reconnect/lobbyConnectionBar'
@@ -642,7 +643,7 @@ let isVoiceUiRefreshQueued = false
  * чакалня; tableChatOwner — коя игра го ползва в момента (играч е само в една).
  */
 let tableChatPanel: TableChatPanel | null = null
-let tableChatOwner: 'svara' | 'ludo' | null = null
+let tableChatOwner: 'svara' | 'ludo' | 'domino' | null = null
 /**
  * Етап 7: гласовата маса на „Човече“ за този участник — само от авторитетните
  * съобщения към него (ludo_room_updated / ludo_game_*): чакалнята и мачът са
@@ -656,6 +657,13 @@ let ludoVoice: { phase: 'waiting'; roomId: string; voiceTableId: string; seats: 
  * (същата маса → възстановяване), както awaitingSnapshot при Белот.
  */
 let ludoVoiceAwaiting: { phase: 'waiting'; roomId: string } | { phase: 'game'; matchId: string } | null = null
+/**
+ * Етап 7А: гласовата маса на „Домино“ за този участник — само от авторитетните съобщения към него (domino_room_updated / domino_room_left): чакалнята и мачът ще са с една и съща
+ * маса. Нулира се при изход/премахване/старт и при нова връзка (тогава `dominoVoiceAwaiting` пази гласа затворен до отговора на сървъра). Игровият екран (следващ етап) ще добави фаза 'game'.
+ */
+type DominoVoiceSeat = { profileId: string; displayName: string; avatarUrl: string | null }
+let dominoVoice: { roomId: string; voiceTableId: string; seats: DominoVoiceSeat[] } | null = null
+let dominoVoiceAwaiting: { roomId: string } | null = null
 /** Сървърното решение за говорене преди включване — от вече пристигналите WS съобщения (без заявки). */
 const voiceSpeakPreview = createVoiceSpeakPreviewTracker()
 /** Последният room_snapshot на активната маса — само voiceTableId и местата. */
@@ -948,6 +956,8 @@ type AuthSession = {
   marketingDailyGiftLimitStatus?: { limit: number; used: number; remaining: number } | null
   /** Derived UI-only сигнал от сървъра (server: withPikaTeamGiftBypassFlag → canSessionAccessSvara) — показва картата "Свара" в "Игри". Authoritative проверката е GET /api/games/svara/access. */
   svaraTestAccess?: boolean
+  /** Derived UI-only сигнал от сървъра (server: withPikaTeamGiftBypassFlag → canSessionAccessDomino) — показва картата "Домино" в "Игри" (затворен тестов достъп). Authoritative проверката е GET /api/games/domino/access. */
+  dominoTestAccess?: boolean
   /** Самоизтриване (Етап 4I) — derived UI-only сигнал (server: withPikaTeamGiftBypassFlag → canSessionOfferProfileSelfDeletion) за бутона "Изтрий" в собствения профил. Authoritative проверката е POST /api/account/deletion-request. */
   profileSelfDeletionAvailable?: boolean
   /** Персонализация (Етап 2) — UI сигнал (server: PROFILE_CUSTOMIZATION_ENABLED). Authoritative е /api/profile-customization. */
@@ -1203,6 +1213,8 @@ function syncLobbyWithAuthSession(): void {
   saveSessionCache(currentAuthSession)
   lobby.setDisplayName(currentAuthSession.profile.displayName)
   lobby.setLocalAvatarUrl(currentAuthSession.profile.avatarUrl)
+  // Баланс/ниво на масите на „Домино“ (чакалня, форма „Нова маса“) — само ако се е променил; без заявка.
+  lobby.refreshDominoBalance()
 }
 
 async function syncLobbyFriendships(): Promise<void> {
@@ -8306,6 +8318,15 @@ lobby = createLobbyFlowController({
   onLudoRoomLeave: () => { client.leaveLudoRoom() },
   onLudoRoomKick: (profileId) => { client.kickFromLudoRoom(profileId) },
   onLudoRoomStart: () => { client.startLudoRoom() },
+  // Домино (Етап 7А): лобито на масите — само команди към сървъра; правилата и състоянието са там.
+  onDominoRoomsOpen: () => { client.requestDominoRoomsList() },
+  onDominoRoomCreate: (input) => { client.createDominoRoom(input) },
+  onDominoRoomJoin: (roomId) => { client.joinDominoRoom(roomId) },
+  onDominoRoomLeave: (roomId) => { client.leaveDominoRoom(roomId) },
+  onDominoRoomKick: (roomId, targetProfileId) => { client.removeDominoRoomPlayer(roomId, targetProfileId) },
+  onDominoRoomStart: (roomId) => { client.startDominoRoom(roomId) },
+  // Входът се удържа при старта на мача (Етап 6): балансът се опреснява от сървъра при влизане, старт, освобождаване и край.
+  onDominoWalletRefresh: () => refreshAuthSessionInBackground(),
   onLudoGameStateOpen: () => { client.requestLudoGameState() },
   // Етап 1: сляпата проба за Ludo мач при всяко свързване не се праща, докато
   // профилът играе на Белот маса (вкл. тихото възстановяване) — двете игри са
@@ -8376,6 +8397,9 @@ lobby = createLobbyFlowController({
   onSvaraCommunicationRendered: (input) => syncSvaraCommunication(input),
   // Етап 7: текстовият чат и гласът на „Човече“ — чакалнята и долната лента на играта.
   onLudoCommunicationRendered: (input) => syncLudoCommunication(input),
+  // Етап 7А: текстовият чат и гласът на „Домино“ — чакалнята, след всяко рендериране; гласовият контекст следва авторитетните събития.
+  onDominoCommunicationRendered: (input) => syncDominoCommunication(input),
+  onDominoRoomEvent: (event) => { try { trackDominoVoice(event) } catch { /* гласът никога не прекъсва лобито */ } },
   onLudoGameRendered: () => syncLudoGameVoiceButton(),
   // Играта на „Човече“ се отваря асинхронно (lazy модули) — известието за маси
   // следва отварянето/затварянето ѝ веднага, без да чака следващо съобщение.
@@ -9817,7 +9841,9 @@ function navigateToCrossGameCommitment(location: CrossGameCommitmentLocation): v
     return
   }
   if (location.gameType === 'domino') {
-    // Етап 5Е: екранът на Домино е Етап 7; мрежовият слой вече следи мача (domino_active_match / domino_match_state), затова тук няма какво да се отвори.
+    // Етап 7А: чакаща маса → лобито на Домино (същата маса се възстановява по профил; нова не се създава). Започнал мач: игровото поле още не е изградено (следващ етап) —
+    // мрежовият слой вече следи мача (domino_active_match / domino_match_state), затова тук няма какво да се отвори.
+    if (location.kind === 'waiting_room') lobby.navigateToDominoLobby()
     return
   }
   if (location.gameType === 'svara') {
@@ -10581,6 +10607,8 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (tableChatPanel !== null && tableChatPanel.handleServerMessage(message)) return
     // Етап 7: гласовата маса на „Човече“ (само следене — съобщението продължава нататък).
     try { trackLudoVoice(message) } catch { /* гласът никога не прекъсва играта */ }
+    // Етап 7А: нова връзка при маса на „Домино“ с глас — гласът се затваря до авторитетния отговор (domino_room_updated), без да се губи намерението.
+    if (message.type === 'connected' && dominoVoice !== null) { dominoVoiceAwaiting = { roomId: dominoVoice.roomId }; dominoVoice = null }
     // Решението за говорене преди включване (voiceSpeak / voice_speak_access_updated /
     // voice_presence_result) — преди контролера, който поглъща гласовите съобщения.
     if (voiceSpeakPreview.applyServerMessage(message)) scheduleVoiceUiRefresh()
@@ -11536,6 +11564,7 @@ const _VALID_PATHS = new Set([
   '/shop',
   '/games',
   '/games/ludo',
+  '/games/domino',
   '/games/svara',
   '/friends',
   '/blocked',
@@ -12651,6 +12680,17 @@ function resolveVoiceContext(): VoiceContext {
   // voiceTableId само на седнал/активен участник: напуснал, премахнат или
   // зрител → без контекст (гласът се затваря). Започнал мач → винаги 'game'
   // (екранът на играта е над всичко; без прекъсване, докато се зарежда).
+  // Етап 7А: „Домино“ — гласът само докато масата е в чакалнята (мач без екран няма); извън отворената чакалня — 'off_table' (като „Изчакай в лоби“).
+  if (dominoVoice !== null) {
+    return {
+      kind: 'table',
+      voiceTableId: dominoVoice.voiceTableId,
+      screen: lobby.getCurrentScreen() === 'domino-lobby' && lobby.isDominoOwnRoomOpen() ? 'waiting' : 'off_table',
+      selfProfileId,
+      seats: dominoVoice.seats.map((seat) => ({ profileId: seat.profileId, isBot: false })),
+    }
+  }
+  if (dominoVoiceAwaiting !== null) return { kind: 'none', awaitingSnapshot: true }
   if (ludoVoice !== null) {
     return {
       kind: 'table',
@@ -12687,6 +12727,9 @@ function resolveVoiceUiSeats(): VoiceUiSeat[] {
     seats = (lobby.getSvaraMyTable()?.players ?? [])
       .filter((player) => !player.isBot && (player.status === 'active' || player.status === 'absent'))
       .map((player) => ({ profileId: player.playerId, displayName: player.displayName ?? 'Играч', avatarUrl: player.avatarUrl ?? null, isBot: false, isSelf: player.playerId === selfProfileId }))
+  } else if (dominoVoice !== null) {
+    // Етап 7А: „Домино“ — седналите в чакалнята участници.
+    seats = dominoVoice.seats.map((seat) => ({ profileId: seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId }))
   } else if (ludoVoice !== null) {
     // Етап 7: „Човече“ — седналите (чакалня) / активните (мач) участници.
     seats = ludoVoice.seats.map((seat) => ({ profileId: seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId }))
@@ -12733,7 +12776,7 @@ function syncSvaraCommunication(input: { root: HTMLElement; table: SvaraPublicTa
         tableChatOwner = 'svara'
         panel.setTarget({ gameId: 'svara', tableId: table.matchId })
         panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
-      } else if (tableChatOwner !== 'ludo') {
+      } else if (tableChatOwner !== 'ludo' && tableChatOwner !== 'domino') {
         tableChatOwner = null
         panel.setTarget(null)
       }
@@ -12780,7 +12823,7 @@ function syncLudoCommunication(input: { root: HTMLElement; room: LudoRoomSnapsho
         tableChatOwner = 'ludo'
         panel.setTarget({ gameId: 'ludo', tableId: room.id })
         panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
-      } else if (tableChatOwner !== 'svara') {
+      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'domino') {
         tableChatOwner = null
         panel.setTarget(null)
       }
@@ -12793,6 +12836,59 @@ function syncLudoCommunication(input: { root: HTMLElement; room: LudoRoomSnapsho
   if (!isVoiceContextSyncQueued) {
     isVoiceContextSyncQueued = true
     queueMicrotask(syncVoiceContext)
+  }
+}
+
+/**
+ * Етап 7А: текстовият чат и гласовата лента в чакалнята на „Домино“ след всяко рендериране на лобито. Текстов чат — САМО в чакащата маса (след старта масата не съществува;
+ * сървърът също отказва). Възелът е постоянен — само се премества. Общият панел и общата гласова лента — същите като на „Свара“ и „Човече“.
+ */
+function syncDominoCommunication(input: DominoLobbyCommunicationInput): void {
+  try {
+    const selfProfileId = currentAuthSession?.profile.profileId ?? null
+    const room = input.room
+    const chatActive = room !== null && selfProfileId !== null && room.players.some((player) => player.profileId === selfProfileId)
+    if (chatActive || tableChatPanel !== null) {
+      const panel = ensureTableChatPanel()
+      if (chatActive) {
+        tableChatOwner = 'domino'
+        panel.setTarget({ gameId: 'domino', tableId: room.id })
+        panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
+      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'ludo') {
+        tableChatOwner = null
+        panel.setTarget(null)
+      }
+    }
+  } catch {
+    // Чатът никога не прекъсва лобито.
+  }
+  // Гласът: лентата в чакалнята (общият voiceMobileUi).
+  try { voiceMobileUi?.syncWaitingStrip(input.root) } catch { /* гласът никога не прекъсва лобито */ }
+  if (!isVoiceContextSyncQueued) {
+    isVoiceContextSyncQueued = true
+    queueMicrotask(syncVoiceContext)
+  }
+}
+
+/** Етап 7А: гласовата маса на „Домино“ от авторитетните събития на лобито (от createLobbyFlowController). Само следене; нищо не се изпраща. */
+function trackDominoVoice(event: DominoLobbyEvent): void {
+  switch (event.kind) {
+    case 'list': {
+      // Масата ми я няма в списъка (рестарт/изтичане/затваряне) → без глас и без очакване.
+      const mine = event.rooms.find((room) => room.viewer.seated)
+      if (mine === undefined) { dominoVoice = null; dominoVoiceAwaiting = null } else if (dominoVoiceAwaiting !== null && dominoVoiceAwaiting.roomId !== mine.id) dominoVoiceAwaiting = null
+      return
+    }
+    case 'room': {
+      dominoVoiceAwaiting = null
+      dominoVoice = event.voiceTableId === null ? null : { roomId: event.room.id, voiceTableId: event.voiceTableId, seats: event.room.players.map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl })) }
+      return
+    }
+    case 'left':
+      // Напуснах/премахнат съм/изтече/започна мач (мач без екран още няма — гласът се затваря): без глас за тази маса.
+      if (dominoVoice?.roomId === event.roomId) dominoVoice = null
+      if (dominoVoiceAwaiting?.roomId === event.roomId) dominoVoiceAwaiting = null
+      return
   }
 }
 

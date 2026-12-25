@@ -252,7 +252,11 @@ await check('[R9] статично: модулът е чист (без игри,
   assert.match(main, /openDecision === 'domino-resync'/)
   assert.doesNotMatch(main.slice(main.indexOf('dominoRecoveryRef = createDominoReconnect'), main.indexOf('function isDominoRecoveryContext')), /submitDominoCommand/, 'адаптерът във main.ts не праща команди')
   const nav = main.slice(main.indexOf('function navigateToCrossGameCommitment'), main.indexOf('function showCrossGameCommitmentModal'))
-  assert.match(nav, /location\.gameType === 'domino'\) \{[\s\S]{0,260}return\s*\}/)
+  // Етап 7А: чакаща маса → лобито на Домино (същата маса по профил); започнал мач — още няма екран (игровото поле е следващ етап), затова нищо не се отваря.
+  const dominoBranch = nav.slice(nav.indexOf("location.gameType === 'domino'"), nav.indexOf("location.gameType === 'svara'"))
+  assert.match(dominoBranch, /location\.gameType === 'domino'\) \{[\s\S]{0,700}return\s*\}/)
+  assert.match(dominoBranch, /if \(location\.kind === 'waiting_room'\) lobby\.navigateToDominoLobby\(\)/, 'чакаща маса → лобито')
+  assert.doesNotMatch(dominoBranch, /client\.requestDominoMatchState|lobby\.navigateToDominoMatch|showDominoMatch/, 'започнал мач не отваря екран')
   const client = readFileSync(join(process.cwd(), 'src/app/network/createGameServerClient.ts'), 'utf8')
   for (const name of ['submit_domino_command', 'request_domino_match_state', 'request_domino_results', 'acknowledge_domino_result', "gameType: 'domino'"]) assert.ok(client.includes(name), `client: ${name}`)
 })

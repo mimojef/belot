@@ -39,13 +39,14 @@ export const TABLE_CREATE_DEFAULT_TURN_SECONDS: TableCreateTurnSeconds = 15
  */
 export const TABLE_CREATE_LOCKED_OPTION_ENABLED: boolean = true
 
-export type TableCreateDraft = {
+/** `T` — допустимите стойности на времето за реакция (по подразбиране 15/20/30; „Домино“ — 5/10/15/20/30). */
+export type TableCreateDraft<T extends number = TableCreateTurnSeconds> = {
   playerCount: number
   entry: number | null
   manualStart: boolean
   locked: boolean
   waitMinutes: TableCreateWaitMinutes
-  turnSeconds: TableCreateTurnSeconds
+  turnSeconds: T
   /** Етап 6: гласов чат (само игра с гласова маса — „Свара“); по подразбиране изключен. */
   voiceEnabled: boolean
 }
@@ -78,7 +79,7 @@ export type TableCreateEntry = {
  */
 export type TableCreateVoiceOption = 'hidden' | 'coming-soon' | 'available' | 'vip-required'
 
-export type TableCreateFormConfig = {
+export type TableCreateFormConfig<T extends number = TableCreateTurnSeconds> = {
   /** Атрибутът на <form> (data-* на играта — пазят се съществуващите куки). */
   formAttribute: string
   theme: 'light' | 'dark'
@@ -86,7 +87,9 @@ export type TableCreateFormConfig = {
   fieldNames: { playerCount: string; entry: string }
   playerCounts: readonly number[]
   iconUrl: string
-  draft: TableCreateDraft
+  draft: TableCreateDraft<T>
+  /** Опциите за „Време за реакция“; липсва → общите 15/20/30 (досегашното поведение на „Свара“ и „Човече“). */
+  turnSecondsOptions?: readonly T[]
   entries: readonly TableCreateEntry[]
   balance: number | null
   level: number | null
@@ -101,7 +104,7 @@ export type TableCreateFormConfig = {
   submitClass: string
 }
 
-export function tableCreateEntryPickerConfig(config: TableCreateFormConfig): MobileEntryPickerConfig {
+export function tableCreateEntryPickerConfig<T extends number = TableCreateTurnSeconds>(config: TableCreateFormConfig<T>): MobileEntryPickerConfig {
   return {
     fieldName: config.fieldNames.entry,
     iconUrl: config.iconUrl,
@@ -153,7 +156,7 @@ function renderVoiceRow(voice: TableCreateVoiceOption, checked: boolean): string
 }
 
 /** Съдържанието на формата + екранът „Избери вход“ (пряк наследник на картата). */
-export function renderTableCreateForm(config: TableCreateFormConfig): { formHtml: string; pickerScreenHtml: string } {
+export function renderTableCreateForm<T extends number = TableCreateTurnSeconds>(config: TableCreateFormConfig<T>): { formHtml: string; pickerScreenHtml: string } {
   const picker = tableCreateEntryPickerConfig(config)
   const d = config.draft
   const option = (value: number, label: string, selected: boolean): string => `<option value="${value}"${selected ? ' selected' : ''}>${label}</option>`
@@ -170,20 +173,20 @@ export function renderTableCreateForm(config: TableCreateFormConfig): { formHtml
       ${manualStartRow}
       ${renderVoiceRow(config.voice, d.voiceEnabled)}
       ${renderMobileCreateSelect('Време за изчакване на играчи', MOBILE_CREATE_ICONS.clock, 'name="waitMinutes" data-table-create-wait="1"', TABLE_CREATE_WAIT_MINUTES.map((minutes) => option(minutes, `${minutes} минути`, minutes === d.waitMinutes)).join(''))}
-      ${renderMobileCreateSelect('Време за реакция', MOBILE_CREATE_ICONS.bolt, 'name="turnSeconds" data-table-create-turn="1"', TABLE_CREATE_TURN_SECONDS.map((seconds) => option(seconds, `${seconds} секунди`, seconds === d.turnSeconds)).join(''))}
+      ${renderMobileCreateSelect('Време за реакция', MOBILE_CREATE_ICONS.bolt, 'name="turnSeconds" data-table-create-turn="1"', (config.turnSecondsOptions ?? TABLE_CREATE_TURN_SECONDS).map((seconds) => option(seconds, `${seconds} секунди`, seconds === d.turnSeconds)).join(''))}
       ${config.errorText ? `<p class="mcf-message" role="alert" data-table-create-error="1" style="color:${config.theme === 'dark' ? '#FCA5A5' : '#B42318'};font-weight:700;">${escapeText(config.errorText)}</p>` : ''}
       <div class="mcf-actions">${submit}</div>
     </form>`
   return { formHtml, pickerScreenHtml: renderMobileEntryPickerScreen(picker) }
 }
 
-export type TableCreateFormValues = TableCreateDraft & { entry: number }
+export type TableCreateFormValues<T extends number = TableCreateTurnSeconds> = TableCreateDraft<T> & { entry: number }
 
 /**
  * Чете формата. null — непълни или непознати стойности (не се изпраща нищо).
  * Само разрешените стойности; сървърът проверява всичко отново.
  */
-export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCreateFormConfig, 'fieldNames' | 'playerCounts' | 'entries'>): TableCreateFormValues | null {
+export function readTableCreateForm<T extends number = TableCreateTurnSeconds>(form: HTMLFormElement, config: Pick<TableCreateFormConfig<T>, 'fieldNames' | 'playerCounts' | 'entries' | 'turnSecondsOptions'>): TableCreateFormValues<T> | null {
   const data = new FormData(form)
   const playerCount = Number(data.get(config.fieldNames.playerCount))
   const entry = Number(data.get(config.fieldNames.entry))
@@ -191,7 +194,7 @@ export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCre
   const turnSeconds = Number(data.get('turnSeconds'))
   const startMode = data.get('startMode')
   if (!config.playerCounts.includes(playerCount) || !config.entries.some((option) => option.value === entry)) return null
-  if (!(TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) || !(TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds)) return null
+  if (!(TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) || !((config.turnSecondsOptions ?? TABLE_CREATE_TURN_SECONDS) as readonly number[]).includes(turnSeconds)) return null
   // Превключвателят „Ръчен старт от създателя“: отметнат → "manual", неотметнат → липсва = "auto".
   if (startMode !== null && startMode !== 'manual') return null
   return {
@@ -200,14 +203,14 @@ export function readTableCreateForm(form: HTMLFormElement, config: Pick<TableCre
     manualStart: startMode === 'manual',
     locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
     waitMinutes: waitMinutes as TableCreateWaitMinutes,
-    turnSeconds: turnSeconds as TableCreateTurnSeconds,
+    turnSeconds: turnSeconds as T,
     // Етап 6: само ако формата има истинското поле (ред 'available').
     voiceEnabled: data.get('voiceEnabled') !== null,
   }
 }
 
 /** Черновата при промяна (без проверка на входа — изборът може да е временно невалиден). */
-export function readTableCreateDraft(form: HTMLFormElement, fieldNames: TableCreateFormConfig['fieldNames'], previous: TableCreateDraft): TableCreateDraft {
+export function readTableCreateDraft<T extends number = TableCreateTurnSeconds>(form: HTMLFormElement, fieldNames: TableCreateFormConfig<T>['fieldNames'], previous: TableCreateDraft<T>, turnSecondsOptions?: readonly T[]): TableCreateDraft<T> {
   const data = new FormData(form)
   const entry = Number(data.get(fieldNames.entry))
   const playerCount = Number(data.get(fieldNames.playerCount))
@@ -219,7 +222,7 @@ export function readTableCreateDraft(form: HTMLFormElement, fieldNames: TableCre
     manualStart: data.get('startMode') === 'manual',
     locked: TABLE_CREATE_LOCKED_OPTION_ENABLED && data.get('locked') !== null,
     waitMinutes: (TABLE_CREATE_WAIT_MINUTES as readonly number[]).includes(waitMinutes) ? waitMinutes as TableCreateWaitMinutes : previous.waitMinutes,
-    turnSeconds: (TABLE_CREATE_TURN_SECONDS as readonly number[]).includes(turnSeconds) ? turnSeconds as TableCreateTurnSeconds : previous.turnSeconds,
+    turnSeconds: ((turnSecondsOptions ?? TABLE_CREATE_TURN_SECONDS) as readonly number[]).includes(turnSeconds) ? turnSeconds as T : previous.turnSeconds,
     voiceEnabled: data.get('voiceEnabled') !== null,
   }
 }

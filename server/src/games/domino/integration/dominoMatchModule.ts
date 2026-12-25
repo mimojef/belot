@@ -95,7 +95,8 @@ export type DominoMatchModuleDeps = {
   outbox?: {
     handlers?: readonly DominoOutboxHandler[]
     financeVerification?: boolean
-    now?: () => number
+    /** Часовникът на потребителя (ms) — ЗАДЪЛЖИТЕЛЕН: модулът няма реален часовник (в production — `Date.now`, в тестовете — фалшивият). */
+    now: () => number
     pollMs?: number
     batchSize?: number
     retryDelaysMs?: readonly number[]
@@ -183,7 +184,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
           store: () => (state === 'failed' || state === 'stopped' ? null : store),
           handlers,
           scheduler: deps.scheduler,
-          now: options.now ?? Date.now,
+          now: options.now,
           onError: report,
           ...(options.pollMs === undefined ? {} : { pollMs: options.pollMs }),
           ...(options.batchSize === undefined ? {} : { batchSize: options.batchSize }),

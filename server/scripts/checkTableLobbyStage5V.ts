@@ -908,10 +908,10 @@ await check('[12] изолация и документация: единстве
   const indexSource = readFileSync(joinPath(srcDir, 'index.ts'), 'utf8')
   const dominoImports = [...indexSource.matchAll(/from '(\.\/games\/domino\/[^']+)'/g)].map((match) => match[1])
   // От 5Г: + комуникационният слой за гласа (dominoTableCommunication) — единственият нов импорт.
-  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoProfileDeletion.js', './games/domino/integration/dominoCommitment.js', './games/domino/integration/dominoMatchChannel.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/protocol/dominoMatchProtocol.js', './games/domino/tables/index.js'])
+  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoProfileDeletion.js', './games/domino/integration/dominoCommitment.js', './games/domino/finance/dominoFinanceEffects.js', './games/domino/integration/dominoMatchChannel.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/protocol/dominoMatchProtocol.js', './games/domino/tables/index.js', './games/domino/integration/dominoHttp.js'])
   const glueLines = stripComments(indexSource).split('\n').filter((line) => /domino/i.test(line)).length
-  // От 5Е: + каналът на мача, финдерът на ангажимента и защитите в другите игри (общо ≤ 130 реда само регистрации и лепило).
-  ok(glueLines <= 130, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
+  // От 5Е: + каналът на мача, финдерът на ангажимента и защитите в другите игри (≤ 130). От Етап 6: + портът на финансите и потребителят на outbox; от Етап 7А: + сигналът за достъп и HTTP маршрутът (общо ≤ 145 реда само регистрации и лепило).
+  ok(glueLines <= 145, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring does not open the paid-match gate')
   // Миграции, скрипт и документация.
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')

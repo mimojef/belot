@@ -275,7 +275,9 @@ try {
     const rooms = await httpJson(port, 'GET', '/api/rooms', null)
     assert(!/domino/i.test(rooms.text), '/api/rooms')
     const me = await httpJson(port, 'GET', '/api/auth/me', plain.cookie)
-    assert(!/domino/i.test(me.text), '/api/auth/me')
+    // Етап 7А: само затвореният UI сигнал dominoTestAccess (за профил без роля — false); нищо друго за Домино.
+    assert(!/domino/i.test(me.text.replace('"dominoTestAccess":false', '')), '/api/auth/me')
+    assert(me.text.includes('"dominoTestAccess":false'), 'a profile without a role gets the closed-access signal false')
     const snapshot = await httpJson(port, 'GET', '/api/admin/voice-chat', adminSession.cookie)
     assert(!/domino/i.test(snapshot.text), 'the admin voice view has no Domino rows (there are no Domino voice tables)')
   })

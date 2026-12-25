@@ -2636,7 +2636,7 @@ export type SvaraActiveGiftsMessage = { type: 'svara_active_gifts'; matchId: str
 export type SvaraTableExpiredMessage = { type: 'svara_table_expired'; matchId: string }
 
 // ─── Етап 5: общите покани за заключени маси (mirror на server TableInvite*Message) ───
-export type TableInviteGameId = 'svara' | 'ludo'
+export type TableInviteGameId = 'svara' | 'ludo' | 'domino'
 export type TableInviteRejectionCode = 'invalid_target' | 'not_friend' | 'blocked' | 'no_game_access' | 'already_seated' | 'already_invited' | 'table_full' | 'invite_limit'
 export type TableInviteErrorCode = 'unauthenticated' | 'unsupported_game' | 'not_seated' | 'table_not_locked' | 'table_not_waiting' | 'table_full' | 'table_unavailable' | 'invite_not_found' | 'invite_expired' | 'no_game_access'
 export type TableInviteResultMessage = {
@@ -2729,6 +2729,12 @@ export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; 
 /** `voiceCode` (Етап 5Г) — само при отказ на гласовата резервация (domino_room_voice_unavailable): кодът на общата услуга (voice_chat_vip_required, voice_chat_capacity_reached …). */
 export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+/** Етап 7А: настройките на нова маса (плоските полета на `create_domino_room`; сървърът ги валидира отново и никога не ги коригира тихо). */
+export type DominoCreateRoomInput = { capacity: 2 | 4; entryFee: number; startMode: 'manual' | 'auto'; waitMinutes: 5 | 10 | 15 | 30; turnSeconds: 5 | 10 | 15 | 20 | 30; locked: boolean; voiceEnabled: boolean }
+const DOMINO_LOBBY_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_rooms_list', 'domino_room_updated', 'domino_room_left', 'domino_error'])
+export function isDominoLobbyServerMessage(message: { type: string }): message is DominoLobbyServerMessage {
+  return DOMINO_LOBBY_SERVER_TYPES.has(message.type)
+}
 
 // ── Домино — мач (Етап 5Е; сървър: server/src/games/domino/protocol/dominoMatchProtocol.ts). Само мрежови типове и методи; екраните са Етап 7. ──
 // Идентичността е само от сесията на връзката (съобщението не носи „кой съм“). Състоянието е ЗАЩИТЕНИЯТ изглед на получателя; старите команди никога не се повтарят автоматично.
@@ -4358,6 +4364,12 @@ export type GameServerClient = {
   // submitSvaraCommand приема commandId от caller-а (идемпотентност/retry).
   requestSvaraTablesList: () => void
   /** Домино (Етап 5Е): защитеното състояние (без matchId — активният мач на профила), команда, непоказани резултати, потвърждение на резултат. Командите НЕ се повтарят автоматично. */
+  requestDominoRoomsList: (requestId?: string) => void
+  createDominoRoom: (input: DominoCreateRoomInput, requestId?: string) => void
+  joinDominoRoom: (roomId: string, requestId?: string) => void
+  leaveDominoRoom: (roomId: string, requestId?: string) => void
+  startDominoRoom: (roomId: string, requestId?: string) => void
+  removeDominoRoomPlayer: (roomId: string, targetProfileId: string, requestId?: string) => void
   requestDominoMatchState: (matchId?: string, requestId?: string) => void
   submitDominoCommand: (matchId: string, command: DominoWireCommand, requestId?: string) => void
   requestDominoResults: (requestId?: string) => void
@@ -4907,6 +4919,17 @@ export function createGameServerClient(
   function watchBelotRoom(roomId: string): void { send({ type: 'watch_belot_room', roomId }) }
   function unwatchBelotRoom(roomId: string): void { send({ type: 'unwatch_belot_room', roomId }) }
   function requestSvaraTablesList(): void { send({ type: 'request_svara_tables_list' }) }
+  // Домино — лоби и чакални (Етап 7А). Само изпращане: правилата, правото и състоянието са на сървъра; `roomId` пази от закъсняла команда към друга маса.
+  function dominoRequestFields(requestId?: string): { requestId?: string } { return requestId === undefined ? {} : { requestId } }
+  function requestDominoRoomsList(requestId?: string): void { send({ type: 'request_domino_rooms_list', ...dominoRequestFields(requestId) }) }
+  function createDominoRoom(input: DominoCreateRoomInput, requestId?: string): void {
+    send({ type: 'create_domino_room', ...dominoRequestFields(requestId), capacity: input.capacity, entryFee: input.entryFee, startMode: input.startMode, waitMinutes: input.waitMinutes, turnSeconds: input.turnSeconds,
+      ...(input.locked ? { locked: true } : {}), ...(input.voiceEnabled ? { voiceEnabled: true } : {}) })
+  }
+  function joinDominoRoom(roomId: string, requestId?: string): void { send({ type: 'join_domino_room', ...dominoRequestFields(requestId), roomId }) }
+  function leaveDominoRoom(roomId: string, requestId?: string): void { send({ type: 'leave_domino_room', ...dominoRequestFields(requestId), roomId }) }
+  function startDominoRoom(roomId: string, requestId?: string): void { send({ type: 'start_domino_room', ...dominoRequestFields(requestId), roomId }) }
+  function removeDominoRoomPlayer(roomId: string, targetProfileId: string, requestId?: string): void { send({ type: 'remove_domino_room_player', ...dominoRequestFields(requestId), roomId, targetProfileId }) }
   function requestDominoMatchState(matchId?: string, requestId?: string): void { send({ type: 'request_domino_match_state', ...(requestId === undefined ? {} : { requestId }), ...(matchId === undefined ? {} : { matchId }) }) }
   function submitDominoCommand(matchId: string, command: DominoWireCommand, requestId?: string): void { send({ type: 'submit_domino_command', ...(requestId === undefined ? {} : { requestId }), matchId, command }) }
   function requestDominoResults(requestId?: string): void { send({ type: 'request_domino_results', ...(requestId === undefined ? {} : { requestId }) }) }
@@ -5166,6 +5189,12 @@ export function createGameServerClient(
     watchBelotRoom,
     unwatchBelotRoom,
     requestSvaraTablesList,
+    requestDominoRoomsList,
+    createDominoRoom,
+    joinDominoRoom,
+    leaveDominoRoom,
+    startDominoRoom,
+    removeDominoRoomPlayer,
     requestDominoMatchState,
     submitDominoCommand,
     requestDominoResults,

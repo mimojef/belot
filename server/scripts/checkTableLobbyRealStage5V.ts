@@ -191,8 +191,10 @@ try {
     const rooms = await fetch(`http://127.0.0.1:${port}/api/rooms`).then((r) => r.text())
     assert.ok(!/domino/i.test(rooms), '/api/rooms must not mention Domino')
     const me = await fetch(`http://127.0.0.1:${port}/api/auth/me`, { headers: { Cookie: adminUser.cookie } }).then((r) => r.text())
-    assert.ok(!/domino/i.test(me), '/api/auth/me must not mention Domino')
+    // Етап 7А: единственото допустимо споменаване е затвореният UI сигнал dominoTestAccess (флаг + роля; булева стойност) — за да се покаже картата в „Игри“ само на допустими профили.
+    assert.ok(!/domino/i.test(me.replace(/"dominoTestAccess":(true|false)/, '')), '/api/auth/me must not mention Domino except the closed-access UI signal')
     const meBody = JSON.parse(me)
+    assert.equal(meBody.session.dominoTestAccess, true, 'the administrator gets the closed-access signal (flag on + allowed role)')
     assert.ok(JSON.stringify(meBody).includes('svaraTestAccess'), 'control: the session payload is the real one (it carries the Svara signal)')
     // Първите кадри след свързване (преди каквато и да е заявка на Домино) не споменават играта — за всеки получател.
     for (const [name, client] of [['plain', plain], ['admin', admin], ['staff', staff]] as const) {

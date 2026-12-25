@@ -42,7 +42,7 @@ type OutgoingInvite = { inviteId: string; gameId: TableInviteGameId; tableId: st
 type IncomingInvite = { inviteId: string; gameId: TableInviteGameId; tableId: string; fromDisplayName: string; fromAvatarUrl: string | null; expiresAt: number }
 type PickerTable = { gameId: TableInviteGameId; tableId: string; seatedProfileIds: string[]; freeSeats: number }
 
-const GAME_NAMES: Record<TableInviteGameId, string> = { svara: 'Свара', ludo: 'Не се сърди човече' }
+const GAME_NAMES: Record<TableInviteGameId, string> = { svara: 'Свара', ludo: 'Не се сърди човече', domino: 'Домино' }
 
 const REJECTION_TEXT: Record<TableInviteRejectionCode, string> = {
   invalid_target: 'Не може да бъде поканен',
@@ -129,7 +129,7 @@ export function createTableInviteController(deps: TableInviteControllerDeps) {
    * след refresh. Само за изгледа („+“ / „Необходима е покана“); сядането
    * проверява сървърът.
    */
-  const authorized: Record<TableInviteGameId, Set<string>> = { svara: new Set(), ludo: new Set() }
+  const authorized: Record<TableInviteGameId, Set<string>> = { svara: new Set(), ludo: new Set(), domino: new Set() }
   /** profileId-та със заявка в движение (до table_invite_result) — по маса. */
   const inFlight = new Set<string>()
   /** Отказите от последната заявка — по маса и профил. */

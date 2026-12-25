@@ -178,7 +178,8 @@ import { createDominoMatchChannel } from './games/domino/integration/dominoMatch
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
-import { createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
+import { canSessionAccessDomino, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
+import { handleDominoHttpRequest } from './games/domino/integration/dominoHttp.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
 import { formatSvaraStuckLine } from './games/svara/svaraTakeoverDiagnostics.js'
@@ -8749,6 +8750,7 @@ const dominoMatchModule = createDominoMatchModule({
   recoveryEffectsForCancel: dominoFinancePort.recoveryEffectsForCancel,
   recoveryEffectsForFinish: dominoFinancePort.recoveryEffectsForFinish,
   outbox: {
+    now: () => Date.now(),
     onUnsettled: (event, codes) => console.error(`[domino-finance] unsettled outbox event=${event.outboxId} type=${event.eventType} match=${event.matchId} codes=${codes.join(',')}`),
   },
   // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
@@ -13496,6 +13498,7 @@ function withPikaTeamGiftBypassFlag<T extends { profile: { profileId: string | n
   marketingGiftMaxAmount: number | null
   marketingDailyGiftLimitStatus: { limit: number; used: number; remaining: number } | null
   svaraTestAccess: boolean
+  dominoTestAccess: boolean
   profileSelfDeletionAvailable: boolean
   profileCustomizationAvailable: boolean
 }) | null {
@@ -13534,6 +13537,9 @@ function withPikaTeamGiftBypassFlag<T extends { profile: { profileId: string | n
     // GET /api/games/svara/access и бъдещите Свара операции.
     svaraTestAccess: canSessionAccessSvara(session)
       || (session?.profile.profileId ? svaraLobby.isContinuingParticipant(session.profile.profileId) : false),
+    // UI-only сигнал за картата "Домино" в секция "Игри" (флаг DOMINO_TEST_ENABLED + роля; затворен тестов достъп). Authoritative са
+    // GET /api/games/domino/access и самите съобщения на лобито (evaluateDominoAccess).
+    dominoTestAccess: canSessionAccessDomino(session),
     // Самоизтриване, Етап 4I — UI-only сигнал за бутона "Изтрий" в собствения
     // профил (флаг + същите правила за роля/официален профил като
     // handleAccountDeletionSubmit). Authoritative проверките остават в
@@ -13549,6 +13555,7 @@ function withPikaTeamGiftBypassFlag<T extends { profile: { profileId: string | n
     marketingGiftMaxAmount: number | null
     marketingDailyGiftLimitStatus: { limit: number; used: number; remaining: number } | null
     svaraTestAccess: boolean
+    dominoTestAccess: boolean
     profileSelfDeletionAvailable: boolean
     profileCustomizationAvailable: boolean
   }
@@ -28871,6 +28878,15 @@ async function handleHttpRequest(
     prize: svaraService.lobby.creationPrize,
     // Без достъп, но в започнат мач (напр. публичният достъп е изключен) → само довършване.
     isContinuingParticipant: (profileId) => svaraService.lobby.isContinuingParticipant(profileId),
+  })) {
+    return
+  }
+
+  // Домино (Етап 7А): проверка за достъп + опции за формата "Нова маса" (входове от общия каталог). 404 при изключен флаг.
+  if (handleDominoHttpRequest(req, res, requestUrl.pathname, {
+    getSessionFromRequest: (request) => authStore.getSession(getSessionTokenFromCookieHeader(request.headers.cookie)),
+    sendJsonResponse,
+    catalog: entryLevelCatalogReader,
   })) {
     return
   }

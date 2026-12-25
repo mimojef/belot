@@ -237,8 +237,8 @@ try {
       const futureText = card()?.innerText.replace(/\s+/g, ' ') ?? ''
       futureGames.find((g) => g.id === 'darts')!.openTables(lobby as never)
       ok('бъдеща игра „Дартс“: името, цветът и „Виж“ идват само от новия запис', futureText.includes('създаде маса за Дартс.') && futureColor === 'rgb(56, 189, 248)' && calls.includes('darts-list'), `${futureText} ${futureColor}`)
-      ok('регистърът съдържа точно Белот, Свара, Човече', PRIVATE_TABLE_NOTICE_GAMES.map((g: any) => g.id).join() === 'belot,svara,ludo')
-      ok('„Виж“ не присъединява и не стартира (само навигационните методи на лобито)', opened.every((id) => ['belot', 'svara', 'ludo'].includes(id)))
+      ok('регистърът съдържа точно Белот, Свара, Човече, Домино', PRIVATE_TABLE_NOTICE_GAMES.map((g: any) => g.id).join() === 'belot,svara,ludo,domino')
+      ok('„Виж“ не присъединява и не стартира (само навигационните методи на лобито)', opened.every((id) => ['belot', 'svara', 'ludo', 'domino'].includes(id)))
       widget.destroy()
       return out
     })

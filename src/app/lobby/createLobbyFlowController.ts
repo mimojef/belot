@@ -214,6 +214,9 @@ import { isLudoFeatureEnabled } from '../games/ludo/ludoFeatureFlag'
 import { createTableInviteController, type TableInviteController } from '../tables/createTableInviteController'
 import { sharedServerClock } from '../network/serverClock'
 import { canShowSvaraEntry, fetchSvaraAccess } from '../games/svara/svaraAccess'
+import { canShowDominoEntry, fetchDominoAccess } from '../games/domino/dominoAccess'
+import type { DominoLobbyCommunicationInput, DominoLobbyController, DominoLobbyEvent } from '../games/domino/createDominoLobbyController'
+import type { DominoCreateRoomInput } from '../network/createGameServerClient'
 import { SVARA_INSUFFICIENT_ENTRY_BALANCE_CODE, showSvaraInsufficientBalanceNotice } from '../games/svara/svaraInsufficientBalanceNotice'
 import { showSvaraRemovedNotice } from '../games/svara/svaraRemovedNotice'
 import { removeSvaraMandatoryReturn, showSvaraMandatoryReturn } from '../games/svara/svaraMandatoryReturnPopup'
@@ -286,6 +289,7 @@ export type LobbyFlowScreen =
   | 'fair-play'
   | 'more-games'
   | 'ludo-lobby'
+  | 'domino-lobby'
   | 'svara'
   | 'settings'
 export type LobbySocialScreen = LobbyFlowScreen | 'friends' | 'chat'
@@ -332,6 +336,8 @@ export type LobbyAuthSession = {
   marketingDailyGiftLimitStatus?: { limit: number; used: number; remaining: number } | null
   /** Server-derived UI сигнал за картата "Свара" (SVARA_TEST_ENABLED + роля). Authoritative е GET /api/games/svara/access. */
   svaraTestAccess?: boolean
+  /** Server-derived UI сигнал за картата "Домино" в "Игри" (DOMINO_TEST_ENABLED + роля; затворен тестов достъп). Authoritative е GET /api/games/domino/access. */
+  dominoTestAccess?: boolean
   /** Самоизтриване (Етап 4I) — server-derived UI сигнал за бутона "Изтрий" в собствения профил. Authoritative е POST /api/account/deletion-request. */
   profileSelfDeletionAvailable?: boolean
   /** Персонализация (Етап 2) — UI сигнал (feature flag), authoritative е сървърът. */
@@ -1099,6 +1105,15 @@ export type CreateLobbyFlowControllerOptions = {
   onLudoRoomLeave?: () => void
   onLudoRoomKick?: (profileId: string) => void
   onLudoRoomStart?: () => void
+  // Домино (Етап 7А): лобито на масите — само изпращане на команди (сървърът решава всичко); отговорите идват през handleServerMessage.
+  onDominoRoomsOpen?: () => void
+  onDominoRoomCreate?: (input: DominoCreateRoomInput) => void
+  onDominoRoomJoin?: (roomId: string) => void
+  onDominoRoomLeave?: (roomId: string) => void
+  onDominoRoomKick?: (roomId: string, targetProfileId: string) => void
+  onDominoRoomStart?: (roomId: string) => void
+  /** Балансът се обновява от сървъра (удръжка при старт, освобождаване, край на мач) — main.ts опреснява сесията. */
+  onDominoWalletRefresh?: () => void
   onLudoGameStateOpen?: () => void
   // Етап 1: дали при 'connected' да се прати сляпата проба за активен Ludo
   // мач (по подразбиране — да). main.ts я спира, докато профилът е на Белот маса.
@@ -1174,11 +1189,11 @@ export type CreateLobbyFlowControllerOptions = {
   /** Създателят отстранява играч от чакаща маса с ръчен старт (сървърът проверява всичко). */
   onSvaraTableRemovePlayer?: (matchId: string, targetProfileId: string) => void
   /** Етап 5: общите покани за заключени маси на Свара/Човече (Етап 3А; сървърът проверява всичко). */
-  onTableInvite?: (gameId: 'svara' | 'ludo', tableId: string, toProfileIds: string[]) => void
-  onTableInviteCancel?: (gameId: 'svara' | 'ludo', inviteId: string) => void
-  onTableInviteRespond?: (gameId: 'svara' | 'ludo', inviteId: string, accept: boolean) => void
+  onTableInvite?: (gameId: 'svara' | 'ludo' | 'domino', tableId: string, toProfileIds: string[]) => void
+  onTableInviteCancel?: (gameId: 'svara' | 'ludo' | 'domino', inviteId: string) => void
+  onTableInviteRespond?: (gameId: 'svara' | 'ludo' | 'domino', inviteId: string, accept: boolean) => void
   /** Етап 5: собствените висящи покани и права за сядане от сървъра (след refresh/повторно отваряне). */
-  onTableInviteStateRequest?: (gameId: 'svara' | 'ludo') => void
+  onTableInviteStateRequest?: (gameId: 'svara' | 'ludo' | 'domino') => void
   onSvaraTableStateRequest?: (matchId: string) => void
   /** Наблюдение („Гледай“) на започнал мач на „Свара“ (сървърът проверява достъпа и заключените маси). */
   onSvaraWatch?: (matchId: string) => void
@@ -1192,6 +1207,10 @@ export type CreateLobbyFlowControllerOptions = {
   onLudoCommunicationRendered?: (input: { root: HTMLElement; room: import('../network/createGameServerClient').LudoRoomSnapshot | null; light: boolean }) => void
   /** Етап 7: след всяко прерисуване на играта на „Човече“ (участник) — гласовият бутон в долната лента. */
   onLudoGameRendered?: () => void
+  /** Етап 7А: след всяко рендериране на лобито/чакалнята на „Домино“ — текстовият чат и гласовата лента (main.ts). */
+  onDominoCommunicationRendered?: (input: DominoLobbyCommunicationInput) => void
+  /** Етап 7А: масата на Домино се променя (създаване/сядане/старт/напускане) — гласовият контекст и известията (main.ts). */
+  onDominoRoomEvent?: (event: DominoLobbyEvent) => void
   /** Играта на „Човече“ (участник или зрител) се отвори/затвори — известията за маси по време на игра (main.ts). */
   onActiveGameViewChanged?: () => void
   /** "Турнирни срещи" (Виж игрите) — live абонамент за резултатите на срещите в турнир. */
@@ -1825,6 +1844,8 @@ export type LobbyFlowController = {
   navigateToSvaraTables: () => void
   /** Лобито на „Не се сърди човече“ (/games/ludo; при изключен флаг — „Игри“). */
   navigateToLudoLobby: () => void
+  /** Лобито на „Домино“ (/games/domino; достъпът се презаверява от сървъра). */
+  navigateToDominoLobby: () => void
   /** Отказ „Вече участвате в друга игра“ (общ попъп): освобождава чакащите бутони в лобитата на игрите. */
   releasePendingGameRequests: () => void
   // Belot Spectator Mode ("Гледай", Phase 3A) — session state getters +
@@ -1861,6 +1882,10 @@ export type LobbyFlowController = {
   isSvaraOwnTableOpen: () => boolean
   /** Собствената чакаща стая на „Човече“ е отворена (чакалнята), не списъкът „Чакащи“ — за гласовия контекст. */
   isLudoOwnRoomOpen: () => boolean
+  /** Собствената маса на „Домино“ е отворена (чакалнята), не списъкът — за гласовия контекст. */
+  isDominoOwnRoomOpen: () => boolean
+  /** Балансът е обновен от сървъра — прерисува чакалнята/формата на „Домино“ (без нова заявка). */
+  refreshDominoBalance: () => void
   /**
    * Реалното съществуване на активния Ludo gameplay controller-a (mirror на
    * getPwaUpdateSafetySnapshot's hasActiveLudoMatch поле, вече изложен и
@@ -3817,6 +3842,7 @@ const LOBBY_PATH_TO_SCREEN: Partial<Record<string, LobbySocialScreen>> = {
   '/shop': 'shop',
   '/games': 'more-games',
   '/games/ludo': 'ludo-lobby',
+  '/games/domino': 'domino-lobby',
   '/games/svara': 'svara',
   '/more-games': 'more-games',
   '/admin': 'admin',
@@ -4155,6 +4181,12 @@ export function createLobbyFlowController(
   } | null = null
   // Remount на екрана на „Човече“: собствената чакаща стая да остане отворена, ако е била.
   let _ludoRemountOwnRoomOpen = false
+  // Домино (Етап 7А) — mirror на лобито на „Човече“. TOCTOU guard: синхронен check-and-set ПРЕДИ първия await (проверката за достъп и динамичното зареждане).
+  let _dominoLobbyController: DominoLobbyController | null = null
+  let _isOpeningDominoLobbyOverlay = false
+  let _dominoRemountOwnRoomOpen = false
+  // Пореден номер на проверката на достъпа (GET /api/games/domino/access): остаряла проверка (екранът е напуснат/отворен наново) не се прилага.
+  let _dominoAccessRequestSeq = 0
   // TOCTOU guard за openLudoLobbyOverlay() (виж task-а "Ludo games-list
   // lifecycle fix" — доказан от одита race): guard-ът "if (_ludoLobbyController)
   // return" е в началото на функцията, но самото присвояване на
@@ -4214,7 +4246,7 @@ export function createLobbyFlowController(
   // Само изглед върху сървърния протокол от Етап 3А — без собствено състояние на масите.
   let _tableInvites: TableInviteController | null = null
   // Приета покана, докато екранът на играта се зарежда — прилага се след mount.
-  let _pendingInvitedTable: { gameId: 'svara' | 'ludo'; tableId: string } | null = null
+  let _pendingInvitedTable: { gameId: 'svara' | 'ludo' | 'domino'; tableId: string } | null = null
   function getTableInvites(): TableInviteController | null {
     if (!options.onTableInvite || !options.onTableInviteCancel || !options.onTableInviteRespond) return null
     if (_tableInvites) return _tableInvites
@@ -4243,6 +4275,7 @@ export function createLobbyFlowController(
       // Значката в чакалнята — извън текущия render (без вложено прерисуване).
       onPendingChange: (gameId) => queueMicrotask(() => {
         if (gameId === 'svara') _svaraLobbyController?.refreshInvites()
+        else if (gameId === 'domino') _dominoLobbyController?.refreshInvites()
         else _ludoLobbyController?.refreshInvites()
       }),
       getServerNow: () => sharedServerClock.getServerNow(),
@@ -4250,7 +4283,7 @@ export function createLobbyFlowController(
     })
     return _tableInvites
   }
-  function tableInvitesFor(gameId: 'svara' | 'ludo') {
+  function tableInvitesFor(gameId: 'svara' | 'ludo' | 'domino') {
     const invites = getTableInvites()
     if (invites === null) return undefined
     return {
@@ -4261,11 +4294,16 @@ export function createLobbyFlowController(
     }
   }
   /** Приета покана → екранът на играта, масата е отбелязана; мястото избира получателят. */
-  function openInvitedTable(gameId: 'svara' | 'ludo', tableId: string): void {
+  function openInvitedTable(gameId: 'svara' | 'ludo' | 'domino', tableId: string): void {
     _pendingInvitedTable = { gameId, tableId }
     if (gameId === 'svara') {
       if (state.currentScreen === 'svara' && _svaraLobbyController) applyPendingInvitedTable()
       else showSvaraPage()
+      return
+    }
+    if (gameId === 'domino') {
+      if (state.currentScreen === 'domino-lobby' && _dominoLobbyController) applyPendingInvitedTable()
+      else showDominoLobbyPage()
       return
     }
     if (!isLudoFeatureEnabled()) { _pendingInvitedTable = null; return }
@@ -4277,7 +4315,7 @@ export function createLobbyFlowController(
    * (refresh/повторно отваряне). При Човече идва след request_ludo_rooms_list от
    * mount-а (същия socket, по ред), който свързва чакащата стая с новата връзка.
    */
-  function requestTableInviteState(gameId: 'svara' | 'ludo'): void {
+  function requestTableInviteState(gameId: 'svara' | 'ludo' | 'domino'): void {
     if (getTableInvites() === null) return
     options.onTableInviteStateRequest?.(gameId)
   }
@@ -4286,6 +4324,7 @@ export function createLobbyFlowController(
     if (pending === null) return
     if (pending.gameId === 'svara' && _svaraLobbyController) { _pendingInvitedTable = null; _svaraLobbyController.focusInvitedTable(pending.tableId) }
     else if (pending.gameId === 'ludo' && _ludoLobbyController) { _pendingInvitedTable = null; _ludoLobbyController.focusInvitedRoom(pending.tableId) }
+    else if (pending.gameId === 'domino' && _dominoLobbyController) { _pendingInvitedTable = null; _dominoLobbyController.focusInvitedRoom(pending.tableId) }
   }
   let _svaraLobbyModule: typeof import('../games/svara/createSvaraLobbyController') | null = null
   // A parent UI refresh may remount the view while the user edits this form.
@@ -4661,6 +4700,22 @@ export function createLobbyFlowController(
     showLudoLobbyPage()
   })
 
+  // "Домино" карта в "Игри" (Етап 7А): картата се рендира само при canShowDominoEntry; достъпът така или иначе се презаверява от сървъра при отваряне.
+  options.root.addEventListener('click', (event) => {
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (!target.closest('[data-domino-play-button="1"]')) return
+    showDominoLobbyPage()
+  })
+  options.root.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    const target = event.target
+    if (!(target instanceof Element)) return
+    if (!target.closest('[data-domino-play-button="1"]')) return
+    event.preventDefault()
+    showDominoLobbyPage()
+  })
+
   // "Свара" карта в "Игри" + връзката обратно от /games/svara. Картата се
   // рендира само при canShowSvaraEntry; достъпът така или иначе се
   // презаверява от сървъра в showSvaraPage.
@@ -4760,6 +4815,72 @@ export function createLobbyFlowController(
   function closeLudoLobbyOverlay(): void {
     _ludoLobbyController?.destroy()
     _ludoLobbyController = null
+  }
+
+  // Домино (Етап 7А) — mirror на openLudoLobbyOverlay: монтира лобито в data-domino-lobby-mount СЛЕД 200 от GET /api/games/domino/access (сървърът е авторитетен;
+  // клиентският сигнал е само UX). Отказ → „Игри“ със съобщение, без игрови UI. Мрежова грешка → fail closed.
+  async function openDominoLobbyOverlay(): Promise<void> {
+    if (_dominoLobbyController || _isOpeningDominoLobbyOverlay) return
+    _isOpeningDominoLobbyOverlay = true
+    const requestSeq = ++_dominoAccessRequestSeq
+    try {
+      const profileId = options.getAuthSession?.()?.profile?.profileId
+      if (!profileId) {
+        state.errorText = 'Трябва да влезеш в профила си.'
+        state.currentScreen = 'more-games'
+        render()
+        return
+      }
+      const access = await fetchDominoAccess(options.getApiBaseUrl?.() ?? '')
+      // Остаряла проверка (потребителят е напуснал екрана/отворил го е наново) — не се прилага.
+      if (requestSeq !== _dominoAccessRequestSeq || state.currentScreen !== 'domino-lobby' || _dominoLobbyController) return
+      if (access.status !== 'granted') {
+        state.errorText = access.status === 'unauthenticated' ? 'Трябва да влезеш в профила си.' : 'Домино не е достъпно.'
+        state.currentScreen = 'more-games'
+        render()
+        return
+      }
+      const mountRoot = options.root.querySelector<HTMLElement>('[data-domino-lobby-mount="1"]')
+      if (!mountRoot) return
+      const { createDominoLobbyController } = await import('../games/domino/createDominoLobbyController')
+      const liveMountRoot = mountRoot.isConnected ? mountRoot : options.root.querySelector<HTMLElement>('[data-domino-lobby-mount="1"]')
+      if (!liveMountRoot || _dominoLobbyController || state.currentScreen !== 'domino-lobby' || requestSeq !== _dominoAccessRequestSeq) return
+      const ownRoomWasOpen = _dominoRemountOwnRoomOpen
+      _dominoRemountOwnRoomOpen = false
+      _dominoLobbyController = createDominoLobbyController({
+        root: liveMountRoot,
+        localProfileId: profileId,
+        initialOwnRoomOpen: ownRoomWasOpen,
+        creationOptions: access.creationOptions,
+        getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
+        getLevel: () => options.getAuthSession?.()?.profile?.level ?? null,
+        loadVoiceCreateOption: options.loadVoiceCreateOption,
+        onGetVip: () => {
+          state.shopActiveTab = 'vip'
+          void showShopPanel()
+        },
+        onCommunicationRendered: (input) => options.onDominoCommunicationRendered?.(input),
+        onBack: showMoreGamesPage,
+        onRefresh: () => options.onDominoRoomsOpen?.(),
+        onCreate: (input) => options.onDominoRoomCreate?.(input),
+        onJoin: (roomId) => options.onDominoRoomJoin?.(roomId),
+        onLeave: (roomId) => options.onDominoRoomLeave?.(roomId),
+        onKick: (roomId, targetProfileId) => options.onDominoRoomKick?.(roomId, targetProfileId),
+        onStart: (roomId) => options.onDominoRoomStart?.(roomId),
+        onWalletRefresh: () => options.onDominoWalletRefresh?.(),
+        tableInvites: tableInvitesFor('domino'),
+      })
+      requestTableInviteState('domino')
+      applyPendingInvitedTable()
+    } finally {
+      _isOpeningDominoLobbyOverlay = false
+    }
+  }
+
+  function closeDominoLobbyOverlay(): void {
+    _dominoAccessRequestSeq += 1
+    _dominoLobbyController?.destroy()
+    _dominoLobbyController = null
   }
 
   // Свара (Етап 2Б.3.7.2) — mirror на openLudoLobbyOverlay/closeLudoLobbyOverlay
@@ -6608,6 +6729,8 @@ export function createLobbyFlowController(
               ? 'more-games'
             : state.currentScreen === 'ludo-lobby'
               ? 'ludo-lobby'
+            : state.currentScreen === 'domino-lobby'
+              ? 'domino-lobby'
             : state.currentScreen === 'svara'
               ? 'svara'
           : state.currentScreen === 'settings'
@@ -6726,6 +6849,7 @@ export function createLobbyFlowController(
       canCustomizeProfile: authSession?.profileCustomizationAvailable === true,
       canDeleteLobbyChat: isPikaAnnouncementAuthorAuthSession(authSession),
       canShowSvaraEntry: canShowSvaraEntry(authSession),
+      canShowDominoEntry: canShowDominoEntry(authSession),
       svaraPageStatus: state.svaraPageStatus,
       svaraActiveGame: state.svaraActiveGame,
       svaraWaitingTablesCount: state.svaraWaitingTablesCount,
@@ -9651,6 +9775,21 @@ export function createLobbyFlowController(
       }
     } else if (_ludoLobbyController) {
       closeLudoLobbyOverlay()
+    }
+
+    // Домино (Етап 7А): същият re-mount guard като на „Човече“; извън екрана контролерът се унищожава (масата остава на сървъра).
+    if (state.currentScreen === 'domino-lobby') {
+      const mountRoot = options.root.querySelector<HTMLElement>('[data-domino-lobby-mount="1"]')
+      if (mountRoot && mountRoot.childElementCount === 0) {
+        if (_dominoLobbyController) {
+          _dominoRemountOwnRoomOpen = _dominoLobbyController.isOwnRoomOpen()
+          _dominoLobbyController.destroy()
+          _dominoLobbyController = null
+        }
+        void openDominoLobbyOverlay()
+      }
+    } else if (_dominoLobbyController || _isOpeningDominoLobbyOverlay) {
+      closeDominoLobbyOverlay()
     }
 
     if (state.currentScreen === 'svara' && state.svaraPageStatus === 'granted') {
@@ -19794,6 +19933,23 @@ export function createLobbyFlowController(
     scrollLobbyRootToTop()
   }
 
+  // "Домино" (Етап 7А) — лоби на масите: нормален in-shell екран под navbar-а (като „Човече“). Съдържанието се монтира едва след 200 от GET /api/games/domino/access
+  // (виж openDominoLobbyOverlay); клиентската видимост на картата НЕ е защита.
+  function showDominoLobbyPage(): void {
+    leaveAdminServerIfActive()
+    closeLudoLobbyOverlay()
+    state.currentScreen = 'domino-lobby'
+    state.isSearching = false
+    state.errorText = null
+    state.profilePopupOpen = false
+    state.profilePopupProfile = null
+    state.profilePopupCanEdit = true
+    stopWaitingRoomActivity()
+    resetFinalFillSequence()
+    render()
+    scrollLobbyRootToTop()
+  }
+
   // "Свара" (Етап 1) — тестова страница. Съдържанието се показва САМО след
   // 200 от GET /api/games/svara/access (флаг + роля, проверени на сървъра).
   // Клиентската видимост на картата НЕ е защита: директен URL минава през
@@ -21485,6 +21641,7 @@ export function createLobbyFlowController(
     'fair-play': '/fair-play',
     'more-games': '/games',
     'ludo-lobby': '/games/ludo',
+    'domino-lobby': '/games/domino',
     svara: '/games/svara',
     settings: '/settings',
   }
@@ -21520,6 +21677,7 @@ export function createLobbyFlowController(
     '/games': 'more-games',
     '/more-games': 'more-games',
     '/games/ludo': 'ludo-lobby',
+    '/games/domino': 'domino-lobby',
     '/games/svara': 'svara',
     '/settings': 'settings',
   }
@@ -21726,6 +21884,7 @@ export function createLobbyFlowController(
       case 'fair-play': showFairPlayPage(); break
       case 'more-games': showMoreGamesPage(); break
       case 'ludo-lobby': showLudoLobbyPage(); break
+      case 'domino-lobby': showDominoLobbyPage(); break
       case 'svara': showSvaraPage(); break
       case 'settings': showSettingsPage(); break
     }
@@ -23920,6 +24079,8 @@ export function createLobbyFlowController(
       // стаята към новата връзка (request_ludo_rooms_list → reconnectMember):
       // текстовият чат и гласът в чакалнята продължават след прекъсването.
       if (state.currentScreen === 'ludo-lobby' && _ludoLobbyController) options.onLudoRoomsOpen?.()
+      // Домино (Етап 7А): отворено лоби/чакалня — сървърът привързва масата към новата връзка (request_domino_rooms_list), чатът и гласът продължават.
+      if (state.currentScreen === 'domino-lobby' && _dominoLobbyController) options.onDominoRoomsOpen?.()
       // Етап 5: висящите покани (изпратени и получени) — от сървъра при всяка
       // нова връзка (refresh/reconnect), на която и да е страница.
       if (options.getAuthSession?.()?.profile?.profileId) {
@@ -23971,6 +24132,27 @@ export function createLobbyFlowController(
       return true
     }
 
+    // Домино (Етап 7А): авторитетното състояние на масите. Командите само отговарят с откази; всичко останало идва от потока на сървъра.
+    if (message.type === 'domino_rooms_list') {
+      _dominoLobbyController?.setRooms(message.rooms, message.ownRoomId)
+      options.onDominoRoomEvent?.({ kind: 'list', rooms: message.rooms })
+      return true
+    }
+    if (message.type === 'domino_room_updated') {
+      _dominoLobbyController?.setMyRoom(message.room, { voiceTableId: message.voiceTableId, voiceSpeak: message.voiceSpeak ?? null })
+      options.onDominoRoomEvent?.({ kind: 'room', room: message.room, voiceTableId: message.voiceTableId ?? null, voiceSpeak: message.voiceSpeak ?? null })
+      return true
+    }
+    if (message.type === 'domino_room_left') {
+      _dominoLobbyController?.roomLeft(message.roomId, message.reason, message.matchId)
+      options.onDominoRoomEvent?.({ kind: 'left', roomId: message.roomId, reason: message.reason, matchId: message.matchId ?? null })
+      return true
+    }
+    if (message.type === 'domino_error') {
+      // Отказ на сървъра (достъп, участие в друга игра, баланс/ниво, невалидна заявка, гласова резервация): показва се текстът на сървъра, нищо не се коригира тихо.
+      _dominoLobbyController?.showMessage(message.message, 'error')
+      return true
+    }
     if (message.type === 'ludo_rooms_list') {
       _ludoLobbyController?.setRooms(message.rooms)
       return true
@@ -24460,6 +24642,7 @@ export function createLobbyFlowController(
       if (state.privateRoomsCreatePopupOpen) void refreshPrivateRoomVoiceCreateOption()
       _svaraLobbyController?.refreshVoiceCreateOption()
       _ludoLobbyController?.refreshVoiceCreateOption()
+      _dominoLobbyController?.refreshVoiceCreateOption()
       render()
       return true
     }
@@ -27573,6 +27756,8 @@ export function createLobbyFlowController(
     getSvaraMyTable: () => (state.currentScreen === 'svara' ? _svaraLobbyController?.getMyTable() ?? null : null),
     isSvaraOwnTableOpen: () => state.currentScreen === 'svara' && (_svaraLobbyController?.isOwnTableOpen() ?? false),
     isLudoOwnRoomOpen: () => state.currentScreen === 'ludo-lobby' && (_ludoLobbyController?.isOwnRoomOpen() ?? false),
+    isDominoOwnRoomOpen: () => state.currentScreen === 'domino-lobby' && (_dominoLobbyController?.isOwnRoomOpen() ?? false),
+    refreshDominoBalance: () => { _dominoLobbyController?.refreshBalance() },
     getPwaUpdateSafetySnapshot: () => ({
       isSearching: state.isSearching,
       hasPrivateRoomInvite: state.privateRoomInvite !== null,
@@ -27692,6 +27877,7 @@ export function createLobbyFlowController(
     navigateToPrivateRooms,
     navigateToSvaraTables: () => showSvaraPage(),
     navigateToLudoLobby: () => showLudoLobbyPage(),
+    navigateToDominoLobby: () => showDominoLobbyPage(),
     releasePendingGameRequests: () => { _svaraLobbyController?.showMessage('') },
     navigateToTournamentDetail: (tournamentId: string) => {
       showTournamentDetail(tournamentId)

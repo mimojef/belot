@@ -548,7 +548,7 @@ export type TopicThreadViewState = {
 export type LobbyScreenState = {
   /** Established API origin resolver (main.ts getApiBaseUrl) — виж коментара в createLobbyFlowController.ts за пълния rationale. Prefix-ва се пред protected attachment view/download/viewer URL-и (chat/support/topics), за да не се resolve-ват спрямо Vite dev origin-а (:5173) в local dev split-origin setup. */
   apiBaseUrl: string
-  view: 'tables' | 'players' | 'friends' | 'chat' | 'leaderboards' | 'shop' | 'admin' | 'admin-info' | 'admin-server' | 'admin-visitors' | 'admin-payments' | 'admin-payment-detail' | 'admin-tournaments' | 'admin-tournament-detail' | 'admin-campaigns' | 'admin-campaign-archive' | 'admin-ad-campaigns' | 'admin-gift-items' | 'tournaments' | 'tournament-detail' | 'tournament-how-it-works' | 'guest-contact-messages' | 'private-rooms' | 'support' | 'topics' | PublicLegalPageKey | 'rules' | 'strategy' | 'learn' | 'faq' | 'about' | 'fair-play' | 'more-games' | 'ludo-lobby' | 'svara' | 'settings'
+  view: 'tables' | 'players' | 'friends' | 'chat' | 'leaderboards' | 'shop' | 'admin' | 'admin-info' | 'admin-server' | 'admin-visitors' | 'admin-payments' | 'admin-payment-detail' | 'admin-tournaments' | 'admin-tournament-detail' | 'admin-campaigns' | 'admin-campaign-archive' | 'admin-ad-campaigns' | 'admin-gift-items' | 'tournaments' | 'tournament-detail' | 'tournament-how-it-works' | 'guest-contact-messages' | 'private-rooms' | 'support' | 'topics' | PublicLegalPageKey | 'rules' | 'strategy' | 'learn' | 'faq' | 'about' | 'fair-play' | 'more-games' | 'ludo-lobby' | 'domino-lobby' | 'svara' | 'settings'
   topicsLoading: boolean
   topicsErrorText: string | null
   topics: TopicSnapshot[] | null
@@ -854,6 +854,8 @@ export type LobbyScreenState = {
   canDeleteLobbyChat: boolean
   /** Показва картата "Свара" в "Игри" — server-derived (session.svaraTestAccess), виж app/games/svara/svaraAccess.ts. Само UX. */
   canShowSvaraEntry: boolean
+  /** Показва картата "Домино" в "Игри" — server-derived (session.dominoTestAccess), виж app/games/domino/dominoAccess.ts. Само UX; затворен тестов достъп. */
+  canShowDominoEntry: boolean
   /** Брой чакащи маси на "Свара" (фаза lobby) от svara_tables_list — значката на "Частни маси – Свара". */
   svaraWaitingTablesCount: number
   /** /games/svara — 'granted' едва след 200 от GET /api/games/svara/access. */
@@ -4602,7 +4604,7 @@ function renderNav(state: LobbyScreenState): string {
   const tournamentsActive = activeView === 'tournaments' || activeView === 'tournament-detail'
   const topicsActive = activeView === 'topics'
   const shopActive = activeView === 'shop'
-  const gamesActive = activeView === 'more-games' || activeView === 'ludo-lobby' || activeView === 'svara'
+  const gamesActive = activeView === 'more-games' || activeView === 'ludo-lobby' || activeView === 'domino-lobby' || activeView === 'svara'
   const adminActive = activeView === 'admin' || activeView === 'admin-info' || activeView === 'admin-server' || activeView === 'admin-tournaments' || activeView === 'admin-tournament-detail' || activeView === 'admin-campaigns' || activeView === 'admin-campaign-archive' || activeView === 'admin-gift-items' || activeView === 'guest-contact-messages'
   const lobbyActive = activeView === 'tables'
   const mailUnreadCount = getSupportUnreadRaw(state)
@@ -8348,7 +8350,7 @@ function renderGuestMobileLobbyBottomNav(state: LobbyScreenState, isHomeActive =
     const text = formatNotificationBadgeCount(count)
     return `<span data-mobile-menu-item-badge="${key}" aria-hidden="true" style="position:absolute;right:-9px;top:-6px;min-width:18px;height:18px;border-radius:999px;background:#ef4444;color:#fff;border:2px solid #FFFFFF;font-size:10px;font-weight:900;line-height:1;display:flex;visibility:${text !== null ? 'visible' : 'hidden'};align-items:center;justify-content:center;padding:0 5px;box-sizing:border-box;">${text !== null ? escapeHtml(text) : ''}</span>`
   }
-  const isGamesActive = state.view === 'more-games' || state.view === 'private-rooms' || state.view === 'ludo-lobby'
+  const isGamesActive = state.view === 'more-games' || state.view === 'private-rooms' || state.view === 'ludo-lobby' || state.view === 'domino-lobby'
   const isChatActive = state.view === 'chat'
   const isTopicsActive = state.view === 'topics'
   // "Настройки" се отварят от менюто — бутонът "Меню" е активен там.
@@ -9958,9 +9960,11 @@ function renderMobileLobbyScreenContent(
           : state.view === 'terms' || state.view === 'privacy' || state.view === 'contact'
             ? renderPublicLegalPage(state.view, true, isLightInfoView)
           : state.view === 'more-games'
-            ? renderMoreGamesScreen(true, isLudoFeatureEnabled(), state.canShowSvaraEntry, isLightInfoView, state.profile.profileId !== null)
+            ? renderMoreGamesScreen(true, isLudoFeatureEnabled(), state.canShowSvaraEntry, isLightInfoView, state.profile.profileId !== null, state.canShowDominoEntry)
           : state.view === 'ludo-lobby'
             ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
+          : state.view === 'domino-lobby'
+            ? '<div data-domino-lobby-mount="1"></div>'
           : state.view === 'svara'
             ? `${renderSvaraPage(state.svaraPageStatus, true, state.profile.profileId !== null && state.svaraActiveGame !== true)}${renderSpectatorVipPopup(state, true)}`
           : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'
@@ -18019,6 +18023,8 @@ export function renderLobbyScreen(
   // светла рамка; createLudoLobbyController разпознава рамката при всеки
   // render и рисува светлия си вариант.
   const isMobileLudoLobbyView = isPhoneLayout && state.view === 'ludo-lobby' && state.profile.profileId !== null && !isMobileBlockedPage
+  // Домино (/games/domino) на телефон: същата светла рамка; createDominoLobbyController я разпознава при всеки render и рисува светлия си вариант.
+  const isMobileDominoLobbyView = isPhoneLayout && state.view === 'domino-lobby' && state.profile.profileId !== null && !isMobileBlockedPage
   // Свара (/games/svara) на телефон: светлата рамка САМО за предигровите
   // екрани (списък, чакаща маса); при активна игра остава досегашната тъмна
   // (svaraActiveGame, виж setSvaraActiveGame в createLobbyFlowController).
@@ -18044,7 +18050,7 @@ export function renderLobbyScreen(
     : ''
   // "Настройки" (/settings) — само регистриран на телефон, в светлата рамка.
   const isMobileSettingsView = isPhoneLayout && state.view === 'settings' && state.profile.profileId !== null && !isMobileBlockedPage
-  const isMemberMobileLight = isMemberMobileLobby || isMobileBlockedPage || isMobileTopicsShell || isMobileChatShell || isMobileTournamentsView || isMobileAdCampaignsView || isMobilePrivateRoomsView || isMobileLudoLobbyView || isMobileSvaraLobbyView || isMobileSettingsView || (isMobileLightInfoView && state.profile.profileId !== null)
+  const isMemberMobileLight = isMemberMobileLobby || isMobileBlockedPage || isMobileTopicsShell || isMobileChatShell || isMobileTournamentsView || isMobileAdCampaignsView || isMobilePrivateRoomsView || isMobileLudoLobbyView || isMobileDominoLobbyView || isMobileSvaraLobbyView || isMobileSettingsView || (isMobileLightInfoView && state.profile.profileId !== null)
   const isMobileLightFrame = isGuestMobileLight || isMemberMobileLight
   // "Публикации от Pika.bg" — светъл попъп (камбанката / банерът за гост) във
   // всеки екран на светлата мобилна рамка; извън нея не се показва.
@@ -18323,9 +18329,11 @@ export function renderLobbyScreen(
               : state.view === 'terms' || state.view === 'privacy' || state.view === 'contact'
                 ? renderPublicLegalPage(state.view)
               : state.view === 'more-games'
-                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null)
+                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null, state.canShowDominoEntry)
               : state.view === 'ludo-lobby'
                 ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
+              : state.view === 'domino-lobby'
+                ? '<div data-domino-lobby-mount="1"></div>'
               : state.view === 'svara'
                 ? `${renderSvaraPage(state.svaraPageStatus, false)}${renderSpectatorVipPopup(state, false)}`
               : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'

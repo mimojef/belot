@@ -19,14 +19,18 @@
 // продължава на нов ред. Колоните са с еднаква ширина (auto-fill), картите не
 // се разтягат по височина (align-items:start), изображенията пазят пропорциите
 // си (width:100%;height:auto).
-const GAMES_GRID_STYLE = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));align-items:start;'
+import { renderDominoCardBanner } from '../domino/dominoBanners'
 
-export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, showSvara = false, light = false, isMember = false): string {
+const GAMES_GRID_STYLE ='display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));align-items:start;'
+
+export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, showSvara = false, light = false, isMember = false, showDomino = false): string {
   // Гост (без профил/сесия): „Свара“ и „Човече“ се виждат, но картите само
   // отварят прозореца „нужен е профил“ (data-lobby-guest-game) — не играта.
   // Регистриран: досегашното поведение (Свара — само при showSvara).
   if (!isMember) showSvara = true
-  if (light) return renderLightMoreGamesScreen(showLudo, showSvara, isMember)
+  // „Домино“ (Етап 7А): само за регистриран профил със сървърния сигнал за достъп; гостът никога не я вижда.
+  showDomino = isMember && showDomino
+  if (light) return renderLightMoreGamesScreen(showLudo, showSvara, isMember, showDomino)
   const padding = useMobileLayout ? '14px 12px 40px' : '28px 40px 60px'
 
   return `
@@ -78,13 +82,30 @@ export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, 
           src="/images/games/svara-banner.webp"
           alt="Свара — играй"
           style="display:block;width:100%;height:auto;border-radius:12px;"
-        /></div>` : ''}
+        /></div>` : ''}${showDomino ? `
+
+      <div
+        data-domino-play-card="1"
+        data-domino-play-button="1"
+        role="button"
+        tabindex="0"
+        aria-label="Играй Домино"
+        style="
+          background:#000000;
+          border:2px solid rgba(212,165,32,0.78);
+          border-radius:14px;
+          padding:0;
+          overflow:hidden;
+          cursor:pointer;
+          line-height:0;
+        "
+      >${renderDominoCardBanner('12px')}</div>` : ''}
       </div>
     </article>
   `
 }
 
-function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMember: boolean): string {
+function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMember: boolean, showDomino: boolean): string {
   const card = 'background:#FFFFFF;border:1px solid rgba(20,20,43,0.05);border-radius:12px;box-shadow:0 6px 18px rgba(34,30,80,0.07);box-sizing:border-box;'
   return `
     <article data-more-games-light="1" style="padding:2px 0 8px;box-sizing:border-box;">
@@ -120,7 +141,16 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
           src="/images/games/svara-banner.webp"
           alt="Свара — играй"
           style="display:block;width:100%;height:auto;border-radius:8px;"
-        /></div>` : ''}
+        /></div>` : ''}${showDomino ? `
+
+      <div
+        data-domino-play-card="1"
+        data-domino-play-button="1"
+        role="button"
+        tabindex="0"
+        aria-label="Играй Домино"
+        style="${card}display:block;width:100%;padding:8px;cursor:pointer;line-height:0;"
+      >${renderDominoCardBanner('8px')}</div>` : ''}
       </div>
     </article>
   `
