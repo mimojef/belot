@@ -26,13 +26,8 @@ import type { DominoStartClaim, DominoWaitingRoomsStore } from '../tables/domino
 import { createDominoMatchOrchestrator, type DominoMatchOrchestrator, type DominoOrchestratorScheduler } from './dominoMatchOrchestrator.js'
 import type { DominoCommunicationMatch, DominoTableCommunication } from './dominoTableCommunication.js'
 import { readDominoVoiceTableId } from './dominoVoiceSettings.js'
-import { findDominoActiveMatchInSharedDatabase, findDominoCommitmentWhileDisabled, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
+import { findDominoActiveMatchInSharedDatabase, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
 
-/**
- * Етап 5З: докато модулът е ИЗКЛЮЧЕН (флагът е изключен), съществуващото активно участие остава ангажимент само толкова време след последния траен запис на мача (мачовете не се изпълняват —
- * без граница профилът би бил обвързан безсрочно). След изтичането профилът е свободен; ако флагът се включи пак, мачът се възстановява (компенсирано време), без да се анулира.
- */
-export const DOMINO_DISABLED_COMMITMENT_MAX_MS = 30 * 60_000
 
 /**
  * Отваря трайното хранилище на мачовете върху общия файл на базата (асинхронно: `node:sqlite` се зарежда динамично). Собствена връзка с неблокиращо изчакване на заключване (busy_timeout 0): Домино никога не
@@ -85,8 +80,11 @@ export type DominoMatchModuleDeps = {
    * собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне): така „недостъпно хранилище на Домино“ не прави профил с мач „неизвестен“ и не блокира профили без мач.
    */
   openIndependentReader?: () => DominoDeletionDatabase & { close: () => void }
-  /** Епоха в ms (часът се подава — модулът не чете реален часовник). Нужна само за ограниченото четене на ангажимента при изключен модул; липсва → при изключен модул няма ангажимент. */
-  nowMs?: () => number
+  /**
+   * Етап 5З (корекция): флагът `DOMINO_TEST_ENABLED` забранява САМО нови маси и мачове — започнатите мачове се възстановяват и довършват независимо от него. Връща ли false, стартовата бариера
+   * (`isStartOpen`) е затворена: няма нови претенции за старт; възстановяването, runtime и ангажиментите по профил работят. По подразбиране — true.
+   */
+  startsAllowed?: () => boolean
 }
 
 export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
@@ -103,8 +101,6 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   /** Независимият четец (по заявка); след окончателното спиране не се отваря наново. */
   let independentReader: (DominoDeletionDatabase & { close: () => void }) | null = null
   let readerClosedForGood = false
-  /** Схемата на Домино липсва (production преди първата миграция): помни се за живота на процеса — повече не се чете. */
-  let disabledSchemaAbsent = false
   function closeIndependentReader(forGood: boolean): void {
     if (forGood) readerClosedForGood = true
     const reader = independentReader
@@ -222,7 +218,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   /** Стартовата бариера: готов е и не се спира. Използва се от хранилището на масите (претенция за старт) и от оркестратора. */
   function isStartOpen(): boolean {
     try {
-      return readiness() === 'ready' && runtime !== null && runtime.admission === 'open' && !runtime.stopped
+      return readiness() === 'ready' && runtime !== null && runtime.admission === 'open' && !runtime.stopped && safe(deps.startsAllowed ?? (() => true), false)
     } catch {
       return false
     }
@@ -312,7 +308,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
    * хранилище) ≠ „няма“. Изключен модул и липсваща схема (production без миграция) → няма как да има мач.
    */
   function findActiveMatchOf(profileId: string): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } {
-    if (state === 'disabled') return lookupWhileDisabled(profileId)
+    if (state === 'disabled') return { status: 'ok', matchId: null }
     if (store === null) return failure === 'open-schema-missing' ? { status: 'ok', matchId: null } : lookupIndependently(profileId)
     // Повреден/спрян модул: собствената връзка на Домино е затворена — не се опитва (без шум в дневника), пряко към независимия четец.
     if (state === 'failed' || state === 'stopped') return lookupIndependently(profileId)
@@ -322,24 +318,6 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     } catch (cause) {
       report(cause)
       return lookupIndependently(profileId)
-    }
-  }
-  /**
-   * Изключен модул (Етап 5З): ангажиментът от трайното хранилище се чете през независимия четец, ограничено във времето (`DOMINO_DISABLED_COMMITMENT_MAX_MS`). Липсваща схема → няма ангажимент (и повече не се чете).
-   * Недостъпно четене → няма ангажимент (fail-open само докато модулът е изключен: състоянието по подразбиране в production не бива да блокира платформата при грешка на четенето).
-   */
-  function lookupWhileDisabled(profileId: string): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } {
-    if (deps.openIndependentReader === undefined || deps.nowMs === undefined || readerClosedForGood || disabledSchemaAbsent) return { status: 'ok', matchId: null }
-    try {
-      independentReader ??= deps.openIndependentReader()
-      const found = findDominoCommitmentWhileDisabled(independentReader, profileId, deps.nowMs(), DOMINO_DISABLED_COMMITMENT_MAX_MS)
-      if (found.status === 'ok' && found.schema === 'absent') { disabledSchemaAbsent = true; closeIndependentReader(false); return { status: 'ok', matchId: null } }
-      if (found.status !== 'ok') { closeIndependentReader(false); return { status: 'ok', matchId: null } }
-      return { status: 'ok', matchId: found.matchId }
-    } catch (cause) {
-      report(cause)
-      closeIndependentReader(false)
-      return { status: 'ok', matchId: null }
     }
   }
   /** Вторият източник (Етап 5Ж: независим четец на споделената база. Без четец или при неуспех — `unavailable` (fail-closed: липсата на данни не е „няма мач“). */

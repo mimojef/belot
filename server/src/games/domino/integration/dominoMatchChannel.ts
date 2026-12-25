@@ -85,17 +85,26 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   const withRequest = (requestId: string | undefined): { requestId?: string } => (requestId === undefined ? {} : { requestId })
 
   // ── Достъп ──
-  type Access = { allowed: true; profileId: string } | { allowed: false; code: 'unauthenticated' | 'domino_not_available' }
-  /** Профилът е от връзката; флагът и ролята — от общата проверка на 5А; сесията трябва да е на същия профил. */
+  /**
+   * `entitled` — флагът е включен и ролята е допустима (общата проверка на 5А): само такъв профил ползва лобито и нови маси. Профил БЕЗ право (изключен флаг, липсваща/загубена роля) пак е удостоверен и има достъп
+   * САМО до собствения си активен мач (команди, състояние, връщане, резултати) — започнатите мачове се довършват независимо от флага (Етап 5З).
+   */
+  type Access = { allowed: true; profileId: string; entitled: boolean } | { allowed: false; code: 'unauthenticated' }
+  /** Профилът е от връзката; сесията трябва да е валидна и на същия профил; правото за Домино е отделно (виж `Access`). */
   function accessOf(connectionId: string): Access {
     const connection = deps.getConnection(connectionId)
     const profileId = connection?.profileId ?? null
     let session: DominoAccessSession = null
     try { session = deps.getSession(connectionId) } catch (cause) { report(cause) }
-    const decision = evaluateDominoAccess(session, isFeatureEnabled)
-    if (!decision.allowed) return { allowed: false, code: decision.reason === 'unauthenticated' ? 'unauthenticated' : 'domino_not_available' }
-    if (profileId === null || session?.profile.profileId !== profileId) return { allowed: false, code: 'unauthenticated' }
-    return { allowed: true, profileId }
+    if (session === null || profileId === null || session.profile.profileId !== profileId) return { allowed: false, code: 'unauthenticated' }
+    return { allowed: true, profileId, entitled: evaluateDominoAccess(session, isFeatureEnabled).allowed }
+  }
+
+  /** Собственият активен мач на профил без право на Домино: единственият, до който има достъп. */
+  function ownMatchOf(profileId: string): { ok: true; matchId: string } | { ok: false; code: 'domino_not_available' | 'server_unavailable' } {
+    const found = deps.module.findActiveMatchOf(profileId)
+    if (found.status !== 'ok') return { ok: false, code: 'server_unavailable' }
+    return found.matchId === null ? { ok: false, code: 'domino_not_available' } : { ok: true, matchId: found.matchId }
   }
 
   // ── Изгледи ──
@@ -147,8 +156,9 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
 
   // ── Връщане в играта ──
   /** Задължителното известие за активен мач (по профил) и непоказаните резултати: при удостоверяване на връзката и при заявка. */
-  function announce(connectionId: string, profileId: string): void {
+  function announce(connectionId: string, profileId: string): boolean {
     const found = deps.module.findActiveMatchOf(profileId)
+    const hasMatch = found.status === 'ok' && found.matchId !== null
     if (found.status === 'ok' && found.matchId !== null) {
       let botControlled = false
       let phase = 'recovering'
@@ -161,6 +171,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     }
     const results = unseenResults(profileId)
     if (results !== null && results.length > 0) send(connectionId, { type: 'domino_results', results })
+    return hasMatch
   }
 
   function unseenResults(profileId: string): DominoWireResult[] | null {
@@ -235,12 +246,26 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       if (shuttingDown || stopped) { sendError(connectionId, 'server_unavailable', withRequest(requestId)); return }
       const profileId = access.profileId
       switch (message.type) {
-        case 'submit_domino_command':
+        case 'submit_domino_command': {
+          if (!access.entitled) {
+            const own = ownMatchOf(profileId)
+            if (!own.ok) { sendError(connectionId, own.code, { ...withRequest(requestId), matchId: message.matchId }); return }
+            if (own.matchId !== message.matchId) { sendError(connectionId, 'domino_not_available', { ...withRequest(requestId), matchId: message.matchId }); return }
+          }
           submit(connectionId, profileId, message)
           return
-        case 'request_domino_match_state':
-          requestState(connectionId, profileId, message)
+        }
+        case 'request_domino_match_state': {
+          let asked = message
+          if (!access.entitled) {
+            const own = ownMatchOf(profileId)
+            if (!own.ok) { sendError(connectionId, own.code, withRequest(requestId)); return }
+            if (message.matchId !== undefined && message.matchId !== own.matchId) { sendError(connectionId, 'domino_not_available', { ...withRequest(requestId), matchId: message.matchId }); return }
+            asked = { ...message, matchId: own.matchId }
+          }
+          requestState(connectionId, profileId, asked)
           return
+        }
         case 'request_domino_results': {
           const results = unseenResults(profileId)
           if (results === null) { sendError(connectionId, 'server_unavailable', withRequest(requestId)); return }
@@ -279,8 +304,10 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       if (connection === null || connection.status !== 'connected') return
       const access = accessOf(connectionId)
       if (!access.allowed) return
-      liveByProfile.set(access.profileId, connectionId)
-      announce(connectionId, access.profileId)
+      if (access.entitled) liveByProfile.set(access.profileId, connectionId)
+      // Профил без право на Домино се регистрира като жива връзка само ако има собствен активен мач (иначе каналът не пази нищо за него).
+      const hasMatch = announce(connectionId, access.profileId)
+      if (!access.entitled && hasMatch) liveByProfile.set(access.profileId, connectionId)
     } catch (cause) {
       report(cause)
     }

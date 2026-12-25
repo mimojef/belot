@@ -1086,7 +1086,7 @@ await check('[11] изолация и документация', () => {
   const wiring = index.slice(index.indexOf('Домино (Етап 5Д): модулът на мачовете'), index.indexOf('Общи покани за заключени маси'))
   for (const forbidden of ['paidMatchesAvailable', 'startEffects', 'finishEffects', 'recoveryEffects', 'process.exit']) ok(!wiring.includes(forbidden), `the production wiring does not mention ${forbidden}`)
   ok(wiring.includes('failStop:') && wiring.includes('dominoMatchModuleRef.failStop(error)'), 'fail-stop goes to the module, not to the process')
-  ok(wiring.includes('enabled: () => isDominoTestFeatureEnabled()'), 'the module is disabled with the flag')
+  ok(wiring.includes('enabled: () => dominoModuleEnabled') && wiring.includes('startsAllowed: () => isDominoTestFeatureEnabled()'), '5Z: the module runs while the flag is on OR the schema exists; the flag closes only new matches (disabled only with the flag off and no schema)')
   ok(index.includes('listRestoredTables: () => dominoMatchModule.restoreVoiceFromStore()'), 'the voice adapter restores from the durable store')
   ok(index.includes('onStartClaimed: (claim) => dominoMatchModule.onStartClaimed(claim)') && index.includes('isStartOpen: () => dominoMatchModule.isStartOpen()'), 'the lobby claims go to the orchestrator and the start barrier is the module’s')
   ok(wiring.includes('maxStopMs: 1200'), 'the bounded stop is under the default PM2 kill timeout (1600 ms)')

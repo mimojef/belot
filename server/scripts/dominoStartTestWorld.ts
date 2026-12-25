@@ -104,6 +104,8 @@ export class Ports {
   readonly skipOwnMatchCheck = new Set<string>()
   /** Етап 5Ж: независимият четец на ангажимента е недостъпен (отварянето хвърля) — двойна повреда. */
   readerFails = false
+  /** Етап 5З: тестовият флаг е изключен — нови маси и мачове не стартират (стартовата бариера е затворена), достъпът до канала на мача е само до собствения активен мач; започнатите мачове продължават. */
+  flagOff = false
   /** Колко независими четци са отворени (и колко са затворени) — доказва, че четецът се ползва само при нужда и се затваря със спирането. */
   readersOpened = 0
   readersClosed = 0
@@ -237,6 +239,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     })
     module = createDominoMatchModule({
       enabled: () => true,
+      startsAllowed: () => !ports.flagOff,
       openStore: () => store,
       rooms: () => lobby.store,
       communication: comm,
@@ -276,7 +279,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
       module,
       nowMs: () => clock.value,
-      isFeatureEnabled: () => true,
+      isFeatureEnabled: () => !ports.flagOff,
       onError,
     })
     return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, conns, state, stopped: false }

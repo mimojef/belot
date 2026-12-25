@@ -133,26 +133,12 @@ export function findDominoActiveMatchInSharedDatabase(database: DominoDeletionDa
 }
 
 /**
- * Ангажиментът при ИЗКЛЮЧЕН модул (флагът е изключен — мачовете не се изпълняват; Етап 5З): активното участие в трайното хранилище остава ангажимент, но САМО ограничено във времето — докато последният
- * траен запис на мача е не по-стар от `maxAgeMs` (иначе профил би бил обвързан безсрочно с мач, който никой не изпълнява). Липсваща схема → `schema: 'absent'` (извикващият го помни и повече не чете).
+ * Има ли схема на Домино в споделената база (Етап 5З). `absent` — production преди първата миграция; `present` — всичко нужно е налице; `unreadable` — частична/стара схема или грешка при четене.
+ * Използва се при старт на сървъра: модулът на мачовете работи, ако флагът е включен ИЛИ схемата съществува (започнатите мачове се възстановяват независимо от флага); при изключен флаг и липсваща схема — не се пипа нищо.
  */
-export function findDominoCommitmentWhileDisabled(
-  database: DominoDeletionDatabase,
-  profileId: string,
-  nowMs: number,
-  maxAgeMs: number,
-): { status: 'ok'; matchId: string | null; schema: 'absent' | 'present' } | { status: 'unavailable' } {
+export function probeDominoSchema(database: DominoDeletionDatabase): 'absent' | 'present' | 'unreadable' {
   const schema = probeSchema(database)
-  if (schema === 'absent') return { status: 'ok', matchId: null, schema: 'absent' }
-  if (schema === 'unreadable') return { status: 'unavailable' }
-  try {
-    const row = database.prepare(
-      'SELECT p.match_id AS match_id FROM domino_match_players p JOIN domino_match_snapshots s ON s.match_id = p.match_id WHERE p.profile_id = ?1 AND p.commitment = 1 AND s.updated_at_ms >= ?2 LIMIT 1',
-    ).get(profileId, nowMs - maxAgeMs) as { match_id: string } | undefined
-    return { status: 'ok', matchId: row === undefined ? null : row.match_id, schema: 'present' }
-  } catch {
-    return { status: 'unavailable' }
-  }
+  return schema === 'complete' ? 'present' : schema
 }
 
 const sha256Hex = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex')

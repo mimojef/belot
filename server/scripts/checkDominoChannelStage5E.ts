@@ -14,6 +14,7 @@
  *   [9]  Протокол: строг парсер на командите и съобщенията
  *   [10] Модел-базиран тест: случайни команди, връзки, откази и сривове; инварианти
  *   [11] Изолация и документация
+ *   [13] Изключен флаг (Етап 5З): започнатите мачове се довършват; достъп само до собствения мач; нови мачове не стартират; ангажиментът пада само при трайно приключване
  *   [12] Канал (юнит, фалшив порт): граници на разпращането, откази при недостъпност, форма на състоянието, час на потвърждението, граници на модула
  *
  * Пускане: npm run check:domino-channel-stage5e (от папка server).
@@ -197,10 +198,18 @@ await check('[2] идентичност и откази: само от сеси�
     const fresh = w.openConnection(mover, `${moverConnection}-new`)
     const accepted = act(w, mover, fresh, matchId, good)
     eq(accepted?.status, 'accepted')
-    // г) Без достъп (флаг/роля): типизиран отказ; нищо не се приема.
+    // г) Без право на Домино (флаг/роля): достъп САМО до собствения активен мач (Етап 5З) — не-участникът получава типизиран отказ, участникът без роля получава състоянието си; чужд мач — отказ.
+    w.ports.noRole.add(P(3))
+    w.channelSend(c3, { type: 'request_domino_match_state', requestId: 'noaccess', matchId })
+    eq(lastOf(w.proc.frames.get(c3) ?? [], 'domino_match_error')?.code, 'domino_not_available', 'a profile without the right and without a match gets nothing')
+    w.channelSend(c3, { type: 'request_domino_match_state', requestId: 'noaccess2' })
+    eq(lastOf(w.proc.frames.get(c3) ?? [], 'domino_match_error')?.code, 'domino_not_available')
+    w.ports.noRole.delete(P(3))
     w.ports.noRole.add(P(other))
-    w.channelSend(otherConnection, { type: 'request_domino_match_state', requestId: 'noaccess' })
-    eq(lastOf(w.proc.frames.get(otherConnection) ?? [], 'domino_match_error')?.code, 'domino_not_available')
+    w.channelSend(otherConnection, { type: 'request_domino_match_state', requestId: 'ownmatch' })
+    eq(lastOf(w.proc.frames.get(otherConnection) ?? [], 'domino_match_state')?.matchId, matchId, 'a participant without the right still gets the state of the own match')
+    w.channelSend(otherConnection, { type: 'request_domino_match_state', requestId: 'othermatch', matchId: 'some-other-match' })
+    eq(lastOf(w.proc.frames.get(otherConnection) ?? [], 'domino_match_error')?.code, 'domino_not_available', 'but never of another match')
     w.ports.noRole.delete(P(other))
     // д) Без сесия (връзка без профил).
     w.proc.conns.set('guest', { profileId: null as unknown as string, status: 'connected' })
@@ -777,6 +786,7 @@ await check('[11] изолация и документация', () => {
   const commitmentsBlock = index.slice(commitmentsAt, index.indexOf('const dominoMatchChannel = createDominoMatchChannel({', commitmentsAt))
   ok(commitmentsAt > 0 && !commitmentsBlock.includes('canProfileAccess') && commitmentsBlock.includes('findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId)') && !commitmentsBlock.includes('isFeatureEnabled') && commitmentsBlock.includes('getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)'), 'the commitment finder uses the durable lookup, the waiting room and the flag — and no access exception (5J: access is not a condition of the commitment)')
   ok(/openIndependentReader: openDominoIndependentReader/.test(index) && index.includes("PRAGMA busy_timeout = 0; PRAGMA query_only = ON;") && /^const sqliteForDomino = await import\('node:sqlite'\)/m.test(index) && !/if \(isDominoTestFeatureEnabled\(\)\) \{\s+const sqliteForDomino/.test(index) && index.includes('nowMs: () => Date.now(),'), 'the independent reader of the shared database is wired (read-only, only when the flag is on)')
+  ok(index.includes('enabled: () => dominoModuleEnabled') && index.includes('startsAllowed: () => isDominoTestFeatureEnabled()') && index.includes("const dominoModuleEnabled = isDominoTestFeatureEnabled() || dominoSchemaState !== 'absent'") && index.includes('probeDominoSchema('), '5Z: the flag closes only NEW tables and matches; the module runs while the flag is on OR the schema exists (started matches are finished regardless of the flag)')
   ok(index.includes('onMatchStarted: (matchId) => dominoMatchChannel.onMatchStarted(matchId)') && index.includes('onMatchNotification: (note) => dominoMatchChannel.onNotification(note)'), 'the module reports match notifications and the start to the channel')
   ok(index.includes("sendDominoCommitmentBlockedIfNeeded(connection.id, profileId))) return"), 'Svara create/join is guarded as well')
   ok(index.includes('const findDominoCrossGameFinding = createDominoCrossGameFinder([\n  // Етап 5Е'), 'Domino checks its own active match first')
@@ -985,7 +995,7 @@ await check('[12] канал (юнит, фалшив порт): границит
   }
   // и) Модулът на мачовете: изключен → „няма мач“ (без достъп до базата); повреда при отваряне → „недостъпно“; липсваща схема → „няма мач“; резултатите без хранилище → „недостъпно“.
   {
-    const { createDominoMatchModule, DOMINO_DISABLED_COMMITMENT_MAX_MS } = await import('../src/games/domino/integration/dominoMatchModule.js')
+    const { createDominoMatchModule } = await import('../src/games/domino/integration/dominoMatchModule.js')
     const base = {
       rooms: () => { throw new Error('unused') },
       communication: {},
@@ -1010,62 +1020,6 @@ await check('[12] канал (юнит, фалшив порт): границит
     eq(await disabled.stop(), null)
     eq(await broken.stop(), null)
     eq(await missing.stop(), null)
-    // Етап 5З: ИЗКЛЮЧЕН модул (флагът е изключен) — съществуващото активно участие остава ангажимент, но ограничено във времето; липсваща схема → няма и не се чете повече; недостъпно четене → няма (fail-open само докато е изключен).
-    {
-      const { createIsolatedDominoTestDb } = await import('./dominoTestDb.js')
-      const disabledDb = createIsolatedDominoTestDb()
-      try {
-        const connection = disabledDb.connect()
-        const now = 10_000_000_000
-        connection.prepare("INSERT INTO domino_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256, created_at_ms, updated_at_ms) VALUES ('md', 1, 1, 'in-progress', '{}', ?, 1, ?)").run('0'.repeat(64), now - 60_000)
-        connection.prepare("INSERT INTO domino_match_players (match_id, profile_id, seat, status, commitment) VALUES ('md', 'frozen', 0, 'active', 1)").run()
-        let currentNow = now
-        let opened = 0
-        let closed = 0
-        let failing = false
-        const off = createDominoMatchModule({
-          ...base,
-          enabled: () => false,
-          openStore: () => { throw new Error('must not open') },
-          nowMs: () => currentNow,
-          openIndependentReader: () => {
-            opened += 1
-            return { prepare: (sql: string) => { if (failing) throw new Error('io'); return connection.prepare(sql) }, close: () => { closed += 1 } }
-          },
-        } as never)
-        off.start()
-        eq(off.readiness(), 'disabled')
-        eq(off.findActiveMatchOf('frozen'), { status: 'ok', matchId: 'md' }, '5Z: turning the flag off does not drop the existing commitment')
-        eq(off.findActiveMatchOf('nobody'), { status: 'ok', matchId: null })
-        currentNow = now + DOMINO_DISABLED_COMMITMENT_MAX_MS
-        eq(off.findActiveMatchOf('frozen'), { status: 'ok', matchId: null }, 'but never indefinitely: after the bound the profile is free')
-        currentNow = now + DOMINO_DISABLED_COMMITMENT_MAX_MS - 61_000
-        eq(off.findActiveMatchOf('frozen'), { status: 'ok', matchId: 'md' }, 'just inside the bound it still commits')
-        failing = true
-        eq(off.findActiveMatchOf('frozen'), { status: 'ok', matchId: null }, 'an unreadable store while disabled never blocks the platform')
-        eq(closed, 1)
-        failing = false
-        eq(await off.stop(), null)
-        eq([opened, closed], [1, 1], 'the stop closes the reader; nothing is reopened')
-        eq(off.findActiveMatchOf('frozen'), { status: 'ok', matchId: null }, 'after the stop nothing is read')
-      } finally { disabledDb.dispose() }
-      const noSchema = createIsolatedDominoTestDb({ applySchema: false })
-      try {
-        const connection = noSchema.connect()
-        let opened = 0
-        let closed = 0
-        const off = createDominoMatchModule({
-          ...base,
-          enabled: () => false,
-          openStore: () => { throw new Error('must not open') },
-          nowMs: () => 1,
-          openIndependentReader: () => { opened += 1; return { prepare: (sql: string) => connection.prepare(sql), close: () => { closed += 1 } } },
-        } as never)
-        off.start()
-        eq([off.findActiveMatchOf('x'), off.findActiveMatchOf('x'), off.findActiveMatchOf('y')], [{ status: 'ok', matchId: null }, { status: 'ok', matchId: null }, { status: 'ok', matchId: null }], 'production before the first migration: no commitment')
-        eq([opened, closed], [1, 1], 'the missing schema is probed once and never again (the reader is closed at once)')
-      } finally { noSchema.dispose() }
-    }
     // Етап 5Ж: независим четец на споделената база — при недостъпно СОБСТВЕНО хранилище ангажиментът пак се доказва; четецът се отваря по заявка, затваря се при неуспех и със спирането и не се отваря наново.
     const { createIsolatedDominoTestDb } = await import('./dominoTestDb.js')
     const sharedDb = createIsolatedDominoTestDb()
@@ -1123,6 +1077,44 @@ await check('[12] канал (юнит, фалшив порт): границит
       eq(w.ports.readersClosed, w.ports.readersOpened, 'the normal controlled stop closes the independent reader')
     } finally { w.dispose() }
   }
+})
+
+// ── [13] ────────────────────────────────────────────────────────────────────
+
+await check('[13] изключен флаг (Етап 5З): започнатите мачове се възстановяват и довършват; достъп само до собствения мач; нови мачове не стартират; ангажиментът пада само при трайно приключване', async () => {
+  const w = createStartWorld({ ledger: true })
+  try {
+    w.boot()
+    const { matchId, c1, c2 } = startedPair(w)
+    // Флагът се изключва: нови маси и мачове са забранени; започнатият мач продължава (рестарт с изключен флаг дава същото — модулът работи, защото схемата съществува).
+    w.ports.flagOff = true
+    eq(w.proc.module.isStartOpen(), false, 'no new match can start while the flag is off')
+    const pairRoom = w.fillPair({ startMode: 'auto' }, 5, 6)
+    eq([w.proc.lobby.store.getRoomById(pairRoom)?.members.length, w.proc.lobby.store.getRoomById(pairRoom)?.startState, w.activeMatchOf(5)], [2, 'idle', null], 'a full table does not start a match while the flag is off')
+    // Участниците (без право — флагът е изключен) играят собствения си мач и получават състоянието му.
+    const mover = currentPlayer(w, matchId) === P(1) ? 1 : 2
+    eq(act(w, mover, mover === 1 ? c1 : c2, matchId)?.status, 'accepted', 'the own match is played regardless of the flag')
+    w.channelSend(c1, { type: 'request_domino_match_state', requestId: 'own' })
+    eq(lastOf(w.proc.frames.get(c1) ?? [], 'domino_match_state')?.matchId, matchId, 'the own match state, flag off')
+    // Не-участник няма достъп до чужд мач; участникът — и до друг идентификатор.
+    const c3 = w.openConnection(3)
+    w.channelSend(c3, { type: 'request_domino_match_state', matchId, requestId: 'x' })
+    eq(lastOf(w.proc.frames.get(c3) ?? [], 'domino_match_error')?.code, 'domino_not_available', 'a non-participant has no access, flag off')
+    w.channelSend(c1, { type: 'request_domino_match_state', matchId: 'another', requestId: 'y' })
+    eq(lastOf(w.proc.frames.get(c1) ?? [], 'domino_match_error')?.code, 'domino_not_available', 'a participant has no access to any other match')
+    // Рестарт с изключен флаг: мачът се възстановява, ангажиментът остава (без срок), участникът получава известие и състояние.
+    w.crash()
+    w.restart()
+    w.boot()
+    eq(w.proc.commitments.find(P(1)), { status: 'committed', location: { gameType: 'domino', kind: 'active_match', matchId } }, 'the commitment survives the restart with the flag off')
+    const r1 = w.openConnection(1, 'r1')
+    const r2 = w.openConnection(2, 'r2')
+    ok(framesOn(w, r1, 'domino_active_match').length >= 1, 'the participant is told about the active match, flag off')
+    // Довършване: вторият напуска → мачът приключва трайно → ангажиментът пада САМО сега.
+    eq(act(w, 2, r2, matchId, { type: 'leave' })?.status, 'accepted', 'the match is finished by its participants')
+    eq(w.proc.commitments.find(P(1)), { status: 'free' }, 'released only at the durable end')
+    eq(w.proc.errors.map(String).filter((message) => !/store-closed/.test(message)), [])
+  } finally { w.dispose() }
 })
 
 console.log(`\n${passedChecks} passed, ${failedChecks} failed, ${assertions} assertions, ${((Date.now() - startedAt) / 1000).toFixed(1)} s`)

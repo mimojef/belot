@@ -301,8 +301,13 @@ try {
     withDb((db) => { db.prepare("UPDATE accounts SET role = 'player' WHERE account_id = (SELECT account_id FROM profiles WHERE profile_id = ?)").run(dom1.profileId) })
     const revoked = await connectDevice(port, dom1) // нова сесия вече е без роля
     clients.push(revoked)
-    const noAccess = await attempt(revoked, { type: 'request_domino_match_state', requestId: 'x4a' }, (frame) => frame.type === 'domino_match_state', 'no access to the match channel')
-    assert(noAccess.other?.type === 'domino_match_error' && noAccess.other.code === 'domino_not_available', `the Domino channel refuses a profile without access: ${JSON.stringify(noAccess).slice(0, 300)}`)
+    // Етап 5З: без право на Домино (липсва ролята) достъпът е САМО до собствения активен мач; лобито и чужд мач са отказани.
+    const own = await attempt(revoked, { type: 'request_domino_match_state', requestId: 'x4a' }, (frame) => frame.type === 'domino_match_state', 'own match state without the right')
+    assert(own.ok?.matchId === matchId && own.ok.view.round.viewer.playerId === dom1.profileId, `a participant without the right still gets the state of the own match: ${JSON.stringify(own).slice(0, 300)}`)
+    const foreign = await attempt(revoked, { type: 'request_domino_match_state', requestId: 'x4b', matchId: 'some-other-match' }, (frame) => frame.type === 'domino_match_state', 'foreign match without the right')
+    assert(foreign.other?.type === 'domino_match_error' && foreign.other.code === 'domino_not_available', `but never another match: ${JSON.stringify(foreign).slice(0, 300)}`)
+    const lobby = await attempt(revoked, { ...CREATE_DOMINO, requestId: 'x4c' }, isDominoRoom, 'the lobby without the right')
+    assert(lobby.blocked !== null || lobby.other?.code === 'domino_not_available', `the lobby stays closed to a profile without the right: ${JSON.stringify(lobby.other ?? lobby.ok).slice(0, 300)}`)
     for (const game of OTHER_GAMES) {
       const result = await attempt(revoked, game.message, () => false, `revoked: ${game.label}`)
       // Свара сама пази достъпа по роля (тестов достъп) и отказва профил без роля с `forbidden_role` ПРЕДИ проверката за ангажимент — друг, също валиден отказ.
@@ -323,8 +328,8 @@ try {
     const result = await attempt(revoked, OTHER_GAMES[0]!.message, isBelotRoom, 'a free profile creates a Belot room after the match')
     assert(result.ok !== null, `after the match the profile is free again: ${JSON.stringify(result).slice(0, 300)}`)
   })
-  // ═══ Етап 5З: изключването на тестовия флаг НЕ премахва съществуващите ангажименти — но не безсрочно ═══
-  await check('[X6] флагът се изключва при активен мач: след рестарт ангажиментът остава (ограничено във времето) — после профилът е свободен; мачът не е анулиран', async () => {
+  // ═══ Етап 5З (корекция): изключеният флаг забранява само НОВИ маси и мачове — започнатите се възстановяват и довършват; ангажиментът пада само при трайно приключване ═══
+  await check('[X6] флагът се изключва при активен мач: след рестарт мачът се възстановява, участниците (без право) играят само него, лобито е затворено, ангажиментът няма срок и пада само при трайното приключване', async () => {
     // активен мач на два нови профила при включен флаг
     const f1 = await connectDevice(port, accounts.fz1)
     const f2 = await connectDevice(port, accounts.fz2)
@@ -339,20 +344,30 @@ try {
     for (const client of clients) { try { client.ws.close() } catch { /* затворен */ } }
     clients.length = 0
     await stopGracefully(server!)
-    // рестарт с ИЗКЛЮЧЕН флаг: модулът е изключен, мачът не се изпълнява, но ангажиментът остава
+    // рестарт с ИЗКЛЮЧЕН флаг: схемата съществува → модулът работи и възстановява мача
     const offPort = await findFreePort()
     server = startServer(isolated, offPort, false)
-    await waitFor('server listening (flag off)', () => server!.output().includes('server is running'), 120_000)
-    const off = await connectDevice(offPort, accounts.fz1)
-    clients.push(off)
-    const blocked = await attempt(off, OTHER_GAMES[0]!.message, isBelotRoom, 'flag off: the commitment stays')
-    assert(blocked.blocked !== null && blocked.blocked.location.gameType === 'domino' && blocked.blocked.location.kind === 'active_match' && blocked.blocked.location.matchId === x6match, `flag off: the profile is still committed (${JSON.stringify(blocked.blocked?.location ?? blocked.other ?? blocked.ok).slice(0, 300)})`)
-    assert(withDb((db) => (db.prepare('SELECT match_status AS s FROM domino_match_snapshots WHERE match_id = ?').get(x6match) as { s: string }).s) === 'in-progress', 'the match was not cancelled')
-    // не безсрочно: след изтичане на границата профилът е свободен (последният траен запис на мача се „състарява“ с 31 мин)
-    withDb((db) => { db.prepare('UPDATE domino_match_snapshots SET updated_at_ms = updated_at_ms - ? WHERE match_id = ?').run(31 * 60_000, x6match) })
-    const freed = await attempt(off, OTHER_GAMES[0]!.message, isBelotRoom, 'flag off: the commitment expires')
-    assert(freed.ok !== null, `flag off: after the bound the profile is free (${JSON.stringify(freed.blocked?.location ?? freed.other ?? freed.ok).slice(0, 300)})`)
-    assert(withDb((db) => (db.prepare('SELECT match_status AS s FROM domino_match_snapshots WHERE match_id = ?').get(x6match) as { s: string }).s) === 'in-progress', 'the match stays in the store (it resumes when the flag is turned on again)')
+    await waitReady(server)
+    const off1 = await connectDevice(offPort, accounts.fz1)
+    const off2 = await connectDevice(offPort, accounts.fz2)
+    clients.push(off1, off2)
+    // участниците получават известие и състояние на СОБСТВЕНИЯ мач (флагът е изключен)
+    const notice = await until('x6 notice with the flag off', off1, (frames) => frames.find((frame) => frame.type === 'domino_active_match'))
+    assert(notice.matchId === x6match, 'the recovered match is announced with the flag off')
+    const state = await attempt(off1, { type: 'request_domino_match_state', requestId: 'x6s' }, (frame) => frame.type === 'domino_match_state', 'x6 own state')
+    assert(state.ok?.matchId === x6match, `the own match state with the flag off: ${JSON.stringify(state).slice(0, 300)}`)
+    // нови маси и мачове са забранени; другите игри остават отказани (ангажиментът няма срок)
+    const lobby = await attempt(off1, { ...CREATE_DOMINO, requestId: 'x6n' }, isDominoRoom, 'x6 new table')
+    assert(lobby.blocked !== null || lobby.other?.code === 'domino_not_available', `no new Domino tables with the flag off: ${JSON.stringify(lobby.other ?? lobby.ok).slice(0, 300)}`)
+    withDb((db) => { db.prepare('UPDATE domino_match_snapshots SET updated_at_ms = updated_at_ms - ? WHERE match_id = ?').run(48 * 3_600_000, x6match) })
+    const still = await attempt(off1, OTHER_GAMES[0]!.message, isBelotRoom, 'x6 committed with the flag off')
+    assert(still.blocked !== null && still.blocked.location.gameType === 'domino' && still.blocked.location.kind === 'active_match' && still.blocked.location.matchId === x6match, `the commitment has no time limit (${JSON.stringify(still.blocked?.location ?? still.other ?? still.ok).slice(0, 300)})`)
+    // участниците довършват мача (сега без право): вторият напуска → трайно приключване → ангажиментът пада
+    const left = await attempt(off2, { type: 'submit_domino_command', matchId: x6match, requestId: 'x6leave', command: { type: 'leave' } }, (frame) => frame.type === 'domino_command_result' && frame.requestId === 'x6leave', 'x6 leave')
+    assert(left.ok?.status === 'accepted', `the match is finished by its participants with the flag off: ${JSON.stringify(left).slice(0, 300)}`)
+    await waitFor('x6 durable end', () => withDb((db) => (db.prepare("SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = ? AND commitment = 1").get(x6match) as { n: number }).n) === 0, 20_000)
+    const freed = await attempt(off1, OTHER_GAMES[0]!.message, isBelotRoom, 'x6 released after the end')
+    assert(freed.ok !== null, `after the durable end the profile is free (${JSON.stringify(freed.blocked?.location ?? freed.other ?? freed.ok).slice(0, 300)})`)
   })
 } catch (error) {
   failed += 1

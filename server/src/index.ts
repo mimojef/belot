@@ -171,6 +171,7 @@ import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvide
 import { createDominoCrossGameFinder, isKnownCrossGameLocation } from './games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
 import { createDominoMatchModule, openDominoMatchStoreForServer, type DominoMatchModule } from './games/domino/integration/dominoMatchModule.js'
+import { probeDominoSchema } from './games/domino/integration/dominoProfileDeletion.js'
 import { createDominoCommitmentFinder } from './games/domino/integration/dominoCommitment.js'
 import { createDominoMatchChannel } from './games/domino/integration/dominoMatchChannel.js'
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
@@ -8699,16 +8700,33 @@ const dominoLobby = createDominoLobby({
 })
 
 // ─── Домино (Етап 5Д): модулът на мачовете — runtime + трайно хранилище + възстановяване при старт + контролирано спиране + оркестратор на старта ───
-// Затворен тестов достъп (флагът): при изключен флаг модулът е `disabled` и базата НЕ се пипа. Схемата на Домино няма production миграция (първата е позволена едва след Етап 5Ж): при включен флаг и липсваща схема
+// Затворен тестов достъп (флагът) за НОВИ маси и мачове; модулът работи, когато флагът е включен ИЛИ схемата съществува (започнатите мачове се довършват независимо от флага). При изключен флаг и липсваща схема модулът е `disabled` и базата НЕ се пипа. Флаг без схема (production без миграция) →
 // хранилището не се отваря → модулът е `failed` (fail-closed: никакъв мач; другите игри не се засягат). Преградата за платени мачове остава затворена до Етап 6 → мач не може да започне изобщо.
 // Игровото време: възстановяването започва СЛЕД httpServer.listen (по-долу), а спирането се вика първо в shutdownServer (затваря приема и замразява времето синхронно).
 let dominoMatchModuleRef: DominoMatchModule | null = null
 let dominoOpenedStore: Awaited<ReturnType<typeof openDominoMatchStoreForServer>> | null = null
 let dominoOpenError: unknown = null
-if (isDominoTestFeatureEnabled()) {
+// Етап 5Ж: НЕЗАВИСИМ четец на споделената база — втора връзка САМО за четене (`query_only`), за ангажимента по профил, когато собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне).
+const sqliteForDomino = await import('node:sqlite')
+const openDominoIndependentReader: () => { prepare: (sql: string) => never; close: () => void } = () => {
+  const connection = new sqliteForDomino.DatabaseSync(databaseBootstrap.databaseFilePath)
+  try { connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;') } catch (error) { connection.close(); throw error }
+  return connection as never
+}
+// Етап 5З (корекция на собственика): флагът `DOMINO_TEST_ENABLED` забранява САМО нови маси и мачове (лобито и стартовата бариера); започнатите мачове се възстановяват и довършват независимо от него.
+// Затова модулът работи, когато флагът е включен ИЛИ схемата на Домино съществува; при изключен флаг и липсваща схема (production преди първата миграция) не се отваря нищо и останалите игри работят нормално.
+let dominoSchemaState: 'absent' | 'present' | 'unreadable' = 'unreadable'
+try {
+  const probe = openDominoIndependentReader()
+  try { dominoSchemaState = probeDominoSchema(probe as never) } finally { try { probe.close() } catch { /* затворена */ } }
+} catch (error) {
+  console.error('[domino-match] schema probe failed', error instanceof Error ? error.message : String(error))
+}
+const dominoModuleEnabled = isDominoTestFeatureEnabled() || dominoSchemaState !== 'absent'
+if (dominoModuleEnabled) {
   try {
     dominoOpenedStore = await openDominoMatchStoreForServer(databaseBootstrap.databaseFilePath, {
-      // Fail-stop НЕ убива процеса (подразбиращото се failStopProcess хвърля извън стека): връзката на Домино се затваря, модулът става `failed`, другите игри продължават.
+      // Fail-stop НЕ убива процеса (подразбиращото се failStopProcess хвърля извън стека): връзката на Домино се затваря, модулът става `failed`, грешката се докладва; другите игри не се засягат.
       failStop: (error) => {
         if (dominoMatchModuleRef !== null) return dominoMatchModuleRef.failStop(error)
         throw error
@@ -8718,19 +8736,11 @@ if (isDominoTestFeatureEnabled()) {
     dominoOpenError = error
   }
 }
-// Етап 5Ж: НЕЗАВИСИМ четец на споделената база — втора връзка САМО за четене (`query_only`), за ангажимента по профил, когато собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне).
-// Етап 5З: четецът е на разположение и при ИЗКЛЮЧЕН флаг — изключването не премахва съществуващите ангажименти (ограничено във времето, виж DOMINO_DISABLED_COMMITMENT_MAX_MS); връзката се отваря чак при първата проверка
-// и при липсваща схема на Домино (production преди първата миграция) се затваря веднага и повече не се чете.
-const sqliteForDomino = await import('node:sqlite')
-const openDominoIndependentReader: () => { prepare: (sql: string) => never; close: () => void } = () => {
-  const connection = new sqliteForDomino.DatabaseSync(databaseBootstrap.databaseFilePath)
-  try { connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;') } catch (error) { connection.close(); throw error }
-  return connection as never
-}
 const dominoMatchModule = createDominoMatchModule({
-  enabled: () => isDominoTestFeatureEnabled(),
+  enabled: () => dominoModuleEnabled,
+  // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
+  startsAllowed: () => isDominoTestFeatureEnabled(),
   openIndependentReader: openDominoIndependentReader,
-  nowMs: () => Date.now(),
   openStore: () => {
     if (dominoOpenedStore === null) throw dominoOpenError ?? new Error('the domino match store is not open')
     return dominoOpenedStore

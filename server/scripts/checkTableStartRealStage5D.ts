@@ -182,6 +182,33 @@ const MATCH = 'seed-match-1'
 let revisionAfterFirstBoot = 0
 
 try {
+  // ═══ R0 (Етап 5З): флагът ИЗКЛ. и БЕЗ схема на Домино — production по подразбиране: останалите игри работят нормално, нищо на Домино не се пипа ═══
+  {
+    const port = await findFreePort()
+    server = startServer(isolated, port, '')
+    await waitListening(server)
+    configureDirectRegistrationForTest(testDatabaseFile)
+    await check('[R0] флаг ИЗКЛ., БЕЗ схема: сървърът е здрав; модулът е изключен (без журнал, без отваряне на хранилище); лобито отказва; нито една таблица на Домино; останалите игри — нормално', async () => {
+      await sleep(1500)
+      assert(dominoLines(server!.output()).length === 0, `the disabled module logs nothing: ${dominoLines(server!.output()).join(' | ')}`)
+      const health = await httpJson(port, 'GET', '/health', null)
+      assert(health.status === 200, `health ${health.status}`)
+      const admin = await connectAdmin(port, 'a0')
+      const reply = await askLobby(admin, { ...GATE_CREATE, requestId: 'r0' })
+      assert(reply.type === 'domino_error' && reply.code === 'domino_not_available', `the flag closes new tables: ${JSON.stringify(reply)}`)
+      // Белот работи нормално (нито един ангажимент на Домино не го засяга).
+      const from = admin.frames.length
+      admin.ws.send(JSON.stringify({ type: 'create_private_room', stake: 5000, isLocked: false, waitMinutes: 15, voiceEnabled: false }))
+      await waitFor('belot room created', () => admin.frames.slice(from).some((frame) => frame.type === 'private_room_updated' || frame.type === 'cross_game_commitment_blocked'), 15_000)
+      assert(admin.frames.slice(from).some((frame) => frame.type === 'private_room_updated') && !admin.frames.slice(from).some((frame) => frame.type === 'cross_game_commitment_blocked'), 'the other games work normally')
+      admin.ws.close()
+      assert(dominoTables().length === 0, `no Domino table was created: ${dominoTables().join(',')}`)
+      const stop = await stopGracefully(server!)
+      assert(stop.code === 0, `exit code ${stop.code}`)
+    })
+    server = null
+  }
+
   // ═══ R1: флаг ВКЛ., без схема ═══
   {
     const port = await findFreePort()
@@ -277,9 +304,9 @@ try {
     const before = snapshotOf(MATCH)
     server = startServer(isolated, port, '')
     await waitListening(server)
-    await check('[R5] флагът ИЗКЛ.: модулът е изключен; базата не се променя; без журнал на модула; чисто спиране', async () => {
-      await sleep(1500)
-      assert(dominoLines(server!.output()).length === 0, `the disabled module logs nothing: ${dominoLines(server!.output()).join(' | ')}`)
+    await check('[R5] флагът ИЗКЛ., СЪС схема и записан мач (Етап 5З): модулът работи — мачът се възстановява (ревизия +1, не се анулира); лобито е затворено; чисто спиране', async () => {
+      await waitFor('ready line with the flag off', () => dominoLines(server!.output()).some((line) => line.includes('readiness=ready')), 30_000)
+      assert(/readiness=ready matches=1 recovered=1 cancelled=0/.test(server!.output()), `the started match is recovered regardless of the flag: ${dominoLines(server!.output()).join(' | ')}`)
       const admin = await connectAdmin(port, 'a5')
       const reply = await askLobby(admin, { ...GATE_CREATE, requestId: 'r5' })
       assert(reply.type === 'domino_error' && reply.code === 'domino_not_available', `disabled: the same refusal for everyone: ${JSON.stringify(reply)}`)
@@ -287,7 +314,7 @@ try {
       const stop = await stopGracefully(server!)
       assert(stop.code === 0, `exit code ${stop.code}`)
       const after = snapshotOf(MATCH)
-      assert(after.revision === before.revision && after.savedAt === before.savedAt && after.status === 'in-progress', `the Domino data was not touched: ${JSON.stringify(after)} vs ${JSON.stringify(before)}`)
+      assert(after.revision === before.revision + 1 && after.status === 'in-progress', `restored (compensated), never cancelled: ${JSON.stringify(after)} vs ${JSON.stringify(before)}`)
     })
     server = null
   }
