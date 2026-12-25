@@ -6,6 +6,8 @@ const BG_DESKTOP = '/images/games/domino-bg-desktop.webp'
 
 /** Размер от макета (px) → CSS израз. */
 const p = (n: number): string => `calc(var(--k)*${n}px)`
+/** Като `p`, но допълнително умножен по `--dm-d` (десктоп 0.8 = −20 % за заглавие, аватари, скоринг табло и таймер; на телефон е 1). */
+const pd = (n: number): string => `calc(var(--k)*var(--dm-d,1)*${n}px)`
 
 const GOLD = '#f4c95b'
 const GREEN = '#3dff6b'
@@ -18,31 +20,38 @@ const css = `
 .dmx button { font-family:inherit; color:inherit; cursor:pointer; }
 
 /* ── Горна лента ── */
-.dmx-head { position:relative; flex:0 0 auto; height:${p(160)}; }
+.dmx-head { position:relative; flex:0 0 auto; height:${pd(160)}; }
 .dmx-round { position:absolute; top:${p(20)}; width:${p(92)}; height:${p(92)}; border-radius:50%; border:${p(4)} solid rgba(137,170,255,.85); background:radial-gradient(circle at 35% 28%,#4a6cf0 0%,#2037b4 62%,#16248a 100%); box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.35); display:flex; align-items:center; justify-content:center; padding:0; }
 .dmx-round svg { width:${p(46)}; height:${p(46)}; }
 .dmx-back { left:${p(28)}; }
 .dmx-menu { right:${p(28)}; }
-.dmx-brand { position:absolute; left:50%; top:${p(6)}; transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; pointer-events:none; }
-.dmx-logo { height:${p(58)}; width:auto; display:block; filter:drop-shadow(0 ${p(3)} ${p(4)} rgba(0,0,40,.6)); }
-.dmx-title { margin-top:${p(6)}; display:flex; align-items:center; gap:${p(16)}; height:${p(84)}; padding:0 ${p(40)}; border-radius:999px; background:linear-gradient(180deg,#27449f 0%,#14236f 100%); border:${p(4)} solid #6f93ff; box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.25); font-size:${p(60)}; font-weight:800; line-height:1; white-space:nowrap; }
-.dmx-title svg { height:${p(60)}; width:auto; }
+.dmx-brand { position:absolute; left:50%; top:${pd(6)}; transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; pointer-events:none; }
+.dmx-brand-row { display:flex; align-items:center; gap:${pd(10)}; }
+.dmx-brand-crown { display:inline-block; width:${pd(50)}; height:${pd(50)}; color:${GOLD}; }
+.dmx-logo { height:${pd(58)}; width:auto; display:block; filter:drop-shadow(0 ${pd(3)} ${pd(4)} rgba(0,0,40,.6)); }
+.dmx-title { margin-top:${pd(6)}; display:flex; align-items:center; gap:${pd(16)}; height:${pd(84)}; padding:0 ${pd(40)}; border-radius:999px; background:linear-gradient(180deg,#27449f 0%,#14236f 100%); border:${pd(4)} solid #6f93ff; box-shadow:0 ${pd(6)} ${pd(14)} rgba(0,0,40,.55), inset 0 ${pd(3)} ${pd(4)} rgba(255,255,255,.25); font-size:${pd(60)}; font-weight:800; line-height:1; white-space:nowrap; }
+.dmx-title svg { height:100%; width:auto; }
+.dmx-title-laurel { display:inline-block; width:${pd(34)}; height:${pd(60)}; }
+.dmx-title-laurel--r { transform:scaleX(-1); }
+/* Иконка до „Домино“: истинска домино плочка (същият програмен рисунък като на масата), леко завъртяна. */
+.dmx-title-tile { display:inline-flex; align-items:center; justify-content:center; flex:0 0 auto; width:${pd(40)}; height:${pd(64)}; transform:rotate(-14deg); }
+.dmx-title-tile .dt { --u:${pd(26)}; width:var(--u); height:calc(var(--u)*2); }
 .dmx-laurel { color:${GOLD}; }
 
 /* ── Редове: горен, среден (маса), долен ── */
-.dmx-top { position:relative; flex:0 0 auto; display:flex; justify-content:center; align-items:flex-start; min-height:calc(var(--k)*(76px + var(--rows,4)*45px)); padding:0 ${p(20)}; }
+.dmx-top { position:relative; flex:0 0 auto; display:flex; justify-content:center; align-items:flex-start; min-height:calc(var(--k)*var(--dm-d,1)*(76px + var(--rows,4)*45px)); padding:0 ${p(20)}; }
 .dmx-top .dmx-score { position:absolute; left:${p(20)}; top:${p(8)}; z-index:4; }
 .dmx-mid { position:relative; flex:1 1 auto; min-height:0; }
 .dmx-bottom { position:relative; flex:0 0 auto; padding:0 ${p(24)} ${p(44)}; }
 
 /* ── Скоринг табло ── */
-.dmx-score { width:${p(272)}; border-radius:${p(22)}; border:${p(4)} solid ${GOLD}; background:linear-gradient(180deg,rgba(18,34,128,.94) 0%,rgba(8,16,84,.94) 100%); box-shadow:0 ${p(8)} ${p(18)} rgba(0,0,40,.55), inset 0 ${p(2)} 0 rgba(255,255,255,.18); overflow:hidden; }
-.dmx-score-head { display:flex; align-items:center; justify-content:center; gap:${p(10)}; padding:${p(8)} 0 ${p(6)}; font-size:${p(42)}; font-weight:800; line-height:1.1; border-bottom:${p(2)} solid rgba(137,170,255,.4); }
-.dmx-score-head svg { width:${p(46)}; height:${p(46)}; color:${GOLD}; }
-.dmx-score-row { display:flex; align-items:center; gap:${p(12)}; padding:${p(5)} ${p(16)}; font-size:${p(32)}; font-weight:600; line-height:1.1; }
-.dmx-score-row + .dmx-score-row { border-top:${p(2)} solid rgba(137,170,255,.28); }
-.dmx-dot { flex:0 0 auto; width:${p(24)}; height:${p(24)}; border-radius:50%; background:#fff; box-shadow:inset 0 ${p(-3)} ${p(4)} rgba(0,0,0,.25); }
-.dmx-dot--turn { background:${GREEN}; box-shadow:0 0 ${p(12)} ${GREEN}; }
+.dmx-score { width:${pd(272)}; border-radius:${pd(22)}; border:${pd(4)} solid ${GOLD}; background:linear-gradient(180deg,rgba(18,34,128,.94) 0%,rgba(8,16,84,.94) 100%); box-shadow:0 ${pd(8)} ${pd(18)} rgba(0,0,40,.55), inset 0 ${pd(2)} 0 rgba(255,255,255,.18); overflow:hidden; }
+.dmx-score-head { display:flex; align-items:center; justify-content:center; gap:${pd(10)}; padding:${pd(8)} 0 ${pd(6)}; font-size:${pd(42)}; font-weight:800; line-height:1.1; border-bottom:${pd(2)} solid rgba(137,170,255,.4); }
+.dmx-score-head svg { width:${pd(46)}; height:${pd(46)}; color:${GOLD}; }
+.dmx-score-row { display:flex; align-items:center; gap:${pd(12)}; padding:${pd(5)} ${pd(16)}; font-size:${pd(32)}; font-weight:600; line-height:1.1; }
+.dmx-score-row + .dmx-score-row { border-top:${pd(2)} solid rgba(137,170,255,.28); }
+.dmx-dot { flex:0 0 auto; width:${pd(24)}; height:${pd(24)}; border-radius:50%; background:#fff; box-shadow:inset 0 ${pd(-3)} ${pd(4)} rgba(0,0,0,.25); }
+.dmx-dot--turn { background:${GREEN}; box-shadow:0 0 ${pd(12)} ${GREEN}; }
 .dmx-score-row--gone { opacity:.5; }
 .dmx-score-row--gone .dmx-dot { background:#8a93c8; }
 .dmx-score-row--self .dmx-score-name { color:${GOLD}; }
@@ -52,14 +61,14 @@ const css = `
 /* ── Места на играчите ── */
 .dmx-seat { position:absolute; display:flex; flex-direction:column; align-items:center; z-index:3; }
 .dmx-seat--top { position:relative; top:${p(0)}; }
-.dmx-seat--left { left:${p(26)}; top:${p(40)}; }
-.dmx-seat--right { right:${p(26)}; top:${p(40)}; }
+.dmx-seat--left { left:${p(26)}; top:${p(40)}; transform-origin:top left; }
+.dmx-seat--right { right:${p(26)}; top:${p(40)}; transform-origin:top right; }
 .dmx-who { display:flex; align-items:center; gap:${p(14)}; }
 .dmx-seat--top .dmx-who { flex-direction:row; }
 .dmx-who-text { display:flex; flex-direction:column; align-items:flex-start; gap:${p(6)}; min-width:0; }
 .dmx-seat--left .dmx-who, .dmx-seat--right .dmx-who { flex-direction:column; gap:${p(6)}; }
 .dmx-seat--left .dmx-who-text, .dmx-seat--right .dmx-who-text { align-items:center; }
-.dmx-avatar { position:relative; flex:0 0 auto; width:${p(122)}; height:${p(122)}; border-radius:50%; border:${p(6)} solid ${GOLD}; background:#1b2a7a center/cover no-repeat; box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55); display:flex; align-items:center; justify-content:center; font-size:${p(54)}; font-weight:800; overflow:hidden; }
+.dmx-avatar { position:relative; flex:0 0 auto; width:${pd(122)}; height:${pd(122)}; border-radius:50%; border:${pd(6)} solid ${GOLD}; background:#1b2a7a center/cover no-repeat; box-shadow:0 ${pd(6)} ${pd(14)} rgba(0,0,40,.55); display:flex; align-items:center; justify-content:center; font-size:${pd(54)}; font-weight:800; overflow:hidden; }
 .dmx-avatar--turn { box-shadow:0 0 0 ${p(5)} ${GREEN}, 0 0 ${p(28)} ${GREEN}; }
 .dmx-avatar--gone { filter:grayscale(.85) brightness(.8); }
 .dmx-name { max-width:${p(250)}; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:${p(36)}; font-weight:700; text-shadow:0 ${p(2)} ${p(4)} rgba(0,0,40,.7); }
@@ -77,24 +86,24 @@ const css = `
 .dmx-seat-timer { margin-top:${p(10)}; }
 
 /* ── Таймер ── */
-.dmx-timer { position:relative; display:inline-flex; align-items:center; gap:${p(14)}; height:${p(88)}; padding:0 ${p(44)}; border-radius:999px; background:rgba(6,14,64,.92); border:${p(5)} solid ${GREEN}; box-shadow:0 0 ${p(18)} rgba(61,255,107,.55), inset 0 ${p(2)} 0 rgba(255,255,255,.12); font-size:${p(58)}; font-weight:800; font-variant-numeric:tabular-nums; overflow:hidden; white-space:nowrap; }
-.dmx-timer svg { width:${p(52)}; height:${p(52)}; }
-.dmx-timer::after { content:''; position:absolute; left:${p(24)}; bottom:${p(4)}; height:${p(7)}; width:calc((100% - ${p(48)})*var(--frac,1)); border-radius:99px; background:${GREEN}; box-shadow:0 0 ${p(8)} ${GREEN}; }
+.dmx-timer { position:relative; display:inline-flex; align-items:center; gap:${pd(14)}; height:${pd(88)}; padding:0 ${pd(44)}; border-radius:999px; background:rgba(6,14,64,.92); border:${pd(5)} solid ${GREEN}; box-shadow:0 0 ${pd(18)} rgba(61,255,107,.55), inset 0 ${pd(2)} 0 rgba(255,255,255,.12); font-size:${pd(58)}; font-weight:800; font-variant-numeric:tabular-nums; overflow:hidden; white-space:nowrap; }
+.dmx-timer svg { width:${pd(52)}; height:${pd(52)}; }
+.dmx-timer::after { content:''; position:absolute; left:${pd(24)}; bottom:${pd(4)}; height:${pd(7)}; width:calc((100% - ${pd(48)})*var(--frac,1)); border-radius:99px; background:${GREEN}; box-shadow:0 0 ${pd(8)} ${GREEN}; }
 .dmx-timer--low { border-color:#ff6b5d; box-shadow:0 0 ${p(18)} rgba(255,107,93,.6); }
 .dmx-timer--low::after { background:#ff6b5d; box-shadow:0 0 ${p(8)} #ff6b5d; }
-.dmx-timer--other { border-color:rgba(137,170,255,.75); box-shadow:none; height:${p(60)}; padding:0 ${p(26)}; font-size:${p(38)}; }
-.dmx-timer--other svg { width:${p(34)}; height:${p(34)}; }
-.dmx-timer--other::after { background:#8fb0ff; box-shadow:none; height:${p(5)}; left:${p(16)}; width:calc((100% - ${p(32)})*var(--frac,1)); }
+.dmx-timer--other { border-color:rgba(137,170,255,.75); box-shadow:none; height:${pd(60)}; padding:0 ${pd(26)}; font-size:${pd(38)}; }
+.dmx-timer--other svg { width:${pd(34)}; height:${pd(34)}; }
+.dmx-timer--other::after { background:#8fb0ff; box-shadow:none; height:${pd(5)}; left:${pd(16)}; width:calc((100% - ${pd(32)})*var(--frac,1)); }
 .dmx-timer--bot { border-color:rgba(255,200,90,.8); box-shadow:none; }
 .dmx-timer--bot::after { display:none; }
 .dmx-timer--text::after { display:none; }
-.dmx-me-row { display:flex; align-items:center; justify-content:flex-start; gap:${p(26)}; margin-bottom:${p(22)}; min-height:${p(130)}; }
+.dmx-me-row { display:flex; align-items:center; justify-content:flex-start; gap:${p(26)}; margin-bottom:${p(22)}; min-height:${pd(130)}; }
 .dmx-me-id { display:flex; align-items:center; gap:${p(16)}; min-width:0; }
 .dmx-me-text { display:flex; flex-direction:column; align-items:flex-start; gap:${p(6)}; min-width:0; }
 .dmx-me-row .dmx-name { max-width:${p(300)}; }
 
 /* ── Масата с веригата ── */
-.dmx-chain { position:absolute; top:0; bottom:0; left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
+.dmx-chain { position:absolute; top:0; bottom:max(${p(56)},24px); left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
 .dmx-chain .dt { position:absolute; }
 .dmx-note { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); padding:${p(10)} ${p(28)}; border-radius:999px; background:rgba(8,16,78,.72); border:${p(3)} solid rgba(137,170,255,.35); font-size:${p(34)}; font-weight:700; color:#d6e3ff; white-space:nowrap; pointer-events:none; }
 .dmx-end { position:absolute; z-index:6; display:flex; align-items:center; justify-content:center; border-radius:50%; border:3px solid ${GREEN}; background:rgba(61,255,107,.2); box-shadow:0 0 18px ${GREEN}, inset 0 0 12px rgba(61,255,107,.55); color:#fff; font-weight:900; padding:0; animation:dmx-pulse 1s ease-in-out infinite; }
@@ -155,6 +164,9 @@ button.dtb:hover { filter:brightness(1.15); }
 
 /* ── Хоризонтален (десктоп) изглед: същата структура, по-малка височина на редовете ── */
 .dmx[data-dm-layout="landscape"] .dmx-bottom { padding-bottom:${p(34)}; }
+.dmx[data-dm-layout="landscape"] .dmx-chain { bottom:max(${p(72)},40px); }
+.dmx[data-dm-layout="landscape"] .dmx-seat--left .dtb, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dtb { margin-bottom:${p(-22)}; }
+.dmx[data-dm-layout="landscape"] .dmx-seat--left .dmx-backs, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dmx-backs { padding-bottom:${p(26)}; margin-top:${p(12)}; }
 .dmx[data-dm-layout="landscape"] .dmx-bottom { display:flex; align-items:flex-end; justify-content:center; gap:${p(60)}; }
 .dmx[data-dm-layout="landscape"] .dmx-me-row { margin-bottom:${p(10)}; flex:0 0 auto; }
 .dmx[data-dm-layout="landscape"] .dmx-hand { flex:0 1 auto; }

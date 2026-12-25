@@ -51,8 +51,12 @@ const TROPHY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10
 const STOPWATCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 9v4.5l3 2M9.5 2.5h5M12 2.5V6"/></svg>'
 const BACK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>'
 const MENU_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
-const DICE_SVG = '<svg viewBox="0 0 28 28" aria-hidden="true"><g transform="rotate(-14 14 14)"><rect x="3" y="3" width="17" height="17" rx="3.5" fill="#fff"/><circle cx="8" cy="8" r="1.7"/><circle cx="15" cy="15" r="1.7"/><circle cx="11.5" cy="11.5" r="1.7"/></g><g transform="rotate(12 19 19)"><rect x="12" y="12" width="13" height="13" rx="3" fill="#e8ecff"/><circle cx="16" cy="16" r="1.4"/><circle cx="21" cy="21" r="1.4"/></g></svg>'
+/** Иконка до „Домино“ — истинска домино плочка (6:4), нарисувана със същия програмен рисунък като плочките на масата. */
+const TITLE_TILE_HTML = `<span class="dmx-title-tile" aria-hidden="true">${renderDominoTileHtml({ first: 6, second: 4, orient: 'v', attrs: 'data-dm-title-tile="1"' })}</span>`
 const LAUREL_SVG = '<svg class="dmx-laurel" viewBox="0 0 24 40" aria-hidden="true"><path d="M20 38C8 32 3 20 5 4 M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="currentColor"/></svg>'
+
+/** На десктоп заглавието, аватарите, скоринг таблото и таймерът са с 20 % по-малки от макета. */
+const DESKTOP_HEADER_SCALE = 0.8
 
 const REJECTION_TEXT: Record<string, string> = {
   'not-your-turn': 'Не е твой ред.',
@@ -113,13 +117,14 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   }
 
   // ── Рамка и размери ──
-  function metrics(): { width: number; height: number; landscape: boolean; k: number } {
+  function metrics(): { width: number; height: number; landscape: boolean; k: number; d: number } {
     const width = root?.clientWidth || window.innerWidth
     const height = root?.clientHeight || window.innerHeight
     const landscape = width / Math.max(1, height) > 1.15
     // k — px на пиксел от макета (портрет: макетът е 941 широк; хоризонтално: опорна височина 941, ограничена от ширината).
     const k = landscape ? Math.min(height / 1000, width / 1700) : Math.min(width / 941, height / 1480)
-    return { width, height, landscape, k: Math.max(0.2, Math.min(1.25, k)) }
+    // d — допълнителен десктоп мащаб (−20 %) за заглавие, аватари, скоринг табло и таймер; телефонът остава непроменен.
+    return { width, height, landscape, k: Math.max(0.2, Math.min(1.25, k)), d: landscape ? DESKTOP_HEADER_SCALE : 1 }
   }
 
   let rafPending = false
@@ -194,6 +199,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (v === null) { root.innerHTML = standaloneResult === null ? '' : standaloneResultHtml(standaloneResult); wire(); return }
     const m = metrics()
     root.style.setProperty('--k', String(m.k))
+    root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
     root.dataset.dmBg = m.landscape ? 'desktop' : 'mobile'
     const { seats } = computeDominoSeats(v, deps.localProfileId)
@@ -229,7 +235,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.innerHTML = `
       <header class="dmx-head">
         <button type="button" class="dmx-round dmx-back" data-dm-back aria-label="Назад">${BACK_SVG}</button>
-        <div class="dmx-brand"><div style="display:flex;align-items:center;gap:calc(var(--k)*10px)"><span style="width:calc(var(--k)*50px);height:calc(var(--k)*50px);color:#f4c95b;display:inline-block">${CROWN_SVG}</span><img class="dmx-logo" src="/assets/lobby-mobile/logo-pika-text.webp" alt="Pika.bg"></div><div class="dmx-title"><span style="width:calc(var(--k)*34px);display:inline-block">${LAUREL_SVG}</span><span style="display:inline-block;height:calc(var(--k)*60px)">${DICE_SVG}</span><span>Домино</span><span style="width:calc(var(--k)*34px);display:inline-block;transform:scaleX(-1)">${LAUREL_SVG}</span></div></div>
+        <div class="dmx-brand"><div class="dmx-brand-row"><span class="dmx-brand-crown">${CROWN_SVG}</span><img class="dmx-logo" src="/assets/lobby-mobile/logo-pika-text.webp" alt="Pika.bg"></div><div class="dmx-title" data-dm-title><span class="dmx-title-laurel">${LAUREL_SVG}</span>${TITLE_TILE_HTML}<span>Домино</span><span class="dmx-title-laurel dmx-title-laurel--r">${LAUREL_SVG}</span></div></div>
         <button type="button" class="dmx-round dmx-menu" data-dm-menu aria-label="Меню">${MENU_SVG}</button>
       </header>
       <div class="dmx-top" style="--rows:${v.players.length}">${scoreboardHtml(v)}${topSeat ? seatHtml(topSeat, timer) : ''}</div>
@@ -242,9 +248,35 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       ${toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : ''}`
     // Мащабът на плочките в ръката е в px; веригата се подрежда след като мястото е измерено.
     renderChain(v, turn.isMyTurn && !replaced && v.phase === 'round-active', turn.moves)
+    fitSideSeats(m.k)
     wire()
     updateTimers()
     previousView = v
+  }
+
+  /**
+   * Страничните панели (аватар, име, точки, гърбове с брой, таймер) винаги се побират изцяло във височината на екрана — и при 7 скрити плочки, и при активен таймер.
+   * Естественият им размер се мери без мащаб; ако не стига място, панелът се смалява равномерно (от горния си ръб). Мястото е до най-близкия елемент от долния ред, който
+   * се пресича с панела по ширина (на телефон това е цялата ръка → до края на масата); ако долният ред е встрани от панела (широк десктоп), мястото стига до края на екрана.
+   */
+  function fitSideSeats(k: number): void {
+    if (root === null) return
+    const seats = Array.from(root.querySelectorAll<HTMLElement>('.dmx-seat--left, .dmx-seat--right'))
+    if (seats.length === 0) return
+    for (const seat of seats) seat.style.transform = ''
+    const rootRect = root.getBoundingClientRect()
+    const bottomItems = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-me], [data-dm-hand]')).map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0 && rect.height > 0)
+    const clearance = Math.max(6, 8 * k)
+    for (const seat of seats) {
+      const rect = seat.getBoundingClientRect()
+      if (rect.height < 1) continue
+      let limit = rootRect.bottom - clearance
+      for (const item of bottomItems) {
+        if (item.left < rect.right + clearance && item.right > rect.left - clearance) limit = Math.min(limit, item.top - clearance)
+      }
+      const scale = Math.max(0.4, Math.min(1, (limit - rect.top) / rect.height))
+      if (scale < 0.999) seat.style.transform = `scale(${scale.toFixed(3)})`
+    }
   }
 
   function overlaysHtml(v: DominoBoardView, turn: ReturnType<typeof computeDominoTurnInfo>, selfStatus: ReturnType<typeof computeDominoSelfStatus>, timer: DominoTimerView): string {

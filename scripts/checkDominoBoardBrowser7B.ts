@@ -8,6 +8,8 @@
  *  [5] Таймерът следва срока на сървъра (и тече); заместен от бот → „Върни се“ (`resume` с поколението); напускане → потвърждение → `leave`
  *  [6] Веригата е изцяло видима, центрирана и без пресичане на плочки — на телефон, малък телефон, десктоп и голям екран, и след промяна на размера
  *  [7] Край на рунд и край на мач (победител, „Към лобито“, без „Играй пак“; потвърждение на резултата)
+ *  [8] Корекции след одобрението на дизайна: десктоп −20 % (заглавие, аватари, табло, таймер; телефонът непроменен); странични панели изцяло във височината на екрана при 7 скрити
+ *      плочки и активен таймер (7 размера); отстояние верига ↔ собствени плочки; домино плочка вместо зарове до „Домино“
  *
  * Пускане (от корена): npx tsx scripts/checkDominoBoardBrowser7B.ts   (снимки: DOMINO_BOARD_SHOTS, по подразбиране временна папка)
  */
@@ -17,7 +19,7 @@ import { createServer as createNetServer } from 'node:net'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { buildScenarios, NAMES, type Scenario } from './dominoBoardScenarios'
+import { buildScenarios, NAMES, type Scenario, type ScenarioMessage } from './dominoBoardScenarios'
 
 const SHOTS = process.env.DOMINO_BOARD_SHOTS ?? join(tmpdir(), 'domino-board-shots')
 mkdirSync(SHOTS, { recursive: true })
@@ -39,7 +41,14 @@ const VIEWPORTS = {
   desktop: { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 1 },
   wide: { viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 1 },
 } as const
-type ViewportName = keyof typeof VIEWPORTS
+/** Допълнителни размери само за [8] (корекциите след одобрението на дизайна): таблет, лаптоп, малък лаптоп. */
+const EXTRA_VIEWPORTS = {
+  tablet: { viewport: { width: 768, height: 1024 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true },
+  laptop: { viewport: { width: 1366, height: 768 }, deviceScaleFactor: 1 },
+  netbook: { viewport: { width: 1024, height: 600 }, deviceScaleFactor: 1 },
+} as const
+const ALL_VIEWPORTS = { ...VIEWPORTS, ...EXTRA_VIEWPORTS }
+type ViewportName = keyof typeof ALL_VIEWPORTS
 
 type Dm = {
   commands: Array<{ matchId: string; command: Record<string, unknown>; requestId: string }>
@@ -59,7 +68,7 @@ let scenarios: Scenario[] = []
 const byName = (name: string): Scenario => scenarios.find((scenario) => scenario.name === name)!
 
 async function open(viewport: ViewportName, scenario: Scenario): Promise<{ page: Page; context: BrowserContext; errors: string[] }> {
-  const context = await browser!.newContext({ baseURL: base, ...VIEWPORTS[viewport] })
+  const context = await browser!.newContext({ baseURL: base, ...ALL_VIEWPORTS[viewport] })
   await context.addInitScript({ content: 'window.__name = (f) => f' })
   const page = await context.newPage()
   const errors: string[] = []
@@ -124,7 +133,7 @@ async function main(): Promise<void> {
 
   // [1] места, табло, гърбове; [6] веригата — във всички размери
   for (const scenario of scenarios) {
-    for (const viewport of Object.keys(VIEWPORTS) as ViewportName[]) {
+    for (const viewport of Object.keys(VIEWPORTS) as Array<keyof typeof VIEWPORTS>) {
       await check(`[1][6] ${scenario.name} @${viewport}: места, табло, ръка долу; веригата е видима и центрирана; без грешки`, async () => {
         const { page, context, errors } = await open(viewport, scenario)
         const view = viewOf(scenario)
@@ -357,6 +366,183 @@ async function main(): Promise<void> {
     assert(state.requests.includes(`ack:${scenario.message.matchId}`), 'the result is acknowledged')
     assert((await page.locator('[data-domino-match]').count()) === 0, 'closed')
     await context.close()
+  })
+
+  // [8] корекции след одобрението на дизайна
+  type Box = { left: number; top: number; right: number; bottom: number }
+  const overlaps = (a: Box, b: Box): boolean => a.left < b.right - 1 && a.right > b.left + 1 && a.top < b.bottom - 1 && a.bottom > b.top + 1
+
+  /** Състояние с „най-тежък“ странични панели: всички противници с 7 скрити плочки и активен таймер при избрания противник. */
+  function stressMessage(scenario: Scenario, activePlayerId: string): ScenarioMessage {
+    const message = JSON.parse(JSON.stringify(scenario.message)) as ScenarioMessage
+    const view = message.view as { round: { roundNo: number; currentPlayerId: string | null; players: Array<{ playerId: string; handCount: number }>; turn: { turnSeq: number } | null }; timing: unknown }
+    for (const entry of view.round.players) if (entry.playerId !== scenario.viewer) entry.handCount = 7
+    view.round.currentPlayerId = activePlayerId
+    view.timing = { kind: 'human-turn', roundNo: view.round.roundNo, turnSeq: view.round.turn?.turnSeq ?? 1, playerId: activePlayerId, startedAt: scenario.now - 6000, deadlineAt: scenario.now + 24000 }
+    message.revision += 1
+    message.prevRevision = message.revision - 1
+    return message
+  }
+
+  async function sideReport(page: Page): Promise<{ seats: Array<{ slot: string; box: Box; extent: Box; parts: Box[]; timer: boolean; backs: number; scale: number }>; others: Array<{ what: string; box: Box }>; chain: Box[]; vw: number; vh: number }> {
+    return page.evaluate(() => {
+      const rectOf = (element: Element): { left: number; top: number; right: number; bottom: number } => { const r = element.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }
+      const seats = Array.from(document.querySelectorAll<HTMLElement>('[data-dm-seat="left"], [data-dm-seat="right"]')).map((seat) => {
+        const parts = [seat, ...Array.from(seat.querySelectorAll('*'))].map(rectOf).filter((r) => r.right - r.left > 0 && r.bottom - r.top > 0)
+        const transform = getComputedStyle(seat).transform
+        return {
+          slot: seat.dataset.dmSeat ?? '',
+          box: rectOf(seat),
+          parts: parts.slice(1),
+          extent: { left: Math.min(...parts.map((r) => r.left)), top: Math.min(...parts.map((r) => r.top)), right: Math.max(...parts.map((r) => r.right)), bottom: Math.max(...parts.map((r) => r.bottom)) },
+          timer: seat.querySelector('[data-dm-timer]') !== null,
+          backs: seat.querySelectorAll('.dtb').length,
+          scale: transform === 'none' ? 1 : new DOMMatrix(transform).a,
+        }
+      })
+      const others: Array<{ what: string; box: { left: number; top: number; right: number; bottom: number } }> = []
+      for (const [what, selector] of [['me-row', '[data-dm-me]'], ['hand', '[data-dm-hand]'], ['scoreboard', '[data-dm-scoreboard]'], ['top-seat', '[data-dm-seat="top"]']] as const) {
+        for (const element of Array.from(document.querySelectorAll(selector))) others.push({ what, box: rectOf(element) })
+      }
+      return { seats, others, chain: Array.from(document.querySelectorAll('[data-dm-chain-tile]')).map(rectOf), vw: window.innerWidth, vh: window.innerHeight }
+    })
+  }
+
+  const STRESS_VIEWPORTS: ViewportName[] = ['mobile', 'small', 'tablet', 'desktop', 'laptop', 'wide', 'netbook']
+  for (const viewport of STRESS_VIEWPORTS) {
+    for (const active of ['left', 'right'] as const) {
+      await check(`[8] странични панели @${viewport} (${ALL_VIEWPORTS[viewport].viewport.width}×${ALL_VIEWPORTS[viewport].viewport.height}): 7 скрити плочки + таймер при ${active === 'left' ? 'левия' : 'десния'} → изцяло във височината на екрана, без застъпване`, async () => {
+        const scenario = byName('four-players')
+        const { page, context, errors } = await open(viewport, scenario)
+        const seats = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-dm-seat]')).map((element) => [element.dataset.dmSeat!, element.dataset.dmPlayer!] as const))
+        const playerAt = (slot: string): string => seats.find(([name]) => name === slot)![1]
+        await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyState(message), stressMessage(scenario, playerAt(active)))
+        await page.waitForSelector('[data-dm-seat="left"] [data-dm-timer], [data-dm-seat="right"] [data-dm-timer]')
+        await page.waitForTimeout(250)
+        const report = await sideReport(page)
+        await page.screenshot({ path: join(SHOTS, `side-panels-7tiles-${viewport}-${active}.png`) })
+        assert(report.seats.length === 2, `two side seats, got ${report.seats.length}`)
+        for (const seat of report.seats) {
+          assert(seat.backs === 6, `${seat.slot}: backs ${seat.backs}`)
+          assert(seat.extent.top >= -0.5 && seat.extent.bottom <= report.vh + 0.5, `${seat.slot}: the panel is outside the screen height (${seat.extent.top.toFixed(0)}…${seat.extent.bottom.toFixed(0)} of ${report.vh})`)
+          assert(seat.extent.left >= -0.5 && seat.extent.right <= report.vw + 0.5, `${seat.slot}: the panel is outside the screen width`)
+          assert(seat.timer === (seat.slot === active), `${seat.slot}: timer ${seat.timer}`)
+          assert(seat.scale >= 0.5, `${seat.slot}: the panel is squeezed too much (${seat.scale.toFixed(2)})`)
+          for (const part of seat.parts) {
+            for (const other of report.others) assert(!overlaps(part, other.box), `${seat.slot} overlaps ${other.what}`)
+            for (const [index, tile] of report.chain.entries()) assert(!overlaps(part, tile), `${seat.slot} overlaps chain tile #${index} (part x ${part.left.toFixed(0)}…${part.right.toFixed(0)}, y ${part.top.toFixed(0)}…${part.bottom.toFixed(0)}; tile x ${tile.left.toFixed(0)}…${tile.right.toFixed(0)}, y ${tile.top.toFixed(0)}…${tile.bottom.toFixed(0)})`)
+          }
+        }
+        assert(errors.length === 0, errors.join('; '))
+        console.log(`        ${viewport}/${active}: scale left ${report.seats.find((seat) => seat.slot === 'left')!.scale.toFixed(2)}, right ${report.seats.find((seat) => seat.slot === 'right')!.scale.toFixed(2)}`)
+        await context.close()
+      })
+    }
+  }
+  for (const viewport of ['mobile', 'wide'] as const) {
+    await check(`[8] три играча @${viewport}: две странични панели с 7 плочки и таймер — във височината на екрана`, async () => {
+      const scenario = byName('three-players')
+      const { page, context } = await open(viewport, scenario)
+      const seats = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-dm-seat]')).map((element) => [element.dataset.dmSeat!, element.dataset.dmPlayer!] as const))
+      await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyState(message), stressMessage(scenario, seats.find(([name]) => name === 'left')![1]))
+      await page.waitForSelector('[data-dm-seat="left"] [data-dm-timer]')
+      await page.waitForTimeout(250)
+      const report = await sideReport(page)
+      assert(report.seats.length === 2, 'two side seats')
+      for (const seat of report.seats) {
+        assert(seat.extent.top >= -0.5 && seat.extent.bottom <= report.vh + 0.5, `${seat.slot}: outside the screen height`)
+        for (const other of report.others) assert(!overlaps(seat.extent, other.box), `${seat.slot} overlaps ${other.what}`)
+      }
+      await context.close()
+    })
+  }
+
+  await check('[8] отстояние между веригата и собствените плочки: най-ниската плочка е на достатъчно разстояние от ръката (телефон и десктоп), и при повдигната плочка', async () => {
+    for (const viewport of ['mobile', 'small', 'tablet', 'desktop', 'laptop', 'wide', 'netbook'] as ViewportName[]) {
+      for (const name of ['four-players', 'two-players-long-chain']) {
+        const scenario = byName(name)
+        const { page, context } = await open(viewport, scenario)
+        const g = await geometry(page)
+        const lowest = Math.max(...g.tiles.map((tile) => tile.bottom))
+        const need = Math.max(24, g.vh * 0.03)
+        assert(g.hand.top - lowest >= need, `${name}@${viewport}: chain→hand gap ${(g.hand.top - lowest).toFixed(0)} px < ${need.toFixed(0)} px`)
+        assert(g.hand.top - g.area.bottom >= 24, `${name}@${viewport}: chain area→hand gap ${(g.hand.top - g.area.bottom).toFixed(0)} px`)
+        await context.close()
+      }
+    }
+    // повдигната плочка (избор на край) не опира веригата
+    const scenario = byName('two-players-choice')
+    for (const viewport of ['mobile', 'wide'] as ViewportName[]) {
+      const { page, context } = await open(viewport, scenario)
+      const moves = viewOf(scenario).round.own!.actions.moves
+      const both = moves.find((move) => moves.filter((other) => other.tile === move.tile).length === 2)!
+      await page.click(`[data-dm-tile="${both.tile}"]`)
+      await page.waitForSelector('[data-dm-end]')
+      await page.waitForTimeout(300)
+      const lifted = await page.locator(`[data-dm-hand] .dt--selected[data-dm-tile="${both.tile}"]`).evaluate((element) => element.getBoundingClientRect().top)
+      const g = await geometry(page)
+      const lowest = Math.max(...g.tiles.map((tile) => tile.bottom))
+      assert(lifted - lowest >= 8, `${viewport}: the lifted tile is ${(lifted - lowest).toFixed(0)} px from the chain`)
+      await page.screenshot({ path: join(SHOTS, `chain-gap-lifted-${viewport}.png`) })
+      await context.close()
+    }
+  })
+
+  await check('[8] размери: на десктоп заглавието, аватарите, таблото и таймерът са ≈ 80 % от макета; телефонът е непроменен', async () => {
+    const sizes = async (viewport: ViewportName): Promise<{ k: number; d: number; avatar: number; title: number; score: number; timer: number; logo: number }> => {
+      const scenario = byName('four-players')
+      const { page, context } = await open(viewport, scenario)
+      const result = await page.evaluate(() => {
+        const root = document.querySelector<HTMLElement>('[data-domino-match]')!
+        const style = getComputedStyle(root)
+        const height = (selector: string): number => document.querySelector(selector)!.getBoundingClientRect().height
+        const width = (selector: string): number => document.querySelector(selector)!.getBoundingClientRect().width
+        return { k: Number(style.getPropertyValue('--k')), d: Number(style.getPropertyValue('--dm-d')), avatar: width('[data-dm-me] .dmx-avatar'), title: height('[data-dm-title]'), score: width('[data-dm-scoreboard]'), timer: height('[data-dm-me] [data-dm-timer]'), logo: height('.dmx-logo') }
+      })
+      await context.close()
+      return result
+    }
+    const near = (actual: number, expected: number, label: string): void => assert(Math.abs(actual - expected) <= Math.max(1.5, expected * 0.025), `${label}: ${actual.toFixed(1)} ≠ ${expected.toFixed(1)}`)
+    for (const viewport of ['mobile', 'small', 'tablet'] as ViewportName[]) {
+      const s = await sizes(viewport)
+      assert(s.d === 1, `${viewport}: --dm-d ${s.d}`)
+      near(s.avatar / s.k, 122, `${viewport} avatar`); near(s.title / s.k, 84, `${viewport} title`); near(s.score / s.k, 272, `${viewport} scoreboard`); near(s.timer / s.k, 88, `${viewport} timer`); near(s.logo / s.k, 58, `${viewport} logo`)
+    }
+    for (const viewport of ['desktop', 'laptop', 'wide', 'netbook'] as ViewportName[]) {
+      const s = await sizes(viewport)
+      assert(s.d === 0.8, `${viewport}: --dm-d ${s.d}`)
+      near(s.avatar / s.k, 122 * 0.8, `${viewport} avatar`); near(s.title / s.k, 84 * 0.8, `${viewport} title`); near(s.score / s.k, 272 * 0.8, `${viewport} scoreboard`); near(s.timer / s.k, 88 * 0.8, `${viewport} timer`); near(s.logo / s.k, 58 * 0.8, `${viewport} logo`)
+    }
+  })
+
+  await check('[8] заглавие: до „Домино“ има изображение на домино плочка (не зарове); лаврите са запазени', async () => {
+    for (const viewport of ['mobile', 'wide'] as ViewportName[]) {
+      const scenario = byName('four-players')
+      const { page, context } = await open(viewport, scenario)
+      const info = await page.evaluate(() => {
+        const title = document.querySelector<HTMLElement>('[data-dm-title]')!
+        const tile = title.querySelector<HTMLElement>('.dmx-title-tile .dt')
+        return {
+          text: (title.textContent ?? '').trim(),
+          tiles: title.querySelectorAll('.dt').length,
+          pips: tile === null ? [] : Array.from(tile.querySelectorAll<HTMLElement>('.dt-half')).map((half) => half.dataset.pips ?? '').filter((value) => value !== ''),
+          pipDots: tile === null ? 0 : tile.querySelectorAll('.dp').length,
+          svgs: title.querySelectorAll('svg').length,
+          laurels: title.querySelectorAll('.dmx-laurel').length,
+          tileBox: tile === null ? null : (() => { const r = tile.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right } })(),
+          titleBox: (() => { const r = title.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right } })(),
+          textLeft: Array.from(title.querySelectorAll('span')).find((span) => span.textContent === 'Домино')?.getBoundingClientRect().left ?? 0,
+        }
+      })
+      assert(info.text === 'Домино', `title text "${info.text}"`)
+      assert(info.tiles === 1 && info.pips.length === 2, `${viewport}: one domino tile with two halves (got ${info.tiles}/${info.pips.length})`)
+      assert(info.pips.join(',') === '6,4' && info.pipDots === 10, `${viewport}: the tile shows 6|4 (${info.pips.join(',')}, ${info.pipDots} dots)`)
+      assert(info.svgs === 2 && info.laurels === 2, `${viewport}: only the laurels remain as svg (${info.svgs}/${info.laurels})`)
+      assert(info.tileBox !== null && info.tileBox.top >= info.titleBox.top - 1 && info.tileBox.bottom <= info.titleBox.bottom + 1, `${viewport}: the tile fits inside the title pill`)
+      assert(info.tileBox !== null && info.tileBox.right <= info.textLeft + 1, `${viewport}: the tile is left of the word`)
+      await page.locator('[data-dm-title]').screenshot({ path: join(SHOTS, `title-tile-${viewport}.png`) })
+      await context.close()
+    }
   })
 
   await browser.close()
