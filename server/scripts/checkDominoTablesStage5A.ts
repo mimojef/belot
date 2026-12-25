@@ -522,7 +522,7 @@ await check('[8] общите регистри: идентификаторът �
   // 5А не регистрира нищо в общите услуги (това е 5В–5Е): нито един файл извън Домино не споменава играта.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(`${join('games', 'domino')}`))
   const mentions = outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
-  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V only the server entry and the two protocol hooks mention Domino (no shared registry, service, notice or voice module)')
+  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V (and 5E: the net-flag catalogue name `dominoCtx` in the diagnostics whitelist) only the server entry, the two protocol hooks and the diagnostics whitelist mention Domino (no shared registry, service, notice or voice module)')
 })
 
 // ── [9] Изолация и документация ─────────────────────────────────────────────

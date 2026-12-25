@@ -17,7 +17,7 @@ import { createDominoMatchStore } from '../store/dominoMatchStore.js'
 import { createDominoRecovery } from '../recovery/dominoRecovery.js'
 import type { DominoReadiness, DominoRecovery, DominoRecoveryCancelContext, DominoRecoveryFinishContext, DominoRecoveryOptions, DominoRecoveryReport } from '../recovery/dominoRecoveryTypes.js'
 import { createDominoRuntime } from '../runtime/dominoRuntime.js'
-import type { DominoRuntime, DominoRuntimeLimits, DominoRuntimeOptions, DominoRuntimePersistence } from '../runtime/index.js'
+import type { DominoRuntime, DominoRuntimeCommandResult, DominoRuntimeDelivery, DominoRuntimeLimits, DominoRuntimeNotification, DominoRuntimeOptions, DominoRuntimePersistence } from '../runtime/index.js'
 import { createDominoShutdown } from '../shutdown/dominoShutdown.js'
 import type { DominoShutdown, DominoShutdownLimits, DominoShutdownReport } from '../shutdown/dominoShutdownTypes.js'
 import type { DominoMatchStore, DominoStoreEffect } from '../store/index.js'
@@ -69,6 +69,10 @@ export type DominoMatchModuleDeps = {
   createShutdown?: (dependencies: { runtime: DominoRuntime; store: DominoMatchStore; recovery: DominoRecovery }, options: { limits?: Partial<DominoShutdownLimits> }) => DominoShutdown
   retryDelaysMs?: readonly number[]
   heldPollMs?: number
+  /** Всяко известие на runtime СЛЕД обработката му от оркестратора (Етап 5Е: каналът на мача разпраща състоянието). Грешка се докладва и не пречи. */
+  onMatchNotification?: (note: DominoRuntimeNotification) => void
+  /** Мачът е доказано записан и масата е затворена (Етап 5Е). */
+  onMatchStarted?: (matchId: string) => void
 }
 
 export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
@@ -120,7 +124,10 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       const runtimeOptions: DominoRuntimeOptions = {
         persistence,
         admission: 'closed',
-        onNotification: (note) => { orchestrator?.onNotification(note) },
+        onNotification: (note) => {
+          orchestrator?.onNotification(note)
+          try { deps.onMatchNotification?.(note) } catch (cause) { report(cause) }
+        },
         ...(deps.limits?.runtime === undefined ? {} : { limits: deps.limits.runtime }),
       }
       const createdRuntime = (deps.createRuntime ?? createDominoRuntime)(runtimeOptions)
@@ -139,6 +146,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
         ...(deps.startEffects === undefined ? {} : { startEffects: deps.startEffects }),
         ...(deps.retryDelaysMs === undefined ? {} : { retryDelaysMs: deps.retryDelaysMs }),
         ...(deps.heldPollMs === undefined ? {} : { heldPollMs: deps.heldPollMs }),
+        ...(deps.onMatchStarted === undefined ? {} : { onMatchStarted: deps.onMatchStarted }),
       })
       const createdRecovery = (deps.createRecovery ?? createDominoRecovery)(
         { store: openedStore, runtime: createdRuntime },
@@ -270,6 +278,24 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     return restored
   }
 
+  // ── Ангажименти и канал на мача (Етап 5Е) ──
+  /**
+   * Активният мач по профил — от ТРАЙНОТО хранилище (синхронно, индексирано; независимо от паметта, връзките и сесиите, и от това дали възстановяването е приключило). `unavailable` (недостъпно/повредено
+   * хранилище) ≠ „няма“. Изключен модул и липсваща схема (production без миграция) → няма как да има мач.
+   */
+  function findActiveMatchOf(profileId: string): { status: 'ok'; matchId: string | null } | { status: 'unavailable' } {
+    if (state === 'disabled') return { status: 'ok', matchId: null }
+    if (store === null) return failure === 'open-schema-missing' ? { status: 'ok', matchId: null } : { status: 'unavailable' }
+    try {
+      const found = store.findActiveMatchForProfile(profileId)
+      return found.status === 'ok' ? { status: 'ok', matchId: found.value } : { status: 'unavailable' }
+    } catch (cause) {
+      report(cause)
+      return { status: 'unavailable' }
+    }
+  }
+  const rejectedCommand = (reason: 'module-not-ready' | 'server-unavailable'): DominoRuntimeCommandResult => ({ status: 'rejected', reason })
+
   return {
     start,
     stop,
@@ -277,6 +303,31 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     isStartOpen,
     failStop,
     restoreVoiceFromStore,
+    findActiveMatchOf,
+    /** Игрова команда към runtime (идентичността е само `actorId` от сесията). Без runtime → `module-not-ready`; никога не хвърля. */
+    submitCommand: (matchId: string, actorId: string, command: unknown): DominoRuntimeCommandResult => {
+      if (runtime === null) return rejectedCommand('module-not-ready')
+      try { return runtime.submitClientCommand(matchId, actorId, command) } catch (cause) { report(cause); return rejectedCommand('server-unavailable') }
+    },
+    /** Защитеният изглед на получателя (кеширан за ревизията); null — мачът не е в runtime. */
+    getDelivery: (matchId: string, viewerId: string): DominoRuntimeDelivery | null => {
+      if (runtime === null) return null
+      try { return runtime.getDelivery(matchId, viewerId) } catch (cause) { report(cause); return null }
+    },
+    /** Участниците по места (за разпращането; копие на състоянието само при първа нужда за мача). */
+    getMatchPlayers: (matchId: string): readonly string[] | null => {
+      if (runtime === null) return null
+      try { return runtime.getMatchStateCopy(matchId)?.playerOrder ?? null } catch (cause) { report(cause); return null }
+    },
+    findUnseenResults: (profileId: string): ReturnType<DominoMatchStore['findUnseenResults']> => {
+      if (store === null) return { status: 'unavailable', reason: 'io-error', retryable: true }
+      try { return store.findUnseenResults(profileId) } catch (cause) { report(cause); return { status: 'unavailable', reason: 'io-error', retryable: true } }
+    },
+    markResultSeen: (matchId: string, profileId: string, seenAt: number): ReturnType<DominoMatchStore['markResultSeen']> => {
+      const unavailable = { status: 'failed' as const, reason: 'io-error' as const, outcome: 'not-written' as const, retryable: true }
+      if (store === null) return unavailable
+      try { return store.markResultSeen(matchId, profileId, seenAt) } catch (cause) { report(cause); return unavailable }
+    },
     /** Входът на лобито: претенция за старт. Никога не хвърля. Без активен модул претенцията се връща (лобито уведомява участниците). */
     onStartClaimed: (claim: DominoStartClaim): void => {
       if (orchestrator === null) throw new Error('domino match module is not active')

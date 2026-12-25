@@ -755,8 +755,10 @@ await check('[10] участие в друга игра (общият попъп
   eq(asked, ['1', '2'], 'it stops at the first commitment')
   const throwing = createDominoCrossGameFinder([() => { throw new Error('storage down') }])
   eq(checkDominoCrossGame(throwing, 'p'), { ok: false, code: 'cross_game_check_unavailable', message: 'Проверката за участие в друга игра не е възможна в момента. Опитай отново.' }, 'a failing source refuses (fail-closed)')
+  // 5Е: Домино е познато местоположение на общия попъп (чакаща маса и активен мач) — само с правилните полета.
+  for (const known of [{ gameType: 'domino', kind: 'waiting_room', roomId: 'r' }, { gameType: 'domino', kind: 'active_match', matchId: 'm' }]) ok(isKnownCrossGameLocation(known), JSON.stringify(known))
   for (const known of [ludo, { gameType: 'ludo', kind: 'waiting_room', ludoRoomId: 'r' }, { gameType: 'belot', kind: 'waiting_room', privateRoomId: 'r' }, { gameType: 'belot', kind: 'matchmaking', stake: 5000 }, { gameType: 'svara', kind: 'waiting_room', matchId: 'm' }, { gameType: 'svara', kind: 'active_match', matchId: 'm' }]) ok(isKnownCrossGameLocation(known), JSON.stringify(known))
-  for (const unknown of [{ gameType: 'belot', kind: 'active_match' }, { gameType: 'ludo', kind: 'waiting_room' }, { gameType: 'ludo', kind: 'active_match', matchId: 5 }, { gameType: 'svara', kind: 'matchmaking', matchId: 'm' }, { gameType: 'domino', kind: 'waiting_room', roomId: 'r' }, { gameType: 'x' }, {}]) ok(!isKnownCrossGameLocation(unknown), JSON.stringify(unknown))
+  for (const unknown of [{ gameType: 'belot', kind: 'active_match' }, { gameType: 'ludo', kind: 'waiting_room' }, { gameType: 'ludo', kind: 'active_match', matchId: 5 }, { gameType: 'svara', kind: 'matchmaking', matchId: 'm' }, { gameType: 'domino', kind: 'waiting_room' }, { gameType: 'domino', kind: 'active_match', matchId: 5 }, { gameType: 'domino', kind: 'matchmaking', roomId: 'r' }, { gameType: 'x' }, {}]) ok(!isKnownCrossGameLocation(unknown), JSON.stringify(unknown))
   await withHarness({}, async (h) => {
     const a = await admin(h)
     const b = await admin(h)
@@ -865,11 +867,11 @@ await check('[12] изолация и документация: единстве
   const rel = (file: string): string => file.slice(srcDir.length + 1).replace(/\\/g, '/')
   const all = walk(srcDir).filter((file) => file.endsWith('.ts'))
   const dominoDir = joinPath('games', 'domino')
-  // Единствените файлове извън games/domino, които споменават Домино: сървърният вход и протоколът (по един ред типове/парсер).
-  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
+  // Единствените файлове извън games/domino, които споменават Домино: сървърният вход и протоколът (по един ред типове/парсер) + (5Е) името на флага `dominoCtx` в списъка на диагностичното резюме на net-recovery.
+  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
   for (const file of ['protocol/messageTypes.ts', 'protocol/parseClientMessage.ts']) {
     const lines = stripComments(readFileSync(joinPath(srcDir, file), 'utf8')).split('\n').filter((line) => /domino/i.test(line))
-    ok(lines.length <= 4, `${file}: only the type/parser hooks (${lines.length} lines)`)
+    ok(lines.length <= 12, `${file}: only the type/parser hooks (5E added the match messages and the two commitment locations) (${lines.length} lines)`)
   }
   // Общите услуги, регистри и мрежови услуги не са променяни да знаят за Домино (регистрациите са в index.ts).
   for (const shared of ['tables', 'notifications', 'voice', 'economy', 'db', 'game']) {
@@ -888,7 +890,14 @@ await check('[12] изолация и документация: единстве
       ok(!/\b(setTimeout|setInterval|setImmediate|Math\.random|Date\.now|new Date|randomUUID|console\.|process\.|require\(|node:sqlite|from 'ws'|WebSocket|fetch\()/.test(code), `${folder}/${file}: no real clock, randomness, environment, logs, sockets or database`)
       ok(!/\b(ledger|debit|credit|refund|payout|deduct|wallet|settle)\w*/i.test(code), `${folder}/${file}: no money movement (Stage 6)`)
       // 5Д: модулът на мачовете и оркестраторът са ЕДИНСТВЕНИТЕ места в integration/, които свързват лобито с модулите на Етап 4 (runtime, хранилище, възстановяване, спиране); всичко друго остава несвързано.
-      const stageFourBridge = folder === 'integration' && (file === 'dominoMatchModule.ts' || file === 'dominoMatchOrchestrator.ts')
+      // Каналът на мача (5Е) знае модулите на Етап 4 САМО като типове (`import type`): портовете му се изпълняват от модула; стойностен внос от тях е забранен.
+      // Протоколът на мача (5Е) знае двигателя само като типове на изгледите (`import type`).
+      const typeOnlyBridge = (folder === 'integration' && file === 'dominoMatchChannel.ts') || (folder === 'protocol' && file === 'dominoMatchProtocol.ts')
+      if (typeOnlyBridge) {
+        const valueImports = source.split('\n').filter((line) => /^import\s/.test(line) && !/^import\s+type\s/.test(line) && /\.\.\/(engine|store|runtime|recovery|shutdown|persistence)\//.test(line))
+        ok(valueImports.length === 0, `${folder}/${file}: imports the Stage 4 modules as types only`)
+      }
+      const stageFourBridge = typeOnlyBridge || (folder === 'integration' && (file === 'dominoMatchModule.ts' || file === 'dominoMatchOrchestrator.ts'))
       ok(stageFourBridge || !/\.\.\/(store|runtime|recovery|shutdown|persistence|engine)\//.test(code), `${folder}/${file}: not tied to the Stage 4 modules`)
       // Единственото място, което назовава другите игри, е разпознаването на местоположенията на ОБЩИЯ попъп „Виж“ (формите на CrossGameCommitmentLocation) в dominoCrossGame.ts.
       if (file !== 'dominoCrossGame.ts') ok(!/\b(Belot|Svara|Ludo|belot|svara|ludo)\b/.test(code.replace(/cross_game|crossGame/g, '')), `${folder}/${file}: no other game`)
@@ -898,9 +907,10 @@ await check('[12] изолация и документация: единстве
   const indexSource = readFileSync(joinPath(srcDir, 'index.ts'), 'utf8')
   const dominoImports = [...indexSource.matchAll(/from '(\.\/games\/domino\/[^']+)'/g)].map((match) => match[1])
   // От 5Г: + комуникационният слой за гласа (dominoTableCommunication) — единственият нов импорт.
-  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/tables/index.js'])
+  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoCommitment.js', './games/domino/integration/dominoMatchChannel.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/protocol/dominoMatchProtocol.js', './games/domino/tables/index.js'])
   const glueLines = stripComments(indexSource).split('\n').filter((line) => /domino/i.test(line)).length
-  ok(glueLines <= 90, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
+  // От 5Е: + каналът на мача, финдерът на ангажимента и защитите в другите игри (общо ≤ 130 реда само регистрации и лепило).
+  ok(glueLines <= 130, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring does not open the paid-match gate')
   // Миграции, скрипт и документация.
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')

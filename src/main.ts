@@ -53,6 +53,7 @@ import type { AdminCampaignAction } from './app/adminCampaigns/renderAdminCampai
 import type { AdminBelotVisualAssetKind, AdminBelotVisualResult } from './app/adminBelotVisual/renderAdminBelotVisualSection'
 import {
   createGameServerClient,
+  isDominoMatchServerMessage,
   type ConnectedMessage,
   type AdminSettingsSnapshot,
   type AdminStatsSnapshot,
@@ -147,6 +148,7 @@ import { createConnectionSupervisor, type ConnectionSupervisor, type SupervisedC
 import { isCurrentUrlReload, type ReloadOutcome } from './app/network/reconnect/reloadGate'
 import { createPwaReloadController, type PwaReloadVia } from './app/network/reconnect/pwaReloadController'
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
+import { createDominoReconnect, type DominoReconnect } from './app/network/reconnect/dominoReconnect'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
 import { createLobbyConnectionBar } from './app/network/reconnect/lobbyConnectionBar'
@@ -556,6 +558,7 @@ let pwaIsReconnectingActiveRoom = false
 // непокътнати за lobby и всеки друг reconnect сценарий.
 let isZombieBidReconnectInFlight = false
 // net-recovery S1Б: Ludo reconnect контекстът (създава се след lobby/client — виж по-долу) и заключването на входа на мача.
+let dominoRecoveryRef: DominoReconnect | null = null
 let ludoRecoveryRef: LudoReconnect | null = null
 /** S1В-2: Lobby ReconnectAdapter (цикъл само при ефективен lobbyReconcile/lobbySoftRetry). */
 let lobbyRecoveryRef: LobbyReconnect | null = null
@@ -872,6 +875,8 @@ function getSupervisedContext(): SupervisedContext | null {
   if (_isStandaloneDedicatedPath) return null
   if (activeRoom.hasActiveRoom() || isBelotSpectatorSessionActive()) return null
   if (isSvaraReconnectContext()) return netRecovery.flags.isEnabled('svaraCtx') ? 'svara' : null
+  // Домино (Етап 5Е): следен активен мач при ефективен `dominoCtx` — същият таван на паузата като на Свара; екранът е Етап 7.
+  if (isDominoRecoveryContext()) return 'domino'
   if (lobby.hasActiveLudoMatch()) return isLudoRecoveryContext() ? 'ludo' : null
   if (!hasGameServerConnectedOnce) return firstConnectRef?.isCycleActive() === true ? 'boot' : null
   return isLobbySoftReconnectEligible() ? 'lobby' : null
@@ -9289,6 +9294,24 @@ ludoRecoveryRef = createLudoReconnect({
 })
 netRecovery.adapters.register(ludoRecoveryRef.adapter)
 
+// Домино (Етап 5Е): ReconnectAdapter и следене на мача — само мрежов слой, без екран. Единствената заявка е `request_domino_match_state`; игрови команди никога не се повтарят автоматично.
+dominoRecoveryRef = createDominoReconnect({
+  flags: cycleOwners.forOwner('domino'),
+  setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
+  clearTimeout: (id) => window.clearTimeout(id as number),
+  getExpectedProfileId: () => currentAuthSession?.profile.profileId ?? null,
+  requestState: (matchId) => {
+    if (!client.isConnected()) return false
+    client.requestDominoMatchState(matchId ?? undefined)
+    return true
+  },
+})
+netRecovery.adapters.register(dominoRecoveryRef.adapter)
+/** Етап 5Е: активен мач на Домино при ефективен `dominoCtx` (следен от известието за активен мач и от защитеното състояние). */
+function isDominoRecoveryContext(): boolean {
+  return dominoRecoveryRef?.isContextActive() === true
+}
+
 /**
  * REST данните, които WS синхронизацията не покрива (профил/баланс, броячи на мисии/награди/поддръжка, покани за партньор).
  * Само заявки — без reload. Ползва се от дълбочина „rest“ на reconcile (S1В-2) и при отменен отложен reload (S2А).
@@ -9366,6 +9389,7 @@ function engageFirstConnect(reason: 'offline_screen' | 'online'): boolean {
       hasActiveRoom: activeRoom.hasActiveRoom(),
       isZombieBidReconnectInFlight,
       hasActiveLudoMatch: isLudoRecoveryContext(),
+      hasActiveDominoMatch: isDominoRecoveryContext(),
     }),
     hasConnectedOnce: hasGameServerConnectedOnce,
     isStandaloneDedicatedPath: _isStandaloneDedicatedPath,
@@ -9792,6 +9816,10 @@ function navigateToCrossGameCommitment(location: CrossGameCommitmentLocation): v
     }
     return
   }
+  if (location.gameType === 'domino') {
+    // Етап 5Е: екранът на Домино е Етап 7; мрежовият слой вече следи мача (domino_active_match / domino_match_state), затова тук няма какво да се отвори.
+    return
+  }
   if (location.gameType === 'svara') {
     // Чакаща маса и започнал мач: страницата на „Свара“ сама разпознава
     // собствената маса (svara_tables_list) и възстановява мача — без нова заявка.
@@ -10167,6 +10195,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
   onOpen: () => {
     netRecovery.onSocketOpened()
     ludoRecoveryRef?.onSocketOpened()
+    dominoRecoveryRef?.onSocketOpened()
     lobbyRecoveryRef?.onSocketOpened()
     // S1В-3: първоначалното свързване е възстановено без reload (екранът се маха; началното състояние — по `connected`).
     firstConnectRef?.onSocketOpened()
@@ -10243,6 +10272,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       shouldReloadLobbyOnReconnect,
       hasActiveRoom: activeRoom.hasActiveRoom(),
       hasActiveLudoMatch: isLudoRecoveryContext(),
+      hasActiveDominoMatch: isDominoRecoveryContext(),
     })
 
     if (openDecision === 'svara-resync') {
@@ -10291,6 +10321,10 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     } else if (openDecision === 'ludo-resync') {
       // S1Б: никога reload от Ludo контекст. Входът остава заключен до `connected` + авторитетно `ludo_game_state`
       // (потвърждава се в onMessage → ludoRecovery.onStateConfirmed); продължава общата лоби синхронизация по-долу.
+      shouldReloadLobbyOnReconnect = false
+      hideOfflineConnectionOverlay()
+    } else if (openDecision === 'domino-resync') {
+      // Етап 5Е: никога reload от контекста на Домино. Защитеното състояние идва по заявка след `connected` (адаптерът я праща); старите команди не се повтарят.
       shouldReloadLobbyOnReconnect = false
       hideOfflineConnectionOverlay()
     } else if (openDecision === 'forced-lobby-reload') {
@@ -10397,6 +10431,7 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       hasActiveRoom: activeRoom.hasActiveRoom(),
       isZombieBidReconnectInFlight,
       hasActiveLudoMatch: isLudoRecoveryContext(),
+      hasActiveDominoMatch: isDominoRecoveryContext(),
     })
 
     if (closeDecision === 'active-room-silent-reconnect') {
@@ -10416,6 +10451,16 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       shouldReloadLobbyOnReconnect = false
       pwaIsReconnectingActiveRoom = true
       ludoOwnedCloseSinceOpen = true // S1В-2: ако мачът се затвори локално преди връзката → лобито поема прекъсването
+      lobby.setConnected(false)
+      notifyHealthMonitorSocketState()
+      scheduleServerReconnect()
+      return
+    }
+
+    if (closeDecision === 'domino-reconnect' && dominoRecoveryRef?.handleLost({ at: Date.now(), epoch: netRecovery.transport.epoch(), cause: 'close' }) === true) {
+      // Етап 5Е (флаг dominoCtx): никога reload; командите не се повтарят; възстановяването се потвърждава от `connected` + авторитетно `domino_match_state`.
+      shouldReloadLobbyOnReconnect = false
+      pwaIsReconnectingActiveRoom = true
       lobby.setConnected(false)
       notifyHealthMonitorSocketState()
       scheduleServerReconnect()
@@ -10597,6 +10642,13 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
         profileId: typeof message.profileId === 'string' ? message.profileId : null,
         epoch: netRecovery.transport.epoch(),
       })
+      // Етап 5Е: Домино — проверен профил по нов `connected` → пълно защитено състояние по заявка (не от отварянето на сокета).
+      dominoRecoveryRef?.onConnected({
+        clientId: typeof message.clientId === 'string' ? message.clientId : null,
+        serverInstanceId: typeof message.serverInstanceId === 'string' ? message.serverInstanceId : null,
+        profileId: typeof message.profileId === 'string' ? message.profileId : null,
+        epoch: netRecovery.transport.epoch(),
+      })
       // Етап 2: идентификаторът на тази връзка — reconnectOf при следващото прекъсване.
       if (typeof message.clientId === 'string' && message.clientId.length > 0) lastConnectedClientId = message.clientId
       // Етап 4: proof на всяка връзка, отворена по време на тихото
@@ -10735,6 +10787,12 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       lobby.markReconnectSyncSessionInGame()
       lobby.suspendLobbyChatForActiveRoom()
       showSessionInGameOverlay(message.roomId, message.reconnectToken)
+      return
+    }
+
+    if (isDominoMatchServerMessage(message)) {
+      // Етап 5Е: сървърните съобщения на мача (известие за активен мач, защитено състояние, изход на команда, резултати). Екранът (Етап 7) се закача през `onState`/`onActiveMatch`.
+      dominoRecoveryRef?.onServerMessage(message)
       return
     }
 
@@ -12200,7 +12258,7 @@ void loadGuestTrialStatus().finally(() => {
     // S1В-3: в латчнат цикъл на първоначално свързване reload флагът не се вдига (екранът остава, възстановяването е без reload);
     // цикълът започва още тук, ако екранът излиза ПРЕДИ първото затваряне (офлайн при boot, /health още преди сокета).
     const firstConnectNoReload = engageFirstConnect('offline_screen')
-    if (shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext()) && !firstConnectNoReload) {
+    if (shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext(), false, isDominoRecoveryContext()) && !firstConnectNoReload) {
       shouldReloadLobbyOnReconnect = true
     }
     renderOfflineOverlayElement()
@@ -12313,7 +12371,7 @@ void loadGuestTrialStatus().finally(() => {
           svaraLivenessMonitor.check()
           lobby.requestSvaraTablesList()
         } else scheduleServerReconnect()
-      } else if (!shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext())) {
+      } else if (!shouldOfflineRecoveryForceLobbyReload(isBelotSpectatorSessionActive(), isSvaraReconnectContext(), false, isDominoRecoveryContext())) {
         // Spectator: мрежата е обратно — само махни overlay-я; socket
         // reconnect-ът re-watch-ва същата маса.
         hideOfflineOverlay()

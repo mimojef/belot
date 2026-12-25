@@ -28,7 +28,7 @@
 import type { CycleFlags } from './cycleOwners'
 import type { ReconnectNowResult, ReconnectReason } from './transportControl'
 
-export type SupervisedContext = 'lobby' | 'ludo' | 'boot' | 'svara'
+export type SupervisedContext = 'lobby' | 'ludo' | 'boot' | 'svara' | 'domino'
 export type SupervisorCounter = 'watchdog' | 'wakeSuspect' | 'liveAbandon'
 export type WakeSource = 'visible' | 'pageshow' | 'online' | 'focus' | 'resume' | 'network_change' | 'lateness'
 export type TimerSource = 'retry' | 'health' | 'sync'
@@ -40,6 +40,8 @@ export const SUPERVISOR_JITTER_RATIO = 0.25
  * играч в мач със срок за ход (15/20/30 s) не бива да чака по-дълго от преди. Watchdog-ът, събуждането и графикът остават.
  */
 export const SUPERVISOR_SVARA_MAX_BACKOFF_MS = 5_000
+/** Домино (флаг `dominoCtx`, Етап 5Е): същият таван като на Свара — играч в мач със срок за ход (5–30 s) не бива да чака по-дълго. */
+export const SUPERVISOR_DOMINO_MAX_BACKOFF_MS = 5_000
 export const SUPERVISOR_STABLE_MS = 30_000
 export const SUPERVISOR_WATCHDOG_STEPS_MS = [9_000, 13_000, 18_000, 25_000] as const
 export const SUPERVISOR_WAKE_COALESCE_MS = 250
@@ -520,8 +522,8 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
       const current = info()
       if (current.state === 'open' || current.state === 'connecting') return true // опитът тече — watchdog/стабилността решават
       if (retry !== null) return true // единствен график
-      const delay = delayOverrideMs ?? (episode.ctx === 'svara'
-        ? Math.min(backoffDelayMs(episode.attempt, random), SUPERVISOR_SVARA_MAX_BACKOFF_MS)
+      const delay = delayOverrideMs ?? (episode.ctx === 'svara' || episode.ctx === 'domino'
+        ? Math.min(backoffDelayMs(episode.attempt, random), episode.ctx === 'domino' ? SUPERVISOR_DOMINO_MAX_BACKOFF_MS : SUPERVISOR_SVARA_MAX_BACKOFF_MS)
         : backoffDelayMs(episode.attempt, random))
       episode.attempt += 1
       if (!online()) { episode.waiting = 'online'; return true }
@@ -560,7 +562,7 @@ export function createConnectionSupervisor(deps: ConnectionSupervisorDeps): Conn
     noteRecovered() {
       // Свара: стъпките се нулират САМО при потвърдено възстановяване на мача (сървърът потвърди участника, snapshot + срок) —
       // не при отворен socket или `connected`: мигаща, но невъзстановена връзка продължава да расте (до тавана 5 s).
-      if (episode !== null && episode.ctx === 'svara') episode.attempt = 0
+      if (episode !== null && (episode.ctx === 'svara' || episode.ctx === 'domino')) episode.attempt = 0
     },
 
     onSocketClosed() {

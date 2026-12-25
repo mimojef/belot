@@ -171,8 +171,11 @@ import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvide
 import { createDominoCrossGameFinder, isKnownCrossGameLocation } from './games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
 import { createDominoMatchModule, openDominoMatchStoreForServer, type DominoMatchModule } from './games/domino/integration/dominoMatchModule.js'
+import { createDominoCommitmentFinder } from './games/domino/integration/dominoCommitment.js'
+import { createDominoMatchChannel } from './games/domino/integration/dominoMatchChannel.js'
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
+import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
 import { createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
@@ -1203,6 +1206,11 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'leave_domino_room':
     case 'start_domino_room':
     case 'remove_domino_room_player':
+    // Домино (Етап 5Е): игровият канал се маршрутизира ПРЕДИ тази защита; каналът отговаря server_unavailable при спиране.
+    case 'submit_domino_command':
+    case 'request_domino_match_state':
+    case 'request_domino_results':
+    case 'acknowledge_domino_result':
     case 'request_svara_tables_list':
     case 'subscribe_svara_waiting_tables_count':
     case 'create_svara_table':
@@ -8602,6 +8610,11 @@ const dominoSessionGetters = new Map<ConnectionId, () => ReturnType<typeof authS
 // Участие в ДРУГА игра за порта на масите — fail-closed („недостъпно“ ≠ „свободен“): активен Белот мач, чакаща маса/опашка в Белот, Човече (маса/мач), Свара (маса/мач; недостъпно хранилище →
 // „недостъпно“). Обратната посока (другите игри → Домино) и разширяването на CrossGameCommitmentLocation са Етап 5Е.
 const findDominoCrossGameFinding = createDominoCrossGameFinder([
+  // Етап 5Е: собственият активен мач на Домино (седналите в тази чакалня не се броят — само мач; „недостъпно“ ≠ „няма“). Активният мач не се анулира — само отказва нова маса/сядане.
+  (profileId) => {
+    const finding = dominoCommitments.findActiveMatch(profileId)
+    return finding.status === 'committed' ? finding.location : finding.status === 'unavailable' ? 'unavailable' : null
+  },
   (profileId) => (findProfileInGameSession(profileId) !== null || isProfileInActiveGame(profileId) ? { gameType: 'belot', kind: 'active_match' } : null),
   (profileId) => findActiveBelotCommitment(profileId),
   (profileId) => findActiveLudoCommitment(profileId),
@@ -8719,8 +8732,29 @@ const dominoMatchModule = createDominoMatchModule({
   log: (line) => console.log(line),
   // Спирането трябва да приключи преди принудителното спиране от процесния мениджър (PM2 по подразбиране 1600 ms): над границата маркерите пропускат и възстановяването е по `savedAt` (безопасно, без анулиране).
   limits: { shutdown: { maxStopMs: 1200 } },
+  // Етап 5Е: защитеното състояние към участниците при всеки приет преход, възстановяване и старт.
+  onMatchNotification: (note) => dominoMatchChannel.onNotification(note),
+  onMatchStarted: (matchId) => dominoMatchChannel.onMatchStarted(matchId),
 })
 dominoMatchModuleRef = dominoMatchModule
+
+// ─── Домино (Етап 5Е): ангажимент между игрите и каналът на мача ───
+// Ангажиментът е по ПРОФИЛ (чакаща маса в паметта + активен мач в трайното хранилище): независимо от браузър, устройство и стара сесия. „Недостъпно“ ≠ „няма“ (fail-closed).
+const dominoCommitments = createDominoCommitmentFinder({
+  isFeatureEnabled: () => isDominoTestFeatureEnabled(),
+  canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId),
+  getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)?.id ?? null,
+  findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId),
+})
+// Каналът на мача: команди (place/draw/leave/resume), защитено състояние, връщане в играта, непоказани резултати. Профилът е САМО от сесията на връзката; изместена връзка се игнорира (W2).
+const dominoMatchChannel = createDominoMatchChannel({
+  getConnection: (connectionId) => getConnectionById(serverState, connectionId),
+  getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
+  send: (connectionId, message) => safeSendToConnection(connectionId, message),
+  module: dominoMatchModule,
+  nowMs: () => Date.now(),
+  onError: (error) => console.error('[domino-channel] failed', error instanceof Error ? error.message : String(error)),
+})
 
 // ─── Общи покани за заключени маси (Етап 3А, tables/tableInviteService.ts) ───
 // Свара и Човече. Белот остава със своите *_private_room_invite (без промяна).
@@ -10036,6 +10070,11 @@ const CROSS_GAME_COMMITMENT_FINDERS: ReadonlyArray<readonly [CrossGameCommitment
   ['belot', (profileId) => findActiveBelotCommitment(profileId)],
   ['ludo', (profileId) => findActiveLudoCommitment(profileId)],
   ['svara', (profileId) => findActiveSvaraCommitment(profileId)],
+  // Домино (Етап 5Е): чакаща маса или активен мач (активният има приоритет). „Недостъпно“ се обработва отделно (sendDominoCommitmentBlockedIfNeeded) — търсачът връща само познат ангажимент.
+  ['domino', (profileId) => {
+    const finding = dominoCommitments.find(profileId)
+    return finding.status === 'committed' ? finding.location : null
+  }],
 ]
 
 /** Участие в ДРУГА игра (не forGame) с местоположение за бутона „Виж“; иначе null. */
@@ -10705,6 +10744,18 @@ function handlePrivateRoomMemberReleasedForConflict(
       safeSendToConnection(slot.occupant.connectionId, { type: 'private_room_member_left', displayName: occupant.displayName })
     }
   }
+}
+
+/**
+ * Домино (Етап 5Е), другата посока: профил с активен мач/чакаща маса в Домино не започва игра другаде. Ангажимент → общият попъп „Виж“ (активен мач > чакалня); „недостъпно“ (хранилището не може да
+ * отговори) → fail-closed отказ, не разрешение. true — съобщението е отказано. При изключен флаг и за профили без Домино — константно и без достъп до базата.
+ */
+function sendDominoCommitmentBlockedIfNeeded(connectionId: ConnectionId, profileId: string): boolean {
+  const finding = dominoCommitments.find(profileId)
+  if (finding.status === 'free') return false
+  if (finding.status === 'committed') return sendCrossGameCommitmentBlockedIfNeeded(connectionId, finding.location)
+  safeSendToConnection(connectionId, { type: 'error', code: 'cross_game_check_unavailable', message: 'Проверката за участие в друга игра не е възможна в момента. Опитай отново.' })
+  return true
 }
 
 function sendCrossGameCommitmentBlockedIfNeeded(
@@ -29630,6 +29681,8 @@ function handleWsConnectionAuthenticated(
       if (!sendSessionInGameIfNeeded(connection.id, connection.profileId)) {
         displaceProfileConnections(connection.profileId, connection.id)
         svaraLobby.reconnect(connection.id)
+        // Домино (Етап 5Е): задължителното известие за активен мач (по профил, от трайното хранилище) и непоказаните резултати; без достъп до Домино — нищо.
+        dominoMatchChannel.onConnectionOpened(connection.id)
       }
 
       // „Празнични оферти“: банер оферта, която е стартирала/приключила, докато връзката е била
@@ -29887,14 +29940,20 @@ function handleWsConnectionAuthenticated(
         // Preserve the generic protocol response for other games; Svara has a typed error.
         let invalidSvaraMessage = false
         let invalidDominoMessage = false
+        let invalidDominoMatchMessage = false
         try {
           const rawMessage: unknown = JSON.parse(rawText)
           invalidSvaraMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && SVARA_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
           invalidDominoMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
+          invalidDominoMatchMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_MATCH_MESSAGE_TYPES.has(rawMessage.type)
         } catch { /* malformed JSON uses the existing generic error */ }
         // Познат тип на Домино със грешна форма → типизиран отказ (след проверка на достъпа и връзката), без промяна.
         if (invalidDominoMessage) {
           dominoLobby.rejectInvalid(connection.id, JSON.parse(rawText))
+          return
+        }
+        if (invalidDominoMatchMessage) {
+          dominoMatchChannel.rejectInvalid(connection.id, JSON.parse(rawText))
           return
         }
         if (invalidSvaraMessage) {
@@ -29936,9 +29995,16 @@ function handleWsConnectionAuthenticated(
         if ((message.type === 'create_svara_table' || message.type === 'join_svara_table') && svaraLobby.canConnectionAccess(connection.id)) {
           const profileId = getConnectionById(serverState, connection.id)?.profileId
           if (profileId && (sendSessionInGameIfNeeded(connection.id, profileId) ||
-              sendCrossGameCommitmentBlockedIfNeeded(connection.id, findCrossGameCommitment(profileId, 'svara')))) return
+              sendCrossGameCommitmentBlockedIfNeeded(connection.id, findCrossGameCommitment(profileId, 'svara')) ||
+              sendDominoCommitmentBlockedIfNeeded(connection.id, profileId))) return
         }
         svaraLobby.handle(connection.id, message as SvaraLobbyClientMessage, isServerShuttingDown)
+        return
+      }
+
+      if (DOMINO_MATCH_MESSAGE_TYPES.has(message.type)) {
+        // Домино (Етап 5Е): игрови команди, защитено състояние, връщане в играта и непоказани резултати. Профилът е само от сесията на връзката; изместена връзка се игнорира.
+        dominoMatchChannel.handle(connection.id, message as DominoMatchClientMessage, isServerShuttingDown)
         return
       }
 
@@ -29982,6 +30048,8 @@ function handleWsConnectionAuthenticated(
             })
             return
           }
+          // Домино (Етап 5Е): активен мач/чакаща маса в Домино → същият отказ за всички входове на Белот и „Човече“ (липсва ≠ недостъпно).
+          if (sendDominoCommitmentBlockedIfNeeded(connection.id, profileId)) return
         }
       }
 
@@ -34813,6 +34881,7 @@ function handleWsConnectionAuthenticated(
     // Домино: затворена връзка НЕ е напускане — мястото се пази до края на срока на масата (само връзката се освобождава).
     dominoSessionGetters.delete(connection.id)
     dominoLobby.onConnectionClosed(connection.id)
+    dominoMatchChannel.onConnectionClosed(connection.id)
 
     try {
       if (isServerShuttingDown) {
@@ -35819,6 +35888,7 @@ function clearMutationTimersForShutdown(): void {
   tableInvites.shutdown()
   ludoRoomsStore.shutdown()
   dominoLobby.shutdown()
+  dominoMatchChannel.shutdown()
   tournamentScheduler?.stop()
   tournamentCoordinator?.stop()
   monitoringSampler?.stop()

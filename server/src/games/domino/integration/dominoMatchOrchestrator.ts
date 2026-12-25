@@ -56,6 +56,8 @@ export type DominoMatchOrchestratorDeps = {
   retryDelaysMs?: readonly number[]
   /** Интервал на опреса на задържаните претенции (ms; по подразбиране 2000). */
   heldPollMs?: number
+  /** Мачът е доказано записан и масата е затворена (участниците получават мача): първото състояние към тях (Етап 5Е). Грешка се докладва и не пречи. */
+  onMatchStarted?: (matchId: string) => void
 }
 
 export const DOMINO_START_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10_000, 30_000])
@@ -154,6 +156,7 @@ export function createDominoMatchOrchestrator(deps: DominoMatchOrchestratorDeps)
     const finalized = deps.rooms.finalizeStart(claim.roomId, claim.claimId)
     if (!finalized.ok) report(new Error(`domino start: the match ${claim.matchId} is durable but its claim could not be finalized (${finalized.code})`))
     refreshCommunication(claim.matchId)
+    try { deps.onMatchStarted?.(claim.matchId) } catch (cause) { report(cause) }
   }
 
   /** Задържан старт, доказано незаписан: масата се връща към чакане (същият matchId не се ползва повече). */

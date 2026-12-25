@@ -766,5 +766,32 @@ await check('[S20] Свара: напускане на контекста осв
   assert.equal(handed, 1); assert.equal(h2.client.calls.connect, 1, 'supervisor-ът не свързва сам'); assert.equal(h2.clock.pending(), 0)
 })
 
+
+// ─── [S20] Домино (флаг dominoCtx, Етап 5Е) ───────────────────────────────────
+await check('[S21] Домино: същият контекст като Свара — watchdog 9 s; паузата ≤ 5 s; потвърдено възстановяване нулира стъпките; мигаща връзка расте; напускане на контекста освобождава собствеността', () => {
+  const h = createHarness({ ctx: 'domino' })
+  h.connect(); h.client.close()
+  assert.equal(h.supervisor.getState().owner, true); assert.equal(h.supervisor.getState().ctx, 'domino'); assert.equal(h.legacy.scheduled, 0, 'няма legacy график')
+  runUntilAttempt(h); assert.equal(h.client.state(), 'connecting')
+  h.clock.advance(8_900); assert.equal(h.client.calls.abort, 0); h.clock.advance(200); assert.equal(h.client.calls.abort, 1); assert.equal(h.counters.watchdog, 1)
+  h.client.close()
+  const waits: number[] = []
+  for (let index = 0; index < 8; index++) { waits.push(runUntilAttempt(h)); h.client.close() }
+  assert.ok(Math.max(...waits) <= 5_100, 'таван 5 s: ' + JSON.stringify(waits))
+  assert.ok(Math.max(...waits) >= 3_000, 'паузите растат: ' + JSON.stringify(waits))
+  const flaps: number[] = []
+  for (let index = 0; index < 4; index++) { runUntilAttempt(h); h.connect(); h.client.close(); flaps.push(runUntilAttempt(h)); h.client.close() }
+  assert.ok(flaps[flaps.length - 1]! >= 3_000, 'мигаща връзка без потвърдено състояние продължава да расте: ' + JSON.stringify(flaps))
+  runUntilAttempt(h); h.connect(); h.supervisor.noteRecovered(); h.client.close()
+  assert.ok(runUntilAttempt(h) <= 1_300, 'след потвърдено възстановяване първата пауза е ~1 s')
+  h.state.ctx = null; h.supervisor.noteServerMessage(); h.flushDeferred()
+  const aborts = h.client.calls.abort; h.clock.advance(60_000)
+  assert.equal(h.client.calls.abort, aborts, 'не пипа сокета след напускане на контекста'); assert.equal(h.supervisor.getState().owner, false)
+  // статично: контекстът във main.ts е само при активен мач (флагът е в самия адаптер); флагът е в каталога
+  const main = readFileSync(join(process.cwd(), 'src', 'main.ts'), 'utf8')
+  assert.match(main, /if \(isDominoRecoveryContext\(\)\) return 'domino'/)
+  assert.match(readFileSync(join(process.cwd(), 'src', 'app', 'network', 'netFlags.ts'), 'utf8'), /dominoCtx: 'A'/)
+})
+
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)

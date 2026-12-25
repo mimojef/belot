@@ -21,7 +21,7 @@
 
 import type { OfflineReloadDetail, OfflineReloadVia } from '../socketReconnectPolicy'
 
-export type ReloadContextId = 'lobby' | 'ludo' | 'belot' | 'svara' | 'none'
+export type ReloadContextId = 'lobby' | 'ludo' | 'belot' | 'svara' | 'domino' | 'none'
 export type ReloadConnState = 'c' | 'o' | 'x'
 export type ReloadTrigger = 'close' | 'open' | 'health' | 'online' | 'click' | 'sync' | 'timer' | 'unknown'
 export type ReloadTabs = 1 | 2 | 3
@@ -83,7 +83,7 @@ export const RELOAD_RECHECK_MAX_MS = 70_000
 /** Най-дълго чакане на асинхронното потвърждение (`confirm`) преди навигацията; след него reload се отказва. */
 export const RELOAD_CONFIRM_TIMEOUT_MS = 3_000
 
-const CONTEXTS: readonly ReloadContextId[] = ['lobby', 'ludo', 'belot', 'svara', 'none']
+const CONTEXTS: readonly ReloadContextId[] = ['lobby', 'ludo', 'belot', 'svara', 'domino', 'none']
 const CONN_STATES: readonly ReloadConnState[] = ['c', 'o', 'x']
 const TRIGGERS: readonly ReloadTrigger[] = ['close', 'open', 'health', 'online', 'click', 'sync', 'timer', 'unknown']
 

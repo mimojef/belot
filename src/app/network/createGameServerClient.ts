@@ -1118,6 +1118,7 @@ export type ClientMessage =
   | { type: 'request_ludo_rooms_list' }
   // Домино (Етап 5В; затворен тестов достъп): лоби и чакални. Чатът и поканите са общите table_chat_* / table_invite_* с gameId 'domino'.
   | DominoLobbyOutgoingMessage
+  | DominoMatchOutgoingMessage
   | { type: 'create_ludo_room'; stake: MatchStake; playerCount: 2 | 4; manualStart: boolean; locked?: true; waitMinutes?: TableWaitMinutesOption; turnSeconds?: TableTurnSecondsOption; voiceEnabled?: true }
   | { type: 'join_ludo_room'; ludoRoomId: string }
   | { type: 'leave_ludo_room' }
@@ -2444,6 +2445,9 @@ export type CrossGameCommitmentLocation =
   | { gameType: 'belot'; kind: 'waiting_room'; privateRoomId: string }
   | { gameType: 'belot'; kind: 'matchmaking'; stake: MatchStake }
   | { gameType: 'svara'; kind: 'waiting_room' | 'active_match'; matchId: string }
+  // Домино (Етап 5Е): чакаща маса или активен мач; екранът е Етап 7.
+  | { gameType: 'domino'; kind: 'waiting_room'; roomId: string }
+  | { gameType: 'domino'; kind: 'active_match'; matchId: string }
 
 export type CrossGameCommitmentBlockedMessage = {
   type: 'cross_game_commitment_blocked'
@@ -2725,6 +2729,48 @@ export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; 
 /** `voiceCode` (Етап 5Г) — само при отказ на гласовата резервация (domino_room_voice_unavailable): кодът на общата услуга (voice_chat_vip_required, voice_chat_capacity_reached …). */
 export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+
+// ── Домино — мач (Етап 5Е; сървър: server/src/games/domino/protocol/dominoMatchProtocol.ts). Само мрежови типове и методи; екраните са Етап 7. ──
+// Идентичността е само от сесията на връзката (съобщението не носи „кой съм“). Състоянието е ЗАЩИТЕНИЯТ изглед на получателя; старите команди никога не се повтарят автоматично.
+export type DominoWireCommand =
+  | { type: 'place'; playerId?: string; roundNo: number; turnSeq: number; step: number; tile: number; end?: string }
+  | { type: 'draw'; playerId?: string; roundNo: number; turnSeq: number; step: number; slotId: string }
+  | { type: 'leave'; playerId?: string }
+  | { type: 'resume'; playerId?: string; controlEpoch: number }
+export type DominoMatchOutgoingMessage =
+  | { type: 'submit_domino_command'; requestId?: string; matchId: string; command: DominoWireCommand }
+  | { type: 'request_domino_match_state'; requestId?: string; matchId?: string }
+  | { type: 'request_domino_results'; requestId?: string }
+  | { type: 'acknowledge_domino_result'; requestId?: string; matchId: string }
+export type DominoMatchPlayerView = { playerId: string; status: 'active' | 'leaving' | 'eliminated'; control: 'human' | 'bot'; controlEpoch: number; canResume: boolean; resumePending: boolean; score: number }
+/** Защитеният изглед на мача за получателя (подмножество на полетата; екранът на Етап 7 го уточнява). Никога чужди ръце, купчина или скрити позиции. */
+export type DominoMatchViewSnapshot = {
+  matchId: string
+  phase: 'round-active' | 'round-pause' | 'finished'
+  roundNo: number
+  targetScore: number
+  turnSeconds: number
+  timing: { kind: 'deal' | 'human-turn' | 'bot-turn' | 'pause'; startedAt: number; [key: string]: unknown } | null
+  players: DominoMatchPlayerView[]
+  round: { viewer: { playerId: string | null; role: 'player' | 'spectator' }; own: { hand: number[]; actions: { moves: Array<{ tile: number; end: string }>; draw: { slotIds: string[] } | null } } | null; [key: string]: unknown }
+  result: { winnerId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean } | null
+  [key: string]: unknown
+}
+export type DominoMatchStateCause = 'request' | 'update' | 'recovered'
+export type DominoCommandResultMessage = { type: 'domino_command_result'; matchId: string; requestId?: string; status: 'accepted' | 'pending' | 'rejected'; revision?: number; reason?: string; resolved?: true }
+export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>> }
+/** Задължителното известие за активен мач (по профил): `botControlled` — мястото е под бот и е нужна команда `resume`. */
+export type DominoActiveMatchMessage = { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
+export type DominoMatchNoneMessage = { type: 'domino_match_none'; requestId?: string }
+export type DominoWireResult = { matchId: string; winnerProfileId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean; finishedAt: number; finalScore: number | null; resultDue: boolean }
+export type DominoResultsMessage = { type: 'domino_results'; requestId?: string; results: DominoWireResult[] }
+export type DominoResultAcknowledgedMessage = { type: 'domino_result_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
+export type DominoMatchErrorMessage = { type: 'domino_match_error'; code: 'unauthenticated' | 'domino_not_available' | 'server_unavailable' | 'invalid_input' | 'match_not_found' | 'not_a_participant' | 'busy'; message: string; requestId?: string; matchId?: string }
+export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage
+const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error'])
+export function isDominoMatchServerMessage(message: { type: string }): message is DominoMatchServerMessage {
+  return DOMINO_MATCH_SERVER_TYPES.has(message.type)
+}
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
 /** Етап 7: решението за говорене преди включване (само към участник на стая/мач с глас). */
@@ -3999,6 +4045,7 @@ export type ServerMessage =
   | TableInviteServerMessage
   | SvaraMatchSnapshotMessage
   | DominoLobbyServerMessage
+  | DominoMatchServerMessage
   | LudoRoomsListMessage
   | LudoRoomUpdatedMessage
   | LudoRoomLeftMessage
@@ -4310,6 +4357,11 @@ export type GameServerClient = {
   // другите send-and-forget convenience методи в тоя клиент; само
   // submitSvaraCommand приема commandId от caller-а (идемпотентност/retry).
   requestSvaraTablesList: () => void
+  /** Домино (Етап 5Е): защитеното състояние (без matchId — активният мач на профила), команда, непоказани резултати, потвърждение на резултат. Командите НЕ се повтарят автоматично. */
+  requestDominoMatchState: (matchId?: string, requestId?: string) => void
+  submitDominoCommand: (matchId: string, command: DominoWireCommand, requestId?: string) => void
+  requestDominoResults: (requestId?: string) => void
+  acknowledgeDominoResult: (matchId: string, requestId?: string) => void
   /** Етап 6Б6Б: само броячът на чакащите маси (изход от режима „пълен списък“). Само към сървър с connected.svaraWaitingTablesCount. */
   subscribeSvaraWaitingTablesCount: () => void
   /** Връща requestId на заявката (отказът svara_lobby_error носи същия). */
@@ -4855,6 +4907,10 @@ export function createGameServerClient(
   function watchBelotRoom(roomId: string): void { send({ type: 'watch_belot_room', roomId }) }
   function unwatchBelotRoom(roomId: string): void { send({ type: 'unwatch_belot_room', roomId }) }
   function requestSvaraTablesList(): void { send({ type: 'request_svara_tables_list' }) }
+  function requestDominoMatchState(matchId?: string, requestId?: string): void { send({ type: 'request_domino_match_state', ...(requestId === undefined ? {} : { requestId }), ...(matchId === undefined ? {} : { matchId }) }) }
+  function submitDominoCommand(matchId: string, command: DominoWireCommand, requestId?: string): void { send({ type: 'submit_domino_command', ...(requestId === undefined ? {} : { requestId }), matchId, command }) }
+  function requestDominoResults(requestId?: string): void { send({ type: 'request_domino_results', ...(requestId === undefined ? {} : { requestId }) }) }
+  function acknowledgeDominoResult(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_result', ...(requestId === undefined ? {} : { requestId }), matchId }) }
   function subscribeSvaraWaitingTablesCount(): void { send({ type: 'subscribe_svara_waiting_tables_count' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
     const requestId = crypto.randomUUID()
@@ -5110,6 +5166,10 @@ export function createGameServerClient(
     watchBelotRoom,
     unwatchBelotRoom,
     requestSvaraTablesList,
+    requestDominoMatchState,
+    submitDominoCommand,
+    requestDominoResults,
+    acknowledgeDominoResult,
     subscribeSvaraWaitingTablesCount,
     createSvaraTable,
     joinSvaraTable,

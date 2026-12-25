@@ -36,5 +36,7 @@ export function isKnownCrossGameLocation(value: DominoCrossGameLocation): boolea
   if (gameType === 'ludo') return (kind === 'waiting_room' && typeof value.ludoRoomId === 'string') || (kind === 'active_match' && typeof value.matchId === 'string')
   if (gameType === 'belot') return (kind === 'waiting_room' && typeof value.privateRoomId === 'string') || (kind === 'matchmaking' && typeof value.stake === 'number')
   if (gameType === 'svara') return (kind === 'waiting_room' || kind === 'active_match') && typeof value.matchId === 'string'
+  // Домино (Етап 5Е): чакаща маса или активен мач (в общия попъп „Виж“ и за самото Домино — по `gameType` клиентът различава „друга игра“ от „върни се в мача“).
+  if (gameType === 'domino') return (kind === 'waiting_room' && typeof value.roomId === 'string') || (kind === 'active_match' && typeof value.matchId === 'string')
   return false
 }

@@ -41,7 +41,7 @@ const MAX_EPOCH_SECONDS = 9_999_999_999
 
 /** Имената на включените флагове (whitelist; A§10.4). */
 export const NET_DIAG_FLAG_NAMES = [
-  'telemetry', 'ludoCtx', 'ludoLiveness', 'ludoEndResolve', 'svaraCtx', 'lobbyReconcile', 'lobbySoftRetry',
+  'telemetry', 'ludoCtx', 'ludoLiveness', 'ludoEndResolve', 'svaraCtx', 'dominoCtx', 'lobbyReconcile', 'lobbySoftRetry',
   'firstConnectNoReload', 'reloadPolicy', 'supervisor', 'wakeObserve', 'wakeAct', 'pwaSafe',
 ] as const
 export const NET_DIAG_MAX_FLAGS_LISTED = 8

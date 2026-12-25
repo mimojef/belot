@@ -507,7 +507,9 @@
     "make-admin": "tsx scripts/make-admin.ts",
     "check:domino-start-stage5d": "tsx scripts/checkDominoStartStage5D.ts",
     "check:domino-start-voice-stage5d": "tsx scripts/checkTableStartVoiceStage5D.ts",
-    "check:domino-start-real-stage5d": "tsx scripts/checkTableStartRealStage5D.ts"
+    "check:domino-start-real-stage5d": "tsx scripts/checkTableStartRealStage5D.ts",
+    "check:domino-channel-stage5e": "tsx scripts/checkDominoChannelStage5E.ts",
+    "check:domino-channel-real-stage5e": "tsx scripts/checkTableChannelRealStage5E.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

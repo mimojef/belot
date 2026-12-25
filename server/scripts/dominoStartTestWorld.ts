@@ -6,7 +6,10 @@
  * Не е проверка сам по себе си. ТЕСТОВ код — извън `src`.
  */
 import { DatabaseSync } from 'node:sqlite'
+import { createDominoCommitmentFinder, type DominoCommitmentFinder } from '../src/games/domino/integration/dominoCommitment.js'
+import { createDominoCrossGameFinder } from '../src/games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby, type DominoLobby } from '../src/games/domino/integration/dominoLobby.js'
+import { createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
 import { createDominoMatchModule, type DominoMatchModule, type DominoMatchModuleDeps } from '../src/games/domino/integration/dominoMatchModule.js'
 import { createDominoTableCommunication, type DominoTableCommunication, type DominoVoiceHooks } from '../src/games/domino/integration/dominoTableCommunication.js'
 import { createDominoRecoveryWithDependencies } from '../src/games/domino/recovery/dominoRecovery.js'
@@ -14,7 +17,7 @@ import { createDominoRuntimeWithDependencies } from '../src/games/domino/runtime
 import { createDominoShutdownWithDependencies } from '../src/games/domino/shutdown/dominoShutdown.js'
 import { createDominoMatchStoreForDatabase, type DominoMatchStore } from '../src/games/domino/store/dominoMatchStore.js'
 import type { DominoStoreEffect } from '../src/games/domino/store/index.js'
-import { createDominoWaitingRoomsStore, type DominoParticipationInput, type DominoParticipationVerdict } from '../src/games/domino/tables/index.js'
+import { checkDominoCrossGame, createDominoWaitingRoomsStore, type DominoParticipationInput, type DominoParticipationVerdict } from '../src/games/domino/tables/index.js'
 import { createIsolatedDominoTestDb, type DominoTestDb } from './dominoTestDb.js'
 import { FaultDb } from './dominoTestFaultDb.js'
 import { FakeClock, FakeScheduler } from './dominoTestRuntime.js'
@@ -35,6 +38,8 @@ export class FakeVoiceService {
   readonly log: string[] = []
   /** Колко от следващите извиквания на `matchRemoved` да хвърлят (услугата недостъпна). */
   failMatchRemoved = 0
+  /** Колко от следващите извиквания на `memberRemoved`/`memberSeated`/`matchStarted` да хвърлят (грешка в гласа не бива да анулира мача). */
+  failMemberCalls = 0
   /** Най-много едновременно активни (неосвободени) маси — общият лимит на услугата. */
   capacity = Number.POSITIVE_INFINITY
   active(): number { return [...this.tables.values()].filter((table) => table.status !== 'released').length }
@@ -60,8 +65,8 @@ export class FakeVoiceService {
       },
       abortReservation: (id) => this.release(id, 'abort'),
       attachWaitingTable: (id, roomId) => { const table = this.tables.get(id); if (table !== undefined) { table.status = 'waiting'; table.roomId = roomId } this.log.push(`attach:${id}`) },
-      memberSeated: (id, profileId) => { this.tables.get(id)?.seated.add(profileId); this.log.push(`seated:${id}:${profileId}`) },
-      memberRemoved: (id, profileId, reason) => { this.tables.get(id)?.seated.delete(profileId); this.log.push(`removed:${id}:${profileId}:${reason}`) },
+      memberSeated: (id, profileId) => { if (this.failMemberCalls > 0) { this.failMemberCalls -= 1; throw new Error('voice member call failed') } this.tables.get(id)?.seated.add(profileId); this.log.push(`seated:${id}:${profileId}`) },
+      memberRemoved: (id, profileId, reason) => { if (this.failMemberCalls > 0) { this.failMemberCalls -= 1; throw new Error('voice member call failed') } this.tables.get(id)?.seated.delete(profileId); this.log.push(`removed:${id}:${profileId}:${reason}`) },
       waitingEnded: (id, reason) => this.release(id, `ended:${reason}`),
       matchStarted: (id, matchId) => { const table = this.tables.get(id); if (table !== undefined) { table.status = 'in_game'; table.matchId = matchId } this.log.push(`matchStarted:${id}:${matchId}`) },
       matchRemoved: (id) => {
@@ -93,6 +98,11 @@ export class Ports {
   /** Профил → решение; липсва → `{ ok: true }`. 'throw' — портът хвърля. */
   readonly verdicts = new Map<string, DominoParticipationVerdict | 'throw'>()
   readonly denied = new Set<string>()
+  /** Профили без роля в Домино (отказ „няма достъп“ в канала). */
+  readonly noRole = new Set<string>()
+  /** Профили, чиято проверка за собствен активен мач се пропуска (състезание между проверката и старта). */
+  readonly skipOwnMatchCheck = new Set<string>()
+  roleOf = (profileId: string): string => (this.noRole.has(profileId) ? 'player' : 'admin')
   readonly calls: string[] = []
   check = (input: DominoParticipationInput): DominoParticipationVerdict => {
     this.calls.push(`${input.profileId}:${input.entryFee}`)
@@ -118,6 +128,9 @@ export type Proc = {
   comm: DominoTableCommunication
   lobby: DominoLobby
   module: DominoMatchModule
+  /** Етап 5Е: каналът на мача и търсачът на ангажименти (както в index.ts). */
+  channel: DominoMatchChannel
+  commitments: DominoCommitmentFinder
   frames: Map<string, Frame[]>
   errors: unknown[]
   failures: string[]
@@ -172,6 +185,19 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     let module: DominoMatchModule
     // eslint-disable-next-line prefer-const
     let lobby: DominoLobby
+    // eslint-disable-next-line prefer-const
+    let channel: DominoMatchChannel
+    // eslint-disable-next-line prefer-const
+    let commitments: DominoCommitmentFinder
+    // Портът за участие както в index.ts: СОБСТВЕНИЯТ активен мач на Домино е първият източник, после решението на теста.
+    const ownMatchFinder = createDominoCrossGameFinder([
+      (profileId) => { const finding = commitments.findActiveMatch(profileId); return finding.status === 'committed' ? finding.location : finding.status === 'unavailable' ? 'unavailable' : null },
+    ])
+    const participation = (input: DominoParticipationInput): DominoParticipationVerdict => {
+      // `skipOwnMatchCheck`: симулира състезание — проверката е минала точно преди мачът на профила да започне по друг път.
+      const own = ports.skipOwnMatchCheck.has(input.profileId) ? ({ ok: true } as const) : checkDominoCrossGame(ownMatchFinder, input.profileId)
+      return own.ok ? ports.check(input) : own
+    }
     const comm = createDominoTableCommunication({
       ...(options.voice === false ? {} : { voice: voice.hooks() }),
       getRoomById: (roomId) => lobby.store.getRoomById(roomId),
@@ -185,18 +211,20 @@ export function createStartWorld(options: StartWorldOptions = {}) {
         createId: () => `p${processNo}-id${(idSeq += 1)}`,
         isAdmissionOpen: () => state.open,
         isStartOpen: () => module.isStartOpen(),
-        checkParticipation: ports.check,
+        checkParticipation: participation,
         voice: comm.storePort,
         paidMatchesAvailable: true,
         ...hooks,
       }),
       communication: comm,
       getConnection: (connectionId) => conns.get(connectionId) ?? null,
-      getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: 'admin' }, profile: { profileId: connection.profileId } } },
-      getProfileRole: () => 'admin',
+      getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
+      getProfileRole: (profileId) => ports.roleOf(profileId),
       getProfile: (profileId) => ({ displayName: `Player ${profileId}`, avatarUrl: null }),
       send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
       isFeatureEnabled: () => true,
+      // Общият попъп „Вече участвате в друга игра“ (с местоположение) — записва се като кадър към връзката.
+      sendCrossGameBlocked: (connectionId, location) => { const list = frames.get(connectionId) ?? []; list.push({ type: 'cross_game_commitment_blocked', location }); frames.set(connectionId, list); return true },
       onStartClaimed: (claim) => module.onStartClaimed(claim),
       onError,
     })
@@ -205,7 +233,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       openStore: () => store,
       rooms: () => lobby.store,
       communication: comm,
-      checkParticipation: ports.check,
+      checkParticipation: participation,
       canProfileAccess: (profileId) => !ports.denied.has(profileId),
       notifyStartFailure: (roomId) => { failures.push(roomId); lobby.notifyStartFailure(roomId) },
       scheduler: { setTimer: (callback, delayMs) => scheduler.setTimer(callback, delayMs), clearTimer: (handle) => scheduler.clearTimer(handle as never) },
@@ -217,8 +245,25 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       createShutdown: (dependencies, shutdownOptions) => createDominoShutdownWithDependencies({ ...dependencies, scheduler, now: () => clock.value }, shutdownOptions),
       retryDelaysMs: [1000, 2000, 5000],
       heldPollMs: 2000,
+      onMatchNotification: (note) => channel.onNotification(note),
+      onMatchStarted: (matchId) => channel.onMatchStarted(matchId),
     })
-    return { scheduler, fault, store, comm, lobby, module, frames, errors, failures, conns, state, stopped: false }
+    commitments = createDominoCommitmentFinder({
+      isFeatureEnabled: () => true,
+      canProfileAccess: (profileId) => !ports.noRole.has(profileId) && !ports.denied.has(profileId),
+      getWaitingRoomId: (profileId) => lobby.store.getRoomByProfileId(profileId)?.id ?? null,
+      findActiveMatchOf: (profileId) => module.findActiveMatchOf(profileId),
+    })
+    channel = createDominoMatchChannel({
+      getConnection: (connectionId) => conns.get(connectionId) ?? null,
+      getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
+      send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
+      module,
+      nowMs: () => clock.value,
+      isFeatureEnabled: () => true,
+      onError,
+    })
+    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, conns, state, stopped: false }
   }
 
   let proc = startProcess()
@@ -305,6 +350,29 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       this.join(joiner, roomId)
       return roomId
     },
+    // ── Канал на мача (5Е) ──
+    /** Нова свързана връзка на профила (като при удостоверяване): известие за активен мач/резултати. */
+    openConnection(i: number, connectionId: string = C(i)): string {
+      proc.conns.set(connectionId, { profileId: P(i), status: 'connected' })
+      proc.channel.onConnectionOpened(connectionId)
+      proc.scheduler.runImmediates()
+      return connectionId
+    },
+    /** Съобщение към канала от ТАЗИ връзка (профилът е само от връзката). */
+    channelSend(connectionId: string, message: Record<string, unknown>): void {
+      proc.channel.handle(connectionId, message as never, false)
+      proc.scheduler.runImmediates()
+    },
+    /** Изместена връзка: старата не е 'connected' (като `handleDisconnect` на index.ts). */
+    displace(connectionId: string): void {
+      const connection = proc.conns.get(connectionId)
+      if (connection !== undefined) connection.status = 'disconnected'
+    },
+    closeConnection(connectionId: string): void {
+      proc.conns.delete(connectionId)
+      proc.channel.onConnectionClosed(connectionId)
+    },
+    framesOfConnection: (connectionId: string, type: string): Frame[] => (proc.frames.get(connectionId) ?? []).filter((frame) => frame.type === type),
     activeMatchOf(i: number): string | null {
       const found = proc.store.findActiveMatchForProfile(P(i))
       return found.status === 'ok' ? found.value : null

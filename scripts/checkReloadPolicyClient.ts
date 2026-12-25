@@ -782,7 +782,7 @@ await check('[P15] корекции 1–3 статично: лента/екра�
     for (const file of walk(dir)) assert.doesNotMatch(readFileSync(file, 'utf8'), /reloadHeld|confirmDraftsSaved|isReloadHeldAfterConfirmedSync|describeReloadHeld/, relative(root, file))
   }
   // контекстът за Белот/Свара остава в политиката: reload при всички причини (виж [P3])
-  assert.match(readFileSync(join(root, 'src/app/network/reconnect/reloadPolicy.ts'), 'utf8'), /ctx === 'belot' \|\| input\.fields\.ctx === 'svara'\) return \{ outcome: 'reload' \}/)
+  assert.match(readFileSync(join(root, 'src/app/network/reconnect/reloadPolicy.ts'), 'utf8'), /ctx === 'belot' \|\| input\.fields\.ctx === 'svara'( \|\| input\.fields\.ctx === 'domino')?\) return \{ outcome: 'reload' \}/)
 })
 
 console.log(`\n${passed} passed, ${failed} failed`)

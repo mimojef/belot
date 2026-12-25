@@ -1,6 +1,7 @@
 import type { HumanTurnTimeoutMs } from '../shared/humanTurnTimeoutOptions.js'
 import type { SvaraLobbyClientMessage, SvaraLobbyServerMessage } from '../games/svara/protocol/svaraLobbyProtocol.js'
 import type { DominoLobbyClientMessage, DominoLobbyServerMessage } from '../games/domino/protocol/dominoLobbyProtocol.js'
+import type { DominoMatchClientMessage, DominoMatchServerMessage } from '../games/domino/protocol/dominoMatchProtocol.js'
 import type {
   ActiveTableGiftSnapshot,
   PlayerIdentitySnapshot,
@@ -146,6 +147,7 @@ export type ClientMessage =
   | SvaraLobbyClientMessage
   // Домино (Етап 5В, затворен тестов достъп): лоби и чакални; чатът и поканите са общите table_chat_* / table_invite_* с gameId 'domino'.
   | DominoLobbyClientMessage
+  | DominoMatchClientMessage
   // Гласов чат (Етап 2б) — presence/lease на частната маса; без токени.
   | VoicePresenceClientMessage
   | {
@@ -1452,6 +1454,9 @@ export type CrossGameCommitmentLocation =
   // Свара: чакаща маса или започнал мач (клиентът отваря /games/svara — страницата
   // сама разпознава собствената маса и възстановява мача).
   | { gameType: 'svara'; kind: 'waiting_room' | 'active_match'; matchId: string }
+  // Домино (Етап 5Е): чакаща маса или активен мач (клиентът го разпознава; екранът е Етап 7). Активният мач има приоритет пред чакалнята.
+  | { gameType: 'domino'; kind: 'waiting_room'; roomId: string }
+  | { gameType: 'domino'; kind: 'active_match'; matchId: string }
 
 export type CrossGameCommitmentBlockedMessage = {
   type: 'cross_game_commitment_blocked'
@@ -2286,6 +2291,7 @@ export type ChatConversationClearedMessage = {
 export type ServerMessage =
   | SvaraLobbyServerMessage
   | DominoLobbyServerMessage
+  | DominoMatchServerMessage
   | VoiceServerMessage
   | ConnectedMessage
   | NetFlagsMessage

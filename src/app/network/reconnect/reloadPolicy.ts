@@ -62,7 +62,7 @@ export function createReloadPolicy(deps: ReloadPolicyDeps): ReloadPolicy {
     if (deps.loopGuard.isTripped()) return { outcome: 'suppressed' }
     if (input.via === 'chunk_failure' && pwa.chunkGuard.isTripped()) return { outcome: 'suppressed' }
 
-    const gameContext = input.fields.ctx === 'belot' || input.fields.ctx === 'svara'
+    const gameContext = input.fields.ctx === 'belot' || input.fields.ctx === 'svara' || input.fields.ctx === 'domino'
     if (gameContext || deps.dirty.isDirty() || pwa.isUnsafe(input.via)) return { outcome: 'deferred', defer: 'dirty' }
     // Отложено заради риск: чистият момент изисква и скрита страница (докато потребителят гледа, не се презарежда).
     if (input.mode === 'deferred' && input.deferredFor === 'dirty' && input.hidden !== true) return { outcome: 'deferred', defer: 'dirty' }
@@ -77,7 +77,7 @@ export function createReloadPolicy(deps: ReloadPolicyDeps): ReloadPolicy {
     if (!deps.isEnabled()) return { outcome: 'reload' }
     if (input.via === 'user_confirmed') return { outcome: 'reload' }
     if (RELOAD_POLICY_EXEMPT_VIA.has(input.via)) return { outcome: 'reload' }
-    if (input.fields.ctx === 'belot' || input.fields.ctx === 'svara') return { outcome: 'reload' }
+    if (input.fields.ctx === 'belot' || input.fields.ctx === 'svara' || input.fields.ctx === 'domino') return { outcome: 'reload' }
 
     if (deps.loopGuard.isTripped()) return { outcome: 'suppressed' }
 

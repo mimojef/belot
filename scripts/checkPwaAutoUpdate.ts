@@ -583,7 +583,7 @@ async function pwAdvance(clock: PwClock, ms: number): Promise<void> {
 }
 
 type PwState = {
-  ctx: 'lobby' | 'ludo' | 'belot' | 'svara'
+  ctx: 'lobby' | 'ludo' | 'belot' | 'svara' | 'domino'
   /** Състоянието на PwaUpdateSafetyState (по подразбиране „чисто лоби“). */
   safety: Record<string, boolean>
   draft: boolean
@@ -741,7 +741,8 @@ await check('[PW2] T-PW2 опитът за прилагане не тръгва 
 // ─── T-PW3: втори таб не презарежда игра/чернова/чакалня/глас ──────────────────────────
 await check('[PW3] T-PW3 D10: друг таб приложи update-а → играта/мачът/чернова/composer/чакалня/глас/търсене НЕ се презареждат; reload — само при скрита и чиста страница; чистият таб — веднага', async () => {
   // Белот и Свара са „dirty“ за PWA причините (за разлика от лобийните reload-и, където са изключени от политиката)
-  for (const ctx of ['belot', 'svara'] as const) {
+  // (Етап 5Е: и Домино — контекстът е игрови за ReloadGate)
+  for (const ctx of ['belot', 'svara', 'domino'] as const) {
     const tab = pwaStack(); tab.state.ctx = ctx
     tab.controller.onControllerChanged(); await tab.advance(30_000)
     strict.equal(tab.calls.reloadCurrent, 0, `${ctx}: няма reload насред игра`); strict.equal(tab.pending()?.via, 'pwa_update'); strict.equal(tab.pending()?.deferredFor, 'dirty')
