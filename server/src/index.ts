@@ -8719,19 +8719,18 @@ if (isDominoTestFeatureEnabled()) {
   }
 }
 // Етап 5Ж: НЕЗАВИСИМ четец на споделената база — втора връзка САМО за четене (`query_only`), за ангажимента по профил, когато собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне).
-// Зарежда се само при включен флаг (изключен флаг → базата не се пипа).
-let openDominoIndependentReader: (() => { prepare: (sql: string) => never; close: () => void }) | undefined
-if (isDominoTestFeatureEnabled()) {
-  const sqliteForDomino = await import('node:sqlite')
-  openDominoIndependentReader = () => {
-    const connection = new sqliteForDomino.DatabaseSync(databaseBootstrap.databaseFilePath)
-    try { connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;') } catch (error) { connection.close(); throw error }
-    return connection as never
-  }
+// Етап 5З: четецът е на разположение и при ИЗКЛЮЧЕН флаг — изключването не премахва съществуващите ангажименти (ограничено във времето, виж DOMINO_DISABLED_COMMITMENT_MAX_MS); връзката се отваря чак при първата проверка
+// и при липсваща схема на Домино (production преди първата миграция) се затваря веднага и повече не се чете.
+const sqliteForDomino = await import('node:sqlite')
+const openDominoIndependentReader: () => { prepare: (sql: string) => never; close: () => void } = () => {
+  const connection = new sqliteForDomino.DatabaseSync(databaseBootstrap.databaseFilePath)
+  try { connection.exec('PRAGMA busy_timeout = 0; PRAGMA query_only = ON;') } catch (error) { connection.close(); throw error }
+  return connection as never
 }
 const dominoMatchModule = createDominoMatchModule({
   enabled: () => isDominoTestFeatureEnabled(),
-  ...(openDominoIndependentReader === undefined ? {} : { openIndependentReader: openDominoIndependentReader }),
+  openIndependentReader: openDominoIndependentReader,
+  nowMs: () => Date.now(),
   openStore: () => {
     if (dominoOpenedStore === null) throw dominoOpenError ?? new Error('the domino match store is not open')
     return dominoOpenedStore
@@ -8755,7 +8754,6 @@ dominoMatchModuleRef = dominoMatchModule
 // ─── Домино (Етап 5Е): ангажимент между игрите и каналът на мача ───
 // Ангажиментът е по ПРОФИЛ (чакаща маса в паметта + активен мач в трайното хранилище): независимо от браузър, устройство и стара сесия. „Недостъпно“ ≠ „няма“ (fail-closed).
 const dominoCommitments = createDominoCommitmentFinder({
-  isFeatureEnabled: () => isDominoTestFeatureEnabled(),
   getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)?.id ?? null,
   findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId),
 })

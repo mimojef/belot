@@ -267,7 +267,6 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       onMatchStarted: (matchId) => channel.onMatchStarted(matchId),
     })
     commitments = createDominoCommitmentFinder({
-      isFeatureEnabled: () => true,
       getWaitingRoomId: (profileId) => lobby.store.getRoomByProfileId(profileId)?.id ?? null,
       findActiveMatchOf: (profileId) => module.findActiveMatchOf(profileId),
     })

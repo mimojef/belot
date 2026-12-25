@@ -82,11 +82,11 @@ async function cleanupIsolated(isolated: Isolated): Promise<void> {
 }
 
 type RunningServer = { child: ChildProcess; output: () => string; exited: Promise<number | null> }
-function startServer(isolated: Isolated, port: number): RunningServer {
+function startServer(isolated: Isolated, port: number, dominoEnabled = true): RunningServer {
   const chunks: string[] = []
   const child = spawn(process.execPath, ['--import', 'tsx', '--import', pathToFileURL(isolated.bridge).href, join('src', 'index.ts')], {
     cwd: isolated.serverDir,
-    env: { ...process.env, PORT: String(port), PASSWORD_RESET_RATE_LIMIT_SECRET: TEST_REGISTRATION_SECRET, VOICE_CHAT_ENABLED: '', DOMINO_TEST_ENABLED: '1', SVARA_TEST_ENABLED: '1', BELOT_GAME_WORKER_COUNT: '1' },
+    env: { ...process.env, PORT: String(port), PASSWORD_RESET_RATE_LIMIT_SECRET: TEST_REGISTRATION_SECRET, VOICE_CHAT_ENABLED: '', DOMINO_TEST_ENABLED: dominoEnabled ? '1' : '', SVARA_TEST_ENABLED: '1', BELOT_GAME_WORKER_COUNT: '1' },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   })
   child.stdout!.setEncoding('utf8'); child.stderr!.setEncoding('utf8')
@@ -200,7 +200,7 @@ try {
   })
 
   // ═══ Подготовка: профили, роли, портфейли; после рестарт (ролите/портфейлите се четат при следващия старт) ═══
-  let accounts: Record<'dom1' | 'dom2' | 'belot' | 'queue' | 'ludo' | 'svara' | 'free', Account>
+  let accounts: Record<'dom1' | 'dom2' | 'belot' | 'queue' | 'ludo' | 'svara' | 'free' | 'fz1' | 'fz2', Account>
   {
     const port = await findFreePort()
     server = startServer(isolated, port)
@@ -209,6 +209,7 @@ try {
     accounts = {
       dom1: await registerAccount(port, 'dom1'), dom2: await registerAccount(port, 'dom2'), belot: await registerAccount(port, 'belot'), queue: await registerAccount(port, 'queue'),
       ludo: await registerAccount(port, 'ludo'), svara: await registerAccount(port, 'svara'), free: await registerAccount(port, 'free'),
+      fz1: await registerAccount(port, 'fz1'), fz2: await registerAccount(port, 'fz2'),
     }
     withDb((db) => {
       for (const account of Object.values(accounts)) {
@@ -321,6 +322,37 @@ try {
     const revoked = [...clients].reverse().find((client) => client.profileId === dom1.profileId && !client.closed)!
     const result = await attempt(revoked, OTHER_GAMES[0]!.message, isBelotRoom, 'a free profile creates a Belot room after the match')
     assert(result.ok !== null, `after the match the profile is free again: ${JSON.stringify(result).slice(0, 300)}`)
+  })
+  // ═══ Етап 5З: изключването на тестовия флаг НЕ премахва съществуващите ангажименти — но не безсрочно ═══
+  await check('[X6] флагът се изключва при активен мач: след рестарт ангажиментът остава (ограничено във времето) — после профилът е свободен; мачът не е анулиран', async () => {
+    // активен мач на два нови профила при включен флаг
+    const f1 = await connectDevice(port, accounts.fz1)
+    const f2 = await connectDevice(port, accounts.fz2)
+    clients.push(f1, f2)
+    const made = await attempt(f1, { ...CREATE_DOMINO, requestId: 'x6c' }, isDominoRoom, 'x6 table')
+    assert(made.ok !== null, 'x6: the table was created')
+    const table = await until('x6 room id', f1, (frames) => frames.find((frame) => frame.type === 'domino_rooms_list' && frame.ownRoomId) ?? frames.find((frame) => frame.type === 'domino_room_updated' && frame.room?.id))
+    const joined = await attempt(f2, { type: 'join_domino_room', requestId: 'x6j', roomId: table.ownRoomId ?? table.room.id }, isDominoRoom, 'x6 join')
+    assert(joined.ok !== null, 'x6: the second player joined')
+    await waitFor('x6 match is durable', () => withDb((db) => (db.prepare('SELECT COUNT(*) AS n FROM domino_match_players WHERE commitment = 1 AND profile_id IN (?, ?)').get(accounts.fz1.profileId, accounts.fz2.profileId) as { n: number }).n) === 2, 30_000)
+    const x6match = withDb((db) => (db.prepare('SELECT match_id AS m FROM domino_match_players WHERE profile_id = ? AND commitment = 1').get(accounts.fz1.profileId) as { m: string }).m)
+    for (const client of clients) { try { client.ws.close() } catch { /* затворен */ } }
+    clients.length = 0
+    await stopGracefully(server!)
+    // рестарт с ИЗКЛЮЧЕН флаг: модулът е изключен, мачът не се изпълнява, но ангажиментът остава
+    const offPort = await findFreePort()
+    server = startServer(isolated, offPort, false)
+    await waitFor('server listening (flag off)', () => server!.output().includes('server is running'), 120_000)
+    const off = await connectDevice(offPort, accounts.fz1)
+    clients.push(off)
+    const blocked = await attempt(off, OTHER_GAMES[0]!.message, isBelotRoom, 'flag off: the commitment stays')
+    assert(blocked.blocked !== null && blocked.blocked.location.gameType === 'domino' && blocked.blocked.location.kind === 'active_match' && blocked.blocked.location.matchId === x6match, `flag off: the profile is still committed (${JSON.stringify(blocked.blocked?.location ?? blocked.other ?? blocked.ok).slice(0, 300)})`)
+    assert(withDb((db) => (db.prepare('SELECT match_status AS s FROM domino_match_snapshots WHERE match_id = ?').get(x6match) as { s: string }).s) === 'in-progress', 'the match was not cancelled')
+    // не безсрочно: след изтичане на границата профилът е свободен (последният траен запис на мача се „състарява“ с 31 мин)
+    withDb((db) => { db.prepare('UPDATE domino_match_snapshots SET updated_at_ms = updated_at_ms - ? WHERE match_id = ?').run(31 * 60_000, x6match) })
+    const freed = await attempt(off, OTHER_GAMES[0]!.message, isBelotRoom, 'flag off: the commitment expires')
+    assert(freed.ok !== null, `flag off: after the bound the profile is free (${JSON.stringify(freed.blocked?.location ?? freed.other ?? freed.ok).slice(0, 300)})`)
+    assert(withDb((db) => (db.prepare('SELECT match_status AS s FROM domino_match_snapshots WHERE match_id = ?').get(x6match) as { s: string }).s) === 'in-progress', 'the match stays in the store (it resumes when the flag is turned on again)')
   })
 } catch (error) {
   failed += 1
