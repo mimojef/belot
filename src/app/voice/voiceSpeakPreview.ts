@@ -82,6 +82,10 @@ export function createVoiceSpeakPreviewTracker(): VoiceSpeakPreviewTracker {
         case 'ludo_game_state':
           // Етап 7: „Човече“, мачът — само към участник с право на глас.
           return 'voiceSpeak' in m ? set(m.voiceTableId, m.voiceSpeak) : false
+        case 'domino_room_updated':
+        case 'domino_match_state':
+          // Етап 7В: „Домино“ — чакалнята и мачът (същата гласова маса); `voiceTableId`/`voiceSpeak` са на самото съобщение и само към участник с право на глас.
+          return 'voiceSpeak' in m ? set(m.voiceTableId, m.voiceSpeak) : false
         case 'voice_speak_access_updated':
           return set(m.voiceTableId, m.speak)
         case 'voice_presence_result':

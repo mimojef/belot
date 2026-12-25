@@ -339,8 +339,13 @@ check('[6] изолация: двигателят, протоколът, runtime
     const out = execFileSync('git', ['diff', '--name-only', '782600fc', '--', 'server/src/games/domino/engine', 'server/src/games/domino/runtime', 'server/src/games/domino/persistence', 'server/src/games/domino/store', 'server/src/games/domino/recovery', 'server/src/games/domino/shutdown', 'server/src/games/domino/protocol', 'server/src/games/domino/finance', 'server/src/games/domino/tables', 'server/src/games/domino/integration'], { cwd: root, encoding: 'utf8' })
     changed = out.split('\n').filter((line) => line.trim() !== '')
   } catch { changed = null /* без git история — проверката се пропуска */ }
-  if (changed !== null) assert.deepEqual(changed, [], 'the approved game logic, protocol and server are untouched')
+  // Етап 7В добавя общуването в мача САМО в протокола на мача, канала и комуникационния слой (емотикони, глас в състоянието, членство в чата); двигателят, runtime, хранилището, трайността, финансите,
+  // възстановяването, спирането и масите остават непроменени.
+  const socialStage = new Set(['server/src/games/domino/protocol/dominoMatchProtocol.ts', 'server/src/games/domino/integration/dominoMatchChannel.ts', 'server/src/games/domino/integration/dominoTableCommunication.ts'])
+  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V changed)')
   const boardDir = join(root, 'src', 'app', 'games', 'domino', 'board')
+  // Етап 7В: общите услуги на платформата (каталог на анимираните емотикони, индикатор „говори“ на гласовия интерфейс) — единствените допустими външни модули освен мрежовите типове.
+  const SHARED_SERVICES = ['animatedEmoji/animatedEmojiAssets', 'voice/ui/voiceSpeakingIndicator']
   const files = readdirSync(boardDir).filter((name) => name.endsWith('.ts'))
   assert.ok(files.length >= 6)
   for (const file of files) {
@@ -348,7 +353,7 @@ check('[6] изолация: двигателят, протоколът, runtime
     const source = readFileSync(join(boardDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     assert.ok(!/server\/src|\.\.\/\.\.\/\.\.\/\.\.\/server/.test(source), `${file}: no server code`)
     assert.ok(!/\bfetch\(|new WebSocket|XMLHttpRequest|localStorage|sessionStorage/.test(source), `${file}: no network or storage`)
-    for (const match of source.matchAll(/^import (?:type )?[^'"]*from '([^']+)'/gm)) assert.ok(match[1]!.startsWith('./') || match[1]!.includes('network/createGameServerClient'), `${file}: unexpected import ${match[1]}`)
+    for (const match of source.matchAll(/^import (?:type )?[^'"]*from '([^']+)'/gm)) assert.ok(match[1]!.startsWith('./') || match[1]!.includes('network/createGameServerClient') || SHARED_SERVICES.some((shared) => match[1]!.endsWith(shared)), `${file}: unexpected import ${match[1]}`)
   }
   // фоновете: оптимизиран WebP със същите размери като одобрените
   const dimension = (name: string): { width: number; height: number; kb: number } => {

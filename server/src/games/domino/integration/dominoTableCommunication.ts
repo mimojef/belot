@@ -351,6 +351,22 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
     return match.state.playerOrder.includes(profileId) && match.state.statuses[profileId] === 'active' ? voiceTableId : null
   }
 
+  /**
+   * Етап 7В: гласът за ТОЗИ участник в мача — към `domino_match_state` (като `voiceTableId`/`voiceSpeak` в чакалнята и в мача на „Човече“). Само за активен участник на мач с глас; напуснал, отпаднал, мач без глас
+   * или вече освободена гласова маса → null (клиентът затваря гласа). Само четене: нищо не се променя в жизнения цикъл на гласовата маса.
+   */
+  function matchVoiceFor(matchId: string, profileId: string): DominoRoomVoiceView | null {
+    try {
+      const match = getMatch(matchId)
+      if (match === undefined) return null
+      const voiceTableId = matchVoiceTableIdFor(match, profileId)
+      return voiceTableId === null ? null : { voiceTableId, voiceSpeak: describeSpeak(voiceTableId, profileId) }
+    } catch (cause) {
+      report(cause)
+      return null
+    }
+  }
+
   const storePort: DominoVoicePort = { reserve: reserveVoice, abort: abortVoice }
 
   return {
@@ -369,6 +385,7 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
     /** Гласовата маса на проследен мач (за оркестратора); null — мачът няма глас (или вече е освободен). */
     matchVoiceTableIdOf: (matchId: string): string | null => matchVoice.get(matchId) ?? null,
     matchVoiceTableIdFor,
+    matchVoiceFor,
     resolveVoiceSeat,
     isAtMatchEnd,
     listVoiceRestoredTables,

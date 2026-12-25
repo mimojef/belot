@@ -22,7 +22,11 @@ export const DOMINO_MATCH_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_domino_match_state',
   'request_domino_results',
   'acknowledge_domino_result',
+  'send_domino_emoji_reaction',
 ])
+
+/** Каталогът на анимираните емотикони е общ за Белот, Свара и Човече: идентификатори „01“…„24“ (същата проверка като `send_emoji_reaction` / `send_ludo_emoji_reaction`). */
+export const DOMINO_EMOJI_ID_PATTERN = /^(?:0[1-9]|1[0-9]|2[0-4])$/
 
 export type DominoWireCommand =
   | { type: 'place'; playerId?: string; roundNo: number; turnSeq: number; step: number; tile: number; end?: string }
@@ -39,6 +43,11 @@ export type DominoMatchClientMessage =
   | { type: 'request_domino_results'; requestId?: string }
   /** Изрично затваряне на резултата от играча (отделно от потвърждението на outbox). Идемпотентно. */
   | { type: 'acknowledge_domino_result'; requestId?: string; matchId: string }
+  /** Емотикон към масата (Етап 7В): мимолетно социално събитие — не влиза в състоянието на мача, не се записва и не променя нищо в играта. Подателят е само от сесията. */
+  | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
+
+/** Решението за говорене преди включване на микрофона (формата на общата гласова услуга; като `svara_table_updated` / `ludo_game_state`). */
+export type DominoMatchVoiceSpeak = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
 
 /** Защо се праща състоянието: заявка, всеки приет преход, възстановяване на мача (сървър/повреда) или резултат от `resume`. */
 export type DominoMatchStateCause = 'request' | 'update' | 'recovered'
@@ -60,7 +69,22 @@ export type DominoMatchServerMessage =
   /** Изходът на командата. `pending` — неясен запис: окончателният изход идва със следващо `domino_command_result` със същия `requestId`; командата не се повтаря автоматично. */
   | { type: 'domino_command_result'; matchId: string; requestId?: string; status: DominoCommandResultStatus; revision?: number; reason?: string; resolved?: true }
   /** Защитеният изглед на получателя. `events` — събитията на прехода `prevRevision → revision` (клиент с ревизия `prevRevision`); иначе (`resync`) — само изгледът. */
-  | { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchView; events: readonly DominoMatchEventView[] }
+  | {
+      type: 'domino_match_state'
+      matchId: string
+      requestId?: string
+      cause: DominoMatchStateCause
+      revision: number
+      prevRevision: number
+      resync: boolean
+      view: DominoMatchView
+      events: readonly DominoMatchEventView[]
+      /** Етап 7В: гласовата маса на мача и решението за говорене — САМО към активен участник на мач с глас (напуснал/отпаднал/без глас — липсват; никога към друг). Същата маса като в чакалнята. */
+      voiceTableId?: string
+      voiceSpeak?: DominoMatchVoiceSpeak | null
+    }
+  /** Емотикон на играч (Етап 7В): към активните участници на мача (вкл. подателя — като при Белот/Човече собствената анимация се показва след ехото на сървъра). `playerId` е от сесията на подателя. */
+  | { type: 'domino_emoji_reaction'; matchId: string; playerId: string; emojiId: string }
   /** Задължителното известие: профилът има активен мач. `botControlled` — мястото е под бот и е нужна команда `resume` („Върни се“). Визуалният попъп е Етап 7. */
   | { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
   /** Профилът няма активен мач (отговор на `request_domino_match_state`). */
@@ -148,6 +172,11 @@ export function parseDominoMatchMessage(input: Record<string, unknown>): DominoM
       return hasOnlyKeys(input, ['type', 'requestId']) ? { type: 'request_domino_results', ...withId } : null
     case 'acknowledge_domino_result':
       return hasOnlyKeys(input, ['type', 'requestId', 'matchId']) && validId(input.matchId) ? { type: 'acknowledge_domino_result', ...withId, matchId: input.matchId } : null
+    case 'send_domino_emoji_reaction':
+      // Без requestId: мимолетно събитие без отговор; точен набор от ключове, идентификатор на мач и идентификатор на емотикон от общия каталог.
+      return hasOnlyKeys(input, ['type', 'matchId', 'emojiId']) && validId(input.matchId) && typeof input.emojiId === 'string' && DOMINO_EMOJI_ID_PATTERN.test(input.emojiId)
+        ? { type: 'send_domino_emoji_reaction', matchId: input.matchId, emojiId: input.emojiId }
+        : null
     default:
       return null
   }

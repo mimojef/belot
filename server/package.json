@@ -511,6 +511,7 @@
     "check:domino-start-voice-stage5d": "tsx scripts/checkTableStartVoiceStage5D.ts",
     "check:domino-start-real-stage5d": "tsx scripts/checkTableStartRealStage5D.ts",
     "check:domino-channel-stage5e": "tsx scripts/checkDominoChannelStage5E.ts",
+    "check:domino-match-social-7v": "tsx scripts/checkDominoMatchSocial7V.ts",
     "check:domino-channel-real-stage5e": "tsx scripts/checkTableChannelRealStage5E.ts",
     "check:domino-deletion-stage5j": "tsx scripts/checkDominoDeletionStage5J.ts",
     "check:domino-deletion-real-stage5j": "tsx scripts/checkTableProfileDeletionStage5J.ts --server-root=.",

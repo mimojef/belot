@@ -15,7 +15,7 @@ import type { DominoRuntimeCommandResult, DominoRuntimeDelivery, DominoRuntimeNo
 import type { DominoMarkResultSeen, DominoStoreActionResult, DominoStoreRead, DominoUnseenResult } from '../store/index.js'
 import { evaluateDominoAccess, type DominoAccessSession } from '../tables/dominoAccess.js'
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
-import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
+import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
 import { readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
 
 export type DominoChannelConnection = { profileId: string | null; status: string }
@@ -33,12 +33,33 @@ export type DominoChannelModulePort = {
   markResultSeen: (matchId: string, profileId: string, seenAt: number) => DominoStoreActionResult<DominoMarkResultSeen>
 }
 
+/** Гласът на мача (Етап 7В): гласовата маса и решението за говорене за активен участник; null — без глас (структурно: `DominoTableCommunication`). */
+export type DominoChannelCommunicationPort = {
+  matchVoiceFor: (matchId: string, profileId: string) => { voiceTableId: string; voiceSpeak: DominoMatchVoiceSpeak | null } | null
+}
+
+/** Членство в чата на мача (формата на `GameTableAdapter.findMembership` на общия регистър на масите). */
+export type DominoMatchChatMembership = {
+  tableId: string
+  member: { profileId: string; displayName: string }
+  recipientConnectionIds: string[]
+}
+
+/** Минимален интервал между два емотикона от един профил (мимолетно събитие — излишното се отпада тихо, като `rate_limited` в чата). */
+export const DOMINO_EMOJI_MIN_INTERVAL_MS = 700
+
 export type DominoMatchChannelDeps = {
   getConnection: (connectionId: string) => DominoChannelConnection | null
   /** Авторитетната сесия на връзката (валидна, неотменена); null — няма. */
   getSession: (connectionId: string) => DominoAccessSession
   send: (connectionId: string, message: DominoMatchServerMessage) => void
   module: DominoChannelModulePort
+  /** Етап 7В: гласът на мача (общата гласова услуга през `dominoComm`); липсва → състоянието е без гласови полета. */
+  communication?: DominoChannelCommunicationPort
+  /** Етап 7В: името за чата на мача (публичният профил); липсва → чат на мача няма (fail-closed). */
+  getDisplayName?: (profileId: string) => string | null
+  /** Етап 7В: мачът е доказано приключил — историята на чата му приключва. */
+  onMatchEnded?: (matchId: string) => void
   /** Епоха в ms (за `result_seen_at`). */
   nowMs: () => number
   isFeatureEnabled?: () => boolean
@@ -62,7 +83,11 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   /** Команди с неясен запис, чийто изход още не е известен: `matchId|actorId` → къде да се върне окончателният изход. Без повторение. */
   const pending = new Map<string, { connectionId: string; requestId: string | undefined }>()
   const players = new Map<string, readonly string[]>()
-  const counters = { commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0 }
+  /** Профил → мачът, в който му е доставяно състояние (за чата на мача; пази се САМО докато мачът тече — изчиства се при приключване). */
+  const matchOfProfile = new Map<string, string>()
+  /** Профил → последният приет емотикон (мимолетно събитие; най-много един на `DOMINO_EMOJI_MIN_INTERVAL_MS`). */
+  const lastEmojiAt = new Map<string, number>()
+  const counters = { commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0, emojis: 0, emojisDropped: 0 }
   let stopped = false
 
   function report(cause: unknown): void {
@@ -111,7 +136,20 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   const botControlledOf = (view: DominoMatchView, profileId: string): boolean =>
     view.players.some((player) => player.playerId === profileId && player.status === 'active' && player.control === 'bot')
 
-  function stateMessage(delivery: DominoRuntimeDelivery, cause: DominoMatchStateCause, requestId: string | undefined, full: boolean): DominoMatchServerMessage {
+  /** Гласът за този участник (Етап 7В): САМО към активен участник на мач с глас; грешка на гласовия слой никога не спира състоянието. */
+  function voiceFieldsFor(matchId: string, profileId: string, phase: string): { voiceTableId?: string; voiceSpeak?: DominoMatchVoiceSpeak | null } {
+    // Крайното състояние няма глас: гласовата маса се освобождава с доказаното приключване на мача (напусналият също не получава състояние — екранът му се затваря с резултата на командата).
+    if (deps.communication === undefined || phase === 'finished') return {}
+    try {
+      const voice = deps.communication.matchVoiceFor(matchId, profileId)
+      return voice === null ? {} : { voiceTableId: voice.voiceTableId, voiceSpeak: voice.voiceSpeak }
+    } catch (cause) {
+      report(cause)
+      return {}
+    }
+  }
+
+  function stateMessage(delivery: DominoRuntimeDelivery, cause: DominoMatchStateCause, requestId: string | undefined, full: boolean, profileId: string): DominoMatchServerMessage {
     const resync = full || delivery.resync === true
     return {
       type: 'domino_match_state',
@@ -123,7 +161,17 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       resync,
       view: delivery.view,
       events: resync ? [] : (delivery.events as readonly DominoMatchEventView[]),
+      ...voiceFieldsFor(delivery.matchId, profileId, delivery.view.phase),
     }
+  }
+
+  /** Живата връзка на профила (валидна, на същия профил) или undefined. */
+  function liveConnectionOf(profileId: string): string | undefined {
+    const connectionId = liveByProfile.get(profileId)
+    if (connectionId === undefined) return undefined
+    const connection = deps.getConnection(connectionId)
+    if (connection === null || connection.status !== 'connected' || connection.profileId !== profileId) { liveByProfile.delete(profileId); return undefined }
+    return connectionId
   }
 
   function playersOf(matchId: string): readonly string[] | null {
@@ -147,7 +195,8 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
         const delivery = deps.module.getDelivery(matchId, profileId)
         if (delivery === null || delivery.audience !== 'participant') continue
         counters.deliveries += 1
-        send(connectionId, stateMessage(delivery, cause, undefined, cause !== 'update'))
+        matchOfProfile.set(profileId, matchId)
+        send(connectionId, stateMessage(delivery, cause, undefined, cause !== 'update', profileId))
       } catch (cause2) {
         report(cause2)
       }
@@ -229,7 +278,62 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     }
     if (delivery.audience !== 'participant') { sendError(connectionId, 'not_a_participant', { ...withRequest(message.requestId), matchId }); return }
     liveByProfile.set(profileId, connectionId)
-    send(connectionId, stateMessage(delivery, 'request', message.requestId, true))
+    matchOfProfile.set(profileId, matchId)
+    send(connectionId, stateMessage(delivery, 'request', message.requestId, true, profileId))
+  }
+
+  // ── Социално общуване в мача (Етап 7В) ──
+  /**
+   * Емотикон към масата: мимолетно събитие, което НЕ минава през двигателя (нищо не се записва и не се променя). Подателят е от сесията; само активен участник на неприключил мач; получатели —
+   * живите връзки на активните участници (вкл. подателя). Излишното (по-често от `DOMINO_EMOJI_MIN_INTERVAL_MS`) и всичко недопустимо се отпада тихо — без отговор.
+   */
+  function emoji(profileId: string, message: Extract<DominoMatchClientMessage, { type: 'send_domino_emoji_reaction' }>): void {
+    const now = deps.nowMs()
+    const last = lastEmojiAt.get(profileId)
+    if (last !== undefined && now - last < DOMINO_EMOJI_MIN_INTERVAL_MS) { counters.emojisDropped += 1; return }
+    const delivery = deps.module.getDelivery(message.matchId, profileId)
+    if (delivery === null || delivery.audience !== 'participant') { counters.emojisDropped += 1; return }
+    const view = delivery.view
+    if (view.phase === 'finished' || view.players.find((player) => player.playerId === profileId)?.status !== 'active') { counters.emojisDropped += 1; return }
+    lastEmojiAt.set(profileId, now)
+    counters.emojis += 1
+    for (const player of view.players) {
+      if (player.status !== 'active') continue
+      send(liveConnectionOf(player.playerId), { type: 'domino_emoji_reaction', matchId: message.matchId, playerId: profileId, emojiId: message.emojiId })
+    }
+  }
+
+  /**
+   * Членство в текстовия чат на мача (адаптерът на общия регистър на масите; `tableId` = `matchId`). Само активен участник на неприключил мач през ЖИВАТА си връзка с валидна сесия; получатели —
+   * живите връзки на активните участници. Мютът, лимитът за честота и валидирането на текста са в общата услуга на чата (не се дублират тук). Всичко друго → null (отказ `not_member`).
+   */
+  function findChatMembership(connectionId: string): DominoMatchChatMembership | null {
+    try {
+      if (stopped || deps.getDisplayName === undefined) return null
+      const connection = deps.getConnection(connectionId)
+      if (connection === null || connection.status !== 'connected') return null
+      const access = accessOf(connectionId)
+      if (!access.allowed) return null
+      const profileId = access.profileId
+      if (liveConnectionOf(profileId) !== connectionId) return null
+      const matchId = matchOfProfile.get(profileId)
+      if (matchId === undefined) return null
+      const delivery = deps.module.getDelivery(matchId, profileId)
+      if (delivery === null || delivery.audience !== 'participant' || delivery.view.phase === 'finished') return null
+      if (delivery.view.players.find((player) => player.playerId === profileId)?.status !== 'active') return null
+      const displayName = deps.getDisplayName(profileId)
+      if (displayName === null) return null
+      const recipientConnectionIds: string[] = []
+      for (const player of delivery.view.players) {
+        if (player.status !== 'active') continue
+        const live = liveConnectionOf(player.playerId)
+        if (live !== undefined) recipientConnectionIds.push(live)
+      }
+      return { tableId: matchId, member: { profileId, displayName }, recipientConnectionIds }
+    } catch (cause) {
+      report(cause)
+      return null
+    }
   }
 
   /**
@@ -240,7 +344,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       const connection = deps.getConnection(connectionId)
       if (connection === null) return
       if (connection.status !== 'connected') { counters.ignoredDisplaced += 1; return } // W2
-      const requestId = message.requestId
+      const requestId = 'requestId' in message ? message.requestId : undefined
       const access = accessOf(connectionId)
       if (!access.allowed) { sendError(connectionId, access.code, withRequest(requestId)); return }
       if (shuttingDown || stopped) { sendError(connectionId, 'server_unavailable', withRequest(requestId)); return }
@@ -270,6 +374,15 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
           const results = unseenResults(profileId)
           if (results === null) { sendError(connectionId, 'server_unavailable', withRequest(requestId)); return }
           send(connectionId, { type: 'domino_results', ...withRequest(requestId), results })
+          return
+        }
+        case 'send_domino_emoji_reaction': {
+          // Като командите: профил без право на Домино ползва само собствения си активен мач; всичко недопустимо се отпада тихо (мимолетно събитие).
+          if (!access.entitled) {
+            const own = ownMatchOf(profileId)
+            if (!own.ok || own.matchId !== message.matchId) return
+          }
+          emoji(profileId, message)
           return
         }
         case 'acknowledge_domino_result': {
@@ -315,7 +428,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
 
   /** Затворена връзка: не е напускане на мача. Освобождава само разпращането към нея; висящите изходи на команди не се повтарят. */
   function onConnectionClosed(connectionId: string): void {
-    for (const [profileId, live] of liveByProfile) if (live === connectionId) liveByProfile.delete(profileId)
+    for (const [profileId, live] of liveByProfile) if (live === connectionId) { liveByProfile.delete(profileId); lastEmojiAt.delete(profileId) }
     for (const [key, entry] of pending) if (entry.connectionId === connectionId) pending.delete(key)
   }
 
@@ -330,9 +443,16 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
           players.delete(note.matchId)
           deliverToParticipants(note.matchId, 'recovered')
           return
-        case 'match-finished':
+        case 'match-finished': {
+          const participants = players.get(note.matchId) ?? deps.module.getMatchPlayers(note.matchId) ?? []
+          for (const profileId of participants) {
+            if (matchOfProfile.get(profileId) === note.matchId) matchOfProfile.delete(profileId)
+            lastEmojiAt.delete(profileId)
+          }
           players.delete(note.matchId)
+          try { deps.onMatchEnded?.(note.matchId) } catch (cause) { report(cause) }
           return
+        }
         case 'command-resolved': {
           const key = `${note.matchId}\u0000${note.actorId}`
           const entry = pending.get(key)
@@ -372,6 +492,8 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     liveByProfile.clear()
     pending.clear()
     players.clear()
+    matchOfProfile.clear()
+    lastEmojiAt.clear()
   }
 
   return {
@@ -381,8 +503,9 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     onConnectionClosed,
     onNotification,
     onMatchStarted,
+    findChatMembership,
     shutdown,
-    stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size }),
+    stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size }),
   }
 }
 

@@ -18,6 +18,8 @@ export type TableChatPanelDeps = {
   unsubscribe: (gameId: string, tableId: string) => void
   send: (gameId: string, tableId: string, body: string, requestId: string) => void
   getSelfProfileId: () => string | null
+  /** Ново съобщение от ДРУГ участник (не историята и не ехото на собственото) — напр. за значка „непрочетени“ върху бутона на чата в играта (Домино, Етап 7В). */
+  onIncomingMessage?: () => void
   doc?: Document
 }
 
@@ -252,6 +254,9 @@ export function createTableChatPanel(deps: TableChatPanelDeps): TableChatPanel {
         if (!messages.some((existing) => existing.messageId === snapshot.messageId)) {
           messages = [...messages, snapshot].sort((a, b) => a.seq - b.seq).slice(-100)
           renderMessages()
+          if (snapshot.senderProfileId !== null && snapshot.senderProfileId !== deps.getSelfProfileId()) {
+            try { deps.onIncomingMessage?.() } catch { /* значката никога не спира чата */ }
+          }
         }
         if (typeof echoRequestId === 'string' && echoRequestId === pendingRequestId) {
           input.value = ''

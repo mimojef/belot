@@ -8,6 +8,7 @@
  *  [5] Таймерът следва срока на сървъра (и тече); заместен от бот → „Върни се“ (`resume` с поколението); напускане → потвърждение → `leave`
  *  [6] Веригата е изцяло видима, центрирана и без пресичане на плочки — на телефон, малък телефон, десктоп и голям екран, и след промяна на размера
  *  [7] Край на рунд и край на мач (победител, „Към лобито“, без „Играй пак“; потвърждение на резултата)
+ *  [9] Общуване в мача (Етап 7В): бутоните от макета (чат, емотикони) и мястото на гласовия бутон; чат през общия панел; избор и показване на емотикони; индикатори „говори“; постоянният слой не се губи при ново състояние
  *  [8] Корекции след одобрението на дизайна: десктоп −20 % (заглавие, аватари, табло, таймер; телефонът непроменен); странични панели изцяло във височината на екрана при 7 скрити
  *      плочки и активен таймер (7 размера); отстояние верига ↔ собствени плочки; домино плочка вместо зарове до „Домино“
  *
@@ -30,6 +31,8 @@ async function check(label: string, fn: () => Promise<void>): Promise<void> {
   try { await fn(); passed += 1; console.log(`  PASS  ${label}`) } catch (error) { failed += 1; console.error(`  FAIL  ${label}: ${error instanceof Error ? error.message : String(error)}`) }
 }
 function assert(condition: boolean, message: string): void { if (!condition) throw new Error(message) }
+const ok9 = assert
+function eq9<T>(actual: T, expected: T, message: string): void { if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`${message}: ${JSON.stringify(actual)} ≠ ${JSON.stringify(expected)}`) }
 const freePort = (): Promise<number> => new Promise((resolve, reject) => {
   const server = createNetServer(); server.once('error', reject)
   server.listen(0, '127.0.0.1', () => { const address = server.address(); if (address === null || typeof address === 'string') return reject(new Error('port')); server.close(() => resolve(address.port)) })
@@ -58,6 +61,15 @@ type Dm = {
   setNow: (value: number) => void
   applyState: (message: unknown) => void
   applyCommandResult: (message: unknown) => void
+  emojis: Array<{ matchId: string; emojiId: string }>
+  chatCalls: string[]
+  chatTargets: Array<string | null>
+  chatSent: Array<{ gameId: string; tableId: string; body: string; requestId: string }>
+  chatResyncs: () => number
+  controlsReady: () => number
+  setVoiceTable: (value: boolean) => void
+  applyEmoji: (message: unknown) => void
+  chatServer: (message: unknown) => boolean
 }
 type MovesView = { tile: number; end: string }
 
@@ -401,7 +413,7 @@ async function main(): Promise<void> {
         }
       })
       const others: Array<{ what: string; box: { left: number; top: number; right: number; bottom: number } }> = []
-      for (const [what, selector] of [['me-row', '[data-dm-me]'], ['hand', '[data-dm-hand]'], ['scoreboard', '[data-dm-scoreboard]'], ['top-seat', '[data-dm-seat="top"]']] as const) {
+      for (const [what, selector] of [['me-row', '[data-dm-me] > *'], ['hand', '[data-dm-hand]'], ['scoreboard', '[data-dm-scoreboard]'], ['top-seat', '[data-dm-seat="top"]'], ['controls', '[data-dm-controls] > *']] as const) {
         for (const element of Array.from(document.querySelectorAll(selector))) others.push({ what, box: rectOf(element) })
       }
       return { seats, others, chain: Array.from(document.querySelectorAll('[data-dm-chain-tile]')).map(rectOf), vw: window.innerWidth, vh: window.innerHeight }
@@ -416,7 +428,9 @@ async function main(): Promise<void> {
         const { page, context, errors } = await open(viewport, scenario)
         const seats = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-dm-seat]')).map((element) => [element.dataset.dmSeat!, element.dataset.dmPlayer!] as const))
         const playerAt = (slot: string): string => seats.find(([name]) => name === slot)![1]
-        await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyState(message), stressMessage(scenario, playerAt(active)))
+        await page.evaluate((message) => { const dm = (window as unknown as { __dm: Dm }).__dm; dm.setVoiceTable(true); dm.applyState(message) }, stressMessage(scenario, playerAt(active)))
+        // Най-тежкият случай: гласовият бутон на общата услуга е вграден до „Чат“ и „Емотикони“.
+        await page.evaluate(() => { document.querySelector('[data-voice-game-anchor="1"]')!.innerHTML = '<button type="button" class="pvg pvg--anchored" data-voice-game-toggle="1" aria-label="Гласов чат"><svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg></button>' })
         await page.waitForSelector('[data-dm-seat="left"] [data-dm-timer], [data-dm-seat="right"] [data-dm-timer]')
         await page.waitForTimeout(250)
         const report = await sideReport(page)
@@ -543,6 +557,276 @@ async function main(): Promise<void> {
       await page.locator('[data-dm-title]').screenshot({ path: join(SHOTS, `title-tile-${viewport}.png`) })
       await context.close()
     }
+  })
+
+  // [9] общуване в мача (Етап 7В)
+  /** Отваря реалния екран; по избор — гласова маса (индикатори „говори“) и стрес състояние. */
+  async function openSocial(viewport: ViewportName, scenario: Scenario, options: { voice?: boolean } = {}): Promise<{ page: Page; context: BrowserContext; errors: string[] }> {
+    const opened = await open(viewport, scenario)
+    if (options.voice === true) {
+      await opened.page.evaluate((message) => { const dm = (window as unknown as { __dm: Dm }).__dm; dm.setVoiceTable(true); dm.applyState(message) }, scenario.message)
+      await opened.page.waitForTimeout(150)
+    }
+    return opened
+  }
+  /** Нов ред на сървъра: състоянието със следваща ревизия (за да се провери, че постоянният слой не се губи при ново рисуване). */
+  const nextRevision = (scenario: Scenario, bump: number): ScenarioMessage => {
+    const message = JSON.parse(JSON.stringify(scenario.message)) as ScenarioMessage
+    message.revision += bump
+    message.prevRevision = message.revision - 1
+    return message
+  }
+  const boxOf = (page: Page, selector: string): Promise<Box | null> => page.evaluate((sel) => { const el = document.querySelector(sel); if (el === null) return null; const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }, selector)
+
+  for (const viewport of ['mobile', 'small', 'tablet', 'desktop', 'laptop', 'wide', 'netbook'] as ViewportName[]) {
+    await check(`[9] контроли @${viewport}: бутоните „Чат“ и „Емотикони“ (макета) и мястото на гласовия бутон; големина за натискане; без застъпване с ръката, таблото, местата и веригата`, async () => {
+      const scenario = byName('four-players')
+      const { page, context, errors } = await openSocial(viewport, scenario, { voice: true })
+      // Симулира вградения от общата гласова услуга бутон (същите класове като createVoiceMobileUi).
+      await page.evaluate(() => { const anchor = document.querySelector('[data-voice-game-anchor="1"]')!; anchor.innerHTML = '<button type="button" class="pvg pvg--anchored" data-voice-game-toggle="1" aria-label="Гласов чат"><svg viewBox="0 0 24 24" width="18" height="18"><circle cx="12" cy="12" r="8" fill="currentColor"/></svg></button>' })
+      await page.waitForTimeout(100)
+      const vp = ALL_VIEWPORTS[viewport].viewport
+      const chat = await boxOf(page, '[data-dm-chat-button]')
+      const emoji = await boxOf(page, '[data-dm-emoji-button]')
+      const voice = await boxOf(page, '[data-dm-voice-slot]')
+      ok9(chat !== null && emoji !== null && voice !== null, 'chat, emoji and the voice slot exist')
+      for (const [name, box] of [['chat', chat!], ['emoji', emoji!], ['voice', voice!]] as const) {
+        ok9(box.right - box.left >= 38 && box.bottom - box.top >= 38, `${name}: touch size ${(box.right - box.left).toFixed(0)}×${(box.bottom - box.top).toFixed(0)}`)
+        ok9(box.left >= 0 && box.top >= 0 && box.right <= vp.width && box.bottom <= vp.height, `${name} is inside the screen`)
+      }
+      // В портрет: колона вдясно (чатът над емотиконите, както в макета), долният ръб е при собствения ред; в хоризонтален изглед: ред в горната лента.
+      const landscape = vp.width / vp.height > 1.15
+      if (landscape) ok9(emoji!.left > chat!.left && Math.abs(emoji!.top - chat!.top) < 4 && chat!.left > vp.width * 0.55 && emoji!.bottom < vp.height * 0.2 && emoji!.right <= (await boxOf(page, '[data-dm-menu]'))!.left, 'landscape: a row in the top bar, left of the menu button')
+      else ok9(emoji!.top > chat!.top && Math.abs(emoji!.left - chat!.left) < 4 && chat!.left > vp.width * 0.6, 'portrait: a column on the right (chat above the emoji button)')
+      // Гласовият бутон е до тях: в портрет — вляво от „Емотикони“ (на неговото ниво), в хоризонтален изглед — първи в реда.
+      if (landscape) ok9(voice!.right <= chat!.left && Math.abs(voice!.top - chat!.top) < 4, 'landscape: the voice button is first in the row')
+      else ok9(voice!.right <= emoji!.left && Math.abs(voice!.bottom - emoji!.bottom) < 4, 'portrait: the voice button is left of the emoji button, at its level')
+      await page.screenshot({ path: join(SHOTS, `controls-${viewport}.png`) })
+      // Без застъпване.
+      const others = await page.evaluate(() => {
+        const rectOf = (el: Element): { what: string; left: number; top: number; right: number; bottom: number } => { const r = el.getBoundingClientRect(); return { what: '', left: r.left, top: r.top, right: r.right, bottom: r.bottom } }
+        const list: Array<{ what: string; left: number; top: number; right: number; bottom: number }> = []
+        for (const [what, selector] of [['hand', '[data-dm-hand]'], ['me', '[data-dm-me] > *'], ['scoreboard', '[data-dm-scoreboard]'], ['seat', '[data-dm-seat] *'], ['chain', '[data-dm-chain-tile]'], ['title', '[data-dm-title]'], ['menu', '[data-dm-menu]']] as const) {
+          for (const el of Array.from(document.querySelectorAll(selector))) { const r = rectOf(el); if (r.right - r.left > 0 && r.bottom - r.top > 0) list.push({ ...r, what }) }
+        }
+        return list
+      })
+      for (const [name, box] of [['chat', chat!], ['emoji', emoji!], ['voice', voice!]] as const) {
+        for (const other of others) {
+          ok9(!overlaps(box, other), `${name} overlaps ${other.what} @${viewport}`)
+        }
+      }
+      ok9(errors.length === 0, errors.join('; '))
+      await context.close()
+    })
+  }
+
+  await check('[9] глас: празният слот е скрит; мач без глас няма индикатори; гласова маса — „говори“ до всеки аватар; слотът и бутонът в него оцеляват при ново състояние', async () => {
+    const scenario = byName('four-players')
+    const { page, context } = await open('mobile', scenario)
+    const display = await page.evaluate(() => getComputedStyle(document.querySelector('[data-dm-voice-slot]')!).display)
+    ok9(display === 'none', `an empty voice slot is hidden (${display})`)
+    eq9(await page.locator('[data-voice-speaking-profile]').count(), 0, 'a match without voice has no speaking indicators')
+    ok9((await page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.controlsReady())) >= 1, 'the shared voice UI is told that the controls exist')
+    const before = await page.evaluate(() => { const anchor = document.querySelector('[data-voice-game-anchor="1"]')!; const button = document.createElement('button'); button.setAttribute('data-voice-game-toggle', '1'); button.className = 'pvg pvg--anchored'; button.textContent = 'M'; anchor.appendChild(button); (window as unknown as { __anchor: Element }).__anchor = anchor; (window as unknown as { __button: Element }).__button = button; return true })
+    ok9(before, 'a voice button is embedded')
+    await page.evaluate((message) => { const dm = (window as unknown as { __dm: Dm }).__dm; dm.setVoiceTable(true); dm.applyState(message) }, nextRevision(scenario, 1))
+    await page.waitForTimeout(150)
+    const kept = await page.evaluate(() => {
+      const anchor = document.querySelector('[data-voice-game-anchor="1"]')
+      const w = window as unknown as { __anchor: Element; __button: Element }
+      return { sameAnchor: anchor === w.__anchor, sameButton: anchor?.querySelector('[data-voice-game-toggle="1"]') === w.__button, visible: anchor !== null && getComputedStyle(anchor).display !== 'none' }
+    })
+    ok9(kept.sameAnchor && kept.sameButton && kept.visible, `the voice slot and its button survive a new state (${JSON.stringify(kept)})`)
+    const view = viewOf(scenario)
+    const slots = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-voice-speaking-profile]')).map((element) => element.dataset.voiceSpeakingProfile!))
+    eq9([...new Set(slots)].sort(), view.players.map((player) => player.playerId).sort(), 'a speaking indicator slot next to every avatar (4 players)')
+    // Индикаторът се включва от общата гласова услуга (същият механизъм като в Белот/Свара/Човече): говорещият профил е видим.
+    await page.evaluate((id) => {
+      const style = document.createElement('style'); style.id = 'pika-voice-speaking-state'
+      style.textContent = `.pika-voice-speaking[data-voice-speaking-profile="${id}"]{opacity:1;transform:none;}`
+      document.head.appendChild(style)
+    }, view.players[1]!.playerId)
+    await page.waitForTimeout(300) // преходът на индикатора (120 ms) е свършил
+    const lit = await page.evaluate((id) => {
+      const el = document.querySelector(`[data-voice-speaking-profile="${id}"]`)!
+      const r = el.getBoundingClientRect(); const a = el.parentElement!.querySelector('.dmx-avatar')!.getBoundingClientRect()
+      return { opacity: getComputedStyle(el).opacity, insideAvatarBox: r.left >= a.left - 1 && r.right <= a.right + 1 && r.top >= a.top - 1 && r.bottom <= a.bottom + 1 }
+    }, view.players[1]!.playerId)
+    ok9(lit.opacity === '1' && lit.insideAvatarBox, `the speaking mic is shown inside the avatar box (${JSON.stringify(lit)})`)
+    await context.close()
+  })
+
+  await check('[9] емотикони: избор от общия каталог (24) → `send_domino_emoji_reaction` с мача; изчакване между две изпращания; затваряне при натискане другаде; без команда към двигателя', async () => {
+    const scenario = byName('four-players')
+    const { page, context } = await open('mobile', scenario)
+    await page.click('[data-dm-emoji-button]')
+    ok9((await page.locator('[data-dm-emoji-picker]:not([hidden])').count()) === 1, 'the picker is open')
+    eq9(await page.locator('[data-dm-emoji-pick]').count(), 24, 'the whole shared catalog (24)')
+    const srcs = await page.locator('[data-dm-emoji-pick] img').evaluateAll((images) => images.map((image) => (image as HTMLImageElement).getAttribute('src') ?? ''))
+    ok9(srcs.every((src, index) => src.includes(`/assets/animated-emoji/preview/preview-emoji-${String(index + 1).padStart(2, '0')}.png`)), 'previews come from the shared animated-emoji assets')
+    const picker = await boxOf(page, '[data-dm-emoji-picker]')
+    ok9(picker!.left >= 0 && picker!.top >= 0 && picker!.right <= 390 && picker!.bottom <= 844, 'the picker is inside the screen')
+    await page.click('[data-dm-emoji-pick="05"]')
+    eq9(await page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.emojis), [{ matchId: scenario.message.matchId, emojiId: '05' }], 'the emoji is sent with the match')
+    ok9((await page.locator('[data-dm-emoji-picker]:not([hidden])').count()) === 0, 'the picker closes after a pick')
+    eq9((await commandsOf(page)).length, 0, 'an emoji is not a game command')
+    // Изчакване: веднага след изпращане повторен избор не праща второ.
+    await page.click('[data-dm-emoji-button]')
+    await page.click('[data-dm-emoji-pick="06"]', { force: true }).catch(() => {})
+    eq9((await page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.emojis)).length, 1, 'a second pick during the cooldown is ignored')
+    await page.click('[data-dm-emoji-button]') // затваря избора
+    await page.waitForTimeout(900)
+    await page.click('[data-dm-emoji-button]')
+    await page.click('[data-dm-emoji-pick="06"]')
+    eq9((await page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.emojis)).map((entry) => entry.emojiId), ['05', '06'], 'after the cooldown the next emoji is sent')
+    // Натискане другаде затваря избора.
+    await page.waitForTimeout(900)
+    await page.click('[data-dm-emoji-button]')
+    await page.mouse.click(195, 400)
+    await page.waitForTimeout(100)
+    ok9((await page.locator('[data-dm-emoji-picker]:not([hidden])').count()) === 0, 'tapping elsewhere closes the picker')
+    await context.close()
+  })
+
+  await check('[9] емотикони: балонче до аватара на подателя (по място), общият URL на анимацията; заменя се от нов; оцелява при ново състояние; чужд мач — не; изчезва след 4 s', async () => {
+    const scenario = byName('four-players')
+    const { page, context } = await open('mobile', scenario)
+    const seats = await page.evaluate(() => Array.from(document.querySelectorAll<HTMLElement>('[data-dm-seat]')).map((element) => [element.dataset.dmSeat!, element.dataset.dmPlayer!] as const))
+    const matchId = scenario.message.matchId
+    for (const [slot, playerId] of seats) {
+      await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyEmoji(message), { type: 'domino_emoji_reaction', matchId, playerId, emojiId: '12' })
+      await page.waitForTimeout(350) // анимацията на появяване (мащаб) е свършила
+      const bubble = await boxOf(page, `[data-dm-emoji-bubble="${playerId}"]`)
+      const avatar = await page.evaluate((id) => { const el = Array.from(document.querySelectorAll<HTMLElement>('[data-dm-avatar]')).find((node) => node.dataset.dmAvatar === id)!; const r = el.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom } }, playerId)
+      ok9(bubble !== null, `${slot}: the bubble appeared`)
+      const gapX = Math.max(avatar.left - bubble!.right, bubble!.left - avatar.right, 0)
+      const gapY = Math.max(avatar.top - bubble!.bottom, bubble!.top - avatar.bottom, 0)
+      ok9(gapX <= 12 && gapY <= 12, `${slot}: the bubble is next to the avatar (${gapX.toFixed(0)}, ${gapY.toFixed(0)})`)
+      ok9(bubble!.left >= 0 && bubble!.top >= 0 && bubble!.right <= 390 && bubble!.bottom <= 844, `${slot}: the bubble is inside the screen`)
+    }
+    // Собствената анимация: над моя аватар (след ехото на сървъра).
+    await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyEmoji(message), { type: 'domino_emoji_reaction', matchId, playerId: scenario.viewer, emojiId: '03' })
+    await page.waitForTimeout(350)
+    const own = await boxOf(page, `[data-dm-emoji-bubble="${scenario.viewer}"]`)
+    const meAvatar = await boxOf(page, '[data-dm-me] .dmx-avatar')
+    ok9(own !== null && own.bottom <= meAvatar!.top + 14, 'my own emoji is shown above my avatar')
+    const src = await page.locator(`[data-dm-emoji-bubble="${scenario.viewer}"] img`).getAttribute('src')
+    ok9((src ?? '').includes('/assets/animated-emoji/emoji-03.webp'), 'the shared animated asset')
+    // Нов емотикон на същия играч заменя стария.
+    await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyEmoji(message), { type: 'domino_emoji_reaction', matchId, playerId: scenario.viewer, emojiId: '04' })
+    eq9(await page.locator(`[data-dm-emoji-bubble="${scenario.viewer}"]`).count(), 1, 'a new emoji replaces the old one')
+    ok9((await page.locator(`[data-dm-emoji-bubble="${scenario.viewer}"] img`).getAttribute('src'))!.includes('emoji-04.webp'), 'with the new asset')
+    await page.waitForTimeout(350)
+    const own4 = await boxOf(page, `[data-dm-emoji-bubble="${scenario.viewer}"]`)
+    // Ново състояние (прерисуване): балончетата са на мястото си.
+    const held = await page.evaluate(() => { (window as unknown as { __b: Element | null }).__b = document.querySelector('[data-dm-emoji-bubble]'); return (window as unknown as { __b: Element | null }).__b !== null })
+    ok9(held, 'a bubble to track')
+    await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyState(message), nextRevision(scenario, 1))
+    await page.waitForTimeout(150)
+    ok9(await page.evaluate(() => document.contains((window as unknown as { __b: Element }).__b)), 'bubbles survive a re-render')
+    const moved = await boxOf(page, `[data-dm-emoji-bubble="${scenario.viewer}"]`)
+    ok9(moved !== null && own4 !== null && Math.abs(moved.left - own4.left) < 3 && Math.abs(moved.top - own4.top) < 3, 'and stay next to the avatar')
+    // Чужд мач и невалиден емотикон — нищо.
+    const count = await page.locator('[data-dm-emoji-bubble]').count()
+    await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyEmoji(message), { type: 'domino_emoji_reaction', matchId: 'other-match', playerId: seats[0]![1], emojiId: '01' })
+    await page.evaluate((message) => (window as unknown as { __dm: Dm }).__dm.applyEmoji(message), { type: 'domino_emoji_reaction', matchId, playerId: seats[0]![1], emojiId: '99' })
+    eq9(await page.locator('[data-dm-emoji-bubble]').count(), count, 'another match and an unknown emoji are ignored')
+    await page.screenshot({ path: join(SHOTS, 'emoji-bubbles-mobile.png') })
+    // Изчезва след 4 s.
+    await page.waitForTimeout(4300)
+    eq9(await page.locator('[data-dm-emoji-bubble]').count(), 0, 'bubbles are removed after 4 seconds')
+    await context.close()
+  })
+
+  await check('[9] чат: масата е мачът; бутон → общият панел; въведеният текст и фокусът оцеляват при ново състояние; значка за непрочетени; изпращане през общата услуга; край/напускане → без чат', async () => {
+    const scenario = byName('four-players')
+    const { page, context } = await open('mobile', scenario)
+    const dm = <T>(fn: (api: Dm) => T): Promise<T> => page.evaluate((source) => new Function('api', `return (${source})(api)`)(( window as unknown as { __dm: Dm }).__dm) as T, fn.toString())
+    const matchId = scenario.message.matchId
+    // Масата на чата е мачът още при първото състояние (историята се събира и при затворен прозорец).
+    eq9(await dm((api) => api.chatTargets), [matchId], 'the chat table is the match')
+    eq9(await dm((api) => api.chatCalls), [`sub:domino:${matchId}`], 'subscribed through the shared panel')
+    eq9(await page.locator('[data-dm-chat-sheet]:not([hidden])').count(), 0, 'the chat is closed at first')
+    // Непрочетено: съобщение от друг при затворен прозорец.
+    const other = viewOf(scenario).players.find((player) => player.playerId !== scenario.viewer)!.playerId
+    const message = (id: string, seq: number, body: string, sender: string | null) => ({ type: 'table_chat_message', gameId: 'domino', tableId: matchId, messageId: id, seq, senderProfileId: sender, senderDisplayName: NAMES[sender ?? ''] ?? 'Играч', body, createdAt: Date.now() })
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.chatServer(payload), { type: 'table_chat_history', gameId: 'domino', tableId: matchId, messages: [] })
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.chatServer(payload), message('m1', 1, 'Здравейте!', other))
+    await page.waitForTimeout(80)
+    eq9(await page.locator('[data-dm-unread]:not([hidden])').innerText(), '1', 'an unread badge on the chat button')
+    // Отваряне: панелът е вграден в прозореца; значката изчезва; историята е видима.
+    await page.click('[data-dm-chat-button]')
+    ok9((await page.locator('[data-dm-chat-sheet]:not([hidden]) [data-table-chat-panel]').count()) === 1, 'the shared panel is mounted in the chat window')
+    eq9(await page.locator('[data-dm-unread]:not([hidden])').count(), 0, 'the badge is cleared')
+    ok9((await page.locator('[data-table-chat-message="m1"]').innerText()).includes('Здравейте!'), 'the history is shown')
+    const sheetBox = await boxOf(page, '.dmx-sheet')
+    ok9(sheetBox!.left >= 0 && sheetBox!.right <= 390 && sheetBox!.bottom <= 844 && sheetBox!.top >= 0, 'the chat window is inside the screen')
+    // Въвеждане; ново състояние на мача не губи нито текста, нито фокуса, нито отворения прозорец.
+    await page.fill('[data-table-chat-input]', 'добър ход')
+    await page.focus('[data-table-chat-input]')
+    await page.evaluate((payload) => { const w = window as unknown as { __dm: Dm; __sheet?: Element | null }; w.__sheet = document.querySelector('[data-dm-chat-sheet]'); w.__dm.applyState(payload) }, nextRevision(scenario, 1))
+    await page.waitForTimeout(150)
+    const kept = await page.evaluate(() => {
+      const input = document.querySelector<HTMLInputElement>('[data-table-chat-input]')
+      return { value: input?.value, focused: document.activeElement === input, sameSheet: document.querySelector('[data-dm-chat-sheet]') === (window as unknown as { __sheet: Element }).__sheet, open: document.querySelector('[data-dm-chat-sheet]:not([hidden])') !== null }
+    })
+    ok9(kept.value === 'добър ход' && kept.focused && kept.sameSheet && kept.open, `typing, focus and the open window survive a new state (${JSON.stringify(kept)})`)
+    // Изпращане през общия панел.
+    await page.click('[data-table-chat-send]')
+    const sent = await dm((api) => api.chatSent)
+    eq9(sent.map((entry) => [entry.gameId, entry.tableId, entry.body]), [['domino', matchId, 'добър ход']], 'sent through the shared service with the match as table')
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.chatServer(payload), { ...message('m2', 2, 'добър ход', scenario.viewer), requestId: sent[0]!.requestId })
+    await page.waitForTimeout(80)
+    ok9((await page.locator('[data-table-chat-message="m2"]').innerText()).includes('добър ход'), 'the echo is shown')
+    eq9(await page.locator('[data-dm-unread]:not([hidden])').count(), 0, 'an own message is not unread')
+    await page.screenshot({ path: join(SHOTS, 'chat-open-mobile.png') })
+    // Затваряне (× и натискане на фона); ново съобщение при затворен прозорец пак е непрочетено.
+    await page.click('[data-dm-chat-close]')
+    eq9(await page.locator('[data-dm-chat-sheet]:not([hidden])').count(), 0, 'the close button closes the window')
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.chatServer(payload), message('m3', 3, 'Пак аз', other))
+    await page.waitForTimeout(80)
+    eq9(await page.locator('[data-dm-unread]:not([hidden])').innerText(), '1', 'unread again')
+    await page.click('[data-dm-chat-button]')
+    await page.mouse.click(10, 800)
+    await page.waitForTimeout(80)
+    eq9(await page.locator('[data-dm-chat-sheet]:not([hidden])').count(), 0, 'a tap on the backdrop closes the window')
+    // Нова връзка/пълно състояние → историята се зарежда наново.
+    const resyncs = await dm((api) => api.chatResyncs())
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.applyState(payload), { ...nextRevision(scenario, 2), cause: 'request' })
+    ok9((await dm((api) => api.chatResyncs())) === resyncs + 1, 'a full state reloads the history')
+    // Край на мача: чатът няма маса, контролите са скрити.
+    const finished = byName('match-finished')
+    void finished
+    await context.close()
+  })
+
+  await check('[9] чат и контроли: мач с други обстоятелства — приключил мач, напуснал участник и поет от бот → без чат и без контроли; „Фрази“ не са добавени', async () => {
+    for (const [name, expectHidden] of [['match-finished', true], ['bot-takeover', true], ['four-players', false]] as const) {
+      const scenario = byName(name)
+      const { page, context } = await open('mobile', scenario)
+      const hidden = await page.evaluate(() => getComputedStyle(document.querySelector('[data-dm-layer]')!).display === 'none')
+      eq9(hidden, expectHidden, `${name}: controls ${expectHidden ? 'hidden' : 'visible'}`)
+      const targets = await page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.chatTargets)
+      if (expectHidden) ok9(targets.length === 0 || targets[targets.length - 1] === null, `${name}: no chat table (${JSON.stringify(targets)})`)
+      else eq9(targets, [scenario.message.matchId], `${name}: the chat table is the match`)
+      eq9(await page.locator('[data-dm-phrase-button]').count(), 0, 'no phrases button (not in the mockup)')
+      await context.close()
+    }
+    // Мачът свършва по време на игра: чатът се отписва и контролите се скриват.
+    const scenario = byName('four-players')
+    const { page, context } = await open('mobile', scenario)
+    await page.click('[data-dm-chat-button]')
+    const done = JSON.parse(JSON.stringify(byName('match-finished').message)) as ScenarioMessage
+    ;(done.view as { matchId: string }).matchId = scenario.message.matchId
+    done.matchId = scenario.message.matchId
+    done.revision = scenario.message.revision + 5
+    done.prevRevision = done.revision - 1
+    await page.evaluate((payload) => (window as unknown as { __dm: Dm }).__dm.applyState(payload), done)
+    await page.waitForTimeout(150)
+    const state = await page.evaluate(() => ({ targets: (window as unknown as { __dm: Dm }).__dm.chatTargets, hidden: getComputedStyle(document.querySelector('[data-dm-layer]')!).display === 'none', open: document.querySelector('[data-dm-chat-sheet]:not([hidden])') !== null }))
+    ok9(state.targets[state.targets.length - 1] === null && state.hidden && !state.open, `the end of the match closes the chat (${JSON.stringify(state)})`)
+    await context.close()
   })
 
   await browser.close()

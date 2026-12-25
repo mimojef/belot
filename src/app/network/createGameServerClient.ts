@@ -2748,6 +2748,8 @@ export type DominoMatchOutgoingMessage =
   | { type: 'request_domino_match_state'; requestId?: string; matchId?: string }
   | { type: 'request_domino_results'; requestId?: string }
   | { type: 'acknowledge_domino_result'; requestId?: string; matchId: string }
+  /** Етап 7В: емотикон към масата (мимолетно събитие; общият каталог „01“…„24“). */
+  | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
 export type DominoMatchPlayerView = { playerId: string; status: 'active' | 'leaving' | 'eliminated'; control: 'human' | 'bot'; controlEpoch: number; canResume: boolean; resumePending: boolean; score: number }
 /** Защитеният изглед на мача за получателя (подмножество на полетата; екранът на Етап 7 го уточнява). Никога чужди ръце, купчина или скрити позиции. */
 export type DominoMatchViewSnapshot = {
@@ -2764,7 +2766,10 @@ export type DominoMatchViewSnapshot = {
 }
 export type DominoMatchStateCause = 'request' | 'update' | 'recovered'
 export type DominoCommandResultMessage = { type: 'domino_command_result'; matchId: string; requestId?: string; status: 'accepted' | 'pending' | 'rejected'; revision?: number; reason?: string; resolved?: true }
-export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>> }
+/** Етап 7В: `voiceTableId`/`voiceSpeak` — гласът на мача (същата гласова маса като в чакалнята), САМО към активен участник на мач с глас; липсват при напуснал/отпаднал/без глас. */
+export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>>; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null }
+/** Етап 7В: емотикон на играч към масата (`playerId` е от сесията на подателя; идва и към самия подател). */
+export type DominoEmojiReactionMessage = { type: 'domino_emoji_reaction'; matchId: string; playerId: string; emojiId: string }
 /** Задължителното известие за активен мач (по профил): `botControlled` — мястото е под бот и е нужна команда `resume`. */
 export type DominoActiveMatchMessage = { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
 export type DominoMatchNoneMessage = { type: 'domino_match_none'; requestId?: string }
@@ -2772,8 +2777,8 @@ export type DominoWireResult = { matchId: string; winnerProfileId: string; reaso
 export type DominoResultsMessage = { type: 'domino_results'; requestId?: string; results: DominoWireResult[] }
 export type DominoResultAcknowledgedMessage = { type: 'domino_result_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
 export type DominoMatchErrorMessage = { type: 'domino_match_error'; code: 'unauthenticated' | 'domino_not_available' | 'server_unavailable' | 'invalid_input' | 'match_not_found' | 'not_a_participant' | 'busy'; message: string; requestId?: string; matchId?: string }
-export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage
-const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error'])
+export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage | DominoEmojiReactionMessage
+const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction'])
 export function isDominoMatchServerMessage(message: { type: string }): message is DominoMatchServerMessage {
   return DOMINO_MATCH_SERVER_TYPES.has(message.type)
 }
@@ -4374,6 +4379,8 @@ export type GameServerClient = {
   submitDominoCommand: (matchId: string, command: DominoWireCommand, requestId?: string) => void
   requestDominoResults: (requestId?: string) => void
   acknowledgeDominoResult: (matchId: string, requestId?: string) => void
+  /** Етап 7В: емотикон към масата на мача (без отговор). */
+  sendDominoEmojiReaction: (matchId: string, emojiId: string) => void
   /** Етап 6Б6Б: само броячът на чакащите маси (изход от режима „пълен списък“). Само към сървър с connected.svaraWaitingTablesCount. */
   subscribeSvaraWaitingTablesCount: () => void
   /** Връща requestId на заявката (отказът svara_lobby_error носи същия). */
@@ -4934,6 +4941,7 @@ export function createGameServerClient(
   function submitDominoCommand(matchId: string, command: DominoWireCommand, requestId?: string): void { send({ type: 'submit_domino_command', ...(requestId === undefined ? {} : { requestId }), matchId, command }) }
   function requestDominoResults(requestId?: string): void { send({ type: 'request_domino_results', ...(requestId === undefined ? {} : { requestId }) }) }
   function acknowledgeDominoResult(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_result', ...(requestId === undefined ? {} : { requestId }), matchId }) }
+  function sendDominoEmojiReaction(matchId: string, emojiId: string): void { send({ type: 'send_domino_emoji_reaction', matchId, emojiId }) }
   function subscribeSvaraWaitingTablesCount(): void { send({ type: 'subscribe_svara_waiting_tables_count' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
     const requestId = crypto.randomUUID()
@@ -5199,6 +5207,7 @@ export function createGameServerClient(
     submitDominoCommand,
     requestDominoResults,
     acknowledgeDominoResult,
+    sendDominoEmojiReaction,
     subscribeSvaraWaitingTablesCount,
     createSvaraTable,
     joinSvaraTable,

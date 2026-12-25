@@ -644,7 +644,7 @@ let isVoiceUiRefreshQueued = false
  * чакалня; tableChatOwner — коя игра го ползва в момента (играч е само в една).
  */
 let tableChatPanel: TableChatPanel | null = null
-let tableChatOwner: 'svara' | 'ludo' | 'domino' | null = null
+let tableChatOwner: 'svara' | 'ludo' | 'domino' | 'domino-match' | null = null
 /**
  * Етап 7: гласовата маса на „Човече“ за този участник — само от авторитетните
  * съобщения към него (ludo_room_updated / ludo_game_*): чакалнята и мачът са
@@ -663,8 +663,10 @@ let ludoVoiceAwaiting: { phase: 'waiting'; roomId: string } | { phase: 'game'; m
  * маса. Нулира се при изход/премахване/старт и при нова връзка (тогава `dominoVoiceAwaiting` пази гласа затворен до отговора на сървъра). Игровият екран (следващ етап) ще добави фаза 'game'.
  */
 type DominoVoiceSeat = { profileId: string; displayName: string; avatarUrl: string | null }
-let dominoVoice: { roomId: string; voiceTableId: string; seats: DominoVoiceSeat[] } | null = null
-let dominoVoiceAwaiting: { roomId: string } | null = null
+// Етап 7В: при старт на мача (domino_room_left, reason 'started') същата гласова маса минава от фаза 'waiting' във фаза 'match' БЕЗ прекъсване (контекстът остава 'game'); първото domino_match_state е
+// авторитетно: с voiceTableId → гласът остава, без → гласът се затваря (напуснал/отпаднал/мач без глас).
+let dominoVoice: { phase: 'waiting'; roomId: string; voiceTableId: string; seats: DominoVoiceSeat[] } | { phase: 'match'; matchId: string; voiceTableId: string; seats: DominoVoiceSeat[] } | null = null
+let dominoVoiceAwaiting: { phase: 'waiting'; roomId: string } | { phase: 'match'; matchId: string } | null = null
 /** Сървърното решение за говорене преди включване — от вече пристигналите WS съобщения (без заявки). */
 const voiceSpeakPreview = createVoiceSpeakPreviewTracker()
 /** Последният room_snapshot на активната маса — само voiceTableId и местата. */
@@ -9338,6 +9340,8 @@ dominoRecoveryRef = createDominoReconnect({
   onActiveMatch: (message) => { void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)) },
   onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
   onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
+  // Етап 7В: емотикон на играч към масата.
+  onEmojiReaction: (message) => { void withDominoMatchScreen((screen) => screen.applyEmojiReaction(message)) },
 })
 netRecovery.adapters.register(dominoRecoveryRef.adapter)
 /** Етап 5Е: активен мач на Домино при ефективен `dominoCtx` (следен от известието за активен мач и от защитеното състояние). */
@@ -9366,6 +9370,11 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       },
       loadProfile: async (profileId) => {
         const result = await loadProfileById(profileId)
+        if (result.ok) {
+          // Етап 7В: името/аватарът стават известни и за гласовия панел.
+          dominoKnownProfiles.set(profileId, { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null })
+          if (dominoVoice?.phase === 'match') scheduleVoiceUiRefresh()
+        }
         return result.ok ? { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null } : null
       },
       sendCommand: (matchId, command, requestId) => {
@@ -9376,8 +9385,27 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       requestState: (matchId) => { if (client.isConnected()) client.requestDominoMatchState(matchId) },
       acknowledgeResult: (matchId) => { if (client.isConnected()) client.acknowledgeDominoResult(matchId) },
       onWalletRefresh: () => refreshAuthSessionInBackground(),
+      // Етап 7В: общуване в мача — общият панел на масите (чат), общият каталог на емотиконите и общата гласова услуга (бутонът и индикаторите „говори“).
+      chat: {
+        setTarget: (matchId) => {
+          const panel = ensureTableChatPanel()
+          if (matchId === null) {
+            if (tableChatOwner === 'domino-match') { tableChatOwner = null; panel.setTarget(null) }
+            return
+          }
+          tableChatOwner = 'domino-match'
+          panel.setTarget({ gameId: 'domino', tableId: matchId })
+        },
+        mount: (host) => ensureTableChatPanel().mountInline(host, 'dark'),
+        resync: () => { if (tableChatOwner === 'domino-match') tableChatPanel?.resync() },
+      },
+      sendEmojiReaction: (matchId, emojiId) => { if (client.isConnected()) client.sendDominoEmojiReaction(matchId, emojiId) },
+      isVoiceTable: () => dominoVoice?.phase === 'match',
+      onControlsReady: () => scheduleVoiceUiRefresh(),
       onClose: (reason) => {
         refreshAuthSessionInBackground()
+        // Етап 7В: екранът на мача е затворен (напуснах/край/затворен): гласът на мача не остава в контекста (напусналият не получава последно състояние; сървърът вече го е махнал от гласовата маса).
+        if (dominoVoice?.phase === 'match') { dominoVoice = null; if (!isVoiceContextSyncQueued) { isVoiceContextSyncQueued = true; queueMicrotask(syncVoiceContext) } }
         // След края/напускането — обратно в лобито на Домино (списъкът се опреснява от сървъра).
         if (reason !== 'closed') lobby.navigateToDominoLobby()
       },
@@ -10670,7 +10698,9 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     // Етап 7: гласовата маса на „Човече“ (само следене — съобщението продължава нататък).
     try { trackLudoVoice(message) } catch { /* гласът никога не прекъсва играта */ }
     // Етап 7А: нова връзка при маса на „Домино“ с глас — гласът се затваря до авторитетния отговор (domino_room_updated), без да се губи намерението.
-    if (message.type === 'connected' && dominoVoice !== null) { dominoVoiceAwaiting = { roomId: dominoVoice.roomId }; dominoVoice = null }
+    if (message.type === 'connected' && dominoVoice !== null) { dominoVoiceAwaiting = dominoVoice.phase === 'waiting' ? { phase: 'waiting', roomId: dominoVoice.roomId } : { phase: 'match', matchId: dominoVoice.matchId }; dominoVoice = null }
+    // Етап 7В: гласът на мача на „Домино“ следва авторитетното domino_match_state (само следене — съобщението продължава към екрана).
+    try { trackDominoMatchVoice(message) } catch { /* гласът никога не прекъсва играта */ }
     // Решението за говорене преди включване (voiceSpeak / voice_speak_access_updated /
     // voice_presence_result) — преди контролера, който поглъща гласовите съобщения.
     if (voiceSpeakPreview.applyServerMessage(message)) scheduleVoiceUiRefresh()
@@ -12742,12 +12772,12 @@ function resolveVoiceContext(): VoiceContext {
   // voiceTableId само на седнал/активен участник: напуснал, премахнат или
   // зрител → без контекст (гласът се затваря). Започнал мач → винаги 'game'
   // (екранът на играта е над всичко; без прекъсване, докато се зарежда).
-  // Етап 7А: „Домино“ — гласът само докато масата е в чакалнята (мач без екран няма); извън отворената чакалня — 'off_table' (като „Изчакай в лоби“).
+  // Етап 7А/7В: „Домино“ — същата гласова маса в чакалнята и в мача (един id, без прекъсване при старта). Чакалня само докато е отворена; в списъка „Чакащи“ — 'off_table'; започнал мач → винаги 'game'.
   if (dominoVoice !== null) {
     return {
       kind: 'table',
       voiceTableId: dominoVoice.voiceTableId,
-      screen: lobby.getCurrentScreen() === 'domino-lobby' && lobby.isDominoOwnRoomOpen() ? 'waiting' : 'off_table',
+      screen: dominoVoice.phase === 'match' ? 'game' : lobby.getCurrentScreen() === 'domino-lobby' && lobby.isDominoOwnRoomOpen() ? 'waiting' : 'off_table',
       selfProfileId,
       seats: dominoVoice.seats.map((seat) => ({ profileId: seat.profileId, isBot: false })),
     }
@@ -12791,7 +12821,8 @@ function resolveVoiceUiSeats(): VoiceUiSeat[] {
       .map((player) => ({ profileId: player.playerId, displayName: player.displayName ?? 'Играч', avatarUrl: player.avatarUrl ?? null, isBot: false, isSelf: player.playerId === selfProfileId }))
   } else if (dominoVoice !== null) {
     // Етап 7А: „Домино“ — седналите в чакалнята участници.
-    seats = dominoVoice.seats.map((seat) => ({ profileId: seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId }))
+    // Етап 7В: имената/аватарите се четат наново от известните профили (мачът може да е отворен след презареждане; непознатите идват от екрана на мача).
+    seats = dominoVoice.seats.map((seat) => { const known = dominoKnownProfiles.get(seat.profileId); return { profileId: seat.profileId, displayName: known?.displayName ?? seat.displayName, avatarUrl: known?.avatarUrl ?? seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId } })
   } else if (ludoVoice !== null) {
     // Етап 7: „Човече“ — седналите (чакалня) / активните (мач) участници.
     seats = ludoVoice.seats.map((seat) => ({ profileId: seat.profileId, displayName: seat.displayName, avatarUrl: seat.avatarUrl, isBot: false, isSelf: seat.profileId === selfProfileId }))
@@ -12838,7 +12869,7 @@ function syncSvaraCommunication(input: { root: HTMLElement; table: SvaraPublicTa
         tableChatOwner = 'svara'
         panel.setTarget({ gameId: 'svara', tableId: table.matchId })
         panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
-      } else if (tableChatOwner !== 'ludo' && tableChatOwner !== 'domino') {
+      } else if (tableChatOwner !== 'ludo' && tableChatOwner !== 'domino' && tableChatOwner !== 'domino-match') {
         tableChatOwner = null
         panel.setTarget(null)
       }
@@ -12865,6 +12896,8 @@ function ensureTableChatPanel(): TableChatPanel {
     unsubscribe: (gameId, tableId) => client.unsubscribeTableChat(gameId, tableId),
     send: (gameId, tableId, body, requestId) => client.sendTableChatMessage(gameId, tableId, body, requestId),
     getSelfProfileId: () => currentAuthSession?.profile.profileId ?? null,
+    // Етап 7В: чатът на мача — значка „непрочетени“ върху бутона в игралното поле.
+    onIncomingMessage: () => { if (tableChatOwner === 'domino-match') dominoMatchScreenRef?.noteIncomingChat() },
   })
   return tableChatPanel
 }
@@ -12885,7 +12918,7 @@ function syncLudoCommunication(input: { root: HTMLElement; room: LudoRoomSnapsho
         tableChatOwner = 'ludo'
         panel.setTarget({ gameId: 'ludo', tableId: room.id })
         panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
-      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'domino') {
+      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'domino' && tableChatOwner !== 'domino-match') {
         tableChatOwner = null
         panel.setTarget(null)
       }
@@ -12916,7 +12949,7 @@ function syncDominoCommunication(input: DominoLobbyCommunicationInput): void {
         tableChatOwner = 'domino'
         panel.setTarget({ gameId: 'domino', tableId: room.id })
         panel.mountInline(input.root.querySelector('[data-table-chat-host="1"]'), input.light ? 'light' : 'dark')
-      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'ludo') {
+      } else if (tableChatOwner !== 'svara' && tableChatOwner !== 'ludo' && tableChatOwner !== 'domino-match') {
         tableChatOwner = null
         panel.setTarget(null)
       }
@@ -12942,20 +12975,68 @@ function rememberDominoProfiles(event: DominoLobbyEvent): void {
 function trackDominoVoice(event: DominoLobbyEvent): void {
   switch (event.kind) {
     case 'list': {
-      // Масата ми я няма в списъка (рестарт/изтичане/затваряне) → без глас и без очакване.
+      // Масата ми я няма в списъка (рестарт/изтичане/затваряне) → без глас и без очакване (само за чакалнята; гласът на започнал мач следва domino_match_state).
       const mine = event.rooms.find((room) => room.viewer.seated)
-      if (mine === undefined) { dominoVoice = null; dominoVoiceAwaiting = null } else if (dominoVoiceAwaiting !== null && dominoVoiceAwaiting.roomId !== mine.id) dominoVoiceAwaiting = null
+      if (mine === undefined) {
+        if (dominoVoice?.phase === 'waiting') dominoVoice = null
+        if (dominoVoiceAwaiting?.phase === 'waiting') dominoVoiceAwaiting = null
+      } else if (dominoVoiceAwaiting?.phase === 'waiting' && dominoVoiceAwaiting.roomId !== mine.id) dominoVoiceAwaiting = null
       return
     }
     case 'room': {
       dominoVoiceAwaiting = null
-      dominoVoice = event.voiceTableId === null ? null : { roomId: event.room.id, voiceTableId: event.voiceTableId, seats: event.room.players.map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl })) }
+      dominoVoice = event.voiceTableId === null ? null : { phase: 'waiting', roomId: event.room.id, voiceTableId: event.voiceTableId, seats: event.room.players.map((player) => ({ profileId: player.profileId, displayName: player.displayName, avatarUrl: player.avatarUrl })) }
       return
     }
-    case 'left':
-      // Напуснах/премахнат съм/изтече/започна мач (мач без екран още няма — гласът се затваря): без глас за тази маса.
-      if (dominoVoice?.roomId === event.roomId) dominoVoice = null
-      if (dominoVoiceAwaiting?.roomId === event.roomId) dominoVoiceAwaiting = null
+    case 'left': {
+      // Мачът започна (reason 'started', с matchId): ТАЗИ гласова маса минава в мача без прекъсване (контекстът става 'game'; първото domino_match_state е авторитетно).
+      // Напуснах/премахнат съм/изтече/затворена е: без глас за тази маса.
+      const toMatch = event.reason === 'started' && event.matchId !== null ? event.matchId : null
+      if (dominoVoice?.phase === 'waiting' && dominoVoice.roomId === event.roomId) {
+        dominoVoice = toMatch === null ? null : { phase: 'match', matchId: toMatch, voiceTableId: dominoVoice.voiceTableId, seats: dominoVoice.seats }
+      }
+      if (dominoVoiceAwaiting?.phase === 'waiting' && dominoVoiceAwaiting.roomId === event.roomId) dominoVoiceAwaiting = toMatch === null ? null : { phase: 'match', matchId: toMatch }
+      return
+    }
+  }
+}
+
+/** Етап 7В: гласовата маса на мача на „Домино“ от авторитетното domino_match_state към този участник (voiceTableId е само към активен участник на мач с глас). Само следене; нищо не се изпраща. */
+function trackDominoMatchVoice(message: { type: string }): void {
+  const m = message as Record<string, unknown>
+  switch (message.type) {
+    case 'domino_match_state': {
+      const matchId = m.matchId
+      if (typeof matchId !== 'string' || matchId === '') return
+      const voiceTableId = m.voiceTableId
+      const finished = (m.view as { phase?: unknown } | undefined)?.phase === 'finished'
+      if (typeof voiceTableId === 'string' && voiceTableId !== '' && !finished) {
+        const players = ((m.view as { players?: Array<{ playerId?: unknown; status?: unknown }> } | undefined)?.players ?? []).filter((player) => player.status === 'active' && typeof player.playerId === 'string')
+        dominoVoice = {
+          phase: 'match',
+          matchId,
+          voiceTableId,
+          seats: players.map((player) => { const profileId = player.playerId as string; const known = dominoKnownProfiles.get(profileId); return { profileId, displayName: known?.displayName ?? 'Играч', avatarUrl: known?.avatarUrl ?? null } }),
+        }
+        dominoVoiceAwaiting = null
+      } else {
+        // Без глас в този мач (или вече без право/край на мача) — гласът се затваря.
+        if (dominoVoice?.phase === 'match' && dominoVoice.matchId === matchId) dominoVoice = null
+        if (dominoVoiceAwaiting?.phase === 'match' && dominoVoiceAwaiting.matchId === matchId) dominoVoiceAwaiting = null
+      }
+      return
+    }
+    case 'domino_match_none':
+      if (dominoVoice?.phase === 'match') dominoVoice = null
+      if (dominoVoiceAwaiting?.phase === 'match') dominoVoiceAwaiting = null
+      return
+    case 'domino_match_error':
+      if (m.code === 'match_not_found' || m.code === 'not_a_participant' || m.code === 'domino_not_available') {
+        if (dominoVoice?.phase === 'match') dominoVoice = null
+        if (dominoVoiceAwaiting?.phase === 'match') dominoVoiceAwaiting = null
+      }
+      return
+    default:
       return
   }
 }

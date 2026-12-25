@@ -103,7 +103,7 @@ const css = `
 .dmx-me-row .dmx-name { max-width:${p(300)}; }
 
 /* ── Масата с веригата ── */
-.dmx-chain { position:absolute; top:0; bottom:max(${p(56)},24px); left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
+.dmx-chain { position:absolute; top:0; bottom:max(${p(80)},28px); left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
 .dmx-chain .dt { position:absolute; }
 .dmx-note { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); padding:${p(10)} ${p(28)}; border-radius:999px; background:rgba(8,16,78,.72); border:${p(3)} solid rgba(137,170,255,.35); font-size:${p(34)}; font-weight:700; color:#d6e3ff; white-space:nowrap; pointer-events:none; }
 .dmx-end { position:absolute; z-index:6; display:flex; align-items:center; justify-content:center; border-radius:50%; border:3px solid ${GREEN}; background:rgba(61,255,107,.2); box-shadow:0 0 18px ${GREEN}, inset 0 0 12px rgba(61,255,107,.55); color:#fff; font-weight:900; padding:0; animation:dmx-pulse 1s ease-in-out infinite; }
@@ -162,7 +162,43 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-menu-sheet button { display:block; width:100%; text-align:left; padding:${p(22)} ${p(28)}; border:0; background:transparent; font-size:${p(38)}; font-weight:700; border-radius:${p(16)}; }
 .dmx-menu-sheet button:hover { background:rgba(120,150,255,.2); }
 
+/* ── Общуване (Етап 7В): бутоните от макета (чат, емотикони) + гласовият бутон на общата гласова услуга; чатът и емотиконите са върху постоянен слой, който не се прерисува със състоянието ── */
+.dmx-layer { position:absolute; inset:0; z-index:30; pointer-events:none; }
+.dmx-layer[data-dm-layer-hidden="1"] { display:none; }
+.dmx-ctl-col { position:absolute; right:${p(28)}; bottom:var(--dm-ctl-bottom,${p(300)}); display:flex; flex-direction:column; align-items:center; gap:${p(16)}; pointer-events:auto; }
+.dmx-ctl { position:relative; flex:0 0 auto; width:max(${p(92)},42px); height:max(${p(92)},42px); border-radius:50%; border:${p(4)} solid rgba(137,170,255,.85); background:radial-gradient(circle at 35% 28%,#4a6cf0 0%,#2037b4 62%,#16248a 100%); box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.35); display:flex; align-items:center; justify-content:center; padding:0; color:#fff; }
+.dmx-ctl svg { width:${p(48)}; height:${p(48)}; min-width:22px; min-height:22px; }
+.dmx-ctl--busy { opacity:.55; }
+.dmx-ctl[aria-expanded="true"] { border-color:${GOLD}; }
+.dmx-unread { position:absolute; top:${p(-6)}; right:${p(-6)}; min-width:max(${p(38)},18px); height:max(${p(38)},18px); padding:0 ${p(8)}; border-radius:999px; background:#ff5a5a; border:${p(3)} solid #fff; color:#fff; font-size:max(${p(24)},11px); font-weight:800; line-height:1; display:flex; align-items:center; justify-content:center; }
+.dmx-unread[hidden] { display:none; }
+/* Гласовият бутон (общата гласова услуга) стои до бутоните „Чат“ и „Емотикони“: в портрет — вляво от „Емотикони“ (в свободното място до таймера), в хоризонтален изглед — първи в реда; празен (мач без глас) — скрит. */
+.dmx-voice-slot { position:absolute; right:calc(100% + ${p(16)}); bottom:0; }
+.dmx-voice-slot:empty { display:none; }
+.dmx[data-dm-layout="landscape"] .dmx-voice-slot { position:relative; right:auto; bottom:auto; }
+.dmx-voice-slot .pvg.pvg--anchored { position:relative; width:100%; height:100%; margin:0; border:0; background:transparent; box-shadow:none; border-radius:50%; }
+.dmx-voice-slot .pvg.pvg--anchored svg { width:52%; height:52%; }
+.dmx-av { position:relative; display:flex; flex:0 0 auto; }
+.dmx-sheet-backdrop { position:absolute; inset:0; display:flex; align-items:flex-start; justify-content:center; padding:max(${p(180)},56px) ${p(20)} ${p(20)}; background:rgba(4,9,50,.45); pointer-events:auto; }
+.dmx-sheet-backdrop[hidden] { display:none; }
+.dmx-sheet { width:min(100%,430px); max-height:100%; display:flex; flex-direction:column; border-radius:${p(30)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,#1a2e96 0%,#0a1460 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); overflow:hidden; }
+.dmx-sheet-head { display:flex; align-items:center; justify-content:space-between; padding:${p(14)} ${p(28)}; font-size:max(${p(40)},15px); font-weight:800; }
+.dmx-sheet-close { width:max(${p(64)},32px); height:max(${p(64)},32px); border-radius:50%; border:${p(3)} solid rgba(137,170,255,.8); background:rgba(8,16,78,.9); color:#fff; font-size:max(${p(40)},16px); line-height:1; padding:0; display:flex; align-items:center; justify-content:center; }
+.dmx-sheet .tcp--inline { height:min(300px,46vh); border-radius:0; border:0; }
+.dmx-sheet .tcp-head { display:none; }
+.dmx-sheet .tcp { grid-template-rows:minmax(0,1fr) auto auto; }
+.dmx-emoji-picker { position:absolute; display:grid; gap:4px; padding:10px; border-radius:16px; background:rgba(14,22,96,.97); border:2px solid rgba(137,170,255,.7); box-shadow:0 8px 28px rgba(0,0,40,.6); pointer-events:auto; max-height:min(60vh,340px); overflow-y:auto; z-index:2; }
+.dmx-emoji-picker[hidden] { display:none; }
+.dmx-emoji-pick { width:46px; height:46px; border:0; border-radius:10px; background:transparent; padding:2px; display:flex; align-items:center; justify-content:center; }
+.dmx-emoji-pick:hover { background:rgba(255,255,255,.16); }
+.dmx-emoji-pick img { width:100%; height:100%; object-fit:contain; pointer-events:none; }
+.dmx-bubble { position:absolute; z-index:3; border-radius:50%; background:rgba(255,255,255,.96); box-shadow:0 4px 16px rgba(0,0,0,.28); display:flex; align-items:center; justify-content:center; pointer-events:none; animation:dmx-emoji-fade 4000ms linear both; }
+.dmx-bubble img { width:94%; height:94%; object-fit:contain; }
+@keyframes dmx-emoji-fade { 0% { opacity:0; transform:scale(.7); } 6% { opacity:1; transform:scale(1); } 90% { opacity:1; } 100% { opacity:0; } }
+
 /* ── Хоризонтален (десктоп) изглед: същата структура, по-малка височина на редовете ── */
+/* Десктоп: бутоните са в горната лента, вляво от „Меню“ (долу вдясно ръката и страничните панели заемат мястото на широк и на малък екран) */
+.dmx[data-dm-layout="landscape"] .dmx-ctl-col { flex-direction:row; right:calc(var(--k)*136px); bottom:auto; top:${p(20)}; gap:${p(16)}; }
 .dmx[data-dm-layout="landscape"] .dmx-bottom { padding-bottom:${p(34)}; }
 .dmx[data-dm-layout="landscape"] .dmx-chain { bottom:max(${p(72)},40px); }
 .dmx[data-dm-layout="landscape"] .dmx-seat--left .dtb, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dtb { margin-bottom:${p(-22)}; }

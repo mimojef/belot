@@ -5,7 +5,7 @@
 // Сървърът е авторитетен: екранът НЕ решава правила и не променя състоянието — показва последния изглед и праща команди (`submit_domino_command`) с идентичността на хода. Нищо не се пише в
 // локално състояние преди отговора на сървъра (никакъв оптимистичен ход). Неясен изход (`pending`) не се повтаря автоматично — чака се окончателният резултат/новото състояние.
 
-import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCommandResultMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
+import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
 import { readDominoBoardView, type DominoBoardMove, type DominoBoardView } from './dominoBoardTypes'
 import {
   buildDominoDrawCommand,
@@ -22,11 +22,23 @@ import {
   type DominoTimerView,
 } from './dominoBoardModel'
 import { chooseDominoLayout, dominoTileValues, type DominoChainLayout, type DominoFit } from './dominoChainLayout'
+import { ANIMATED_EMOJI_COUNT, getAnimatedEmojiPreviewUrl, getAnimatedEmojiUrl, isValidAnimatedEmojiId } from '../../../animatedEmoji/animatedEmojiAssets'
+import { ensureVoiceSpeakingStyles, renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
 import { DOMINO_BOARD_BACKGROUNDS, ensureDominoBoardStyles } from './dominoBoardStyles'
 import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
+
+/** Текстовият чат на мача (Етап 7В): общият панел на масите (gameId „domino“, tableId = matchId); панелът е един и се вгражда в постоянния слой на екрана. */
+export type DominoMatchChatPort = {
+  /** Масата на чата (matchId) или null (без чат: приключил/напуснал/затворен). */
+  setTarget: (matchId: string | null) => void
+  /** Вгражда (премества) панела в посочения възел. */
+  mount: (host: HTMLElement) => void
+  /** Нова/възстановена връзка: историята се зарежда наново. */
+  resync: () => void
+}
 
 export type DominoMatchScreenDeps = {
   localProfileId: string
@@ -41,6 +53,14 @@ export type DominoMatchScreenDeps = {
   acknowledgeResult: (matchId: string) => void
   onClose: (reason: DominoMatchCloseReason, matchId: string) => void
   onWalletRefresh?: () => void
+  /** Етап 7В: текстовият чат на мача. Липсва → бутонът „Чат“ не се показва. */
+  chat?: DominoMatchChatPort
+  /** Етап 7В: емотикон към масата (мимолетно събитие, без отговор). Липсва → бутонът „Емотикони“ не се показва. */
+  sendEmojiReaction?: (matchId: string, emojiId: string) => void
+  /** Етап 7В: мачът е на гласова маса (общата гласова услуга) — до аватарите се рисуват индикаторите „говори“. */
+  isVoiceTable?: () => boolean
+  /** Етап 7В: постоянният слой с контролите е създаден — гласовият бутон се вгражда в него (общият гласов интерфейс). */
+  onControlsReady?: () => void
   /** Мястото на монтиране (по подразбиране document.body). */
   host?: HTMLElement
 }
@@ -53,6 +73,11 @@ const BACK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-widt
 const MENU_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>'
 /** Иконка до „Домино“ — истинска домино плочка (6:4), нарисувана със същия програмен рисунък като плочките на масата. */
 const TITLE_TILE_HTML = `<span class="dmx-title-tile" aria-hidden="true">${renderDominoTileHtml({ first: 6, second: 4, orient: 'v', attrs: 'data-dm-title-tile="1"' })}</span>`
+const CHAT_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" fill="#fff"/><circle cx="8.2" cy="10.5" r="1.3" fill="#1b2a9a"/><circle cx="12" cy="10.5" r="1.3" fill="#1b2a9a"/><circle cx="15.8" cy="10.5" r="1.3" fill="#1b2a9a"/></svg>'
+const SMILE_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="#fff"/><circle cx="8.8" cy="10" r="1.3" fill="#1b2a9a"/><circle cx="15.2" cy="10" r="1.3" fill="#1b2a9a"/><path d="M7.8 14c.9 1.9 2.3 2.9 4.2 2.9s3.3-1 4.2-2.9" fill="none" stroke="#1b2a9a" stroke-width="1.8" stroke-linecap="round"/></svg>'
+/** Колко време се вижда емотиконът до аватара (като в Белот и „Човече“) и минимален интервал между две изпращания от този екран (сървърът има същото ограничение). */
+const EMOJI_BUBBLE_MS = 4000
+const EMOJI_SEND_COOLDOWN_MS = 800
 const LAUREL_SVG = '<svg class="dmx-laurel" viewBox="0 0 24 40" aria-hidden="true"><path d="M20 38C8 32 3 20 5 4 M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="currentColor"/></svg>'
 
 /** На десктоп заглавието, аватарите, скоринг таблото и таймерът са с 20 % по-малки от макета. */
@@ -95,6 +120,15 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   const dismissed = new Set<string>()
   let leaveRequested = false
   let standaloneResult: { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining' } | null = null
+  // Общуване (Етап 7В): постоянен слой (не се прерисува със състоянието — въведеният текст, отвореният чат/гласов панел и емотиконите се запазват).
+  let layer: HTMLElement | null = null
+  let chatOpen = false
+  let emojiOpen = false
+  let unreadChat = 0
+  let chatTargetId: string | null = null
+  let emojiBusyUntil = 0
+  let avatarPx = 100
+  const bubbles = new Map<string, { element: HTMLElement; timer: ReturnType<typeof setTimeout>; playerId: string }>()
 
   // ── Профили (имена и аватари) ──
   function profileOf(playerId: string): DominoProfileInfo {
@@ -139,7 +173,11 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const info = profileOf(playerId)
     const initial = esc((info.displayName.trim().charAt(0) || '?').toUpperCase())
     const style = info.avatarUrl !== null ? ` style="background-image:url('${esc(info.avatarUrl)}')"` : ''
-    return `<div class="dmx-avatar ${extraClasses}"${style} data-dm-avatar="${esc(playerId)}">${info.avatarUrl !== null ? '' : initial}</div>`
+    const avatar = `<div class="dmx-avatar ${extraClasses}"${style} data-dm-avatar="${esc(playerId)}">${info.avatarUrl !== null ? '' : initial}</div>`
+    // Гласова маса: малкото зелено микрофонче до аватара е на общата гласова услуга (скрито, докато участникът не говори).
+    if (deps.isVoiceTable?.() !== true) return avatar
+    ensureVoiceSpeakingStyles()
+    return `<span class="dmx-av">${avatar}${renderVoiceSpeakingSlot(playerId, { sizePx: Math.max(14, Math.round(avatarPx * 0.34)), insetPx: 0, corner: 'top-right', zIndex: 5, force: true })}</span>`
   }
 
   function timerChipHtml(playerId: string, timer: DominoTimerView, mine: boolean): string {
@@ -196,8 +234,9 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function render(): void {
     if (closed || root === null) return
     const v = view
-    if (v === null) { root.innerHTML = standaloneResult === null ? '' : standaloneResultHtml(standaloneResult); wire(); return }
+    if (v === null) { setStageHtml(standaloneResult === null ? '' : standaloneResultHtml(standaloneResult)); syncControls(null); wire(); return }
     const m = metrics()
+    avatarPx = 122 * m.k * m.d
     root.style.setProperty('--k', String(m.k))
     root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
@@ -232,7 +271,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const sideL = bySlot('left') ? `${(150 + 40) * m.k}px` : `${30 * m.k}px`
     const sideR = bySlot('right') ? `${(150 + 40) * m.k}px` : `${30 * m.k}px`
 
-    root.innerHTML = `
+    setStageHtml(`
       <header class="dmx-head">
         <button type="button" class="dmx-round dmx-back" data-dm-back aria-label="Назад">${BACK_SVG}</button>
         <div class="dmx-brand"><div class="dmx-brand-row"><span class="dmx-brand-crown">${CROWN_SVG}</span><img class="dmx-logo" src="/assets/lobby-mobile/logo-pika-text.webp" alt="Pika.bg"></div><div class="dmx-title" data-dm-title><span class="dmx-title-laurel">${LAUREL_SVG}</span>${TITLE_TILE_HTML}<span>Домино</span><span class="dmx-title-laurel dmx-title-laurel--r">${LAUREL_SVG}</span></div></div>
@@ -245,13 +284,194 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       </div>
       <div class="dmx-bottom" data-dm-bottom>${meRow}${handHtml(v, canAct, moveTiles, hu, fresh)}<div class="dmx-hand-rail"></div></div>
       ${overlaysHtml(v, turn, selfStatus, timer)}
-      ${toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : ''}`
+      ${toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : ''}`)
     // Мащабът на плочките в ръката е в px; веригата се подрежда след като мястото е измерено.
     renderChain(v, turn.isMyTurn && !replaced && v.phase === 'round-active', turn.moves)
+    syncControls(m)
     fitSideSeats(m.k)
+    positionBubbles()
     wire()
     updateTimers()
     previousView = v
+  }
+
+  // ── Общуване: чат, емотикони, глас (Етап 7В) ──
+  /** Съдържанието на екрана се подменя БЕЗ да се докосва постоянният слой (иначе въведеният текст, фокусът и отвореният панел се губят при всяко ново състояние). */
+  function setStageHtml(html: string): void {
+    if (root === null) return
+    const template = document.createElement('template')
+    template.innerHTML = html
+    for (const child of Array.from(root.children)) if (child !== layer) child.remove()
+    root.insertBefore(template.content, layer)
+  }
+
+  function buildLayer(): HTMLElement {
+    const element = document.createElement('div')
+    element.className = 'dmx-layer'
+    element.setAttribute('data-dm-layer', '1')
+    const chatButton = deps.chat === undefined ? '' : `<button type="button" class="dmx-ctl" data-dm-chat-button aria-label="Чат" aria-expanded="false">${CHAT_SVG}<span class="dmx-unread" data-dm-unread hidden></span></button>`
+    const emojiButton = deps.sendEmojiReaction === undefined ? '' : `<button type="button" class="dmx-ctl" data-dm-emoji-button aria-label="Емотикони" aria-expanded="false">${SMILE_SVG}</button>`
+    // Мястото на гласовия бутон — до „Чат“ и „Емотикони“ (общият voiceMobileUi го вгражда само при маса с глас; празно → скрито).
+    element.innerHTML = `<div class="dmx-ctl-col" data-dm-controls><span class="dmx-ctl dmx-voice-slot" data-dm-voice-slot data-voice-game-anchor="1"></span>${chatButton}${emojiButton}</div><div class="dmx-sheet-backdrop" data-dm-chat-sheet hidden><div class="dmx-sheet" role="dialog" aria-label="Чат на масата"><div class="dmx-sheet-head"><span>Чат на масата</span><button type="button" class="dmx-sheet-close" data-dm-chat-close aria-label="Затвори чата">×</button></div><div data-dm-chat-host></div></div></div><div class="dmx-emoji-picker" data-dm-emoji-picker hidden></div><div data-dm-bubbles></div>`
+    element.querySelector('[data-dm-chat-button]')?.addEventListener('click', () => { if (chatOpen) closeChat(); else openChat() })
+    element.querySelector('[data-dm-emoji-button]')?.addEventListener('click', () => { if (emojiOpen) closeEmoji(); else openEmoji() })
+    element.querySelector('[data-dm-chat-close]')?.addEventListener('click', () => closeChat())
+    const sheet = element.querySelector<HTMLElement>('[data-dm-chat-sheet]')
+    sheet?.addEventListener('click', (event) => { if (event.target === sheet) closeChat() })
+    element.querySelector('[data-dm-emoji-picker]')?.addEventListener('click', (event) => {
+      const pick = (event.target as Element | null)?.closest<HTMLElement>('[data-dm-emoji-pick]')
+      if (pick !== null && pick !== undefined) pickEmoji(pick.dataset.dmEmojiPick ?? '')
+    })
+    return element
+  }
+
+  function updateControlState(): void {
+    if (layer === null) return
+    const chatButton = layer.querySelector<HTMLElement>('[data-dm-chat-button]')
+    chatButton?.setAttribute('aria-expanded', chatOpen ? 'true' : 'false')
+    const badge = layer.querySelector<HTMLElement>('[data-dm-unread]')
+    if (badge !== null) {
+      const text = unreadChat > 99 ? '99+' : String(unreadChat)
+      badge.hidden = unreadChat === 0 || chatOpen
+      if (badge.textContent !== text) badge.textContent = text
+    }
+    const emojiButton = layer.querySelector<HTMLElement>('[data-dm-emoji-button]')
+    emojiButton?.setAttribute('aria-expanded', emojiOpen ? 'true' : 'false')
+    emojiButton?.classList.toggle('dmx-ctl--busy', emojiBusyUntil > Date.now())
+  }
+
+  function openChat(): void {
+    if (layer === null || deps.chat === undefined || chatTargetId === null) return
+    closeEmoji()
+    chatOpen = true
+    unreadChat = 0
+    const sheet = layer.querySelector<HTMLElement>('[data-dm-chat-sheet]')
+    const host = layer.querySelector<HTMLElement>('[data-dm-chat-host]')
+    if (sheet !== null) sheet.hidden = false
+    if (host !== null) { try { deps.chat.mount(host) } catch { /* чатът никога не прекъсва играта */ } }
+    updateControlState()
+  }
+  function closeChat(): void {
+    chatOpen = false
+    layer?.querySelector<HTMLElement>('[data-dm-chat-sheet]')?.setAttribute('hidden', '')
+    updateControlState()
+  }
+
+  function openEmoji(): void {
+    if (layer === null || deps.sendEmojiReaction === undefined || matchId === null) return
+    closeChat()
+    const picker = layer.querySelector<HTMLElement>('[data-dm-emoji-picker]')
+    const button = layer.querySelector<HTMLElement>('[data-dm-emoji-button]')
+    if (picker === null || button === null || root === null) return
+    const landscape = root.dataset.dmLayout === 'landscape'
+    const columns = landscape ? 6 : 4
+    let html = ''
+    for (let index = 1; index <= ANIMATED_EMOJI_COUNT; index += 1) {
+      const id = String(index).padStart(2, '0')
+      html += `<button type="button" class="dmx-emoji-pick" data-dm-emoji-pick="${id}" aria-label="Емотикон ${id}"><img src="${getAnimatedEmojiPreviewUrl(id)}" alt="" loading="lazy"></button>`
+    }
+    picker.style.gridTemplateColumns = `repeat(${columns}, 46px)`
+    picker.innerHTML = html
+    picker.hidden = false
+    emojiOpen = true
+    const rootRect = root.getBoundingClientRect()
+    const rect = button.getBoundingClientRect()
+    const width = picker.offsetWidth
+    const height = picker.offsetHeight
+    const left = Math.max(8, Math.min(rect.right - rootRect.left - width, rootRect.width - width - 8))
+    let top = rect.top - rootRect.top - height - 10
+    if (top < 8) top = Math.min(rootRect.height - height - 8, rect.bottom - rootRect.top + 10)
+    picker.style.left = `${Math.round(left)}px`
+    picker.style.top = `${Math.round(Math.max(8, top))}px`
+    updateControlState()
+  }
+  function closeEmoji(): void {
+    emojiOpen = false
+    const picker = layer?.querySelector<HTMLElement>('[data-dm-emoji-picker]')
+    if (picker !== null && picker !== undefined && !picker.hidden) picker.hidden = true
+    updateControlState()
+  }
+  function pickEmoji(emojiId: string): void {
+    if (!isValidAnimatedEmojiId(emojiId) || matchId === null || deps.sendEmojiReaction === undefined) return
+    if (emojiBusyUntil > Date.now()) return
+    emojiBusyUntil = Date.now() + EMOJI_SEND_COOLDOWN_MS
+    closeEmoji()
+    try { deps.sendEmojiReaction(matchId, emojiId) } catch { /* емотиконът никога не прекъсва играта */ }
+    setTimeout(() => { if (!closed) updateControlState() }, EMOJI_SEND_COOLDOWN_MS + 20)
+    updateControlState()
+  }
+
+  /** Анимираният емотикон на играч (идва и към подателя — собствената анимация се показва след ехото на сървъра). Нов емотикон на същия играч заменя стария. */
+  function showEmojiBubble(playerId: string, emojiId: string): void {
+    if (root === null || layer === null || !isValidAnimatedEmojiId(emojiId)) return
+    const holder = layer.querySelector<HTMLElement>('[data-dm-bubbles]')
+    if (holder === null) return
+    const previous = bubbles.get(playerId)
+    if (previous !== undefined) { clearTimeout(previous.timer); previous.element.remove() }
+    const element = document.createElement('div')
+    element.className = 'dmx-bubble'
+    element.setAttribute('data-dm-emoji-bubble', playerId)
+    element.setAttribute('data-dm-emoji-id', emojiId)
+    element.innerHTML = `<img src="${getAnimatedEmojiUrl(emojiId)}" alt="">`
+    holder.appendChild(element)
+    const timer = setTimeout(() => { element.remove(); if (bubbles.get(playerId)?.element === element) bubbles.delete(playerId) }, EMOJI_BUBBLE_MS)
+    bubbles.set(playerId, { element, timer, playerId })
+    positionBubbles()
+  }
+  /** Балончето стои до аватара на подателя (по мястото му); местата се прерисуват със състоянието — позицията се опреснява след всяко рисуване. */
+  function positionBubbles(): void {
+    if (root === null || bubbles.size === 0) return
+    const rootRect = root.getBoundingClientRect()
+    for (const entry of bubbles.values()) {
+      const avatar = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-avatar]')).find((element) => element.dataset.dmAvatar === entry.playerId)
+      if (avatar === undefined) { entry.element.style.display = 'none'; continue }
+      entry.element.style.display = ''
+      const rect = avatar.getBoundingClientRect()
+      const size = Math.max(44, Math.round(rect.width * 0.95))
+      const slot = avatar.closest<HTMLElement>('[data-dm-seat]')?.dataset.dmSeat ?? 'bottom'
+      const gap = 6
+      let left: number
+      let top: number
+      if (slot === 'left') { left = rect.right + gap; top = rect.top + (rect.height - size) / 2 }
+      else if (slot === 'right') { left = rect.left - gap - size; top = rect.top + (rect.height - size) / 2 }
+      else if (slot === 'top') { left = rect.left + (rect.width - size) / 2; top = rect.bottom + gap }
+      else { left = rect.left + (rect.width - size) / 2; top = rect.top - gap - size }
+      left = Math.max(4, Math.min(left - rootRect.left, rootRect.width - size - 4))
+      top = Math.max(4, Math.min(top - rootRect.top, rootRect.height - size - 4))
+      Object.assign(entry.element.style, { width: `${size}px`, height: `${size}px`, left: `${Math.round(left)}px`, top: `${Math.round(top)}px` })
+    }
+  }
+  function clearBubbles(): void {
+    for (const entry of bubbles.values()) { clearTimeout(entry.timer); entry.element.remove() }
+    bubbles.clear()
+  }
+
+  /** Чатът на мача има маса (matchId) само докато участникът е активен в неприключил мач и играе сам (при поет от бот ход контролите са скрити; с „Върни се“ абонаментът се възстановява — сървърът решава същото). */
+  function syncChatTarget(): void {
+    if (deps.chat === undefined) return
+    const status = view === null ? null : computeDominoSelfStatus(view, deps.localProfileId)
+    const want = view !== null && matchId !== null && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true ? matchId : null
+    if (want === chatTargetId) return
+    chatTargetId = want
+    try { deps.chat.setTarget(want) } catch { /* чатът никога не прекъсва играта */ }
+    if (want === null) { closeChat(); unreadChat = 0; updateControlState() }
+  }
+
+  /** Видимост и място на контролите: само за активен участник на неприключил мач; в портрет колоната е над собствения ред (над ръката), в хоризонтален изглед — долу вдясно. */
+  function syncControls(m: ReturnType<typeof metrics> | null): void {
+    if (layer === null || root === null) return
+    const status = view === null ? null : computeDominoSelfStatus(view, deps.localProfileId)
+    const visible = m !== null && view !== null && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true
+    layer.setAttribute('data-dm-layer-hidden', visible ? '0' : '1')
+    syncChatTarget()
+    if (!visible) { if (chatOpen) closeChat(); if (emojiOpen) closeEmoji(); return }
+    if (m !== null && !m.landscape) {
+      const me = root.querySelector<HTMLElement>('[data-dm-me]')
+      if (me !== null) layer.style.setProperty('--dm-ctl-bottom', `${Math.max(0, Math.round(root.getBoundingClientRect().bottom - me.getBoundingClientRect().bottom))}px`)
+    } else {
+      layer.style.removeProperty('--dm-ctl-bottom')
+    }
+    updateControlState()
   }
 
   /**
@@ -265,14 +485,15 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (seats.length === 0) return
     for (const seat of seats) seat.style.transform = ''
     const rootRect = root.getBoundingClientRect()
-    const bottomItems = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-me], [data-dm-hand]')).map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0 && rect.height > 0)
+    const bottomItems = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-me], [data-dm-hand], [data-dm-controls]')).map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0 && rect.height > 0)
     const clearance = Math.max(6, 8 * k)
     for (const seat of seats) {
       const rect = seat.getBoundingClientRect()
       if (rect.height < 1) continue
       let limit = rootRect.bottom - clearance
       for (const item of bottomItems) {
-        if (item.left < rect.right + clearance && item.right > rect.left - clearance) limit = Math.min(limit, item.top - clearance)
+        // Само елементи, които започват под началото на панела (горната лента с бутоните е над него и не го ограничава).
+        if (item.top > rect.top && item.left < rect.right + clearance && item.right > rect.left - clearance) limit = Math.min(limit, item.top - clearance)
       }
       const scale = Math.max(0.4, Math.min(1, (limit - rect.top) / rect.height))
       if (scale < 0.999) seat.style.transform = `scale(${scale.toFixed(3)})`
@@ -537,6 +758,16 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.setAttribute('role', 'application')
     root.setAttribute('aria-label', 'Домино')
     host.appendChild(root)
+    layer = buildLayer()
+    root.appendChild(layer)
+    // Отвореният избор на емотикон се затваря при натискане другаде.
+    root.addEventListener('pointerdown', (event) => {
+      if (!emojiOpen) return
+      const target = event.target as Element | null
+      if (target !== null && target.closest('[data-dm-emoji-picker], [data-dm-emoji-button]') !== null) return
+      closeEmoji()
+    })
+    try { deps.onControlsReady?.() } catch { /* гласът никога не прекъсва играта */ }
     ticker = setInterval(updateTimers, 250)
     window.addEventListener('resize', onResize)
     if (typeof ResizeObserver !== 'undefined') { resizeObserver = new ResizeObserver(() => onResize()); resizeObserver.observe(root) }
@@ -554,8 +785,14 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     resizeObserver?.disconnect()
     resizeObserver = null
     removeGuard()
+    clearBubbles()
+    if (chatTargetId !== null) { chatTargetId = null; try { deps.chat?.setTarget(null) } catch { /* без значение */ } }
+    chatOpen = false
+    emojiOpen = false
+    unreadChat = 0
     root?.remove()
     root = null
+    layer = null
     view = null
     previousView = null
   }
@@ -603,6 +840,19 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       }
       if (next.phase === 'finished') deps.onWalletRefresh?.()
       render()
+      // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
+      if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
+    },
+    /** Емотикон на играч към масата (domino_emoji_reaction). Само за отворения мач. */
+    applyEmojiReaction(message: DominoEmojiReactionMessage): void {
+      if (root === null || closed || matchId === null || message.matchId !== matchId) return
+      showEmojiBubble(message.playerId, message.emojiId)
+    },
+    /** Ново входящо съобщение в чата на мача от друг участник (за броя непрочетени върху бутона). */
+    noteIncomingChat(): void {
+      if (layer === null || chatTargetId === null || chatOpen) return
+      unreadChat = Math.min(100, unreadChat + 1)
+      updateControlState()
     },
     applyActiveMatch(message: DominoActiveMatchMessage): void {
       if (message.phase === 'finished') return

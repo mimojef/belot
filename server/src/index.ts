@@ -1283,6 +1283,8 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'send_phrase_reaction':
     case 'send_ludo_emoji_reaction':
     case 'send_ludo_phrase_reaction':
+    // Домино (Етап 7В): мимолетен емотикон; каналът отговаря (отпада) при спиране сам.
+    case 'send_domino_emoji_reaction':
     case 'subscribe_ad_campaign_management':
     case 'unsubscribe_ad_campaign_management':
     case 'request_pending_ad_campaigns':
@@ -7532,11 +7534,12 @@ const ludoGameTableAdapter: GameTableAdapter = {
   chatDelivery: 'table',
   findMembership: (connectionId) => ludoComm.findChatMembership(connectionId),
 }
-// Домино (Етап 5В): членство само в чакащата маса (затворена връзка/без достъп → няма членство → чатът се отказва); разпращане с общите table_chat_*.
+// Домино (Етап 5В): членство в чакащата маса (затворена връзка/без достъп → няма членство → чатът се отказва); разпращане с общите table_chat_*.
+// Етап 7В: след старта чатът продължава в самия мач (tableId = matchId; само активен участник на неприключил мач през живата си връзка) — същата услуга, същият мют, същият лимит за честота.
 const dominoGameTableAdapter: GameTableAdapter = {
   gameId: 'domino',
   chatDelivery: 'table',
-  findMembership: (connectionId) => dominoLobby.findChatMembership(connectionId),
+  findMembership: (connectionId) => dominoLobby.findChatMembership(connectionId) ?? dominoMatchChannel.findChatMembership(connectionId),
 }
 const gameTableRegistry = createGameTableRegistry([belotGameTableAdapter, svaraGameTableAdapter, ludoGameTableAdapter, dominoGameTableAdapter])
 const tableChat = createTableChatService({
@@ -8788,6 +8791,10 @@ const dominoMatchChannel = createDominoMatchChannel({
   getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
   send: (connectionId, message) => safeSendToConnection(connectionId, message),
   module: dominoMatchModule,
+  // Етап 7В: гласът (същата гласова маса като в чакалнята), името за чата на мача и краят на историята на чата при приключване на мача.
+  communication: dominoComm,
+  getDisplayName: (profileId) => playerProgressStore.getPublicProfile(profileId)?.displayName ?? null,
+  onMatchEnded: (matchId) => tableChat.clearTable('domino', matchId),
   nowMs: () => Date.now(),
   onError: (error) => console.error('[domino-channel] failed', error instanceof Error ? error.message : String(error)),
 })

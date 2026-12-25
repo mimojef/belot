@@ -127,6 +127,8 @@ export class Ports {
 }
 
 export type StartWorldOptions = {
+  /** Етап 7В: каналът на мача получава и общуването (гласът на мача, името за чата на мача, край на историята на чата) — като в index.ts. */
+  social?: boolean
   voice?: boolean
   seed?: number
   /** Тестови финансов ефект на старта и на края (запис в `test_ledger` в САМАТА транзакция). */
@@ -154,6 +156,8 @@ export type Proc = {
   refusals: DominoFinanceDiagnostic[]
   /** Всички претенции за старт, подадени към модула (за повторени известия). */
   claims: DominoStartClaim[]
+  /** Етап 7В: мачовете, чийто чат е приключил (`onMatchEnded`). */
+  chatEnded: string[]
   unsettled: Array<{ outboxId: number; codes: readonly string[] }>
   conns: Map<string, { profileId: string; status: string }>
   state: { open: boolean }
@@ -337,11 +341,12 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
       send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
       module,
+      ...(options.social === true ? { communication: comm, getDisplayName: (profileId: string) => `Player ${profileId}`, onMatchEnded: (matchId: string) => { proc.chatEnded.push(matchId) } } : {}),
       nowMs: () => clock.value,
       isFeatureEnabled: () => !ports.flagOff,
       onError,
     })
-    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, refusals: [], claims: [], unsettled: [], conns, state, stopped: false }
+    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, refusals: [], claims: [], unsettled: [], chatEnded: [], conns, state, stopped: false }
   }
 
   let proc = startProcess()
