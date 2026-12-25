@@ -504,7 +504,10 @@
     "backup:db:prod": "node dist-scripts/scripts/backupDatabase.js",
     "verify:db:prod": "node dist-scripts/scripts/checkDbBackupVerify.js",
     "build:scripts": "tsc -p tsconfig.scripts.json",
-    "make-admin": "tsx scripts/make-admin.ts"
+    "make-admin": "tsx scripts/make-admin.ts",
+    "check:domino-start-stage5d": "tsx scripts/checkDominoStartStage5D.ts",
+    "check:domino-start-voice-stage5d": "tsx scripts/checkTableStartVoiceStage5D.ts",
+    "check:domino-start-real-stage5d": "tsx scripts/checkTableStartRealStage5D.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

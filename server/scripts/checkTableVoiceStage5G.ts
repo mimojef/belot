@@ -177,7 +177,7 @@ await check('[V2] „VIP ограничения за общуване“ × ро
   delete w.env.VOICE_CHAT_ENABLED
   run('emergency stop lifted · VIP', vipUser, true, null)
   // Нищо не е останало заето след всички опити.
-  eq([w.activeDominoTables(), w.lobby.store.stats().rooms, w.comm.stats()], [0, 0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 }])
+  eq([w.activeDominoTables(), w.lobby.store.stats().rooms, w.comm.stats()], [0, 0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 }])
   ok(expectations.length >= 20, `the matrix ran ${expectations.length} combinations`)
   eq(w.errors, [])
   w.dispose()
@@ -344,7 +344,7 @@ await check('[V5] освобождаване ТОЧНО веднъж: напус
   const refusedRow = (s.db.raw.prepare(`SELECT voice_table_id AS id, status, release_reason AS reason FROM voice_tables WHERE game_id = 'domino' ORDER BY created_at DESC, rowid DESC LIMIT 1`).get() as { id: string; status: string; reason: string })
   eq([refusedRow.status, refusedRow.reason, w.counts.abort.get(refusedRow.id)], ['released', 'reservation_aborted', 1])
   onceEach(refusedRow.id)
-  eq([w.activeDominoTables(), w.lobby.store.stats().rooms, w.comm.stats()], [0, 0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 }], 'no leaked slot or tracked table')
+  eq([w.activeDominoTables(), w.lobby.store.stats().rooms, w.comm.stats()], [0, 0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 }], 'no leaked slot or tracked table')
 
   // ж) Изключен режим на гласа: общата услуга освобождава масите; краят на масата после е безопасен (без грешка, без втора загуба).
   const three = openVoiceRoom(w, s.A, {}, 'cA2')
@@ -509,7 +509,7 @@ await check('[V8] чакалня → мач: същата маса без вто
   eq([w.tableRow(room.voiceTableId)?.status, w.comm.isAtMatchEnd({ voiceTableId: room.voiceTableId, serverRoomId: claim.matchId })], ['active', true])
   w.comm.matchRemoved(claim.matchId); w.comm.matchRemoved(claim.matchId)
   eq([w.tableRow(room.voiceTableId)?.status, releaseReason(s, room.voiceTableId), w.counts.matchRemoved.get(room.voiceTableId)], ['released', 'server_room_removed', 1])
-  eq([w.activeDominoTables(), w.comm.stats()], [0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 }])
+  eq([w.activeDominoTables(), w.comm.stats()], [0, { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 }])
 
   // Рестарт: нов свят върху СЪЩАТА база. Чакалня (не се възстановява), жив мач с глас, приключил мач.
   const waiting = openVoiceRoom(w, s.A, { capacity: 4 }, 'cA9')

@@ -170,6 +170,7 @@ import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { createDominoCrossGameFinder, isKnownCrossGameLocation } from './games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
+import { createDominoMatchModule, openDominoMatchStoreForServer, type DominoMatchModule } from './games/domino/integration/dominoMatchModule.js'
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
@@ -1466,13 +1467,14 @@ const voiceChatService = createVoiceChatService({
       resolveSeat: (profileId, table) => ludoComm.resolveVoiceSeat(profileId, table),
       listRestoredTables: () => ludoComm.listVoiceRestoredTables(),
     },
-    // Домино (Етап 5Г): същата обща услуга и същият общ лимит. Чакалнята и мачът са с една и съща гласова маса; мястото идва от авторитетната маса/мач (напуснал/отпаднал → окончателно напуснал).
-    // Преградата за платени мачове е затворена → до Етап 6 в production маса (а значи и гласова маса) не може да бъде създадена; адаптерът е безвреден и възстановява само мачове (няма такива).
+    // Домино (Етап 5Г/5Д): същата обща услуга и същият общ лимит. Чакалнята и мачът са с една и съща гласова маса; мястото идва от авторитетната маса/мач (напуснал/отпаднал → окончателно напуснал).
+    // Възстановените маси се четат от ТРАЙНОТО хранилище на мачовете (boot() се вика преди асинхронното възстановяване на runtime): приключил/анулиран мач не е в списъка → общото boot() освобождава масата му.
+    // Преградата за платени мачове е затворена → до Етап 6 в production маса (а значи и гласова маса) не може да бъде създадена; адаптерът е безвреден (няма мачове).
     {
       gameId: 'domino',
       resolveSeat: (profileId, table) => dominoComm.resolveVoiceSeat(profileId, table),
       isAtMatchEnd: (table) => dominoComm.isAtMatchEnd(table),
-      listRestoredTables: () => dominoComm.listVoiceRestoredTables(),
+      listRestoredTables: () => dominoMatchModule.restoreVoiceFromStore(),
     },
   ],
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
@@ -8608,7 +8610,19 @@ const findDominoCrossGameFinding = createDominoCrossGameFinder([
     return svara === null ? null : toSvaraCommitmentLocation(svara) ?? 'unavailable'
   },
 ])
-// Гласов чат на масата (Етап 5Г): само през общата гласова услуга (резервация, лимит, VIP/„VIP ограничения за общуване“, бан, мют — всичко е там). Мачовете се подават от runtime-а на 5Д (до тогава няма).
+// Допустимост за участие (преграда → друга игра → вход/ниво/баланс): ЕДНА функция за сядане (5Б) и за повторната проверка при старта (5Д). Преградата за платени мачове остава затворена до Етап 6.
+const dominoParticipationCheck = createDominoParticipationCheck({
+  crossGame: findDominoCrossGameFinding,
+  getPlayerLevel: (profileId) => playerProgressStore.getPublicProfile(profileId)?.level ?? null,
+  admission: {
+    catalog: entryLevelCatalogReader,
+    eligibility: {
+      getRoom: (value) => matchRoomsStore.getRoom(value),
+      hasEnoughBalance: (id, value) => matchEconomyStore.hasEnoughBalance(id, value),
+    },
+  },
+})
+// Гласов чат на масата (Етап 5Г): само през общата гласова услуга (резервация, лимит, VIP/„VIP ограничения за общуване“, бан, мют — всичко е там). Изгледът на мачовете се поддържа от самия слой (5Д).
 const dominoComm = createDominoTableCommunication({
   voice: {
     reserve: (profileId) => {
@@ -8625,7 +8639,6 @@ const dominoComm = createDominoTableCommunication({
     describeSpeak: (voiceTableId, profileId) => voiceChatService.describeSpeakPreview(voiceTableId, profileId),
   },
   getRoomById: (roomId) => dominoLobby.store.getRoomById(roomId),
-  getMatch: () => undefined,
   liveConnectionIdOf: (profileId) => Object.values(serverState.connections).find((candidate) => candidate.profileId === profileId && candidate.status === 'connected')?.id ?? null,
   canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId),
   onError: (error) => console.error('[domino-communication] failed', error instanceof Error ? error.message : String(error)),
@@ -8643,21 +8656,15 @@ const dominoLobby = createDominoLobby({
     },
     createId: () => randomUUID(),
     isAdmissionOpen: () => isDominoTestFeatureEnabled() && !isServerShuttingDown,
-    checkParticipation: createDominoParticipationCheck({
-      crossGame: findDominoCrossGameFinding,
-      getPlayerLevel: (profileId) => playerProgressStore.getPublicProfile(profileId)?.level ?? null,
-      admission: {
-        catalog: entryLevelCatalogReader,
-        eligibility: {
-          getRoom: (value) => matchRoomsStore.getRoom(value),
-          hasEnoughBalance: (id, value) => matchEconomyStore.hasEnoughBalance(id, value),
-        },
-      },
-    }),
+    // Старт само при готов модул на мачовете (възстановяването при старт е приключило, не се спира, не е повреден) — иначе претенция не се създава (Етап 5Д).
+    isStartOpen: () => dominoMatchModule.isStartOpen(),
+    checkParticipation: dominoParticipationCheck,
     voice: dominoComm.storePort,
     ...hooks,
   }),
   communication: dominoComm,
+  // Претенция за старт → оркестраторът на модула на мачовете (повторна проверка, runtime.startMatch, трайно потвърждение, предаване на гласа).
+  onStartClaimed: (claim) => dominoMatchModule.onStartClaimed(claim),
   getConnection: (connectionId) => getConnectionById(serverState, connectionId),
   getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),
@@ -8675,6 +8682,45 @@ const dominoLobby = createDominoLobby({
   },
   onError: (error) => console.error('[domino-lobby] failed', error instanceof Error ? error.message : String(error)),
 })
+
+// ─── Домино (Етап 5Д): модулът на мачовете — runtime + трайно хранилище + възстановяване при старт + контролирано спиране + оркестратор на старта ───
+// Затворен тестов достъп (флагът): при изключен флаг модулът е `disabled` и базата НЕ се пипа. Схемата на Домино няма production миграция (първата е позволена едва след Етап 5Ж): при включен флаг и липсваща схема
+// хранилището не се отваря → модулът е `failed` (fail-closed: никакъв мач; другите игри не се засягат). Преградата за платени мачове остава затворена до Етап 6 → мач не може да започне изобщо.
+// Игровото време: възстановяването започва СЛЕД httpServer.listen (по-долу), а спирането се вика първо в shutdownServer (затваря приема и замразява времето синхронно).
+let dominoMatchModuleRef: DominoMatchModule | null = null
+let dominoOpenedStore: Awaited<ReturnType<typeof openDominoMatchStoreForServer>> | null = null
+let dominoOpenError: unknown = null
+if (isDominoTestFeatureEnabled()) {
+  try {
+    dominoOpenedStore = await openDominoMatchStoreForServer(databaseBootstrap.databaseFilePath, {
+      // Fail-stop НЕ убива процеса (подразбиращото се failStopProcess хвърля извън стека): връзката на Домино се затваря, модулът става `failed`, другите игри продължават.
+      failStop: (error) => {
+        if (dominoMatchModuleRef !== null) return dominoMatchModuleRef.failStop(error)
+        throw error
+      },
+    })
+  } catch (error) {
+    dominoOpenError = error
+  }
+}
+const dominoMatchModule = createDominoMatchModule({
+  enabled: () => isDominoTestFeatureEnabled(),
+  openStore: () => {
+    if (dominoOpenedStore === null) throw dominoOpenError ?? new Error('the domino match store is not open')
+    return dominoOpenedStore
+  },
+  rooms: () => dominoLobby.store,
+  communication: dominoComm,
+  checkParticipation: dominoParticipationCheck,
+  canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId),
+  notifyStartFailure: (roomId) => dominoLobby.notifyStartFailure(roomId),
+  scheduler: { setTimer: (callback, delayMs) => setTimeout(callback, delayMs), clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>) },
+  onError: (error) => console.error('[domino-match] failed', error instanceof Error ? error.message : String(error)),
+  log: (line) => console.log(line),
+  // Спирането трябва да приключи преди принудителното спиране от процесния мениджър (PM2 по подразбиране 1600 ms): над границата маркерите пропускат и възстановяването е по `savedAt` (безопасно, без анулиране).
+  limits: { shutdown: { maxStopMs: 1200 } },
+})
+dominoMatchModuleRef = dominoMatchModule
 
 // ─── Общи покани за заключени маси (Етап 3А, tables/tableInviteService.ts) ───
 // Свара и Човече. Белот остава със своите *_private_room_invite (без промяна).
@@ -35824,6 +35870,8 @@ function closeActiveRoomSnapshotStore(): boolean {
   // flush-ва синхронно опашката преди затваряне (PM2 restart/stop).
   closeStore('belotHandJournal', () => belotHandJournal.close())
   closeStore('activeLudoMatchSnapshotStore', () => activeLudoMatchSnapshotStore.close())
+  // Домино (Етап 5Д): собствената връзка на модула; затваря се СЛЕД записа на маркерите на спирането (чакан по-горе). Затворено хранилище се затваря безвредно втори път.
+  if (dominoOpenedStore !== null) closeStore('dominoMatchesDatabase', () => dominoOpenedStore!.close())
   if (campaignCreditReconciliationJob !== null) {
     closeStore('campaignCreditReconciliationJob', () => campaignCreditReconciliationJob.close())
   }
@@ -35905,6 +35953,9 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
 
     let exitCode = 0
     isServerShuttingDown = true
+    // Домино (Етап 5Д): ПЪРВОТО нещо — приемът на мачове и команди се затваря и игровото време се замразява СИНХРОННО (beginStop), преди да се затвори каквото и да е; маркерите `stoppedAt` се записват
+    // в ограничено време (maxStopMs) успоредно със затварянето на останалото и се чакат преди затварянето на хранилищата. Никога не хвърля.
+    const dominoStopPromise = dominoMatchModule.stop()
     svaraLobby.shutdown()
     netFlags.stop()
 
@@ -35982,6 +36033,13 @@ function shutdownServer(signal: NodeJS.Signals): Promise<void> {
     } catch (error) {
       console.error('[shutdown] Site visit stats worker shutdown error:', error)
       exitCode = 1
+    }
+
+    // Домино: маркерите на спирането трябва да са записани (или времето да е изтекло) ПРЕДИ затварянето на хранилището.
+    try {
+      await dominoStopPromise
+    } catch (error) {
+      console.error('[shutdown] Domino match module stop error:', error)
     }
 
     const storesClosedSuccessfully = closeActiveRoomSnapshotStore()
@@ -36078,6 +36136,8 @@ try {
 startupTimeline.measure('httpServer.listen', () => httpServer.listen(PORT, HOST, () => {
   startupTimeline.markListening()
   console.log(`[http] Belot V2 server is running at http://${HOST}:${PORT}`)
+  // Домино (Етап 5Д): възстановяването на мачовете започва ЕДВА СЕГА, когато сървърът слуша — преди това игровото време на нито един мач не тече (runtime е със затворен прием). Не хвърля.
+  dominoMatchModule.start()
   // Етап 4K2 — след възстановяването на Белот/Не се сърди човече/Свара (по-горе).
   reconcileProfileDeletionRequestsWithGameCommitments('startup')
   profileDeletionCommitmentReconcileInterval = timedSetInterval(

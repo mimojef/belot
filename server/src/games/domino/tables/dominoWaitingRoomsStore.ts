@@ -176,6 +176,12 @@ export type DominoWaitingRoomsDeps = {
   createId: () => string
   /** Бариерата за готовност (стартова бариера, спиране). Хвърлено изключение = затворена. */
   isAdmissionOpen: () => boolean
+  /**
+   * Стартовата бариера (Етап 5Д): докато е затворена (възстановяването при старт не е приключило, модулът е повреден/изключен или сървърът се спира), претенция за старт не се създава — ръчният старт и
+   * `retryAutoStart` се отказват (`domino_room_unavailable`), а последното сядане в автоматична маса не започва старт (масата чака; оркестраторът я стартира с `retryAutoStart` при готовност).
+   * Създаването, сядането, напускането и изтичането НЕ зависят от нея. Липсва → няма допълнително ограничение.
+   */
+  isStartOpen?: () => boolean
   checkParticipation: DominoParticipationCheck
   onEvent?: (event: DominoWaitingRoomEvent) => void
   onError?: (error: unknown) => void
@@ -273,6 +279,15 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     if (stopped) return false
     try {
       return deps.isAdmissionOpen() === true
+    } catch {
+      return false
+    }
+  }
+  /** Стартовата бариера (Етап 5Д): мач се започва само когато модулът на мачовете е готов. Липсва → само общата бариера; хвърлено изключение = затворена. */
+  function isStartOpen(): boolean {
+    if (deps.isStartOpen === undefined) return true
+    try {
+      return deps.isStartOpen() === true
     } catch {
       return false
     }
@@ -547,7 +562,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       byProfile.set(member.profileId, room.id)
       byConnection.set(member.connectionId!, room.id)
       emit({ type: 'member_joined', room: snapshot(room), member: snapshotMember(member) })
-      const start = room.startMode === 'auto' && isFull(room) ? makeClaim(room, 'auto') : null
+      const start = room.startMode === 'auto' && isFull(room) && isStartOpen() ? makeClaim(room, 'auto') : null
       return { ok: true as const, room: snapshot(room), start }
     })
   }
@@ -620,7 +635,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       const caller = room.members.find((item) => item.connectionId === connectionId)
       if (caller === undefined || caller.profileId !== room.creatorProfileId) return fail('domino_room_not_host')
       if (expireIfDue(room.id)) return fail('domino_room_expired')
-      if (!isAdmissionOpen()) return fail('domino_room_unavailable')
+      if (!isAdmissionOpen() || !isStartOpen()) return fail('domino_room_unavailable')
       const gate = evaluateDominoPaidMatchGate(room.entryFee, deps.paidMatchesAvailable)
       if (!gate.ok) return gate
       if (room.startMode !== 'manual') return fail('domino_room_not_manual')
@@ -638,7 +653,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       const room = rooms.get(roomId)
       if (room === undefined) return fail('domino_room_not_found')
       if (room.start !== null) return fail('domino_room_start_pending')
-      if (!isAdmissionOpen()) return fail('domino_room_unavailable')
+      if (!isAdmissionOpen() || !isStartOpen()) return fail('domino_room_unavailable')
       const gate = evaluateDominoPaidMatchGate(room.entryFee, deps.paidMatchesAvailable)
       if (!gate.ok) return gate
       if (room.startMode !== 'auto') return fail('domino_room_not_manual')

@@ -1596,6 +1596,8 @@ await check('[14] изолация: възстановяването ползв�
   const walk = (dir: string): string[] => readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (entry.isDirectory() ? walk(join(dir, entry.name)) : [join(dir, entry.name)]))
   for (const file of walk(srcRoot)) {
     if (!file.endsWith('.ts') || file.includes(`${join('games', 'domino', 'recovery')}`)) continue
+    // Етап 5Д: модулът на мачовете (integration/dominoMatchModule.ts) е ЕДИНСТВЕНИЯТ потребител извън Етап 4, който включва възстановяването/спирането в общия старт и общото спиране.
+    if (file.endsWith(join('games', 'domino', 'integration', 'dominoMatchModule.ts'))) continue
     ok(!/domino\/recovery|games\/domino\/recovery|\.\.\/recovery\//.test(readFileSync(file, 'utf8')), `${file}: does not import the recovery`)
   }
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }

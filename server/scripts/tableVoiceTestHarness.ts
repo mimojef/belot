@@ -14,6 +14,12 @@ import { extname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { ensureServerDatabaseReady } from '../src/db/ensureServerDatabaseReady.js'
 import { createDominoLobby } from '../src/games/domino/integration/dominoLobby.js'
+import { createDominoMatchModule, type DominoMatchModule } from '../src/games/domino/integration/dominoMatchModule.js'
+import { createDominoRecoveryWithDependencies } from '../src/games/domino/recovery/dominoRecovery.js'
+import { createDominoRuntimeWithDependencies } from '../src/games/domino/runtime/dominoRuntimeCore.js'
+import { createDominoShutdownWithDependencies } from '../src/games/domino/shutdown/dominoShutdown.js'
+import { createDominoMatchStoreForDatabase } from '../src/games/domino/store/dominoMatchStore.js'
+import { DOMINO_STORE_SCHEMA_SQL } from '../src/games/domino/store/dominoStoreSchema.js'
 import { createDominoTableCommunication, type DominoCommunicationMatch, type DominoVoiceHooks } from '../src/games/domino/integration/dominoTableCommunication.js'
 import { createDominoWaitingRoomsStore, type DominoParticipationCheck, type DominoParticipationInput } from '../src/games/domino/tables/index.js'
 import type { DominoLobbyClientMessage, DominoLobbyServerMessage } from '../src/games/domino/protocol/index.js'
@@ -24,6 +30,9 @@ import { createVoiceLiveKitApi } from '../src/voice/voiceLiveKitApi.js'
 import { createVoiceLiveKitDispatcher } from '../src/voice/voiceLiveKitDispatcher.js'
 import { createVoiceTokenSigner } from '../src/voice/voiceTokenIssuer.js'
 import { createClock } from './dominoTablesTestRig.js'
+import { FaultDb } from './dominoTestFaultDb.js'
+import { FakeClock, FakeScheduler } from './dominoTestRuntime.js'
+import { T0, seeded } from './dominoTestTable.js'
 
 const sqliteModule = await import('node:sqlite')
 const sourceMigrationsDirectoryPath = resolve(process.cwd(), 'database', 'migrations')
@@ -150,6 +159,11 @@ export type WorldOptions = {
   /** Не вика boot() на гласовата услуга (за сценариите с рестарт). */
   boot?: boolean
   maxLobbyRooms?: number
+  /**
+   * Етап 5Д: добавя РЕАЛНИЯ модул на мачовете (оркестратор, runtime, хранилище на мачовете върху СЪЩИЯ файл на базата, възстановяване, спиране) с фалшиво време; схемата на Домино се прилага САМО в тази
+   * изолирана временна база. Гласовият слой следи мачовете сам (без `getMatch`), а възстановените маси на адаптера идват от трайното хранилище — като в index.ts.
+   */
+  match?: { seed?: number }
 }
 
 export async function createVoiceWorld(options: WorldOptions) {
@@ -174,6 +188,19 @@ export async function createVoiceWorld(options: WorldOptions) {
 
   // eslint-disable-next-line prefer-const
   let comm: ReturnType<typeof createDominoTableCommunication>
+  let matchModule: DominoMatchModule | null = null
+  const matchSetup = options.match === undefined ? null : (() => {
+    const present = db.raw.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'domino_match_snapshots'").get()
+    if (present === undefined) db.raw.exec(DOMINO_STORE_SCHEMA_SQL)
+    const matchClock = new FakeClock(T0)
+    const scheduler = new FakeScheduler(matchClock)
+    const database = new sqliteModule.DatabaseSync(db.path, { enableForeignKeyConstraints: true })
+    closers.push(() => { try { if (database.isOpen) database.close() } catch { /* вече затворена */ } })
+    let tick = 1_800_000_000_000
+    const fault = new FaultDb(database)
+    const store = createDominoMatchStoreForDatabase(fault, { now: () => (tick += 1), failStop: (error) => { throw error } })
+    return { clock: matchClock, scheduler, store, database, fault }
+  })()
   // eslint-disable-next-line prefer-const
   let lobby: ReturnType<typeof createDominoLobby>
 
@@ -190,7 +217,7 @@ export async function createVoiceWorld(options: WorldOptions) {
       { gameId: 'belot', resolveSeat: () => ({ relation: 'none' }), listRestoredTables: () => [] },
       { gameId: 'svara', resolveSeat: () => ({ relation: 'none' }), listRestoredTables: () => [] },
       { gameId: 'ludo', resolveSeat: () => ({ relation: 'none' }), listRestoredTables: () => [] },
-      { gameId: 'domino', resolveSeat: (profileId, table) => comm.resolveVoiceSeat(profileId, table), isAtMatchEnd: (table) => comm.isAtMatchEnd(table), listRestoredTables: () => comm.listVoiceRestoredTables() },
+      { gameId: 'domino', resolveSeat: (profileId, table) => comm.resolveVoiceSeat(profileId, table), isAtMatchEnd: (table) => comm.isAtMatchEnd(table), listRestoredTables: () => (matchModule === null ? comm.listVoiceRestoredTables() : matchModule.restoreVoiceFromStore()) },
     ],
     isConnectionOpen: (connectionId) => open.has(connectionId),
     sendToConnection: (connectionId, message) => { sent.push({ connectionId, message }) },
@@ -222,7 +249,7 @@ export async function createVoiceWorld(options: WorldOptions) {
   comm = createDominoTableCommunication({
     voice: hooks,
     getRoomById: (roomId) => lobby.store.getRoomById(roomId),
-    getMatch: (matchId) => matches.get(matchId),
+    ...(matchSetup === null ? { getMatch: (matchId: string) => matches.get(matchId) } : {}),
     liveConnectionIdOf: (profileId) => [...connections].reverse().find(([id, connection]) => connection.profileId === profileId && connection.status === 'connected' && open.has(id))?.[0] ?? null,
     canProfileAccess: (profileId) => !denied.has(profileId),
     onError: (error) => { errors.push(error) },
@@ -230,9 +257,10 @@ export async function createVoiceWorld(options: WorldOptions) {
   let ids = 0
   lobby = createDominoLobby({
     createStore: (hooksFromLobby) => createDominoWaitingRoomsStore({
-      clock,
+      clock: matchSetup === null ? clock : { now: () => matchSetup.clock.value, schedule: (callback, delayMs) => { const handle = matchSetup.scheduler.setTimer(callback, delayMs); return () => matchSetup.scheduler.clearTimer(handle) } },
       createId: () => `room-${(ids += 1)}`,
       isAdmissionOpen: () => true,
+      ...(matchSetup === null ? {} : { isStartOpen: () => matchModule !== null && matchModule.isStartOpen() }),
       checkParticipation: (input) => state.verdict(input),
       // Шевът е ОТВОРЕН само в тази изолирана конструкция; продукционното свързване (index.ts) не го подава никога.
       ...(options.productionGate === true ? {} : { paidMatchesAvailable: true }),
@@ -250,14 +278,79 @@ export async function createVoiceWorld(options: WorldOptions) {
     getProfile: (profileId) => ({ displayName: `N-${profileId.slice(0, 6)}`, avatarUrl: null }),
     send: (connectionId, message) => { lobbyFrames.push({ connectionId, message }) },
     isFeatureEnabled: () => true,
+    ...(matchSetup === null ? {} : { onStartClaimed: (claim: Parameters<NonNullable<Parameters<typeof createDominoLobby>[0]['onStartClaimed']>>[0]) => matchModule!.onStartClaimed(claim) }),
     onError: (error) => { errors.push(error) },
   })
+  const matchFailures: string[] = []
+  if (matchSetup !== null) {
+    const { scheduler, clock: matchClock, store } = matchSetup
+    matchModule = createDominoMatchModule({
+      enabled: () => true,
+      openStore: () => store,
+      rooms: () => lobby.store,
+      communication: comm,
+      checkParticipation: (input) => state.verdict(input),
+      canProfileAccess: (profileId) => !denied.has(profileId),
+      notifyStartFailure: (roomId) => { matchFailures.push(roomId); lobby.notifyStartFailure(roomId) },
+      scheduler: { setTimer: (callback, delayMs) => scheduler.setTimer(callback, delayMs), clearTimer: (handle) => scheduler.clearTimer(handle as never) },
+      onError: (error) => { errors.push(error) },
+      createRuntime: (runtimeOptions) => createDominoRuntimeWithDependencies({ clock: matchClock, scheduler, random: seeded(options.match?.seed ?? 7), seedSource: seeded((options.match?.seed ?? 7) + 1), seatRandom: seeded((options.match?.seed ?? 7) + 2) }, runtimeOptions),
+      createRecovery: (dependencies, recoveryOptions) => createDominoRecoveryWithDependencies({ ...dependencies, scheduler, workClock: () => 0 }, recoveryOptions),
+      createShutdown: (dependencies, shutdownOptions) => createDominoShutdownWithDependencies({ ...dependencies, scheduler, now: () => matchClock.value }, shutdownOptions),
+      retryDelaysMs: [1000, 2000, 5000],
+    })
+  }
 
   if (options.boot !== false) voice.boot()
 
   // ── Помощници ──
   let connectionSeq = 0
   const world = {
+    /** Етап 5Д: модулът на мачовете с фалшиво време (само при `options.match`). */
+    match: matchSetup === null ? null : {
+      module: matchModule!,
+      store: matchSetup.store,
+      /** Инжектиране на грешки в записа на мачовете (неясен COMMIT, BUSY). */
+      fault: matchSetup.fault,
+      clock: matchSetup.clock,
+      scheduler: matchSetup.scheduler,
+      failures: matchFailures,
+      /** Пуска възстановяването (като след `httpServer.listen`) и чака готовност. */
+      boot(): void {
+        matchModule!.start()
+        let waited = 0
+        while (matchModule!.readiness() === 'recovering' || matchModule!.readiness() === 'initialization') {
+          matchSetup.scheduler.advanceBy(250)
+          waited += 250
+          if (waited > 120_000) throw new Error('the match module did not become ready')
+        }
+      },
+      pump(ms = 0): void { matchSetup.scheduler.advanceBy(ms) },
+      info: (matchId: string) => matchModule!.parts().runtime?.getMatchInfo(matchId) ?? null,
+      playToEnd(matchId: string, maxMs = 6 * 3_600_000): void {
+        let waited = 0
+        for (;;) {
+          const current = matchModule!.parts().runtime?.getMatchInfo(matchId) ?? null
+          if (current === null || current.lifecycle === 'finished') return
+          matchSetup.scheduler.advanceBy(1000)
+          waited += 1000
+          if (waited > maxMs) throw new Error('the match did not finish')
+        }
+      },
+      playUntilPhase(matchId: string, phase: string, maxMs = 6 * 3_600_000): boolean {
+        let waited = 0
+        for (;;) {
+          const current = matchModule!.parts().runtime?.getMatchInfo(matchId) ?? null
+          if (current !== null && current.phase === phase) return true
+          if (current === null || current.lifecycle === 'finished') return false
+          matchSetup.scheduler.advanceBy(250)
+          waited += 250
+          if (waited > maxMs) throw new Error('the phase was not reached')
+        }
+      },
+      /** Процесът умира без спиране: таймерите му не се изпълняват повече и връзката към базата се затваря. */
+      crash(): void { for (const timer of matchSetup.scheduler.pending()) timer.cancelled = true; try { if (matchSetup.database.isOpen) matchSetup.database.close() } catch { /* затворена */ } },
+    },
     db, fake, voice, comm, lobby, hooks, counts, state, sent, lobbyFrames, vip, communicationOpen, banned, muted, roles, denied, connections, matches, env, errors, clock, open,
     /** Нова връзка на профила (като при вход през WebSocket). */
     connect(profileId: string, tag?: string): string {

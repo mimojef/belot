@@ -49,7 +49,8 @@ export type DominoRoomVoiceSpeak = { canSpeak: boolean; blockedReason: 'vip_requ
  * `voiceTableId` и `voiceSpeak` (Етап 5Г) са само за седнал участник в маса с глас — НИКОГА в публичния списък; клиентът ги ползва с общите съобщения на гласовия чат (presence, токен).
  */
 export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomListView; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeak | null }
-export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason }
+/** `matchId` — само при reason 'started' (Етап 5Д): мачът, в който участниците преминават (след доказан трайен запис); клиентът (Етап 7) ще го ползва за навигация. */
+export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason; matchId?: string }
 /** `voiceCode` (Етап 5Г) е само при отказ на гласовата резервация (`domino_room_voice_unavailable`): кодът на общата услуга, напр. `voice_chat_vip_required`, `voice_chat_capacity_reached`. */
 export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 

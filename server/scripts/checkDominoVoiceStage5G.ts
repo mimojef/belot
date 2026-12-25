@@ -261,7 +261,7 @@ await check('[2] жизнен цикъл: attach / seat / remove / ended — т�
   good(join(w.ctx, room.id, 5)); w.fake.take()
   good(w.ctx.store.leaveRoom(C(1)))
   eq(w.fake.take(), ['ended:vt1:waiting_room_closed'], 'the creator leaving releases the whole table once, with no per-member churn')
-  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 })
+  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 })
   bad(w.ctx.store.leaveRoom(C(5)), 'domino_room_not_found')
   eq(w.fake.take(), [], 'a repeated command after the table is gone calls nothing')
 
@@ -366,7 +366,7 @@ await check('[3] предаване чакалня → мач: същата ма
   w.live.set(P(1), 'c1'); w.live.set(P(2), 'c2')
   good(w.ctx.store.finalizeStart(room.id, again.claimId))
   eq(w.fake.take(), [`match:vt1:${again.matchId}`], 'handed over to the match: no release, no second reservation, no gap')
-  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 1, finishedMatches: 0, matchIndex: 1 })
+  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 1, finishedMatches: 0, matchIndex: 1, pendingReleases: 0, views: 1 })
   bad(w.ctx.store.finalizeStart(room.id, again.claimId), 'domino_room_claim_mismatch')
   eq(w.fake.take(), [], 'a second finalize hands over nothing')
   eq(w.comm.resolveVoiceSeat(P(1), { voiceTableId: 'vt1', phase: 'in_game', privateRoomId: null, serverRoomId: again.matchId }), { relation: 'player', permanentlyLeft: false, seatConnectionId: 'c1' }, 'the seat is valid in the same step')
@@ -391,7 +391,7 @@ await check('[3] предаване чакалня → мач: същата ма
   w.comm.matchRemoved(again.matchId)
   w.comm.matchChanged(finished)
   eq(w.fake.take(), [], 'release is idempotent; late changes are ignored')
-  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 })
+  eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 })
 
   // Несъгласуван старт без идентификатор на мач: масата не остава без собственик.
   const orphan = makeWorld()
@@ -776,7 +776,7 @@ await check('[7] fuzz: случайни последователности от 
     settle()
     invariants()
     eq(w.ctx.store.listRooms().map((room) => ({ id: room.id, state: room.startState, members: room.members.length, expiresAt: room.expiresAt, now: w.ctx.clock.now() })), [], 'no table survives its deadline')
-    eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0 }, 'nothing is tracked at the end')
+    eq(w.comm.stats(), { reserved: 0, waiting: 0, matches: 0, finishedMatches: 0, matchIndex: 0, pendingReleases: 0, views: 0 }, 'nothing is tracked at the end')
     for (const [id, item] of book) {
       ok(item.aborted + item.ended + item.removed === 1, `${id}: every reserved table was released exactly once in the end (${JSON.stringify(item)})`)
     }
@@ -821,7 +821,8 @@ await check('[8] изолация и документация: общите гл
   }
   ok(/canProfileAccess: \(profileId\) => dominoLobby\.canProfileAccess\(profileId\)/.test(commBlock) && /getRoomById: \(roomId\) => dominoLobby\.store\.getRoomById\(roomId\)/.test(commBlock), 'the seat lookup uses the real table store and the real access decision')
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring never passes the paid-match seam (the gate stays closed until Stage 6)')
-  ok((indexSource.match(/domino/gi) ?? []).length < 120, 'index.ts keeps only registrations and glue')
+  // 5Д добави свързването на модула на мачовете (≈ +43 споменавания); границата пази намерението — логиката не се връща в index.ts.
+  ok((indexSource.match(/domino/gi) ?? []).length < 150, 'index.ts keeps only registrations and glue')
   // Новите модули са чисти: без таймери, случайност, логове, база, мрежа; не знаят за другите игри.
   for (const file of ['integration/dominoTableCommunication.ts', 'integration/dominoVoiceSettings.ts']) {
     const source = read(`src/games/domino/${file}`).replace(/\/\/.*$/gm, '')

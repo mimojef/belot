@@ -1691,6 +1691,8 @@ await check('[19] изолация: store-ът ползва само двига�
     if (relative.startsWith('games/domino/recovery/')) continue
     // Етап 4Д: контролираното спиране ползва само типа на `markStopped` (структурно) — също допустим потребител; runtime не ползва store-а.
     if (relative.startsWith('games/domino/shutdown/')) continue
+    // Етап 5Д: модулът на мачовете и оркестраторът (integration/) са единствените потребители на store-а извън Етап 4 — те свързват лобито с runtime, възстановяването и спирането.
+    if (relative === 'games/domino/integration/dominoMatchModule.ts' || relative === 'games/domino/integration/dominoMatchOrchestrator.ts') continue
     ok(!/domino\/store|\.\.\/store\/|dominoMatchStore|domino_match_snapshots/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the domino store`)
   }
   eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')

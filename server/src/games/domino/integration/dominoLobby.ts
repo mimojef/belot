@@ -13,7 +13,8 @@
 //     (`session_in_game`, `cross_game_commitment_blocked`) са общите — тук са само адаптерите.
 //   - Гласов чат на масата (Етап 5Г): `communication` получава всяко известие на хранилището преди клиентите (гласът следва авторитетното състояние), а изгледът към седнал участник носи `voiceTableId` и
 //     `voiceSpeak` (поканата за микрофона — както в останалите игри). Резервацията е в хранилището (порт `voice`), отказът носи `voiceCode`; публичният списък никога не носи гласови данни.
-//   - Реалният старт на мач е Етап 5Д: при претенция се вика `onStartClaimed`; без него (5В в production) претенцията веднага се връща и участниците получават `domino_start_unavailable`.
+//   - Реалният старт на мач е Етап 5Д (integration/dominoMatchOrchestrator.ts): при претенция се вика `onStartClaimed`; без него претенцията веднага се връща и участниците получават `domino_start_unavailable`.
+//     Асинхронните неуспехи на оркестратора се съобщават през `notifyStartFailure`; при успех участниците получават `domino_room_left` с причина 'started' и `matchId`.
 //
 // Модулът не знае за преградата за платени мачове: хранилището се подава отвън (`createStore`) — шевът на тестовете е само в тестовата конструкция, никога тук и никога в production.
 
@@ -219,7 +220,8 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
         for (const member of event.room.members) {
           // Създателят, който сам е напуснал, вече е получил своето `domino_room_left`.
           if (event.reason === 'creator_left' && member.profileId === event.room.creatorProfileId) continue
-          send(member.connectionId, { type: 'domino_room_left', roomId: event.room.id, reason })
+          // При старт участниците получават и мача, в който преминават (само СЛЕД доказан трайен запис — `room_closed('started')` идва единствено от `finalizeStart`).
+          send(member.connectionId, { type: 'domino_room_left', roomId: event.room.id, reason, ...(event.reason === 'started' && event.room.startMatchId !== null ? { matchId: event.room.startMatchId } : {}) })
         }
         try { deps.onRoomClosed?.(event.room, event.reason) } catch (cause) { report(cause) }
         markListDirty()
@@ -244,6 +246,13 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
     }
     // Няма оркестратор (5В без 5Д) или той се провали преди да вземе претенцията: масата се връща към чакане, участниците се уведомяват.
     store.abortStart(claim.roomId, claim.claimId)
+    for (const member of room.members) if (member.connectionId !== null) sendError(member.connectionId, 'domino_start_unavailable')
+  }
+
+  /** Асинхронен неуспех на старта (Етап 5Д): оркестраторът съобщава на седналите в масата, че стартът не стана и масата продължава да чака (същият код като синхронния отказ). */
+  function notifyStartFailure(roomId: string): void {
+    const room = store.getRoomById(roomId)
+    if (room === null) return
     for (const member of room.members) if (member.connectionId !== null) sendError(member.connectionId, 'domino_start_unavailable')
   }
 
@@ -395,6 +404,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
     /** Има ли връзката право да вижда масите на Домино (за общото известие за нова маса). */
     canConnectionAccess: (connectionId: string): boolean => accessOf(connectionId).allowed,
     canProfileAccess,
+    notifyStartFailure,
     shutdown,
     /** Хранилището (за тестове и диагностика); командите минават само през `handle`. */
     store,

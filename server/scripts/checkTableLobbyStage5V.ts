@@ -887,7 +887,9 @@ await check('[12] изолация и документация: единстве
       const code = stripComments(source)
       ok(!/\b(setTimeout|setInterval|setImmediate|Math\.random|Date\.now|new Date|randomUUID|console\.|process\.|require\(|node:sqlite|from 'ws'|WebSocket|fetch\()/.test(code), `${folder}/${file}: no real clock, randomness, environment, logs, sockets or database`)
       ok(!/\b(ledger|debit|credit|refund|payout|deduct|wallet|settle)\w*/i.test(code), `${folder}/${file}: no money movement (Stage 6)`)
-      ok(!/\.\.\/(store|runtime|recovery|shutdown|persistence|engine)\//.test(code), `${folder}/${file}: not tied to the Stage 4 modules`)
+      // 5Д: модулът на мачовете и оркестраторът са ЕДИНСТВЕНИТЕ места в integration/, които свързват лобито с модулите на Етап 4 (runtime, хранилище, възстановяване, спиране); всичко друго остава несвързано.
+      const stageFourBridge = folder === 'integration' && (file === 'dominoMatchModule.ts' || file === 'dominoMatchOrchestrator.ts')
+      ok(stageFourBridge || !/\.\.\/(store|runtime|recovery|shutdown|persistence|engine)\//.test(code), `${folder}/${file}: not tied to the Stage 4 modules`)
       // Единственото място, което назовава другите игри, е разпознаването на местоположенията на ОБЩИЯ попъп „Виж“ (формите на CrossGameCommitmentLocation) в dominoCrossGame.ts.
       if (file !== 'dominoCrossGame.ts') ok(!/\b(Belot|Svara|Ludo|belot|svara|ludo)\b/.test(code.replace(/cross_game|crossGame/g, '')), `${folder}/${file}: no other game`)
     }
@@ -896,7 +898,7 @@ await check('[12] изолация и документация: единстве
   const indexSource = readFileSync(joinPath(srcDir, 'index.ts'), 'utf8')
   const dominoImports = [...indexSource.matchAll(/from '(\.\/games\/domino\/[^']+)'/g)].map((match) => match[1])
   // От 5Г: + комуникационният слой за гласа (dominoTableCommunication) — единственият нов импорт.
-  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/tables/index.js'])
+  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/tables/index.js'])
   const glueLines = stripComments(indexSource).split('\n').filter((line) => /domino/i.test(line)).length
   ok(glueLines <= 90, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring does not open the paid-match gate')

@@ -16,8 +16,11 @@
 // участниците не прекъсват; страницата с гласа остава със същия `clientInstanceId`. Предпоставка за 5Д: мачът е регистриран в runtime ПРЕДИ `finalizeStart` (иначе `resolveVoiceSeat` отказва — fail-closed);
 // идентификаторът се записва в настройките на мача (`dominoVoiceTableSettings(claim.voiceTableId)`), за да оцелее рестарт.
 //
-// Край на мача: докато мачът не е „removed“, масата остава (като Белот: финалният екран с резултата е с глас; `isAtMatchEnd` обединява ротациите при напускане). 5Д вика `matchRemoved`,
-// когато приключилият мач се премахва; при рестарт приключил мач не се възстановява и общото `boot()` освобождава масата. Чакащите маси не се възстановяват (решение 27.10) — и гласът им се освобождава при `boot()`.
+// Край на мача (решение на собственика, 5Д): СЛЕД ДОКАЗАНО ТРАЙНО приключване на мача (`match-finished` на runtime идва само след доказан COMMIT на крайния преход) гласовата маса се освобождава автоматично
+// ТОЧНО веднъж (`matchFinished`). Между рундовете (`round-pause`) гласът остава. Освобождаването е устойчиво на грешка на гласовата услуга: неуспешно извикване остава в `pendingReleases` и се повтаря
+// (`retryPendingReleases`) до успех — успешното освобождаване пак е едно. Срив между записания краен резултат и освобождаването: приключил мач не се възстановява и общото `boot()` освобождава масата.
+// (5Г пазеше приключилия мач до `matchRemoved`; това е заместено — `matchRemoved` остава за необичайно премахване и е идемпотентен псевдоним на същото освобождаване.)
+// Чакащите маси не се възстановяват (решение 27.10) — и гласът им се освобождава при `boot()`.
 //
 // Всяко извикване на гласа е защитено — грешка в гласа никога не спира масата, старта или играта.
 
@@ -72,8 +75,11 @@ export type DominoTableCommunicationDeps = {
   /** Липсва → без гласови маси за Домино (резервацията се отказва; нищо друго не се променя). */
   voice?: DominoVoiceHooks
   getRoomById: (roomId: string) => DominoWaitingRoom | null
-  /** Мачът по идентификатор (runtime на 5Д); до 5Д — винаги `undefined`. */
-  getMatch: (matchId: string) => DominoCommunicationMatch | undefined
+  /**
+   * Мачът по идентификатор. Липсва → вътрешният изглед на слоя (`views`), който 5Д поддържа през `matchStarted/matchChanged/matchRestored` (без копиране на цялото състояние на мача при всяко
+   * решение за място). Тестовете на 5Г подават собствен.
+   */
+  getMatch?: (matchId: string) => DominoCommunicationMatch | undefined
   /** Живата връзка на профила (една на профил — по-старите се изместват); за седналите в мач. */
   liveConnectionIdOf: (profileId: string) => string | null
   /** Достъпът на профила до Домино (флаг + роля): седнал в чакалня без достъп не използва гласа (като чата); липсва → проверка няма. */
@@ -89,13 +95,26 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
   const tracked = new Map<string, Tracked>()
   /** matchId → voiceTableId (за мачовете с глас). */
   const matchVoice = new Map<string, string>()
+  /** matchId → последният известен минимален изглед на мач с глас (за `resolveVoiceSeat`/`isAtMatchEnd`; замразен, без връзка с runtime). */
+  const views = new Map<string, DominoCommunicationMatch>()
+  /** Гласови маси на приключили мачове, чието освобождаване още не е успяло (грешка на услугата): voiceTableId → matchId. Повтаря се до успех. */
+  const pendingReleases = new Map<string, string>()
+  const getMatch = (matchId: string): DominoCommunicationMatch | undefined => (deps.getMatch === undefined ? views.get(matchId) : deps.getMatch(matchId))
 
   function report(cause: unknown): void {
     try { deps.onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
   }
-  function voiceCall(action: (voice: DominoVoiceHooks) => void): void {
-    if (deps.voice === undefined) return
-    try { action(deps.voice) } catch (cause) { report(cause) }
+  /** true — извикването е изпълнено (или няма гласова услуга: нищо за освобождаване); false — гласовата услуга хвърли (докладва се). */
+  function voiceCall(action: (voice: DominoVoiceHooks) => void): boolean {
+    if (deps.voice === undefined) return true
+    try { action(deps.voice); return true } catch (cause) { report(cause); return false }
+  }
+  function freezeView(match: DominoCommunicationMatch): DominoCommunicationMatch {
+    return Object.freeze({
+      matchId: match.matchId,
+      voiceTableId: match.voiceTableId ?? null,
+      state: Object.freeze({ playerOrder: Object.freeze([...match.state.playerOrder]), statuses: Object.freeze({ ...match.state.statuses }), phase: match.state.phase }),
+    })
   }
 
   // ── Резервация (порт на хранилището) ──
@@ -184,8 +203,11 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
       releaseWaiting(voiceTableId, 'waiting_room_closed')
       return
     }
-    tracked.set(voiceTableId, { phase: 'match', matchId, members: new Set(room.members.map((member) => member.profileId)), finished: false })
+    const memberIds = room.members.map((member) => member.profileId)
+    tracked.set(voiceTableId, { phase: 'match', matchId, members: new Set(memberIds), finished: false })
     matchVoice.set(matchId, voiceTableId)
+    // Началният изглед (всички активни): уточнява се със `matchChanged` от истинското състояние на мача още в същата стъпка на оркестратора.
+    views.set(matchId, freezeView({ matchId, voiceTableId, state: { playerOrder: memberIds, statuses: Object.fromEntries(memberIds.map((profileId) => [profileId, 'active' as const])), phase: 'round-active' } }))
     voiceCall((voice) => voice.matchStarted(voiceTableId, matchId))
   }
 
@@ -193,7 +215,7 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
   const activeMembers = (match: DominoCommunicationMatch): Set<string> =>
     new Set(match.state.playerOrder.filter((profileId) => match.state.statuses[profileId] === 'active'))
 
-  /** Всеки приет преход на мача: напуснал/отпаднал губи гласа; приключил мач остава с глас до `matchRemoved`. */
+  /** Всеки приет преход на мача: напуснал/отпаднал губи гласа; между рундовете гласът остава; краят на мача се освобождава от `matchFinished` (след доказано трайно приключване). */
   function matchChanged(match: DominoCommunicationMatch): void {
     const voiceTableId = matchVoice.get(match.matchId)
     const entry = voiceTableId === undefined ? undefined : tracked.get(voiceTableId)
@@ -204,26 +226,68 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
       if (!next.has(profileId)) voiceCall((voice) => voice.memberRemoved(voiceTableId, profileId, 'permanently_left'))
     }
     entry.members = next
+    views.set(match.matchId, freezeView({ ...match, voiceTableId }))
   }
 
-  /** Мачът е премахнат окончателно (5Д) → гласовата маса се освобождава точно веднъж. */
-  function matchRemoved(matchId: string): void {
+  /** Освобождава гласовата маса на мача: премахва проследяването ПРЕДИ извикването (втори опит не удвоява ефекта); при грешка на услугата освобождаването остава за повторение. */
+  function releaseMatchTable(matchId: string): 'released' | 'failed' | 'none' {
     const voiceTableId = matchVoice.get(matchId)
-    if (voiceTableId === undefined) return
+    if (voiceTableId === undefined) return 'none'
     matchVoice.delete(matchId)
+    views.delete(matchId)
     const entry = tracked.get(voiceTableId)
-    if (entry?.phase !== 'match') return
+    if (entry?.phase !== 'match') return 'none'
     tracked.delete(voiceTableId)
-    voiceCall((voice) => voice.matchRemoved(voiceTableId))
+    if (voiceCall((voice) => voice.matchRemoved(voiceTableId))) return 'released'
+    pendingReleases.set(voiceTableId, matchId)
+    return 'failed'
   }
 
-  /** Boot: възстановен мач с глас (без събития — общата услуга сверява при своя boot). Приключил/без глас мач не се регистрира. */
+  /**
+   * Мачът е ДОКАЗАНО ТРАЙНО приключил (`match-finished` на runtime, само след доказан COMMIT на крайния преход) → гласовата маса се освобождава автоматично, точно веднъж.
+   * 'none' — мачът няма глас или вече е освободен (повторно извикване, напр. повторено известие); 'failed' — услугата хвърли, освобождаването се повтаря от `retryPendingReleases`.
+   */
+  function matchFinished(matchId: string): 'released' | 'failed' | 'none' {
+    return releaseMatchTable(matchId)
+  }
+
+  /** Мачът е премахнат окончателно по друг начин (напр. анулиран) → същото освобождаване, идемпотентно. */
+  function matchRemoved(matchId: string): void {
+    releaseMatchTable(matchId)
+  }
+
+  /** Повтаря неуспелите освобождавания; връща колко остават. Вика се от оркестратора по таймер, докато има чакащи. */
+  function retryPendingReleases(): number {
+    for (const [voiceTableId, matchId] of [...pendingReleases]) {
+      pendingReleases.delete(voiceTableId)
+      if (!voiceCall((voice) => voice.matchRemoved(voiceTableId))) pendingReleases.set(voiceTableId, matchId)
+    }
+    return pendingReleases.size
+  }
+
+  /** Boot: възстановен мач с глас (без събития — общата услуга сверява при своя boot). Приключил/без глас мач не се регистрира; повторно извикване само опреснява изгледа. */
   function matchRestored(match: DominoCommunicationMatch): void {
     const voiceTableId = match.voiceTableId
     if (typeof voiceTableId !== 'string' || voiceTableId.length === 0 || match.state.phase === 'finished') return
-    if (tracked.has(voiceTableId)) return
+    const existing = tracked.get(voiceTableId)
+    if (existing !== undefined) {
+      if (existing.phase === 'match' && existing.matchId === match.matchId) views.set(match.matchId, freezeView(match))
+      return
+    }
     tracked.set(voiceTableId, { phase: 'match', matchId: match.matchId, members: activeMembers(match), finished: false })
     matchVoice.set(match.matchId, voiceTableId)
+    views.set(match.matchId, freezeView(match))
+  }
+
+  /**
+   * Boot (Етап 5Д): гласовата маса на ЖИВ мач се обвързва с мача наново (`matchStarted` = `markInGame`, идемпотентно за същия мач) ПРЕДИ общото `boot()` на гласовата услуга. Затваря прозореца „срив между
+   * доказания COMMIT на мача и обвързването на гласа“: ако процесът е умрял преди `markInGame`, редът на гласовата маса още е във фаза 'waiting' и `boot()` би го освободил като изгубена чакалня,
+   * макар мачът да е жив. Не променя проследяването; грешка на услугата се докладва (най-лошото е мач без глас).
+   */
+  function rebindRestoredMatch(matchId: string): void {
+    const voiceTableId = matchVoice.get(matchId)
+    if (voiceTableId === undefined || tracked.get(voiceTableId)?.phase !== 'match') return
+    voiceCall((voice) => voice.matchStarted(voiceTableId, matchId))
   }
 
   // ── Адаптерът към общата гласова услуга ──
@@ -238,7 +302,7 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
         if (deps.canProfileAccess !== undefined && !deps.canProfileAccess(profileId)) return { relation: 'none' }
         return { relation: 'player', permanentlyLeft: false, seatConnectionId: member.connectionId }
       }
-      const match = table.serverRoomId === null ? undefined : deps.getMatch(table.serverRoomId)
+      const match = table.serverRoomId === null ? undefined : getMatch(table.serverRoomId)
       if (match === undefined || match.voiceTableId !== table.voiceTableId) return { relation: 'none' }
       if (!match.state.playerOrder.includes(profileId)) return { relation: 'none' }
       if (match.state.statuses[profileId] !== 'active') return { relation: 'player', permanentlyLeft: true, seatConnectionId: null }
@@ -252,7 +316,7 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
   /** Финалният екран на мача: напусканията тук идват едно след друго и ротациите се обединяват. */
   function isAtMatchEnd(table: { voiceTableId: string; serverRoomId: string | null }): boolean {
     try {
-      const match = table.serverRoomId === null ? undefined : deps.getMatch(table.serverRoomId)
+      const match = table.serverRoomId === null ? undefined : getMatch(table.serverRoomId)
       return match !== undefined && match.voiceTableId === table.voiceTableId && match.state.phase === 'finished'
     } catch (cause) {
       report(cause)
@@ -297,14 +361,19 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
     onStoreEvent,
     roomVoiceFor,
     matchChanged,
+    matchFinished,
     matchRemoved,
     matchRestored,
+    rebindRestoredMatch,
+    retryPendingReleases,
+    /** Гласовата маса на проследен мач (за оркестратора); null — мачът няма глас (или вече е освободен). */
+    matchVoiceTableIdOf: (matchId: string): string | null => matchVoice.get(matchId) ?? null,
     matchVoiceTableIdFor,
     resolveVoiceSeat,
     isAtMatchEnd,
     listVoiceRestoredTables,
     describeSpeak,
-    /** Броячи за диагностика и тестове за течове: резервации, чакащи маси, мачове (вкл. приключили, чакащи премахване). */
+    /** Броячи за диагностика и тестове за течове: резервации, чакащи маси, мачове (вкл. приключили, чакащи освобождаване), неуспели освобождавания и изгледи. */
     stats: () => {
       let reserved = 0
       let waiting = 0
@@ -315,7 +384,7 @@ export function createDominoTableCommunication(deps: DominoTableCommunicationDep
         else if (entry.phase === 'waiting') waiting += 1
         else { matches += 1; if (entry.finished) finishedMatches += 1 }
       }
-      return { reserved, waiting, matches, finishedMatches, matchIndex: matchVoice.size }
+      return { reserved, waiting, matches, finishedMatches, matchIndex: matchVoice.size, pendingReleases: pendingReleases.size, views: views.size }
     },
   }
 }
