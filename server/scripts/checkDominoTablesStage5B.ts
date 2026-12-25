@@ -168,14 +168,30 @@ await check('[1] създаване: само от потребител; 2 и 4 
   }
   noTrace(ctx, before, 'invalid identifiers')
 
-  // Гласова маса: резервацията е ПРЕДИ масата; без нея стая с глас не се създава автоматично; резервация без глас е грешка.
+  // Гласова маса (Етап 5Г): резервацията е ВЪТРЕ в хранилището (порт); без порт, при отказ, грешка или невалиден отговор стая с глас не се създава автоматично; масата без глас не резервира нищо.
+  const noPort = makeCtx({ voice: false })
+  bad(create(noPort, 1, { voiceEnabled: true }), 'domino_room_voice_unavailable')
+  eq(noPort.store.stats().rooms, 0)
   const voice = makeCtx()
+  voice.voice.mode = 'refuse'
+  // Отказът на услугата носи НЕЙНОТО съобщение и код (клиентът различава капацитет от VIP), под кода на масата.
+  const refusedVoice = create(voice, 1, { voiceEnabled: true }) as DominoRoomFailure
+  eq([refusedVoice.ok, refusedVoice.code, refusedVoice.voiceCode, refusedVoice.message], [false, 'domino_room_voice_unavailable', 'voice_chat_capacity_reached', 'Гласовите маси са заети.'])
+  voice.voice.mode = 'throw'
   bad(create(voice, 1, { voiceEnabled: true }), 'domino_room_voice_unavailable')
-  bad(create(voice, 1, { voiceEnabled: true }, 'v'.repeat(129)), 'domino_room_voice_unavailable')
-  eq(bad(create(voice, 1, {}, 'v1'), 'domino_room_invalid_request').field, 'voiceTableId')
+  eq(voice.errors.length, 1, 'a throwing voice port is reported, never propagated')
+  voice.voice.mode = 'bad-shape'
+  bad(create(voice, 1, { voiceEnabled: true }), 'domino_room_voice_unavailable')
+  voice.voice.mode = 'bad-id'
+  bad(create(voice, 1, { voiceEnabled: true }), 'domino_room_voice_unavailable')
+  eq(voice.voice.aborted, ['v'.repeat(129)], 'an unusable reservation is returned, never left holding a slot')
   eq(voice.store.stats().rooms, 0)
+  voice.voice.mode = 'ok'
   const withVoice = good(create(voice, 1, { voiceEnabled: true }, 'v1')).room
   eq([withVoice.voiceEnabled, withVoice.voiceTableId], [true, 'v1'])
+  const plain = makeCtx()
+  good(create(plain, 1))
+  eq(plain.voice.reserved, [], 'a table without voice reserves nothing')
 
   // Лимит на чакащите маси (структурна граница на паметта); освободено място връща възможността.
   const limited = makeCtx({ limits: { maxRooms: 3 } })

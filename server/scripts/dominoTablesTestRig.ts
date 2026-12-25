@@ -8,6 +8,8 @@ import {
   type DominoParticipationCheck,
   type DominoParticipationInput,
   type DominoTableRequest,
+  type DominoVoicePort,
+  type DominoVoiceReservation,
   type DominoWaitingRoom,
   type DominoWaitingRoomEvent,
   type DominoWaitingRoomLimits,
@@ -79,7 +81,7 @@ export function describeEvent(event: DominoWaitingRoomEvent): string {
 
 export type Ctx = ReturnType<typeof makeCtx>
 
-export function makeCtx(options: { paid?: boolean; limits?: Partial<DominoWaitingRoomLimits>; open?: boolean } = {}) {
+export function makeCtx(options: { paid?: boolean; limits?: Partial<DominoWaitingRoomLimits>; open?: boolean; voice?: boolean; voicePort?: DominoVoicePort } = {}) {
   const clock = createClock()
   const events: DominoWaitingRoomEvent[] = []
   const errors: unknown[] = []
@@ -91,6 +93,28 @@ export function makeCtx(options: { paid?: boolean; limits?: Partial<DominoWaitin
     verdict: (_input: DominoParticipationInput): ReturnType<DominoParticipationCheck> => ({ ok: true }),
     listener: undefined as ((event: DominoWaitingRoomEvent) => void) | undefined,
   }
+  // Фалшив порт към гласовата услуга (Етап 5Г): записва всяко извикване; режимът задава поведението му.
+  const voiceState = {
+    mode: 'ok' as 'ok' | 'refuse' | 'throw' | 'bad-id' | 'bad-shape',
+    nextId: undefined as string | undefined,
+    abortThrows: false,
+    reserved: [] as string[],
+    aborted: [] as string[],
+  }
+  let voiceSeq = 0
+  const voicePort: DominoVoicePort = {
+    reserve: (profileId): DominoVoiceReservation => {
+      voiceState.reserved.push(profileId)
+      switch (voiceState.mode) {
+        case 'refuse': return { ok: false, message: 'Гласовите маси са заети.', voiceCode: 'voice_chat_capacity_reached' }
+        case 'throw': throw new Error('voice reserve exploded')
+        case 'bad-id': return { ok: true, voiceTableId: 'v'.repeat(129) }
+        case 'bad-shape': return null as unknown as DominoVoiceReservation
+        default: { const id = voiceState.nextId ?? `v${(voiceSeq += 1)}`; voiceState.nextId = undefined; return { ok: true, voiceTableId: id } }
+      }
+    },
+    abort: (voiceTableId) => { voiceState.aborted.push(voiceTableId); if (voiceState.abortThrows) throw new Error('voice abort exploded') },
+  }
   let seq = 0
   const store = createDominoWaitingRoomsStore({
     clock,
@@ -99,11 +123,12 @@ export function makeCtx(options: { paid?: boolean; limits?: Partial<DominoWaitin
     checkParticipation: (input) => { calls.push(`check:${input.profileId}:${input.entryFee}`); return state.verdict(input) },
     onEvent: (event) => { events.push(event); state.listener?.(event) },
     onError: (error) => { errors.push(error) },
+    ...(options.voice === false ? {} : { voice: options.voicePort ?? voicePort }),
     get paidMatchesAvailable(): boolean | undefined { return state.paid },
     ...(options.limits === undefined ? {} : { limits: options.limits }),
   })
   return {
-    store, clock, events, errors, calls, state,
+    store, clock, events, errors, calls, state, voice: voiceState,
     take(): string[] { const out = events.map(describeEvent); events.length = 0; return out },
   }
 }
@@ -117,8 +142,10 @@ export function request(extra: Record<string, unknown> = {}): DominoTableRequest
   return parsed.request
 }
 
+/** `voiceTableId` (по избор) — идентификаторът, който фалшивият гласов порт връща при следващата резервация (резервацията е вътре в хранилището от Етап 5Г). */
 export function create(ctx: Ctx, i: number, extra: Record<string, unknown> = {}, voiceTableId?: string) {
-  return ctx.store.createRoom({ connectionId: C(i), profileId: P(i), displayName: `Player ${i}`, avatarUrl: null, request: request(extra), ...(voiceTableId === undefined ? {} : { voiceTableId }) })
+  if (voiceTableId !== undefined) ctx.voice.nextId = voiceTableId
+  return ctx.store.createRoom({ connectionId: C(i), profileId: P(i), displayName: `Player ${i}`, avatarUrl: null, request: request(extra) })
 }
 
 export function join(ctx: Ctx, roomId: string, i: number, connection: string = C(i)) {

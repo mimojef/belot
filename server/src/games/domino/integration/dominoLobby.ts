@@ -11,6 +11,8 @@
 //     слят в един микротакт (няколко известия от едно действие → един списък).
 //   - Не се използват нови общи услуги: чат (`table_chat_*`), покани (`table_invite_*`), известие за нова маса (`private_room_created_notice`) и ангажименти между игри
 //     (`session_in_game`, `cross_game_commitment_blocked`) са общите — тук са само адаптерите.
+//   - Гласов чат на масата (Етап 5Г): `communication` получава всяко известие на хранилището преди клиентите (гласът следва авторитетното състояние), а изгледът към седнал участник носи `voiceTableId` и
+//     `voiceSpeak` (поканата за микрофона — както в останалите игри). Резервацията е в хранилището (порт `voice`), отказът носи `voiceCode`; публичният списък никога не носи гласови данни.
 //   - Реалният старт на мач е Етап 5Д: при претенция се вика `onStartClaimed`; без него (5В в production) претенцията веднага се връща и участниците получават `domino_start_unavailable`.
 //
 // Модулът не знае за преградата за платени мачове: хранилището се подава отвън (`createStore`) — шевът на тестовете е само в тестовата конструкция, никога тук и никога в production.
@@ -19,8 +21,8 @@ import { evaluateDominoAccess, type DominoAccessSession } from '../tables/domino
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
 import { DOMINO_GAME_ID, parseDominoTableRequest } from '../tables/dominoTableConfig.js'
 import type { DominoRoomFailure, DominoRoomCloseReason, DominoStartClaim, DominoWaitingRoom, DominoWaitingRoomEvent, DominoWaitingRoomsStore } from '../tables/dominoWaitingRoomsStore.js'
-import { toDominoRoomListView, toDominoRoomListViews, toDominoTableInviteView, type DominoRoomListView, type DominoTableInviteView } from '../tables/dominoWaitingRoomViews.js'
-import type { DominoLobbyClientMessage, DominoLobbyServerMessage, DominoRoomLeftReason } from '../protocol/dominoLobbyProtocol.js'
+import { toDominoRoomListView, toDominoRoomListViews, toDominoTableInviteView, type DominoTableInviteView } from '../tables/dominoWaitingRoomViews.js'
+import type { DominoLobbyClientMessage, DominoLobbyServerMessage, DominoRoomLeftReason, DominoRoomVoiceSpeak } from '../protocol/dominoLobbyProtocol.js'
 import { DOMINO_LOBBY_ID_MAX_LENGTH, readDominoRequestId } from '../protocol/dominoLobbyProtocol.js'
 
 export type DominoLobbyConnection = { profileId: string | null; status: string }
@@ -43,6 +45,12 @@ export type DominoInviteAdapter = {
   listTables: () => readonly DominoTableInviteView[]
 }
 
+/** Гласовият слой на масата (Етап 5Г; `dominoTableCommunication`): получава ВСЯКО известие на хранилището ПРЕДИ клиентите и дава гласовата маса за седнал участник. Грешка се докладва и не пречи на масата. */
+export type DominoLobbyCommunication = {
+  onStoreEvent: (event: DominoWaitingRoomEvent) => void
+  roomVoiceFor: (room: DominoWaitingRoom, profileId: string) => { voiceTableId: string; voiceSpeak: DominoRoomVoiceSpeak | null } | null
+}
+
 export type DominoLobbyDeps = {
   /** Създава хранилището с куките на лобито. Продукцията подава реалния часовник, генератор и порт за участие БЕЗ шева за платени мачове; тестът — своя конструкция. */
   createStore: (hooks: { onEvent: (event: DominoWaitingRoomEvent) => void; onError: (error: unknown) => void }) => DominoWaitingRoomsStore
@@ -62,6 +70,8 @@ export type DominoLobbyDeps = {
   onRoomClosed?: (room: DominoWaitingRoom, reason: DominoRoomCloseReason) => void
   /** Претенция за старт (Етап 5Д). Липсва → претенцията се връща и участниците се уведомяват. */
   onStartClaimed?: (claim: DominoStartClaim, room: DominoWaitingRoom) => void
+  /** Гласов чат на масата (Етап 5Г). Липсва → масите са без глас (и `voiceEnabled` се отказва от хранилището без порт). */
+  communication?: DominoLobbyCommunication
   onError?: (error: unknown) => void
 }
 
@@ -99,13 +109,14 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
     if (connectionId === null) return
     try { deps.send(connectionId, message) } catch (cause) { report(cause) }
   }
-  function sendError(connectionId: string, code: string, options: { message?: string; requestId?: string; field?: string | null } = {}): void {
+  function sendError(connectionId: string, code: string, options: { message?: string; requestId?: string; field?: string | null; voiceCode?: string } = {}): void {
     send(connectionId, {
       type: 'domino_error',
       code,
       message: options.message ?? MESSAGES[code] ?? MESSAGES.invalid_input!,
       ...(options.requestId === undefined ? {} : { requestId: options.requestId }),
       ...(options.field === undefined ? {} : { field: options.field }),
+      ...(options.voiceCode === undefined ? {} : { voiceCode: options.voiceCode }),
     })
   }
   function replyFailure(connectionId: string, failure: DominoRoomFailure, requestId: string | undefined): void {
@@ -114,7 +125,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
       try { shown = deps.sendCrossGameBlocked?.(connectionId, failure.location) === true } catch (cause) { report(cause) }
       if (shown) return
     }
-    sendError(connectionId, failure.code, { message: failure.message, ...(requestId === undefined ? {} : { requestId }), ...(failure.field === undefined ? {} : { field: failure.field }) })
+    sendError(connectionId, failure.code, { message: failure.message, ...(requestId === undefined ? {} : { requestId }), ...(failure.field === undefined ? {} : { field: failure.field }), ...(failure.voiceCode === undefined ? {} : { voiceCode: failure.voiceCode }) })
   }
 
   // ── Достъп ──
@@ -146,11 +157,16 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
   }
 
   // ── Известия към клиентите (от потока на хранилището) ──
-  function roomFor(room: DominoWaitingRoom, profileId: string): DominoRoomListView {
-    return toDominoRoomListView(room, profileId)
+  /** Състоянието на масата за седнал участник: изгледът + (само за маса с глас) гласовата маса и решението за говорене — по същия механизъм като в останалите игри. Публичният списък никога не ги носи. */
+  function roomUpdateFor(room: DominoWaitingRoom, profileId: string): DominoLobbyServerMessage {
+    let voice: ReturnType<DominoLobbyCommunication['roomVoiceFor']> = null
+    if (room.voiceTableId !== null && deps.communication !== undefined) {
+      try { voice = deps.communication.roomVoiceFor(room, profileId) } catch (cause) { report(cause) }
+    }
+    return { type: 'domino_room_updated', room: toDominoRoomListView(room, profileId), ...(voice === null ? {} : { voiceTableId: voice.voiceTableId, voiceSpeak: voice.voiceSpeak }) }
   }
   function sendRoomToMembers(room: DominoWaitingRoom): void {
-    for (const member of room.members) send(member.connectionId, { type: 'domino_room_updated', room: roomFor(room, member.profileId) })
+    for (const member of room.members) send(member.connectionId, roomUpdateFor(room, member.profileId))
   }
   function listMessageFor(profileId: string, requestId?: string): DominoLobbyServerMessage {
     return {
@@ -178,6 +194,10 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
   }
 
   function handleStoreEvent(event: DominoWaitingRoomEvent): void {
+    // Гласът се обновява ПРЕДИ клиентите: изгледът към участника носи решението за говорене от вече съгласуваното състояние.
+    if (deps.communication !== undefined) {
+      try { deps.communication.onStoreEvent(event) } catch (cause) { report(cause) }
+    }
     switch (event.type) {
       case 'room_created':
       case 'member_joined':
@@ -259,7 +279,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
         subscribers.add(connectionId)
         // Връщане към чакалнята: мястото на профила се връща към тази връзка (като при „Човече“); старата връзка губи достъп.
         const own = store.reconnectMember(connectionId, profileId)
-        if (own !== null) send(connectionId, { type: 'domino_room_updated', room: roomFor(own, profileId) })
+        if (own !== null) send(connectionId, roomUpdateFor(own, profileId))
         send(connectionId, listMessageFor(profileId, requestId))
         return
       }

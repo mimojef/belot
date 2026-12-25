@@ -170,6 +170,7 @@ import type { ShopCatalogProduct } from './shopPromotions/shopPricing.js'
 import { canSessionAccessSvara, evaluateSvaraAccess, setSvaraPublicAccessProvider } from './games/svara/svaraAccess.js'
 import { createDominoCrossGameFinder, isKnownCrossGameLocation } from './games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby } from './games/domino/integration/dominoLobby.js'
+import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
@@ -1464,6 +1465,14 @@ const voiceChatService = createVoiceChatService({
       gameId: 'ludo',
       resolveSeat: (profileId, table) => ludoComm.resolveVoiceSeat(profileId, table),
       listRestoredTables: () => ludoComm.listVoiceRestoredTables(),
+    },
+    // Домино (Етап 5Г): същата обща услуга и същият общ лимит. Чакалнята и мачът са с една и съща гласова маса; мястото идва от авторитетната маса/мач (напуснал/отпаднал → окончателно напуснал).
+    // Преградата за платени мачове е затворена → до Етап 6 в production маса (а значи и гласова маса) не може да бъде създадена; адаптерът е безвреден и възстановява само мачове (няма такива).
+    {
+      gameId: 'domino',
+      resolveSeat: (profileId, table) => dominoComm.resolveVoiceSeat(profileId, table),
+      isAtMatchEnd: (table) => dominoComm.isAtMatchEnd(table),
+      listRestoredTables: () => dominoComm.listVoiceRestoredTables(),
     },
   ],
   isConnectionOpen: (connectionId) => getSocketByConnectionId(connectionId)?.readyState === WebSocket.OPEN,
@@ -8599,6 +8608,28 @@ const findDominoCrossGameFinding = createDominoCrossGameFinder([
     return svara === null ? null : toSvaraCommitmentLocation(svara) ?? 'unavailable'
   },
 ])
+// Гласов чат на масата (Етап 5Г): само през общата гласова услуга (резервация, лимит, VIP/„VIP ограничения за общуване“, бан, мют — всичко е там). Мачовете се подават от runtime-а на 5Д (до тогава няма).
+const dominoComm = createDominoTableCommunication({
+  voice: {
+    reserve: (profileId) => {
+      const result = voiceChatService.reserveVoiceTable({ gameId: 'domino', profileId, isFullAdmin: authStore.getAccountRoleForProfile(profileId) === 'admin' })
+      return result.ok ? { ok: true, voiceTableId: result.voiceTableId } : { ok: false, message: result.message, voiceCode: result.code }
+    },
+    abortReservation: (voiceTableId) => voiceChatService.abortReservation(voiceTableId),
+    attachWaitingTable: (voiceTableId, roomId, creatorProfileId) => voiceChatService.attachWaitingTable(voiceTableId, roomId, creatorProfileId),
+    memberSeated: (voiceTableId, profileId) => voiceChatService.onMemberSeated(voiceTableId, profileId),
+    memberRemoved: (voiceTableId, profileId, reason) => voiceChatService.onMemberRemoved(voiceTableId, profileId, reason),
+    waitingEnded: (voiceTableId, reason) => voiceChatService.onWaitingRoomEnded(voiceTableId, reason),
+    matchStarted: (voiceTableId, matchId) => voiceChatService.onMatchStarted(voiceTableId, matchId),
+    matchRemoved: (voiceTableId) => voiceChatService.onMatchRemoved(voiceTableId),
+    describeSpeak: (voiceTableId, profileId) => voiceChatService.describeSpeakPreview(voiceTableId, profileId),
+  },
+  getRoomById: (roomId) => dominoLobby.store.getRoomById(roomId),
+  getMatch: () => undefined,
+  liveConnectionIdOf: (profileId) => Object.values(serverState.connections).find((candidate) => candidate.profileId === profileId && candidate.status === 'connected')?.id ?? null,
+  canProfileAccess: (profileId) => dominoLobby.canProfileAccess(profileId),
+  onError: (error) => console.error('[domino-communication] failed', error instanceof Error ? error.message : String(error)),
+})
 const dominoLobby = createDominoLobby({
   createStore: (hooks) => createDominoWaitingRoomsStore({
     clock: {
@@ -8623,8 +8654,10 @@ const dominoLobby = createDominoLobby({
         },
       },
     }),
+    voice: dominoComm.storePort,
     ...hooks,
   }),
+  communication: dominoComm,
   getConnection: (connectionId) => getConnectionById(serverState, connectionId),
   getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
   getProfileRole: (profileId) => authStore.getAccountRoleForProfile(profileId),

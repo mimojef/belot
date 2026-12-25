@@ -16,7 +16,9 @@
 //   - неясен резултат на старта → задържане (held) със същия matchId; решава се само с finalizeStart (доказано записан) или releaseStartHold (доказано незаписан);
 //   - общата защита срещу участие в различни игри и допустимостта на входа минават през порта checkParticipation непосредствено преди заемането на мястото;
 //   - преградата за платени мачове (Етап 5А) се прилага при създаване, сядане и претенция; тук НЕ се удържа и не се връща нищо (Етап 6);
-//   - бариерата за готовност (isAdmissionOpen): при затворена бариера създаване, сядане и старт се отказват; напускане, премахване и изтичане остават възможни.
+//   - бариерата за готовност (isAdmissionOpen): при затворена бариера създаване, сядане и старт се отказват; напускане, премахване и изтичане остават възможни;
+//   - гласова маса (Етап 5Г): `voiceEnabled` резервира през порта `voice` на точното място в реда на проверките (след преградата за платени мачове и евтините проверки, преди порта за участие);
+//     неуспешно създаване връща резервацията точно веднъж; освобождаването при край на масата е през потока известия (integration/dominoTableCommunication.ts), не оттук.
 //
 // Реалният старт на мача (runtime.startMatch, удръжка, преход чакалня → мач) е Етап 5Д: тук само претенцията и данните за нея. Часовникът и генераторът на идентификатори се подават
 // (няма реален часовник тук): тестовете ползват фалшив, а свързването (5В) — реалния.
@@ -141,13 +143,31 @@ export const DOMINO_ROOM_ERROR_MESSAGES = {
 
 export type DominoRoomErrorCode = keyof typeof DOMINO_ROOM_ERROR_MESSAGES
 
-/** Отказ. `code` е код на хранилището или (при отказ от порта за участие) неговият код — преминава непроменен; `location` само при участие в друга игра. */
+/** Отказ. `code` е код на хранилището или (при отказ от порта за участие) неговият код — преминава непроменен; `location` само при участие в друга игра; `voiceCode` само при отказ на гласовата резервация (кодът на общата услуга). */
 export type DominoRoomFailure = {
   ok: false
   code: string
   message: string
   field?: string | null
   location?: Readonly<Record<string, unknown>>
+  voiceCode?: string
+}
+
+/** Резултат на гласовата резервация (формата на общата услуга, без нейните вътрешни типове). `message` е на български, готово за показване; `voiceCode` е кодът на общата услуга (напр. `voice_chat_capacity_reached`). */
+export type DominoVoiceReservation =
+  | { ok: true; voiceTableId: string }
+  | { ok: false; message: string; voiceCode?: string }
+
+/**
+ * Порт към общата гласова услуга (Етап 5Г). Резервацията се прави ВЪТРЕ в `createRoom`, на точното място в реда на проверките: СЛЕД преградата за платени мачове, дублираното членство и лимита на масите
+ * и ПРЕДИ порта за участие — така масата, която така или иначе не може да бъде създадена, никога не заема гласов слот. Всяка по-късна неуспешна стъпка връща резервацията ТОЧНО веднъж (`abort`);
+ * при успех резервацията е на масата и се освобождава само от нейния край (изход на създателя, изтичане) или се предава на мача (Етап 5Д) — това става през потока известия, не оттук.
+ */
+export type DominoVoicePort = {
+  /** Резервира гласова маса за създателя (общият лимит, режимът, VIP/„VIP ограничения за общуване“ и банът са в общата услуга). */
+  reserve: (profileId: string) => DominoVoiceReservation
+  /** Връща резервация, която не е станала маса. */
+  abort: (voiceTableId: string) => void
 }
 
 export type DominoWaitingRoomsDeps = {
@@ -162,6 +182,8 @@ export type DominoWaitingRoomsDeps = {
   limits?: Partial<DominoWaitingRoomLimits>
   /** Само за изолирани тестове; продукционното свързване НЕ го подава (преградата на Етап 5А остава затворена до Етап 6). */
   paidMatchesAvailable?: boolean
+  /** Порт към общата гласова услуга (Етап 5Г). Липсва → заявка с `voiceEnabled: true` се отказва (`domino_room_voice_unavailable`): стая с глас без услуга не се създава автоматично. */
+  voice?: DominoVoicePort
 }
 
 export type CreateDominoRoomInput = {
@@ -170,8 +192,6 @@ export type CreateDominoRoomInput = {
   displayName: string
   avatarUrl: string | null
   request: DominoTableRequest
-  /** Вече резервираната гласова маса (5Г). Задължителна при `request.voiceEnabled === true`, забранена иначе — стая без глас не се създава автоматично. */
-  voiceTableId?: string
 }
 
 export type JoinDominoRoomInput = {
@@ -408,6 +428,37 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     return null
   }
 
+  // ── Гласова резервация (Етап 5Г) ──
+  const VOICE_MESSAGE_MAX_LENGTH = 300
+  function abortVoice(voiceTableId: string): void {
+    try {
+      deps.voice?.abort(voiceTableId)
+    } catch (cause) {
+      try { deps.onError?.(cause) } catch { /* без разпространение */ }
+    }
+  }
+  /** Резервира гласова маса през порта. Липсващ порт, грешка или невалиден отговор → `domino_room_voice_unavailable`; невалиден идентификатор се връща, за да не остане слот зает. */
+  function reserveVoice(profileId: string): { ok: true; voiceTableId: string } | DominoRoomFailure {
+    const port = deps.voice
+    if (port === undefined) return fail('domino_room_voice_unavailable')
+    let verdict: DominoVoiceReservation
+    try {
+      verdict = port.reserve(profileId)
+    } catch (cause) {
+      try { deps.onError?.(cause) } catch { /* без разпространение */ }
+      return fail('domino_room_voice_unavailable')
+    }
+    if (typeof verdict !== 'object' || verdict === null) return fail('domino_room_voice_unavailable')
+    if (verdict.ok === true) {
+      const reservedId: unknown = verdict.voiceTableId
+      if (isId(reservedId)) return { ok: true, voiceTableId: reservedId }
+      if (typeof reservedId === 'string' && reservedId.length > 0) abortVoice(reservedId)
+      return fail('domino_room_voice_unavailable')
+    }
+    const message = typeof verdict.message === 'string' && verdict.message.length > 0 ? verdict.message.slice(0, VOICE_MESSAGE_MAX_LENGTH) : DOMINO_ROOM_ERROR_MESSAGES.domino_room_voice_unavailable
+    return { ok: false, code: 'domino_room_voice_unavailable', message, ...(typeof verdict.voiceCode === 'string' && verdict.voiceCode.length <= 64 ? { voiceCode: verdict.voiceCode } : {}) }
+  }
+
   // ── Публични действия ──
 
   function createRoom(input: CreateDominoRoomInput): { ok: true; room: DominoWaitingRoom } | DominoRoomFailure {
@@ -423,41 +474,49 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       if (!gate.ok) return gate
       if (byProfile.has(input.profileId) || byConnection.has(input.connectionId)) return fail('domino_room_duplicate_member')
       if (rooms.size >= limits.maxRooms) return fail('domino_room_limit_reached')
-      // Гласовата маса е резервирана ПРЕДИ масата: гласов чат без резервация не се създава автоматично; резервация без гласов чат е грешка на извикващия.
-      if (request.voiceEnabled) {
-        if (!isId(input.voiceTableId)) return fail('domino_room_voice_unavailable')
-      } else if (input.voiceTableId !== undefined) {
-        return fail('domino_room_invalid_request', { field: 'voiceTableId' })
-      }
-      const refused = participation(input.profileId, request.entryFee)
-      if (refused !== null) return refused
+      // Гласовата маса се резервира ТУК — след всички евтини проверки и преди порта за участие (Етап 5Г); всяка по-късна неуспешна стъпка я връща ТОЧНО веднъж.
+      // При успех собствеността минава към масата (`reservedVoiceId = null`); оттам нататък се освобождава само от края на масата (поток известия).
+      let reservedVoiceId: string | null = null
+      try {
+        if (request.voiceEnabled) {
+          const reserved = reserveVoice(input.profileId)
+          if (!reserved.ok) return reserved
+          reservedVoiceId = reserved.voiceTableId
+        }
+        const refused = participation(input.profileId, request.entryFee)
+        if (refused !== null) return refused
 
-      const now = deps.clock.now()
-      const room: RoomState = {
-        id: deps.createId(),
-        creatorProfileId: input.profileId,
-        capacity: request.capacity,
-        entryFee: request.entryFee,
-        startMode: request.startMode,
-        turnSeconds: request.turnSeconds,
-        waitMinutes: request.waitMinutes,
-        expiresAt: now + tableWaitMs(request.waitMinutes),
-        createdAt: now,
-        locked: request.locked,
-        voiceEnabled: request.voiceEnabled,
-        voiceTableId: request.voiceEnabled ? input.voiceTableId! : null,
-        members: [{ profileId: input.profileId, displayName: input.displayName, avatarUrl: input.avatarUrl, connectionId: input.connectionId, joinedAt: now }],
-        authorized: request.locked ? new Set([input.profileId]) : new Set(),
-        removed: new Set(),
-        start: null,
+        const now = deps.clock.now()
+        const room: RoomState = {
+          id: deps.createId(),
+          creatorProfileId: input.profileId,
+          capacity: request.capacity,
+          entryFee: request.entryFee,
+          startMode: request.startMode,
+          turnSeconds: request.turnSeconds,
+          waitMinutes: request.waitMinutes,
+          expiresAt: now + tableWaitMs(request.waitMinutes),
+          createdAt: now,
+          locked: request.locked,
+          voiceEnabled: request.voiceEnabled,
+          voiceTableId: reservedVoiceId,
+          members: [{ profileId: input.profileId, displayName: input.displayName, avatarUrl: input.avatarUrl, connectionId: input.connectionId, joinedAt: now }],
+          authorized: request.locked ? new Set([input.profileId]) : new Set(),
+          removed: new Set(),
+          start: null,
+        }
+        // Таймерът е ПЪРВИ (единственото, което може да хвърли): масата се регистрира едва когато нищо вече не може да се провали.
+        scheduleExpiry(room)
+        rooms.set(room.id, room)
+        byProfile.set(input.profileId, room.id)
+        byConnection.set(input.connectionId, room.id)
+        const created = snapshot(room)
+        emit({ type: 'room_created', room: created })
+        reservedVoiceId = null
+        return { ok: true as const, room: created }
+      } finally {
+        if (reservedVoiceId !== null) abortVoice(reservedVoiceId)
       }
-      rooms.set(room.id, room)
-      byProfile.set(input.profileId, room.id)
-      byConnection.set(input.connectionId, room.id)
-      scheduleExpiry(room)
-      const created = snapshot(room)
-      emit({ type: 'room_created', room: created })
-      return { ok: true as const, room: created }
     })
   }
 

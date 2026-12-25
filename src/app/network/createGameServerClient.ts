@@ -2718,9 +2718,12 @@ export type DominoLobbyOutgoingMessage =
 /** Защо масата вече не е на играча (left — сам напусна; removed — премахнат от създателя; released — освободен без наказание; closed — създателят напусна; expired — изтече срокът; started — мачът започна). */
 export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: DominoRoomView[]; ownRoomId: string | null }
-export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomView }
+/** Решението за говорене преди включване на микрофона (Етап 5Г; като при Свара и Човече). `voiceTableId` и `voiceSpeak` са само за седнал участник в маса с глас — никога в списъка. */
+export type DominoRoomVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
+export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomView; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null }
 export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason }
-export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null }
+/** `voiceCode` (Етап 5Г) — само при отказ на гласовата резервация (domino_room_voice_unavailable): кодът на общата услуга (voice_chat_vip_required, voice_chat_capacity_reached …). */
+export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }

@@ -41,10 +41,17 @@ export type DominoLobbyClientMessage =
 export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
 
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: readonly DominoRoomListView[]; ownRoomId: string | null }
-/** Състоянието на масата за седнал участник (същият изглед като в списъка, но с неговите права: `viewer`). Праща се при всяка промяна на масата. */
-export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomListView }
+/** Решението за говорене преди включване на микрофона (формата на общата гласова услуга: същата подкана като в останалите игри). */
+export type DominoRoomVoiceSpeak = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
+
+/**
+ * Състоянието на масата за седнал участник (същият изглед като в списъка, но с неговите права: `viewer`). Праща се при всяка промяна на масата.
+ * `voiceTableId` и `voiceSpeak` (Етап 5Г) са само за седнал участник в маса с глас — НИКОГА в публичния списък; клиентът ги ползва с общите съобщения на гласовия чат (presence, токен).
+ */
+export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomListView; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeak | null }
 export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason }
-export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null }
+/** `voiceCode` (Етап 5Г) е само при отказ на гласовата резервация (`domino_room_voice_unavailable`): кодът на общата услуга, напр. `voice_chat_vip_required`, `voice_chat_capacity_reached`. */
+export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 
 export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
 
