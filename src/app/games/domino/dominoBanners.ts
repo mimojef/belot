@@ -1,12 +1,12 @@
 // Домино — банери и икона на екраните (Етап 7А).
 //
-// Банерите на играта ще бъдат предоставени отделно от собственика. До тогава се рисува ЗАМЕСТИТЕЛ със същите пропорции като банерите на „Свара“ и „Не се сърди човече“, за да
-// не се променя подредбата при подмяната. Подмяната е едно място: задай пътя на файла (файлът се качва в public/images/games/) — нищо друго не се променя.
-//   • картата в „Игри“ — 1587×548 (като svara-banner.webp / ludo-banner.webp)
-//   • банерът в лобито — 1643×458 (като svara-lobby-banner.webp / ludo-lobby-banner.webp)
+// Банерите са предоставени от собственика (PNG → оптимизиран WebP, без деформация) и са в public/images/games/, със същите размери като на „Свара“ и „Не се сърди човече“:
+//   • картата в „Игри“ — domino-banner.webp, 1587×548 (като svara-banner.webp / ludo-banner.webp; „ИГРАЙ“ е в изображението)
+//   • банерът в лобито — domino-lobby-banner.webp, 1643×458 (като svara-lobby-banner.webp / ludo-lobby-banner.webp; изходният PNG е с по-малко съотношение — приведен е с центрирано изрязване, не с разтягане)
+// Стойност `null` връща рисувания ЗАМЕСТИТЕЛ със същите пропорции (запазен като резервен вариант, ако файл липсва при бъдеща подмяна).
 
-export const DOMINO_CARD_BANNER_SRC: string | null = null // напр. '/images/games/domino-banner.webp'
-export const DOMINO_LOBBY_BANNER_SRC: string | null = null // напр. '/images/games/domino-lobby-banner.webp'
+export const DOMINO_CARD_BANNER_SRC: string | null = '/images/games/domino-banner.webp'
+export const DOMINO_LOBBY_BANNER_SRC: string | null = '/images/games/domino-lobby-banner.webp'
 
 /** Иконата на играта в заглавията (общата чакалня и списъкът) — вграден SVG (плочка домино), докато няма предоставена икона. */
 export const DOMINO_ICON_URL = `data:image/svg+xml;utf8,${encodeURIComponent(

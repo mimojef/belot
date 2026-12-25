@@ -159,5 +159,26 @@ await check('[7] документация: раздел 48 (Етап 7А) и з�
   assert.ok(doc.includes('visual:domino-lobby'), 'визуалният тест е описан')
 })
 
+await check('[8] банерите на Домино: WebP със същите размери като на „Свара“/„Човече“, без деформация, свързани в dominoBanners.ts', async () => {
+  const sharp = (await import('sharp')).default
+  const expected = [
+    { file: 'domino-banner.webp', width: 1587, height: 548, like: 'svara-banner.webp', constant: 'DOMINO_CARD_BANNER_SRC' },
+    { file: 'domino-lobby-banner.webp', width: 1643, height: 458, like: 'svara-lobby-banner.webp', constant: 'DOMINO_LOBBY_BANNER_SRC' },
+  ]
+  const banners = read('src', 'app', 'games', 'domino', 'dominoBanners.ts')
+  for (const item of expected) {
+    const path = join(repoRoot, 'public', 'images', 'games', item.file)
+    const meta = await sharp(path).metadata()
+    assert.equal(meta.format, 'webp', `${item.file}: формат`)
+    assert.deepEqual([meta.width, meta.height], [item.width, item.height], `${item.file}: размери`)
+    const reference = await sharp(join(repoRoot, 'public', 'images', 'games', item.like)).metadata()
+    assert.deepEqual([meta.width, meta.height], [reference.width, reference.height], `${item.file}: същите размери като ${item.like} (без промяна на подредбата)`)
+    assert.equal(meta.hasAlpha, false, `${item.file}: без alpha`)
+    const size = readFileSync(path).length
+    assert.ok(size > 20_000 && size <= 250_000, `${item.file}: оптимизиран (${Math.round(size / 1024)} KB)`)
+    assert.ok(banners.includes(`export const ${item.constant}: string | null = '/images/games/${item.file}'`), `${item.file}: свързан в dominoBanners.ts`)
+  }
+})
+
 console.log(`\nDomino UI Stage 7A (check:domino-ui-stage7a): ${passed} passed, ${failed} failed`)
 process.exit(failed === 0 ? 0 : 1)
