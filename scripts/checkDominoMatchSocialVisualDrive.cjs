@@ -174,7 +174,12 @@ async function main() {
 
   // ── Презареждане на бета: историята на чата и гласът се възстановяват ──
   await beta.reload({ waitUntil: 'domcontentloaded' })
+  // Етап 7Г: след презареждане мачът НЕ се отваря сам — показва се задължителният прозорец „Върни се в играта“ (като в „Свара“).
+  await beta.waitForSelector('#domino-active-match-overlay', { timeout: 40000 })
+  check('След презареждане: задължителен прозорец „Върни се в играта“ вместо автоматично отваряне на полето', (await beta.locator('[data-domino-match]').count()) === 0)
+  await beta.locator('[data-domino-active-match-return]').click()
   await beta.waitForSelector('[data-domino-match]', { timeout: 40000 })
+  check('„Върни се в играта“ отваря полето и прозорецът изчезва', (await beta.locator('#domino-active-match-overlay').count()) === 0)
   await beta.waitForSelector('[data-dm-chat-button]')
   await sleep(1500)
   await beta.locator('[data-dm-chat-button]').click()

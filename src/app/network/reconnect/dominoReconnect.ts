@@ -44,6 +44,8 @@ export type DominoReconnectDeps = {
   onResults?: (message: DominoResultsMessage) => void
   /** Етап 7В: емотикон на играч към масата (мимолетно събитие; не променя нищо в следения мач). */
   onEmojiReaction?: (message: DominoEmojiReactionMessage) => void
+  /** Етап 7Г: сървърът не познава мача на профила (`domino_match_none` / `domino_match_error` match_not_found | not_a_participant | domino_not_available) — задължителният прозорец отпада; за отворен мач: проверка за анулиране. Само известие; не променя следенето. */
+  onMatchGone?: (info: { matchId: string | null; code: 'none' | 'match_not_found' | 'not_a_participant' | 'domino_not_available' }) => void
   onOutageBegin?: () => void
   onRecovered?: () => void
 }
@@ -141,9 +143,14 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
       case 'domino_match_none':
         session = { matchId: null, revision: 0, phase: null, botControlled: false }
         pendingCommands.clear()
+        safe(() => deps.onMatchGone?.({ matchId: null, code: 'none' }))
         if (waiter !== null) settle('refused')
         return
       case 'domino_match_error':
+        if (message.code === 'match_not_found' || message.code === 'not_a_participant' || message.code === 'domino_not_available') {
+          const code = message.code
+          safe(() => deps.onMatchGone?.({ matchId: message.matchId ?? null, code }))
+        }
         if (waiter === null) return
         if (message.code === 'match_not_found' || message.code === 'not_a_participant' || message.code === 'domino_not_available' || message.code === 'unauthenticated') {
           session = { matchId: null, revision: 0, phase: null, botControlled: false }

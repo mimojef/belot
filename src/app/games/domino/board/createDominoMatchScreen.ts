@@ -29,6 +29,8 @@ import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
+/** Непоказан резултат на приключил мач (след прекъсване) — кратък прозорец с победителя, докато няма отворено поле. */
+type StandaloneResult = { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining' }
 
 /** Текстовият чат на мача (Етап 7В): общият панел на масите (gameId „domino“, tableId = matchId); панелът е един и се вгражда в постоянния слой на екрана. */
 export type DominoMatchChatPort = {
@@ -38,6 +40,26 @@ export type DominoMatchChatPort = {
   mount: (host: HTMLElement) => void
   /** Нова/възстановена връзка: историята се зарежда наново. */
   resync: () => void
+}
+
+/**
+ * Кратки звукови ефекти на мача (Етап 7Г) през съществуващата аудио инфраструктура (общият контролер на игровите звуци и общата настройка „Звуци по време на игра“). Екранът само казва КОГА;
+ * кои файлове звучат и кога е позволено (видим таб, включена настройка) решава общият слой. Липсва → мачът е без звук.
+ */
+export type DominoMatchAudioPort = {
+  /** Отключва звука в жест на потребителя (мобилните браузъри). */
+  prime: () => void
+  tilePlaced: () => void
+  tileDrawn: () => void
+  /** Начало на рунд (ключът е уникален за рунда). */
+  roundStarted: (key: string) => void
+  roundEnded: () => void
+  matchEnded: (won: boolean) => void
+  /** Общата настройка „Звуци по време на игра“ (същата като в Белот и „Свара“). */
+  isEnabled: () => boolean
+  setEnabled: (enabled: boolean) => void
+  /** Спира всичко чакащо/звучащо (затваряне на полето). */
+  stop: () => void
 }
 
 export type DominoMatchScreenDeps = {
@@ -61,6 +83,18 @@ export type DominoMatchScreenDeps = {
   isVoiceTable?: () => boolean
   /** Етап 7В: постоянният слой с контролите е създаден — гласовият бутон се вгражда в него (общият гласов интерфейс). */
   onControlsReady?: () => void
+  /** Етап 7Г: звуковите ефекти (по избор). */
+  audio?: DominoMatchAudioPort
+  /** Етап 7Г: заявка за непоказаните резултати (проверка „приключил ли е мачът, докато връзката беше прекъсната“, преди да се обяви анулиране). */
+  requestResults?: () => void
+  /** Етап 7Г: сървърът потвърди активен мач, а полето не е отворено — показва се задължителният прозорец „Върни се в играта“ вместо автоматично отваряне. Липсва → полето се отваря само (досегашният път). */
+  onReturnRequired?: (matchId: string) => void
+  /** Етап 7Г: мачът чака изричното „Върни се“ — състоянията му не отварят полето сами. */
+  isReturnPending?: (matchId: string) => boolean
+  /** Етап 7Г: за този профил мачът е приключил/напуснат/анулиран или сървърът отказа достъп — задължителният прозорец отпада (null — всеки). */
+  onReturnSettled?: (matchId: string | null) => void
+  /** Етап 7Г: полето се отвори за мача (прозорецът за връщане се маха). */
+  onBoardOpened?: (matchId: string) => void
   /** Мястото на монтиране (по подразбиране document.body). */
   host?: HTMLElement
 }
@@ -115,11 +149,21 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let closed = false
   let requestCounter = 0
   let guardActive = false
-  let finishAcknowledged = false
+  /** Мачовете, чийто резултат вече е потвърден към сървъра (по мач — вторият мач в същата сесия също се потвърждава). */
+  const acknowledged = new Set<string>()
   /** Затворени мачове (приключен/напуснат): последващи състояния не отварят екрана наново. */
   const dismissed = new Set<string>()
   let leaveRequested = false
-  let standaloneResult: { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining' } | null = null
+  let standaloneResult: StandaloneResult | null = null
+  /** Още непоказани резултати (след прекъсване): показват се един по един, след потвърждаването на предишния. */
+  let queuedResults: StandaloneResult[] = []
+  /** Етап 7Г: сървърът не познава вече този мач (анулиран): прозорец „Мачът е анулиран“. */
+  let annulled = false
+  /** Мачът, за който сървърът каза „не е намерен“: изчаква се списъкът с резултати (приключил ли е), преди да се обяви анулиране. */
+  let goneProbe: string | null = null
+  /** Етап 7Г: вече звучали събития (рундове/край) — повторно състояние не ги повтаря. */
+  const soundedKeys = new Set<string>()
+  let audioPrimed = false
   // Общуване (Етап 7В): постоянен слой (не се прерисува със състоянието — въведеният текст, отвореният чат/гласов панел и емотиконите се запазват).
   let layer: HTMLElement | null = null
   let chatOpen = false
@@ -234,13 +278,14 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function render(): void {
     if (closed || root === null) return
     const v = view
-    if (v === null) { setStageHtml(standaloneResult === null ? '' : standaloneResultHtml(standaloneResult)); syncControls(null); wire(); return }
+    // Размерите и фонът се задават и за краткия прозорец с непотвърден резултат (без тях карточката е без стилове — всичко е в единици на `--k`).
     const m = metrics()
     avatarPx = 122 * m.k * m.d
     root.style.setProperty('--k', String(m.k))
     root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
     root.dataset.dmBg = m.landscape ? 'desktop' : 'mobile'
+    if (v === null) { setStageHtml(standaloneResult === null ? '' : standaloneResultHtml(standaloneResult)); syncControls(null); wire(); return }
     const { seats } = computeDominoSeats(v, deps.localProfileId)
     const turn = computeDominoTurnInfo(v, deps.localProfileId)
     const selfStatus = computeDominoSelfStatus(v, deps.localProfileId)
@@ -450,7 +495,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function syncChatTarget(): void {
     if (deps.chat === undefined) return
     const status = view === null ? null : computeDominoSelfStatus(view, deps.localProfileId)
-    const want = view !== null && matchId !== null && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true ? matchId : null
+    const want = view !== null && matchId !== null && !annulled && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true ? matchId : null
     if (want === chatTargetId) return
     chatTargetId = want
     try { deps.chat.setTarget(want) } catch { /* чатът никога не прекъсва играта */ }
@@ -461,7 +506,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function syncControls(m: ReturnType<typeof metrics> | null): void {
     if (layer === null || root === null) return
     const status = view === null ? null : computeDominoSelfStatus(view, deps.localProfileId)
-    const visible = m !== null && view !== null && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true
+    const visible = m !== null && view !== null && !annulled && view.phase !== 'finished' && status !== null && !status.left && !status.eliminated && status.replaced !== true
     layer.setAttribute('data-dm-layer-hidden', visible ? '0' : '1')
     syncChatTarget()
     if (!visible) { if (chatOpen) closeChat(); if (emojiOpen) closeEmoji(); return }
@@ -500,7 +545,13 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
   }
 
+  /** Мачът е анулиран (сървърът вече не го познава): входът, ако го е имало, се връща по сметката. Затварянето обновява баланса и води към лобито. */
+  function annulledHtml(): string {
+    return `<div class="dmx-modal" data-dm-modal="annulled"><div class="dmx-card"><div class="dmx-trophy">⚠️</div><h2>Мачът е анулиран</h2><p>Мачът не можа да бъде довършен и е прекратен. Ако е имало вход, той се връща по сметката ти.</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-annulled-close>Към лобито</button></div></div></div>`
+  }
+
   function overlaysHtml(v: DominoBoardView, turn: ReturnType<typeof computeDominoTurnInfo>, selfStatus: ReturnType<typeof computeDominoSelfStatus>, timer: DominoTimerView): string {
+    if (annulled) return annulledHtml()
     if (v.phase === 'finished' && v.result !== null) return finishHtml(v)
     if (selfStatus?.replaced === true && v.phase !== 'finished') {
       return `<div class="dmx-modal" data-dm-modal="bot"><div class="dmx-card"><h2>Ботът поде играта</h2><p>Поради изтичане на времето играта беше поета от робот.</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-resume ${selfStatus.canResume && pending === null ? '' : 'disabled'}>${selfStatus.resumePending ? 'Връщането е заявено…' : 'Върни се'}</button><button type="button" class="dmx-btn" data-dm-open-leave>Напусни мача</button></div></div></div>`
@@ -512,7 +563,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       return `<div class="dmx-modal" data-dm-modal="leave"><div class="dmx-card"><h2>Напускане на мача</h2><p>Ако напуснеш, ще загубиш входа си и няма да можеш да се върнеш. Ботът ще довърши текущия рунд вместо теб.</p><div class="dmx-actions"><button type="button" class="dmx-btn" data-dm-stay>Остани</button><button type="button" class="dmx-btn dmx-btn--danger" data-dm-leave-confirm ${pending === null ? '' : 'disabled'}>Напусни</button></div></div></div>`
     }
     if (modal === 'menu') {
-      return `<div class="dmx-modal" data-dm-modal="menu-backdrop" style="background:transparent" data-dm-menu-close><div class="dmx-menu-sheet" data-dm-menu-sheet><button type="button" data-dm-open-leave>Напусни мача</button><button type="button" data-dm-menu-close>Затвори менюто</button></div></div>`
+      const sound = deps.audio === undefined ? '' : `<button type="button" data-dm-sound-toggle aria-pressed="${deps.audio.isEnabled() ? 'true' : 'false'}">Звуци: ${deps.audio.isEnabled() ? 'включени' : 'изключени'}</button>`
+      return `<div class="dmx-modal" data-dm-modal="menu-backdrop" style="background:transparent" data-dm-menu-close><div class="dmx-menu-sheet" data-dm-menu-sheet>${sound}<button type="button" data-dm-open-leave>Напусни мача</button><button type="button" data-dm-menu-close>Затвори менюто</button></div></div>`
     }
     if (v.phase === 'round-pause' && v.lastRound !== null) return roundEndHtml(v, timer)
     if (turn.drawSlotIds !== null && turn.canAct && pending === null) {
@@ -540,12 +592,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const winnerName = esc(profileOf(result.winnerId).displayName)
     const table = computeDominoScoreboard(v, deps.localProfileId).sort((a, b) => b.score - a.score).map((row) => `<tr class="${row.playerId === result.winnerId ? 'is-win' : ''}"><td>${esc(profileOf(row.playerId).displayName)}</td><td>${row.score}</td></tr>`).join('')
     const reason = result.reason === 'last-remaining' ? 'Останалите играчи напуснаха.' : `Достигнати са ${v.targetScore} точки.`
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : `Победител: ${winnerName}`}</h2><p>${won ? `${reason} Наградата е отразена по сметката ти.` : reason}</p><table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${won ? `${reason} Наградата е отразена по сметката ти.` : `Победител: ${winnerName}. ${reason}`}</p><table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
   }
 
-  function standaloneResultHtml(result: NonNullable<typeof standaloneResult>): string {
+  function standaloneResultHtml(result: StandaloneResult): string {
     const won = result.winnerId === deps.localProfileId
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : `Победител: ${esc(profileOf(result.winnerId).displayName)}`}</h2><p>Мачът е приключил.${result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>Мачът е приключил.${won ? '' : ` Победител: ${esc(profileOf(result.winnerId).displayName)}.`}${result.reason === 'last-remaining' ? ' Останалите играчи напуснаха.' : result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
   }
 
   // ── Верига ──
@@ -679,10 +731,83 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
 
   function finishAndClose(reason: DominoMatchCloseReason): void {
     const id = matchId ?? standaloneResult?.matchId ?? null
-    if (id !== null && !finishAcknowledged && (reason === 'finished' || standaloneResult !== null)) { finishAcknowledged = true; deps.acknowledgeResult(id); deps.onWalletRefresh?.() }
+    if (id !== null && !acknowledged.has(id) && (reason === 'finished' || standaloneResult !== null)) { acknowledged.add(id); deps.acknowledgeResult(id); deps.onWalletRefresh?.() }
     if (id !== null) dismissed.add(id)
     destroy()
     if (id !== null) deps.onClose(reason, id)
+    // Мачът/резултатът е затворен → следващият непоказан резултат (ако има) се показва веднага.
+    showNextQueuedResult()
+  }
+
+  /** Сървърът не познава мача и няма резултат за него: показва се „Мачът е анулиран“ (чатът и контролите се скриват; балансът започва да се опреснява — връщането на входа е асинхронно). */
+  function concludeAnnulled(): void {
+    if (root === null || closed || matchId === null || annulled) return
+    if (view !== null && view.phase === 'finished') return
+    annulled = true
+    deps.onReturnSettled?.(matchId)
+    deps.onWalletRefresh?.()
+    render()
+  }
+
+  /** Анулираният мач се затваря (входът, ако го е имало, се връща от сървъра асинхронно → балансът се опреснява и след затварянето). */
+  function closeAnnulled(): void {
+    const id = matchId
+    if (id !== null) dismissed.add(id)
+    annulled = false
+    destroy()
+    deps.onWalletRefresh?.()
+    if (id !== null) deps.onClose('closed', id)
+    showNextQueuedResult()
+  }
+
+  function showNextQueuedResult(): void {
+    if (root !== null) return
+    const next = queuedResults.shift()
+    if (next === undefined) return
+    standaloneResult = next
+    ensureProfiles([next.winnerId])
+    matchId = null
+    closed = false
+    open()
+    render()
+  }
+
+  /** Звукът се отключва в първия жест на потребителя върху полето (мобилните браузъри); след това — не повече. */
+  function primeAudioOnce(): void {
+    if (audioPrimed || deps.audio === undefined) return
+    audioPrimed = true
+    try { deps.audio.prime() } catch { /* звукът никога не прекъсва играта */ }
+  }
+
+  /** Звукът е спомагателен: грешка в него никога не спира играта; едно събитие звучи най-много веднъж. */
+  function playOnce(key: string | null, action: () => void): void {
+    if (deps.audio === undefined) return
+    if (key !== null) {
+      if (soundedKeys.has(key)) return
+      soundedKeys.add(key)
+    }
+    try { action() } catch { /* без значение */ }
+  }
+
+  /** Звуците на МЕСТНО преживян преход (само за живо `update` на същия мач; възстановено/поискано състояние е безмълвно). */
+  function playTransitionSounds(next: DominoBoardView, events: readonly unknown[], live: boolean): void {
+    if (deps.audio === undefined || !live) return
+    const before = previousView
+    if (before !== null && before.matchId === next.matchId) {
+      let placed = false
+      let drawn = false
+      for (const event of events) {
+        const type = String((event as { type?: unknown }).type ?? '')
+        if (type === 'tile-placed' && !placed) { placed = true; playOnce(null, () => deps.audio!.tilePlaced()) }
+        else if (type === 'tile-drawn' && !drawn) { drawn = true; playOnce(null, () => deps.audio!.tileDrawn()) }
+      }
+      if (next.roundNo !== before.roundNo && next.phase === 'round-active') playOnce(`${next.matchId}:${next.roundNo}:start`, () => deps.audio!.roundStarted(`domino:${next.matchId}:${next.roundNo}`))
+      if (next.phase === 'round-pause' && before.phase !== 'round-pause') playOnce(`${next.matchId}:${next.roundNo}:end`, () => deps.audio!.roundEnded())
+      if (next.phase === 'finished' && before.phase !== 'finished') playOnce(`${next.matchId}:end`, () => deps.audio!.matchEnded(next.result?.winnerId === deps.localProfileId))
+    } else if (next.roundNo === 1 && next.timing?.kind === 'deal' && next.phase === 'round-active') {
+      // Първото състояние на току-що започнал мач (идва без заявка): раздаването на първия рунд.
+      playOnce(`${next.matchId}:${next.roundNo}:start`, () => deps.audio!.roundStarted(`domino:${next.matchId}:${next.roundNo}`))
+    }
   }
 
   function wire(): void {
@@ -707,6 +832,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       send({ type: 'resume', controlEpoch: status.controlEpoch }, 'resume')
     })
     q('[data-dm-close-screen]')?.addEventListener('click', () => finishAndClose('closed'))
+    q('[data-dm-annulled-close]')?.addEventListener('click', () => closeAnnulled())
+    q('[data-dm-sound-toggle]')?.addEventListener('click', () => { if (deps.audio === undefined) return; deps.audio.setEnabled(!deps.audio.isEnabled()); schedule() })
     q('[data-dm-finish]')?.addEventListener('click', () => finishAndClose('finished'))
     root.querySelectorAll<HTMLElement>('[data-dm-tile]').forEach((element) => element.addEventListener('click', () => onTileTap(Number(element.dataset.dmTile))))
     root.querySelectorAll<HTMLElement>('[data-dm-end]').forEach((element) => element.addEventListener('click', () => onEndTap(element.dataset.dmEnd as 'left' | 'right')))
@@ -760,8 +887,9 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     host.appendChild(root)
     layer = buildLayer()
     root.appendChild(layer)
-    // Отвореният избор на емотикон се затваря при натискане другаде.
+    // Отвореният избор на емотикон се затваря при натискане другаде; първият жест отключва звука.
     root.addEventListener('pointerdown', (event) => {
+      primeAudioOnce()
       if (!emojiOpen) return
       const target = event.target as Element | null
       if (target !== null && target.closest('[data-dm-emoji-picker], [data-dm-emoji-button]') !== null) return
@@ -774,7 +902,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     installGuard()
   }
   function onResize(): void {
-    if (closed || root === null || view === null) return
+    if (closed || root === null || (view === null && standaloneResult === null)) return
     schedule()
   }
   function destroy(): void {
@@ -790,6 +918,10 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     chatOpen = false
     emojiOpen = false
     unreadChat = 0
+    try { deps.audio?.stop() } catch { /* без значение */ }
+    standaloneResult = null
+    annulled = false
+    goneProbe = null
     root?.remove()
     root = null
     layer = null
@@ -808,17 +940,31 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (stale) return
       const me = next.players.find((player) => player.playerId === deps.localProfileId)
       if (me === undefined) return
+      // Живият мач има предимство пред стар непоказан резултат: резултатът остава на опашката и се показва след мача.
+      if (root !== null && standaloneResult !== null && standaloneResult.matchId !== next.matchId) {
+        queuedResults.unshift(standaloneResult)
+        destroy()
+      }
+      let justOpened = false
       if (root === null) {
-        const shouldOpen = me.status === 'active' || (next.phase === 'finished' && !finishAcknowledged)
+        const settledForMe = next.phase === 'finished' || me.status !== 'active'
+        // Задължително връщане (Етап 7Г): активен мач, към който играчът още не се е върнал, не отваря полето сам — чака изричното „Върни се в играта“.
+        if (settledForMe) deps.onReturnSettled?.(next.matchId)
+        else if (deps.isReturnPending?.(next.matchId) === true) return
+        const shouldOpen = me.status === 'active' || (next.phase === 'finished' && !acknowledged.has(next.matchId))
         if (!shouldOpen) return
         closed = false
         open()
+        justOpened = true
       }
+      // Мачът е жив за сървъра: отлага се евентуално заподозряно „липсва“.
+      if (goneProbe === next.matchId) goneProbe = null
       matchId = next.matchId
       revision = message.revision
       previousView = view
       view = next
       standaloneResult = null
+      if (justOpened) deps.onBoardOpened?.(next.matchId)
       // Заключването на команда пада, когато ходът/фазата е сменена (новият ход е на сървъра); при напускане/връщане — със следващото състояние.
       if (pending !== null && (pending.kind === 'leave' || pending.kind === 'resume' || pending.turnKey !== turnKeyOf(next))) pending = null
       if (leaveRequested && me.status !== 'active') {
@@ -827,6 +973,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         destroy()
         deps.onWalletRefresh?.()
         deps.onClose('left', id)
+        showNextQueuedResult()
         return
       }
       if (previousView !== null && previousView.matchId !== next.matchId) { previousView = null; selectedTile = null; rowTiles = null }
@@ -839,6 +986,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         else if (type === 'player-left' && playerId !== '' && playerId !== deps.localProfileId) showToast(`${profileOf(playerId).displayName} напусна мача`)
       }
       if (next.phase === 'finished') deps.onWalletRefresh?.()
+      // Звуци само за живо `update` (възстановено/поискано състояние е безмълвно). `previousView` е изгледът ПРЕДИ това състояние.
+      playTransitionSounds(next, message.events, message.cause === 'update')
       render()
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
       if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
@@ -855,8 +1004,27 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       updateControlState()
     },
     applyActiveMatch(message: DominoActiveMatchMessage): void {
-      if (message.phase === 'finished') return
-      if (root === null || matchId !== message.matchId) deps.requestState(message.matchId)
+      if (message.phase === 'finished') { deps.onReturnSettled?.(message.matchId); return }
+      if (root !== null && !closed && matchId === message.matchId) return // вече на полето на този мач
+      // Етап 7Г: задължителен прозорец „Върни се в играта“ вместо автоматично отваряне (по модела на „Свара“). Без него — досегашният път (директно състояние).
+      if (deps.onReturnRequired !== undefined) { deps.onReturnRequired(message.matchId); return }
+      deps.requestState(message.matchId)
+    },
+    /**
+     * Сървърът не познава мача (`domino_match_error match_not_found`) или профилът няма активен мач (`domino_match_none`/`not_a_participant`/`domino_not_available`): задължителният прозорец отпада.
+     * Само `match_not_found` за ОТВОРЕН, неприключил мач е основание за „анулиран“ — но първо се иска списъкът с резултати (мачът може да е приключил, докато връзката беше прекъсната).
+     */
+    applyMatchGone(info: { matchId: string | null; code: 'none' | 'match_not_found' | 'not_a_participant' | 'domino_not_available' }): void {
+      deps.onReturnSettled?.(info.matchId)
+      if (info.code !== 'match_not_found') return
+      if (root === null || closed || matchId === null || view === null || annulled || leaveRequested) return
+      if (info.matchId !== null && info.matchId !== matchId) return
+      if (view.phase === 'finished') return
+      const status = computeDominoSelfStatus(view, deps.localProfileId)
+      if (status === null || status.left || status.eliminated) return
+      goneProbe = matchId
+      if (deps.requestResults !== undefined) deps.requestResults()
+      else concludeAnnulled()
     },
     applyCommandResult(message: DominoCommandResultMessage): void {
       if (pending === null || message.requestId !== pending.requestId) return
@@ -877,25 +1045,49 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
           if (id !== null) dismissed.add(id)
           destroy()
           if (id !== null) deps.onClose('left', id)
+          showNextQueuedResult()
           return
         }
         // Новото състояние идва със следващото `domino_match_state`; заключването пада при него (или след таймаут).
       }
     },
-    /** Непоказани резултати (след прекъсване): ако няма отворен мач — кратък екран с победителя. */
+    /**
+     * Непоказани резултати (след прекъсване): подреждат се на опашка и се показват един по един, когато няма отворен мач (потвърденият резултат отпада от сървъра). Отговорът е и проверката
+     * „приключил ли е мачът, докато връзката беше прекъсната“: ако отвореният мач е сред резултатите, показва се резултатът му; ако го няма — мачът е анулиран.
+     */
     applyResults(message: DominoResultsMessage): void {
-      if (root !== null) return
-      const due = message.results.find((result) => result.resultDue)
-      if (due === undefined) return
-      standaloneResult = { matchId: due.matchId, winnerId: due.winnerProfileId, finalScore: due.finalScore, reason: due.reason }
-      ensureProfiles([due.winnerProfileId])
-      matchId = null
-      closed = false
-      open()
-      render()
+      const probed = goneProbe
+      if (probed !== null) {
+        goneProbe = null
+        const found = message.results.find((result) => result.matchId === probed && result.resultDue)
+        if (root !== null && matchId === probed && view !== null && view.phase !== 'finished') {
+          if (found === undefined) { concludeAnnulled(); return }
+          // Мачът е приключил, докато връзката беше прекъсната: полето се сменя с кратък резултат; потвърждаването минава през обичайния път.
+          queuedResults.unshift({ matchId: found.matchId, winnerId: found.winnerProfileId, finalScore: found.finalScore, reason: found.reason })
+          dismissed.delete(probed)
+          destroy()
+          showNextQueuedResult()
+          return
+        }
+      }
+      const shownIds = new Set<string>([...queuedResults.map((entry) => entry.matchId)])
+      if (standaloneResult !== null) shownIds.add(standaloneResult.matchId)
+      if (matchId !== null) shownIds.add(matchId)
+      for (const result of message.results) {
+        if (!result.resultDue || shownIds.has(result.matchId) || acknowledged.has(result.matchId) || dismissed.has(result.matchId)) continue
+        shownIds.add(result.matchId)
+        queuedResults.push({ matchId: result.matchId, winnerId: result.winnerProfileId, finalScore: result.finalScore, reason: result.reason })
+      }
+      showNextQueuedResult()
     },
-    /** Отваря наново затворен мач (напр. „Върни се“ от лобито) — иска ново състояние. */
-    reopen(id: string): void { dismissed.delete(id); finishAcknowledged = false; leaveRequested = false; deps.requestState(id) },
+    /** Отваря наново затворен мач („Върни се“ от задължителния прозорец) — иска ново състояние. Показаният старт резултат отива обратно на опашката (показва се след мача). */
+    reopen(id: string): void {
+      dismissed.delete(id)
+      acknowledged.delete(id)
+      leaveRequested = false
+      if (standaloneResult !== null && standaloneResult.matchId !== id) { queuedResults.unshift(standaloneResult); destroy() }
+      deps.requestState(id)
+    },
     isOpen: (): boolean => root !== null && !closed,
     getMatchId: (): string | null => matchId,
     getView: (): DominoBoardView | null => view,

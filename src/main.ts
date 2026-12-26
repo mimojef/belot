@@ -149,6 +149,9 @@ import { isCurrentUrlReload, type ReloadOutcome } from './app/network/reconnect/
 import { createPwaReloadController, type PwaReloadVia } from './app/network/reconnect/pwaReloadController'
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createDominoReconnect, type DominoReconnect } from './app/network/reconnect/dominoReconnect'
+import { createDominoMandatoryReturn, type DominoMandatoryReturn } from './app/games/domino/dominoMandatoryReturn'
+import type { DominoMatchAudioPort } from './app/games/domino/board/createDominoMatchScreen'
+import { isGameSoundsEnabled, playGameSound, setGameSoundsEnabled } from './app/audio/gameSoundSettings'
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
 import { sharedServerClock } from './app/network/serverClock'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
@@ -561,6 +564,8 @@ let pwaIsReconnectingActiveRoom = false
 let isZombieBidReconnectInFlight = false
 // net-recovery S1Б: Ludo reconnect контекстът (създава се след lobby/client — виж по-долу) и заключването на входа на мача.
 let dominoRecoveryRef: DominoReconnect | null = null
+/** Етап 7Г: задължителният прозорец „Върни се в играта“ за активен мач на Домино (създава се след екрана на мача — виж по-долу). */
+let dominoMandatoryRef: DominoMandatoryReturn | null = null
 let ludoRecoveryRef: LudoReconnect | null = null
 /** S1В-2: Lobby ReconnectAdapter (цикъл само при ефективен lobbyReconcile/lobbySoftRetry). */
 let lobbyRecoveryRef: LobbyReconnect | null = null
@@ -1210,6 +1215,8 @@ function syncLobbyWithAuthSession(): void {
     lobby.setFriendships(null)
     lobby.setChatConversations([])
     lobby.clearTopicsDirectoryMetadata()
+    // Сървърният факт за активен мач е за предишния профил и не се пренася към следващия влязъл.
+    dominoMandatoryRef?.clear()
     return
   }
 
@@ -9338,6 +9345,8 @@ dominoRecoveryRef = createDominoReconnect({
   // Игровото поле (Етап 7Б): защитеното състояние, известието за активен мач, изходът на команда и непоказаните резултати. Екранът се зарежда динамично (само при мач) и получава съобщенията по ред.
   onState: (message) => { void withDominoMatchScreen((screen) => screen.applyState(message)) },
   onActiveMatch: (message) => { void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)) },
+  // Етап 7Г: сървърът не познава мача на профила — задължителният прозорец отпада; за отворен мач — проверка за анулиране.
+  onMatchGone: (info) => { void withDominoMatchScreen((screen) => screen.applyMatchGone(info)) },
   onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
   onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
   // Етап 7В: емотикон на играч към масата.
@@ -9355,6 +9364,38 @@ const dominoKnownProfiles = new Map<string, { displayName: string; avatarUrl: st
 let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let dominoMatchScreenLoading: Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> | null = null
 let dominoMatchScreenQueue: Promise<void> = Promise.resolve()
+
+/**
+ * Етап 7Г: след край/напускане/анулиране на мача изплащането или връщането на входа е асинхронно (трайна опашка на сървъра), затова балансът се опреснява веднага и още два пъти (без да се трупат
+ * заявки; всяко ново извикване започва наново). Не е живо пресмятане на клиента — само четене на сметката от сървъра.
+ */
+let dominoBalanceRefreshTimers: number[] = []
+function refreshDominoBalanceStaged(): void {
+  for (const id of dominoBalanceRefreshTimers) window.clearTimeout(id)
+  dominoBalanceRefreshTimers = []
+  refreshAuthSessionInBackground()
+  for (const delayMs of [2500, 7000]) dominoBalanceRefreshTimers.push(window.setTimeout(() => refreshAuthSessionInBackground(), delayMs))
+}
+
+dominoMandatoryRef = createDominoMandatoryReturn({
+  isSignedIn: () => currentAuthSession !== null,
+  isLandingShown: () => document.getElementById('pwa-landing-overlay') !== null,
+  isBoardOpen: (matchId) => dominoMatchScreenRef !== null && dominoMatchScreenRef.isOpen() && dominoMatchScreenRef.getMatchId() === matchId,
+  onReturn: (matchId) => { void withDominoMatchScreen((screen) => screen.reopen(matchId)) },
+})
+
+/** Етап 7Г: кратките звукови ефекти на мача — общият контролер на игровите звуци (Белот) и общата настройка „Звуци по време на игра“; нови файлове няма. */
+const dominoAudio: DominoMatchAudioPort = {
+  prime: () => gameAudio.primeGameplaySfx(),
+  tilePlaced: () => gameAudio.playCardOnTable(),
+  tileDrawn: () => gameAudio.playCardMove(),
+  roundStarted: (key) => gameAudio.scheduleDealPacketSounds(key, { packetCount: 3 }),
+  roundEnded: () => { if (document.visibilityState === 'visible') playGameSound('/audio/game-sounds/scoring.mp3', { volume: 0.3 }) },
+  matchEnded: () => gameAudio.playMatchEnded(),
+  isEnabled: () => isGameSoundsEnabled(),
+  setEnabled: (enabled) => setGameSoundsEnabled(enabled),
+  stop: () => gameAudio.clearDealPacketSounds(),
+}
 
 async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {
   if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
@@ -9384,7 +9425,14 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       },
       requestState: (matchId) => { if (client.isConnected()) client.requestDominoMatchState(matchId) },
       acknowledgeResult: (matchId) => { if (client.isConnected()) client.acknowledgeDominoResult(matchId) },
-      onWalletRefresh: () => refreshAuthSessionInBackground(),
+      onWalletRefresh: () => refreshDominoBalanceStaged(),
+      // Етап 7Г: звукове, проверка за приключил/анулиран мач и задължителният прозорец за връщане.
+      audio: dominoAudio,
+      requestResults: () => { if (client.isConnected()) client.requestDominoResults() },
+      onReturnRequired: (matchId) => dominoMandatoryRef?.note(matchId),
+      isReturnPending: (matchId) => dominoMandatoryRef?.isPending(matchId) === true,
+      onReturnSettled: (matchId) => dominoMandatoryRef?.clear(matchId ?? undefined),
+      onBoardOpened: () => dominoMandatoryRef?.sync(),
       // Етап 7В: общуване в мача — общият панел на масите (чат), общият каталог на емотиконите и общата гласова услуга (бутонът и индикаторите „говори“).
       chat: {
         setTarget: (matchId) => {
@@ -9403,7 +9451,7 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       isVoiceTable: () => dominoVoice?.phase === 'match',
       onControlsReady: () => scheduleVoiceUiRefresh(),
       onClose: (reason) => {
-        refreshAuthSessionInBackground()
+        refreshDominoBalanceStaged()
         // Етап 7В: екранът на мача е затворен (напуснах/край/затворен): гласът на мача не остава в контекста (напусналият не получава последно състояние; сървърът вече го е махнал от гласовата маса).
         if (dominoVoice?.phase === 'match') { dominoVoice = null; if (!isVoiceContextSyncQueued) { isVoiceContextSyncQueued = true; queueMicrotask(syncVoiceContext) } }
         // След края/напускането — обратно в лобито на Домино (списъкът се опреснява от сървъра).
@@ -9746,6 +9794,7 @@ function removeLandingOverlay(): void {
   document.getElementById('pwa-landing-overlay')?.remove()
   document.body.style.overflow = ''
   lobby.syncSvaraMandatoryReturn()
+  dominoMandatoryRef?.sync()
 }
 
 function playPlayerSeatFillSound(): void {
@@ -9933,6 +9982,8 @@ function navigateToCrossGameCommitment(location: CrossGameCommitmentLocation): v
     // мрежовият слой вече следи мача (domino_active_match / domino_match_state), затова тук няма какво да се отвори.
     if (location.kind === 'waiting_room') lobby.navigateToDominoLobby()
     // Етап 7Б: активен мач → игровото поле (състоянието се иска наново; затворен мач се отваря пак).
+    // Етап 7Г: през същия изричен път като „Върни се в играта“ (иначе задължителният прозорец би задържал състоянието).
+    else if (dominoMandatoryRef !== null) dominoMandatoryRef.beginReturn(location.matchId)
     else void withDominoMatchScreen((screen) => screen.reopen(location.matchId))
     return
   }
@@ -11678,7 +11729,7 @@ const _VALID_PATHS = new Set([
   '/reset-password',
   '/verify-registration',
 ])
-onLandingOverlayDismissed = () => lobby.syncSvaraMandatoryReturn()
+onLandingOverlayDismissed = () => { lobby.syncSvaraMandatoryReturn(); dominoMandatoryRef?.sync() }
 if (!isStripePaymentReturn && !isRunningAsStandalone() && !_VALID_PATHS.has(_initialPath)) {
   showLandingOverlay()
 }

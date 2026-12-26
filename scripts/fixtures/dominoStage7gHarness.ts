@@ -1,0 +1,88 @@
+// Fixture за checkDominoStage7G.ts — РЕАЛНИЯТ екран на игровото поле на Домино и РЕАЛНИЯТ помощник за задължително връщане (dominoMandatoryReturn) върху изгледи от РЕАЛНИЯ двигател (подадени през
+// window.__dm). Без сървър и без мрежа: всичко, което екранът би изпратил/извикал (заявки, потвърждения, звуци, опресняване на баланса), се записва; „сървърът“ е тестът.
+import { createDominoMatchScreen, type DominoMatchAudioPort } from '/src/app/games/domino/board/createDominoMatchScreen.ts'
+import { createDominoMandatoryReturn } from '/src/app/games/domino/dominoMandatoryReturn.ts'
+
+const profiles = new Map<string, { displayName: string; avatarUrl: string | null }>()
+const commands: Array<{ matchId: string; command: Record<string, unknown>; requestId: string }> = []
+const closes: Array<{ reason: string; matchId: string }> = []
+const requests: string[] = []
+const audio: string[] = []
+const settled: Array<string | null> = []
+const opened: string[] = []
+let walletRefreshes = 0
+let resultsRequests = 0
+let soundEnabled = true
+let landing = false
+let signedIn = true
+let serverNow = Date.now()
+
+const params = new URLSearchParams(window.location.search)
+const localProfileId = params.get('me') ?? 'ann'
+// `?legacy=1` — без задължителния прозорец (досегашният път: директно състояние).
+const withMandatory = params.get('legacy') !== '1'
+
+const audioPort: DominoMatchAudioPort = {
+  prime: () => { audio.push('prime') },
+  tilePlaced: () => { audio.push('place') },
+  tileDrawn: () => { audio.push('draw') },
+  roundStarted: (key) => { audio.push(`round-start:${key}`) },
+  roundEnded: () => { audio.push('round-end') },
+  matchEnded: (won) => { audio.push(`match-end:${won ? 'win' : 'loss'}`) },
+  isEnabled: () => soundEnabled,
+  setEnabled: (enabled) => { soundEnabled = enabled; audio.push(`enabled:${enabled}`) },
+  stop: () => { audio.push('stop') },
+}
+
+const mandatory = createDominoMandatoryReturn({
+  isSignedIn: () => signedIn,
+  isLandingShown: () => landing,
+  isBoardOpen: (matchId) => screen.isOpen() && screen.getMatchId() === matchId,
+  onReturn: (matchId) => { screen.reopen(matchId) },
+})
+
+const screen = createDominoMatchScreen({
+  localProfileId,
+  getServerNow: () => serverNow,
+  loadProfile: async (id) => profiles.get(id) ?? null,
+  knownProfiles: () => profiles,
+  sendCommand: (matchId, command, requestId) => { commands.push({ matchId, command: command as unknown as Record<string, unknown>, requestId }); return true },
+  requestState: (matchId) => { requests.push(matchId) },
+  acknowledgeResult: (matchId) => { requests.push(`ack:${matchId}`) },
+  onClose: (reason, matchId) => { closes.push({ reason, matchId }) },
+  onWalletRefresh: () => { walletRefreshes += 1 },
+  audio: audioPort,
+  requestResults: () => { resultsRequests += 1 },
+  ...(withMandatory
+    ? {
+        onReturnRequired: (matchId: string) => mandatory.note(matchId),
+        isReturnPending: (matchId: string) => mandatory.isPending(matchId),
+        onReturnSettled: (matchId: string | null) => { settled.push(matchId); mandatory.clear(matchId ?? undefined) },
+        onBoardOpened: (matchId: string) => { opened.push(matchId); mandatory.sync() },
+      }
+    : {}),
+})
+
+;(window as unknown as Record<string, unknown>).__dm = {
+  screen,
+  mandatory,
+  commands,
+  closes,
+  requests,
+  audio,
+  settled,
+  opened,
+  walletRefreshes: () => walletRefreshes,
+  resultsRequests: () => resultsRequests,
+  setProfiles(entries: Array<[string, { displayName: string; avatarUrl: string | null }]>) { profiles.clear(); for (const [id, info] of entries) profiles.set(id, info) },
+  setNow(value: number) { serverNow = value },
+  setLanding(value: boolean) { landing = value; mandatory.sync() },
+  setSignedIn(value: boolean) { signedIn = value; mandatory.sync() },
+  isSoundEnabled: () => soundEnabled,
+  applyState: (message: Parameters<typeof screen.applyState>[0]) => screen.applyState(message),
+  applyActiveMatch: (message: Parameters<typeof screen.applyActiveMatch>[0]) => screen.applyActiveMatch(message),
+  applyMatchGone: (info: Parameters<typeof screen.applyMatchGone>[0]) => screen.applyMatchGone(info),
+  applyResults: (message: Parameters<typeof screen.applyResults>[0]) => screen.applyResults(message),
+  applyCommandResult: (message: Parameters<typeof screen.applyCommandResult>[0]) => screen.applyCommandResult(message),
+  reopen: (id: string) => screen.reopen(id),
+}

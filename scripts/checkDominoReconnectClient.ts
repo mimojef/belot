@@ -77,7 +77,7 @@ function harness(options: { enabled?: boolean; profile?: string | null } = {}) {
   const store = createNetFlagsStore({ getStorage: () => ({ getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => { storage.set(k, v) } }), now: clock.now })
   store.applyConnected({ rev: 1, flags: options.enabled === false ? {} : { dominoCtx: 100, supervisor: 100 } })
   const owners = createCycleOwners(store)
-  const counts = { begin: 0, end: 0, requests: [] as Array<string | null>, outage: 0, recovered: 0, states: 0, notices: 0 }
+  const counts = { begin: 0, end: 0, requests: [] as Array<string | null>, outage: 0, recovered: 0, states: 0, notices: 0, gone: [] as Array<{ matchId: string | null; code: string }> }
   const api = owners.forOwner('domino')
   const domino = createDominoReconnect({
     flags: { isEnabled: api.isEnabled, beginCycle: () => { counts.begin += 1; api.beginCycle() }, endCycle: () => { counts.end += 1; api.endCycle() } },
@@ -87,6 +87,7 @@ function harness(options: { enabled?: boolean; profile?: string | null } = {}) {
     requestState: (matchId) => { counts.requests.push(matchId); return true },
     onState: () => { counts.states += 1 },
     onActiveMatch: () => { counts.notices += 1 },
+    onMatchGone: (info) => { counts.gone.push(info) },
     onOutageBegin: () => { counts.outage += 1 },
     onRecovered: () => { counts.recovered += 1 },
   })
@@ -178,6 +179,37 @@ await check('[R5] чужд профил → без присвояване; match
   }
 })
 
+await check('[R5Г] Етап 7Г: „мачът изчезна“ се съобщава на екрана — и без чакащо възстановяване; преходните грешки не се съобщават; следенето не се променя от куката', async () => {
+  const h = harness()
+  h.domino.onServerMessage({ type: 'domino_active_match', matchId: 'm1', botControlled: false, phase: 'round-active' })
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'match_not_found', message: 'x', matchId: 'm1' })
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'not_a_participant', message: 'x', matchId: 'm1' })
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'domino_not_available', message: 'x' })
+  h.domino.onServerMessage({ type: 'domino_match_none' })
+  assert.deepEqual(h.counts.gone, [
+    { matchId: 'm1', code: 'match_not_found' },
+    { matchId: 'm1', code: 'not_a_participant' },
+    { matchId: null, code: 'domino_not_available' },
+    { matchId: null, code: 'none' },
+  ])
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'server_unavailable', message: 'x' })
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'busy', message: 'x' })
+  h.domino.onServerMessage({ type: 'domino_match_error', code: 'invalid_input', message: 'x' })
+  assert.equal(h.counts.gone.length, 4, 'server_unavailable/busy/invalid_input не са „мачът изчезна“')
+  // поведението на самото следене е непроменено: match_not_found без чакащо възстановяване не пипа сесията; match_none я затвърждава
+  assert.equal(h.domino.isContextActive(), false, 'domino_match_none затваря следенето')
+  // куката, която хвърля, никога не спира следенето
+  const throwing = createDominoReconnect({
+    flags: { isEnabled: () => true, beginCycle: () => undefined, endCycle: () => undefined },
+    setTimeout: () => 0, clearTimeout: () => undefined, getExpectedProfileId: () => ME, requestState: () => true,
+    onMatchGone: () => { throw new Error('boom') },
+  })
+  throwing.onServerMessage({ type: 'domino_active_match', matchId: 'm1', botControlled: false, phase: 'round-active' })
+  throwing.onServerMessage({ type: 'domino_match_error', code: 'match_not_found', message: 'x', matchId: 'm1' })
+  throwing.onServerMessage({ type: 'domino_match_none' })
+  assert.equal(throwing.isContextActive(), false)
+})
+
 await check('[R6] server_unavailable → ограничени неблокиращи повторения; мълчание → повторение по срок; накрая needsReload', async () => {
   const h = harness()
   h.domino.onServerMessage({ type: 'domino_active_match', matchId: 'm1', botControlled: false, phase: 'round-active' })
@@ -254,7 +286,7 @@ await check('[R9] статично: модулът е чист (без игри,
   const nav = main.slice(main.indexOf('function navigateToCrossGameCommitment'), main.indexOf('function showCrossGameCommitmentModal'))
   // Етап 7А: чакаща маса → лобито на Домино (същата маса по профил); започнал мач — още няма екран (игровото поле е следващ етап), затова нищо не се отваря.
   const dominoBranch = nav.slice(nav.indexOf("location.gameType === 'domino'"), nav.indexOf("location.gameType === 'svara'"))
-  assert.match(dominoBranch, /location\.gameType === 'domino'\) \{[\s\S]{0,700}return\s*\}/)
+  assert.match(dominoBranch, /location\.gameType === 'domino'\) \{[\s\S]{0,1200}return\s*\}/)
   assert.match(dominoBranch, /if \(location\.kind === 'waiting_room'\) lobby\.navigateToDominoLobby\(\)/, 'чакаща маса → лобито')
   assert.doesNotMatch(dominoBranch, /client\.requestDominoMatchState|lobby\.navigateToDominoMatch|showDominoMatch/, 'започнал мач не отваря екран')
   const client = readFileSync(join(process.cwd(), 'src/app/network/createGameServerClient.ts'), 'utf8')
