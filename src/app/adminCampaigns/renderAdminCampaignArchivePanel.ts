@@ -84,6 +84,8 @@ function renderDetailPanel(campaignId: string, response: AdminCampaignArchiveDet
       renderReadinessPending('Не се сърди човече — начисления', response.readiness.pendingLudoWin),
       // По-стар сървър без полето → 0 (нищо чакащо от „Свара“).
       renderReadinessPending('Свара — начисления', response.readiness.pendingSvaraWin ?? 0),
+      // Етап 9Б: недоставени събития „мачът е приключил“ на Домино (отчитането им е още в ход).
+      renderReadinessPending('Домино — начисления', response.readiness.pendingDominoWin ?? 0),
       renderReadinessPending('Покупки жълтици', response.readiness.pendingPurchaseCoin),
       renderReadinessPending('Покупки пакети', response.readiness.pendingPurchaseBundle),
       renderReadinessPending('Покупки VIP', response.readiness.pendingPurchaseVip),
@@ -135,7 +137,7 @@ function renderDetailPanel(campaignId: string, response: AdminCampaignArchiveDet
         <div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px;"><div style="color:rgba(255,255,255,0.5);font-size:11px;font-weight:800;">Общо ${esc(detail.unitNamePlural)}</div><div style="color:#fff;font-size:18px;font-weight:950;">${formatNumber(detail.summary.totalUnits)}</div></div>
         <div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px;"><div style="color:rgba(255,255,255,0.5);font-size:11px;font-weight:800;">Участници</div><div style="color:#fff;font-size:18px;font-weight:950;">${formatNumber(detail.summary.participantsCount)}</div></div>
         <div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px;"><div style="color:rgba(255,255,255,0.5);font-size:11px;font-weight:800;">Предоставени награди</div><div style="color:#fff;font-size:18px;font-weight:950;">${formatNumber(detail.summary.rewardsGrantedCount)}</div></div>
-        <div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px;"><div style="color:rgba(255,255,255,0.5);font-size:11px;font-weight:800;">От Белот / Не се сърди човече / Свара / покупки / корекции</div><div style="color:#fff;font-size:13px;font-weight:900;">${formatNumber(detail.summary.unitsFromBelot)} / ${formatNumber(detail.summary.unitsFromLudo)} / ${formatNumber(detail.summary.unitsFromSvara ?? 0)} / ${formatNumber(detail.summary.unitsFromPurchases)} / ${formatNumber(detail.summary.unitsFromAdminAdjustments)}</div></div>
+        <div style="background:rgba(255,255,255,0.05);border-radius:8px;padding:10px;"><div style="color:rgba(255,255,255,0.5);font-size:11px;font-weight:800;">От Белот / Не се сърди човече / Свара / Домино / покупки / корекции</div><div style="color:#fff;font-size:13px;font-weight:900;">${formatNumber(detail.summary.unitsFromBelot)} / ${formatNumber(detail.summary.unitsFromLudo)} / ${formatNumber(detail.summary.unitsFromSvara ?? 0)} / ${formatNumber(detail.summary.unitsFromDomino ?? 0)} / ${formatNumber(detail.summary.unitsFromPurchases)} / ${formatNumber(detail.summary.unitsFromAdminAdjustments)}</div></div>
       </div>
       <div>
         <div style="font-size:13px;font-weight:950;color:#fff;margin-bottom:8px;">Топ 10</div>

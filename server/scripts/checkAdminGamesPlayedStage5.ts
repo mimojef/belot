@@ -113,8 +113,8 @@ console.log('\ncheckAdminGamesPlayedStage5\n')
 
 await check('[1] Общо и по игри: днес Белот 6 / Свара 4 / Човече 3 = 13; вчера 3 / 3 / 2 = 8', () => {
   const s = store.getUserGamesPlayedStats(WINTER)
-  assert.deepEqual(s.today, { total: 13, belot: 6, svara: 4, ludo: 3 })
-  assert.deepEqual(s.yesterday, { total: 8, belot: 3, svara: 3, ludo: 2 })
+  assert.deepEqual(s.today, { total: 13, belot: 6, svara: 4, ludo: 3, domino: 0 })
+  assert.deepEqual(s.yesterday, { total: 8, belot: 3, svara: 3, ludo: 2, domino: 0 })
 })
 
 await check('[2] Повторни мачове: rA:v1 + rA:v2 = 2 мача (не 1 и не 8); 4 реда на мач = 1 мач', () => {
@@ -133,8 +133,8 @@ await check('[3a] Граници (зима): точно в 22:00Z е днес, 2
   assert.equal(s.yesterday.belot, 3)
   // миноване на софийската полунощ: 22:30Z на 12-14 = 00:30 на 12-15 в София
   const after = store.getUserGamesPlayedStats(new Date('2026-12-14T22:30:00Z'))
-  assert.deepEqual(after.today, { total: 3, belot: 1, svara: 1, ludo: 1 }, 'само редовете от 22:00Z нататък')
-  assert.deepEqual(after.yesterday, { total: 13, belot: 6, svara: 4, ludo: 3 }, 'предишното „днес“ става „вчера“')
+  assert.deepEqual(after.today, { total: 3, belot: 1, svara: 1, ludo: 1, domino: 0 }, 'само редовете от 22:00Z нататък')
+  assert.deepEqual(after.yesterday, { total: 13, belot: 6, svara: 4, ludo: 3, domino: 0 }, 'предишното „днес“ става „вчера“')
   // 21:30Z на 12-14 = 23:30 София — още 14-ти
   assert.deepEqual(store.getUserGamesPlayedStats(new Date('2026-12-14T21:30:00Z')).today, s.today)
 })
@@ -147,8 +147,8 @@ await check('[3b] Граници (лято, EEST UTC+3): днес започва
   ludo('sum-l-y', 'finished', '2026-07-14 20:59:59')
   ludo('sum-l-t', 'finished', '2026-07-14 21:00:00')
   const s = store.getUserGamesPlayedStats(new Date('2026-07-15T10:00:00Z'))
-  assert.deepEqual(s.today, { total: 3, belot: 1, svara: 1, ludo: 1 })
-  assert.deepEqual(s.yesterday, { total: 3, belot: 1, svara: 1, ludo: 1 })
+  assert.deepEqual(s.today, { total: 3, belot: 1, svara: 1, ludo: 1, domino: 0 })
+  assert.deepEqual(s.yesterday, { total: 3, belot: 1, svara: 1, ludo: 1, domino: 0 })
 })
 
 // ── Query plans ──
@@ -157,13 +157,15 @@ const planBounds: Record<keyof typeof GAMES_PLAYED_SQL, [string, string]> = {
   belot: ['2026-12-13T22:00:00', '2026-12-14T22:00:00'],
   svara: ['2026-12-13 22:00:00', '2026-12-14 22:00:00'],
   ludo: ['2026-12-13 22:00:00', '2026-12-14 22:00:00'],
+  // Етап 9Б: Домино пази момента в Unix ms (целочислено).
+  domino: [1_797_199_200_000, 1_797_285_600_000] as unknown as [string, string],
 }
 for (const key of Object.keys(GAMES_PLAYED_SQL) as Array<keyof typeof GAMES_PLAYED_SQL>) {
   const plan = (db.prepare(`EXPLAIN QUERY PLAN ${GAMES_PLAYED_SQL[key]}`).all(...planBounds[key]) as Array<{ detail: string }>).map((r) => r.detail)
   console.log(`  ${key}: ${plan.join(' | ')}`)
   await check(`[P] ${key}: SEARCH по индекс, без пълно сканиране`, () => {
     assert.ok(plan.some((d) => /SEARCH .* USING (COVERING )?INDEX/.test(d)), plan.join(' | '))
-    assert.ok(!plan.some((d) => /^SCAN (belot_match_completion_ledger|svara_match_snapshots|ludo_room_matches)\s*$/.test(d)), plan.join(' | '))
+    assert.ok(!plan.some((d) => /^SCAN (belot_match_completion_ledger|svara_match_snapshots|ludo_room_matches|domino_match_snapshots)\s*$/.test(d)), plan.join(' | '))
   })
 }
 

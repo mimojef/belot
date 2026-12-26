@@ -61,6 +61,8 @@ export type CampaignArchivalReadiness = {
   pendingBelotLegacy: number
   pendingLudoWin: number
   pendingSvaraWin: number
+  /** Етап 9Б: недоставени събития „мачът е приключил“ на Домино в периода на кампанията (отчитането им е още в ход). */
+  pendingDominoWin: number
   pendingPurchaseCoin: number
   pendingPurchaseBundle: number
   pendingPurchaseVip: number
@@ -73,6 +75,7 @@ function readinessIsClear(readiness: CampaignArchivalReadiness): boolean {
     readiness.pendingBelotLegacy === 0 &&
     readiness.pendingLudoWin === 0 &&
     readiness.pendingSvaraWin === 0 &&
+    readiness.pendingDominoWin === 0 &&
     readiness.pendingPurchaseCoin === 0 &&
     readiness.pendingPurchaseBundle === 0 &&
     readiness.pendingPurchaseVip === 0 &&
@@ -88,6 +91,8 @@ export type CampaignArchiveSummary = {
   unitsFromBelot: number
   unitsFromLudo: number
   unitsFromSvara: number
+  /** Етап 9Б: единици от „Домино“ (0 за досегашните архиви). */
+  unitsFromDomino: number
   unitsFromPurchases: number
   unitsFromAdminAdjustments: number
   rewardsGrantedCount: number
@@ -387,6 +392,29 @@ export async function createCampaignArchiveStore(
     return selectPendingSvaraWinCandidatesStatement
   }
 
+  // Етап 9Б: „Домино“ се отчита от ТРАЙНОТО събитие „мачът е приключил“ (outbox на Домино — повтаря се до успех, вкл. след рестарт), не от периодичната повторна обработка. Затова готовността за
+  // архивиране е „няма недоставено такова събитие в периода“ (отчитането е още в ход): само ограничено четене по частичния индекс на недоставените, без сканиране на мачовете. Липсва таблица → 0.
+  let selectPendingDominoWinStatement: ReturnType<SqliteDatabase['prepare']> | null | undefined
+  function countPendingDominoWin(startMs: number, endMs: number): number {
+    if (selectPendingDominoWinStatement === undefined) {
+      try {
+        selectPendingDominoWinStatement = database.prepare(`
+          SELECT COUNT(*) AS c FROM domino_outbox
+          WHERE event_type = 'match-finished' AND delivered_at_ms IS NULL
+            AND CAST(json_extract(payload_json, '$.finishedAt') AS INTEGER) >= ? AND CAST(json_extract(payload_json, '$.finishedAt') AS INTEGER) <= ?;
+        `)
+      } catch {
+        selectPendingDominoWinStatement = null
+      }
+    }
+    if (selectPendingDominoWinStatement === null || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0
+    try {
+      return (selectPendingDominoWinStatement.get(startMs, endMs) as { c: number }).c
+    } catch {
+      return 0
+    }
+  }
+
   // packageKeyColumn — същата колона, която campaignPurchaseHooks.ts
   // (PURCHASE_LEDGER_CONFIGS) подава като packageKey при начисляване.
   function makePendingPurchaseStatement(
@@ -488,6 +516,7 @@ export async function createCampaignArchiveStore(
       pendingBelotLegacy,
       pendingLudoWin,
       pendingSvaraWin,
+      pendingDominoWin: countPendingDominoWin(startMs, endMs),
       pendingPurchaseCoin: one(countPendingCoinStatement),
       pendingPurchaseBundle: one(countPendingBundleStatement),
       pendingPurchaseVip: one(countPendingVipStatement),
@@ -552,9 +581,9 @@ export async function createCampaignArchiveStore(
   const insertSummaryStatement = database.prepare(`
     INSERT INTO campaign_archive_summary (
       campaign_id, ended_reason, participants_count, total_units,
-      units_from_belot, units_from_ludo, units_from_svara, units_from_purchases, units_from_admin_adjustments,
+      units_from_belot, units_from_ludo, units_from_svara, units_from_domino, units_from_purchases, units_from_admin_adjustments,
       rewards_granted_count, unit_icon_url_at_archive
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
   `)
 
   const markCampaignArchivedStatement = database.prepare(`
@@ -597,9 +626,10 @@ export async function createCampaignArchiveStore(
       const unitsFromBelot = unitsOf('belot_win')
       const unitsFromLudo = unitsOf('ludo_win')
       const unitsFromSvara = unitsOf('svara_win')
+      const unitsFromDomino = unitsOf('domino_win')
       const unitsFromPurchases = unitsOf('package_purchase')
       const unitsFromAdminAdjustments = unitsOf('admin_adjustment')
-      const totalUnits = unitsFromBelot + unitsFromLudo + unitsFromSvara + unitsFromPurchases + unitsFromAdminAdjustments
+      const totalUnits = unitsFromBelot + unitsFromLudo + unitsFromSvara + unitsFromDomino + unitsFromPurchases + unitsFromAdminAdjustments
 
       const participantsCount = (countParticipantsStatement.get(campaignId) as { c: number }).c
       const rewardsGrantedCount = (countRewardsGrantedStatement.get(campaignId) as { c: number }).c
@@ -607,7 +637,7 @@ export async function createCampaignArchiveStore(
 
       insertSummaryStatement.run(
         campaignId, endedReason, participantsCount, totalUnits,
-        unitsFromBelot, unitsFromLudo, unitsFromSvara, unitsFromPurchases, unitsFromAdminAdjustments,
+        unitsFromBelot, unitsFromLudo, unitsFromSvara, unitsFromDomino, unitsFromPurchases, unitsFromAdminAdjustments,
         rewardsGrantedCount, unitIconUrlAtArchive,
       )
 
@@ -636,7 +666,7 @@ export async function createCampaignArchiveStore(
 
   const selectArchiveSummaryStatement = database.prepare(`
     SELECT campaign_id, ended_reason, participants_count, total_units,
-           units_from_belot, units_from_ludo, units_from_svara, units_from_purchases, units_from_admin_adjustments,
+           units_from_belot, units_from_ludo, units_from_svara, units_from_domino, units_from_purchases, units_from_admin_adjustments,
            rewards_granted_count, unit_icon_url_at_archive, archived_at
     FROM campaign_archive_summary
     WHERE campaign_id = ?
@@ -655,7 +685,7 @@ export async function createCampaignArchiveStore(
     const summaryRow = selectArchiveSummaryStatement.get(campaignId) as
       | {
           campaign_id: string; ended_reason: string; participants_count: number; total_units: number
-          units_from_belot: number; units_from_ludo: number; units_from_svara: number; units_from_purchases: number; units_from_admin_adjustments: number
+          units_from_belot: number; units_from_ludo: number; units_from_svara: number; units_from_domino: number; units_from_purchases: number; units_from_admin_adjustments: number
           rewards_granted_count: number; unit_icon_url_at_archive: string | null; archived_at: string
         }
       | undefined
@@ -680,6 +710,7 @@ export async function createCampaignArchiveStore(
         unitsFromBelot: summaryRow.units_from_belot,
         unitsFromLudo: summaryRow.units_from_ludo,
         unitsFromSvara: summaryRow.units_from_svara,
+        unitsFromDomino: summaryRow.units_from_domino,
         unitsFromPurchases: summaryRow.units_from_purchases,
         unitsFromAdminAdjustments: summaryRow.units_from_admin_adjustments,
         rewardsGrantedCount: summaryRow.rewards_granted_count,

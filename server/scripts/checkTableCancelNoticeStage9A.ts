@@ -367,7 +367,8 @@ await check('[9] миграция: файлът е ТОЧНО схемата; р
   eq(body.trim(), DOMINO_STORE_SCHEMA_SQL.trim(), 'the migration text equals DOMINO_STORE_SCHEMA_SQL')
   ok(!text.startsWith('-- MANUAL_TRANSACTION_MIGRATION'), 'a regular (runner-managed) transaction migration')
   const all = readdirSync(join(serverRoot, 'database', 'migrations')).filter((name) => name.endsWith('.sql')).sort()
-  ok(all[all.length - 1] === migrationName, `it is the latest migration (${all[all.length - 1]})`)
+  // Етап 9Б добавя след нея още две (профилни броячи и кампании) — те не зависят от таблиците на Домино; тук се иска само тя да е ПОСЛЕДНАТА, която ги създава (всички по-късни са само „Домино“ в общите таблици).
+  ok(all.indexOf(migrationName) >= all.length - 3 && all.slice(all.indexOf(migrationName) + 1).every((name) => /^20261226_00[23]_/.test(name)), `only the Stage 9B migrations follow it (${all.slice(-3).join(', ')})`)
 
   const root = mkdtempSync(join(tmpdir(), 'pika-domino-migration-'))
   try {

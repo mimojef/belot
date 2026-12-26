@@ -520,6 +520,7 @@
     "check:domino-cancel-notice-stage9a": "tsx scripts/checkTableCancelNoticeStage9A.ts",
     "check:domino-admin-stage9a": "tsx scripts/checkTableAdminStage9A.ts",
     "check:domino-admin-real-stage9a": "tsx scripts/checkTableAdminRealStage9A.ts",
+    "check:domino-stats-stage9b": "tsx scripts/checkTableStatsStage9B.ts",
     "check:domino-ui-stage7a": "tsx scripts/checkDominoUiStage7A.ts",
     "visual:domino-lobby": "tsx scripts/dominoLobbyVisualTest.ts"
   },

@@ -7,8 +7,8 @@ import { appendCampaignRuleVersion, createCampaignRuleSetReader } from './campai
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
-export type CampaignAdminGameKind = 'belot' | 'ludo' | 'svara'
-export const CAMPAIGN_ADMIN_GAME_KINDS: readonly CampaignAdminGameKind[] = ['belot', 'ludo', 'svara']
+export type CampaignAdminGameKind = 'belot' | 'ludo' | 'svara' | 'domino'
+export const CAMPAIGN_ADMIN_GAME_KINDS: readonly CampaignAdminGameKind[] = ['belot', 'ludo', 'svara', 'domino']
 export type CampaignAdminRewardType = 'yellow_coins' | 'vip_days' | 'gift_item'
 
 // Фаза 10 — четирите тематични визуални ресурса. Козметична конфигурация:
@@ -49,6 +49,8 @@ export type CampaignAdminDefaultRule = {
   belot: boolean
   ludo: boolean
   svara: boolean
+  /** Етап 9Б: „Домино“ (по подразбиране включено за нова кампания; за досегашните е изключено). */
+  domino: boolean
   unitsPerWin: number
   creditMode: CampaignAdminEarnRuleCreditMode
 }
@@ -59,13 +61,13 @@ export type CampaignAdminDefaultRule = {
  */
 export type CampaignAdminTableKinds = { private: boolean; random: boolean } | null
 
-/** Нова кампания: общото правило е включено за трите игри, 1 единица, само при победа. */
+/** Нова кампания: общото правило е включено за всички игри (вкл. „Домино“), 1 единица, само при победа. */
 export const NEW_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {
-  enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only',
 }
 /** Досегашна кампания (миграцията): общото правило е изключено. */
 export const LEGACY_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {
-  enabled: false, belot: false, ludo: false, svara: false, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: false, belot: false, ludo: false, svara: false, domino: false, unitsPerWin: 1, creditMode: 'winner_only',
 }
 /** Нова кампания: само частни маси. */
 export const NEW_CAMPAIGN_TABLE_KINDS: NonNullable<CampaignAdminTableKinds> = { private: true, random: false }
@@ -120,12 +122,13 @@ export type CampaignAdminReferenceData = {
   /**
    * Допустимите входове по игра, от централния каталог match_rooms (включени
    * стаи). „Свара“ — само съвместимите с нея входове (същата функция като
-   * формата „Нова маса“: buildSvaraConfigFromCommonEntries).
+   * формата „Нова маса“: buildSvaraConfigFromCommonEntries). „Домино“ — целият общ каталог (като Белот и „Човече“; няма отделен каталог).
    */
   allowedStakes: {
     belot: number[]
     ludo: number[]
     svara: number[]
+    domino: number[]
   }
   purchasePackages: CampaignAdminPurchasePackage[]
   giftItems: CampaignAdminGiftItem[]
@@ -259,6 +262,7 @@ type CampaignRuleSettingsRow = {
   default_rule_belot: number
   default_rule_ludo: number
   default_rule_svara: number
+  default_rule_domino: number
   default_rule_units_per_win: number
   default_rule_credit_mode: CampaignAdminEarnRuleCreditMode
   include_private_tables: number | null
@@ -273,6 +277,7 @@ function ruleSettingsFromRow(row: CampaignRuleSettingsRow | undefined): { defaul
       belot: row.default_rule_belot === 1,
       ludo: row.default_rule_ludo === 1,
       svara: row.default_rule_svara === 1,
+      domino: row.default_rule_domino === 1,
       unitsPerWin: row.default_rule_units_per_win,
       creditMode: row.default_rule_credit_mode === 'all_participants' ? 'all_participants' : 'winner_only',
     },
@@ -430,6 +435,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       default_rule_belot = ?,
       default_rule_ludo = ?,
       default_rule_svara = ?,
+      default_rule_domino = ?,
       default_rule_units_per_win = ?,
       default_rule_credit_mode = ?,
       include_private_tables = ?,
@@ -438,7 +444,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
   `)
 
   const selectRuleSettingsByIdStatement = database.prepare(`
-    SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+    SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara, default_rule_domino,
       default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
     FROM campaigns
     WHERE campaign_id = ?
@@ -706,6 +712,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
         belot: allowedStakes,
         ludo: allowedStakes,
         svara: listAllowedSvaraStakes(),
+        domino: allowedStakes,
       },
       purchasePackages: listPurchasePackages(),
       giftItems: listGiftItems(),
@@ -748,6 +755,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       belot: commonStakes,
       ludo: commonStakes,
       svara: new Set(listAllowedSvaraStakes()),
+      domino: commonStakes,
     }
     const existingCampaignId = keepExistingStakes ? normalizeOptionalText(input.campaignId, 96) : null
     const existingRuleKeys = new Set(
@@ -764,7 +772,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     if (!Array.isArray(input.earnRules)) return resultError('Правилата за игри са невалидни.', 'invalid_earn_rules')
     for (const rawRule of input.earnRules) {
       const gameKind = rawRule?.gameKind
-      if (gameKind !== 'belot' && gameKind !== 'ludo' && gameKind !== 'svara') {
+      if (gameKind !== 'belot' && gameKind !== 'ludo' && gameKind !== 'svara' && gameKind !== 'domino') {
         return resultError('Невалиден тип игра в правило за начисляване.', 'invalid_game_kind')
       }
       const stakeAmount = normalizePositiveInteger(rawRule.stakeAmount, 1_000_000_000)
@@ -863,6 +871,8 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       if (raw === null || typeof raw !== 'object') return resultError('Общото правило е невалидно.', 'invalid_default_rule')
       const flags = ['enabled', 'belot', 'ludo', 'svara'] as const
       if (flags.some((flag) => typeof raw[flag] !== 'boolean')) return resultError('Общото правило е невалидно.', 'invalid_default_rule')
+      // Етап 9Б: `domino` е по избор (по-стар клиент го пропуска → изключено, никога тихо включено); подадено, но не булево → невалидно.
+      if (raw.domino !== undefined && typeof raw.domino !== 'boolean') return resultError('Общото правило е невалидно.', 'invalid_default_rule')
       const unitsPerWin = normalizePositiveInteger(raw.unitsPerWin, 1_000_000)
       if (unitsPerWin === null) return resultError('Единиците в общото правило трябва да са положително цяло число.', 'invalid_default_rule_units')
       defaultRule = {
@@ -870,6 +880,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
         belot: raw.belot === true,
         ludo: raw.ludo === true,
         svara: raw.svara === true,
+        domino: raw.domino === true,
         unitsPerWin,
         creditMode: raw.creditMode === 'all_participants' ? 'all_participants' : 'winner_only',
       }
@@ -924,7 +935,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     packageEarnRules: readonly CampaignAdminPackageEarnRule[],
     defaultRule: CampaignAdminDefaultRule,
   ): { ok: false; message: string; reason?: string } | null {
-    const activeDefaultRule = defaultRule.enabled && (defaultRule.belot || defaultRule.ludo || defaultRule.svara)
+    const activeDefaultRule = defaultRule.enabled && (defaultRule.belot || defaultRule.ludo || defaultRule.svara || defaultRule.domino)
     if (earnRules.length + packageEarnRules.length === 0 && !activeDefaultRule) {
       return resultError('Кампанията трябва да има поне едно правило за начисляване.', 'empty_earn_rules')
     }
@@ -941,6 +952,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
       defaultRule.belot ? 1 : 0,
       defaultRule.ludo ? 1 : 0,
       defaultRule.svara ? 1 : 0,
+      defaultRule.domino ? 1 : 0,
       defaultRule.unitsPerWin,
       defaultRule.creditMode,
       tableKinds === null ? null : tableKinds.private ? 1 : 0,
@@ -1093,7 +1105,7 @@ export async function createCampaignAdminStore(databaseFilePath: string): Promis
     }
 
     const ruleSettingsRows = database.prepare(`
-      SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+      SELECT campaign_id, default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara, default_rule_domino,
         default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
       FROM campaigns
       WHERE campaign_id IN (${placeholders});

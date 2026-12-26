@@ -192,14 +192,16 @@ try {
     assert.ok(!/domino/i.test(rooms), '/api/rooms must not mention Domino')
     const me = await fetch(`http://127.0.0.1:${port}/api/auth/me`, { headers: { Cookie: adminUser.cookie } }).then((r) => r.text())
     // Етап 7А: единственото допустимо споменаване е затвореният UI сигнал dominoTestAccess (флаг + роля; булева стойност) — за да се покаже картата в „Игри“ само на допустими профили.
-    assert.ok(!/domino/i.test(me.replace(/"dominoTestAccess":(true|false)/, '')), '/api/auth/me must not mention Domino except the closed-access UI signal')
+    // Етап 9Б: втората допустима форма е броячът на профила в общата статистика по игри — ТОЧНО два неотрицателни брояча (без мачове, маси, имена); като при Белот/Свара/Човече.
+    const withoutStatsCounters = (text: string): string => text.replace(/"domino":\{"completedGamesCount":\d+,"wonGamesCount":\d+\}/g, '')
+    assert.ok(!/domino/i.test(withoutStatsCounters(me.replace(/"dominoTestAccess":(true|false)/, ''))), '/api/auth/me must not mention Domino except the closed-access UI signal and the profile statistics counters')
     const meBody = JSON.parse(me)
     assert.equal(meBody.session.dominoTestAccess, true, 'the administrator gets the closed-access signal (flag on + allowed role)')
     assert.ok(JSON.stringify(meBody).includes('svaraTestAccess'), 'control: the session payload is the real one (it carries the Svara signal)')
     // Първите кадри след свързване (преди каквато и да е заявка на Домино) не споменават играта — за всеки получател.
     for (const [name, client] of [['plain', plain], ['admin', admin], ['staff', staff]] as const) {
       const first = JSON.stringify(client.frames.filter((f) => !String(f.type).startsWith('domino_') && !String(f.type).startsWith('table_')))
-      assert.ok(!/domino/i.test(first), `${name}: connection frames mention Domino`)
+      assert.ok(!/domino/i.test(withoutStatsCounters(first)), `${name}: connection frames mention Domino`)
     }
     // Администраторът не е създал маса → никой не получава известие; персоналът с достъп не получава списък без заявка.
     for (const client of [plain, admin, staff]) {

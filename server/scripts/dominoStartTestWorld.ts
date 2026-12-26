@@ -135,6 +135,8 @@ export type StartWorldOptions = {
   ledger?: boolean
   /** Етап 6: РЕАЛНИТЕ финансови ефекти (портфейли `profile_wallets`, каталог `match_rooms`, ledger на Домино) + потребител на outbox върху изолираната база. */
   finance?: boolean
+  /** Етап 9Б: допълнителни обработчици на outbox (напр. отчитането на приключил мач в общите системи); добавят се СЛЕД вградените. */
+  outboxHandlers?: readonly DominoOutboxHandler[]
   /** Етап 9А: целта в точки по настройката на администратора (както `targetScoreFor` в index.ts); липсва → целта по подразбиране на двигателя. */
   targetScoreFor?: (capacity: 2 | 4) => number | undefined
   /** Пускане на модула без `start()` (за проверки на готовността). */
@@ -323,7 +325,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
         finishEffects: financePort.finishEffects,
         recoveryEffectsForCancel: financePort.recoveryEffectsForCancel,
         recoveryEffectsForFinish: financePort.recoveryEffectsForFinish,
-        outbox: { now: () => clock.value, handlers: [extraHandler, createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => channel.onMatchCancelled(ids, matchId) }, onError)], onUnsettled: (event, codes) => { proc.unsettled.push({ outboxId: event.outboxId, codes }) } },
+        outbox: { now: () => clock.value, handlers: [extraHandler, createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => channel.onMatchCancelled(ids, matchId) }, onError), ...(options.outboxHandlers ?? [])], onUnsettled: (event, codes) => { proc.unsettled.push({ outboxId: event.outboxId, codes }) } },
       }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
       ...(options.targetScoreFor === undefined ? {} : { targetScoreFor: options.targetScoreFor }),

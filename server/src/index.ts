@@ -180,6 +180,7 @@ import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './gam
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
 import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
 import { createDominoAdminControl } from './games/domino/integration/dominoAdminControl.js'
+import { createDominoCompletionHandler, DOMINO_COMPLETION_SOURCE, type DominoCompletionCampaignInput } from './games/domino/integration/dominoCompletion.js'
 import { buildDominoAdminOverview } from './games/domino/integration/dominoAdminOverview.js'
 import { handleDominoHttpRequest } from './games/domino/integration/dominoHttp.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
@@ -196,6 +197,7 @@ import { SVARA_LOBBY_MESSAGE_TYPES, type SvaraLobbyClientMessage } from './games
 import {
   recordBelotMatchForCampaign,
   recordLudoMatchForCampaign,
+  recordDominoMatchForCampaign,
   recordSvaraMatchForCampaign,
   createCampaignCreditReconciliationJob,
 } from './campaigns/campaignGameHooks.js'
@@ -8772,7 +8774,25 @@ const dominoMatchModule = createDominoMatchModule({
     onUnsettled: (event, codes) => console.error(`[domino-finance] unsettled outbox event=${event.outboxId} type=${event.eventType} match=${event.matchId} codes=${codes.join(',')}`),
     // Етап 9А: анулиран мач в работещ процес → непотвърденото известие отива на живо към свързаните участници. Истината е в хранилището (известието е трайно и се праща и при удостоверяване);
     // обработчикът е само „опит за доставка на живо“ и винаги е 'done' — не блокира финансовото потвърждение на събитието.
-    handlers: [createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => dominoMatchChannel.onMatchCancelled(ids, matchId) }, (error) => console.error('[domino-channel] cancel notice live delivery failed', error instanceof Error ? error.message : String(error)))],
+    handlers: [createDominoCompletionHandler({
+      // Етап 9Б: приключил мач → +1 изигран мач за всеки участник (победа само без бот), нива, дневни мисии — през ЕДИНСТВЕНИЯ идемпотентен писач на статистиката (ключ: мач + профил).
+      recordProfile: (matchId, profileId, didWin) => playerProgressStore.recordCompletedGameForProfile(matchId, profileId, DOMINO_COMPLETION_SOURCE, didWin).ok,
+      // Кампании (само при включена функция): тематични единици по действителния момент на приключване; победа под управление на бот — без кампания за победа. Идемпотентно (UNIQUE по кампания/профил/мач).
+      ...(campaignCreditStore === null ? {} : {
+        readEntryFee: (matchId: string) => dominoMatchModule.readEntryFee(matchId),
+        rewardCampaign: (input: DominoCompletionCampaignInput) => recordDominoMatchForCampaign({
+          campaignCreditStore,
+          matchId: input.matchId,
+          entryFee: input.entryFee,
+          finishedAtMs: input.finishedAtMs,
+          winnerProfileId: input.winnerProfileId,
+          winnerControlledByBot: input.winnerControlledByBot,
+          participants: input.participants,
+          onRewardNotification: pushCampaignRewardNotificationRealtime,
+        }),
+      }),
+      onError: (error) => console.error('[domino-completion] failed', error instanceof Error ? error.message : String(error)),
+    }), createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => dominoMatchChannel.onMatchCancelled(ids, matchId) }, (error) => console.error('[domino-channel] cancel notice live delivery failed', error instanceof Error ? error.message : String(error)))],
   },
   // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
   // Етап 9А: и администраторът може да спре новите мачове (започнатите продължават и се довършват).
@@ -27123,6 +27143,8 @@ async function handleAdminStatsRequest(
         svaraGamesYesterday: userGamesPlayed.yesterday.svara,
         ludoGamesToday: userGamesPlayed.today.ludo,
         ludoGamesYesterday: userGamesPlayed.yesterday.ludo,
+        dominoGamesToday: userGamesPlayed.today.domino,
+        dominoGamesYesterday: userGamesPlayed.yesterday.domino,
         guestTrialGamesToday: guestTrialGamesPlayed.today,
         guestTrialGamesYesterday: guestTrialGamesPlayed.yesterday,
       },

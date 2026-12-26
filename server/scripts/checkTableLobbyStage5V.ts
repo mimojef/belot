@@ -868,7 +868,7 @@ await check('[12] изолация и документация: единстве
   const all = walk(srcDir).filter((file) => file.endsWith('.ts'))
   const dominoDir = joinPath('games', 'domino')
   // Единствените файлове извън games/domino, които споменават Домино: сървърният вход и протоколът (по един ред типове/парсер) + (5Е) името на флага `dominoCtx` в списъка на диагностичното резюме на net-recovery.
-  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['db/adminSettingsStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
+  eq(all.filter((file) => !file.includes(dominoDir) && /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map(rel).sort(), ['campaigns/campaignAdminStore.ts', 'campaigns/campaignArchiveStore.ts', 'campaigns/campaignCreditStore.ts', 'campaigns/campaignEarnHint.ts', 'campaigns/campaignEarnRuleSet.ts', 'campaigns/campaignGameHooks.ts', 'campaigns/campaignTableKind.ts', 'campaigns/campaignsStore.ts', 'core/serverTypes.ts', 'db/adminSettingsStore.ts', 'db/playerProgressStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'])
   for (const file of ['protocol/messageTypes.ts', 'protocol/parseClientMessage.ts']) {
     const lines = stripComments(readFileSync(joinPath(srcDir, file), 'utf8')).split('\n').filter((line) => /domino/i.test(line))
     ok(lines.length <= 12, `${file}: only the type/parser hooks (5E added the match messages and the two commitment locations) (${lines.length} lines)`)
@@ -877,7 +877,7 @@ await check('[12] изолация и документация: единстве
   for (const shared of ['tables', 'notifications', 'voice', 'economy', 'db', 'game']) {
     const files = all.filter((file) => rel(file).startsWith(`${shared}/`)).filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
     // Етап 5Ж (R4): единственото допустимо споменаване в db/ е интеграцията с изтриването на профил (проверки за участие, анонимизация, отказ на администратора).
-    eq(files.map(rel), shared === 'db' ? ['db/adminSettingsStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts'] : [], `src/${shared} does not mention Domino (5J: only the profile deletion integration in db/)`)
+    eq(files.map(rel), shared === 'db' ? ['db/adminSettingsStore.ts', 'db/playerProgressStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts'] : [], `src/${shared} does not mention Domino (5J: only the profile deletion integration in db/)`)
   }
   // Шевът на преградата за платени мачове е само в tables/ (и в тестовете); никога в протокола, лобито и index.ts.
   for (const file of all.filter((item) => !item.includes(joinPath(dominoDir, 'tables')))) {
@@ -909,14 +909,15 @@ await check('[12] изолация и документация: единстве
   const indexSource = readFileSync(joinPath(srcDir, 'index.ts'), 'utf8')
   const dominoImports = [...indexSource.matchAll(/from '(\.\/games\/domino\/[^']+)'/g)].map((match) => match[1])
   // От 5Г: + комуникационният слой за гласа (dominoTableCommunication) — единственият нов импорт.
-  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoProfileDeletion.js', './games/domino/integration/dominoCommitment.js', './games/domino/finance/dominoFinanceEffects.js', './games/domino/integration/dominoMatchChannel.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/protocol/dominoMatchProtocol.js', './games/domino/tables/index.js', './games/domino/integration/dominoAdminControl.js', './games/domino/integration/dominoAdminOverview.js', './games/domino/integration/dominoHttp.js'])
+  eq(dominoImports, ['./games/domino/integration/dominoCrossGame.js', './games/domino/integration/dominoLobby.js', './games/domino/integration/dominoMatchModule.js', './games/domino/integration/dominoProfileDeletion.js', './games/domino/integration/dominoCommitment.js', './games/domino/finance/dominoFinanceEffects.js', './games/domino/integration/dominoMatchChannel.js', './games/domino/integration/dominoTableCommunication.js', './games/domino/protocol/dominoLobbyProtocol.js', './games/domino/protocol/dominoMatchProtocol.js', './games/domino/tables/index.js', './games/domino/integration/dominoAdminControl.js', './games/domino/integration/dominoCompletion.js', './games/domino/integration/dominoAdminOverview.js', './games/domino/integration/dominoHttp.js'])
   const glueLines = stripComments(indexSource).split('\n').filter((line) => /domino/i.test(line)).length
   // От 5Е: + каналът на мача, финдерът на ангажимента и защитите в другите игри (≤ 130). От Етап 6: + портът на финансите и потребителят на outbox; от Етап 7А: + сигналът за достъп и HTTP маршрутът (общо ≤ 145 реда само регистрации и лепило).
   // Етап 9А: + полетата на админ настройките в PATCH (≈ 25), контролният модул и неговото свързване, маршрутът на прегледа и новите съобщения (≈ +40 реда общо); логиката е в integration/dominoAdminControl.ts и dominoAdminOverview.ts.
-  ok(glueLines <= 190, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
+  // Етап 9Б: + регистрацията на обработчика на приключил мач (портове към общите системи; ≈ +10 реда). Логиката е в integration/dominoCompletion.ts и campaigns/campaignGameHooks.ts.
+  ok(glueLines <= 205, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring does not open the paid-match gate')
   // Миграции, скрипт и документация.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-lobby-stage5v'], 'tsx scripts/checkTableLobbyStage5V.ts')
   eq(packageJson.scripts['check:domino-lobby-real-stage5v'], 'tsx scripts/checkTableLobbyRealStage5V.ts')

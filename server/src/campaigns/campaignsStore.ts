@@ -590,9 +590,9 @@ export async function createCampaignsStore(databaseFilePath: string): Promise<Ca
       // досегашна кампания остава без общо правило и без филтър по вид маса).
       database.prepare(`
         UPDATE campaigns SET
-          (default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+          (default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara, default_rule_domino,
            default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables) =
-          (SELECT default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+          (SELECT default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara, default_rule_domino,
                   default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
            FROM campaigns WHERE campaign_id = ?)
         WHERE campaign_id = ?;

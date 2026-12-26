@@ -23,7 +23,7 @@ import {
   findDominoActiveMatchInSharedDatabase, replaceExactIdentity, type DominoDeletionDatabase, type DominoDeletionEvidence,
 } from '../src/games/domino/integration/dominoProfileDeletion.js'
 import { createDominoMatchStoreForDatabase } from '../src/games/domino/store/dominoMatchStore.js'
-import { DOMINO_STORE_SCHEMA_SQL, DOMINO_STORE_UPGRADE_5J_SQL, DOMINO_STORE_UPGRADE_6_SQL, DOMINO_STORE_UPGRADE_9_SQL } from '../src/games/domino/store/dominoStoreSchema.js'
+import { DOMINO_STORE_SCHEMA_SQL, DOMINO_STORE_UPGRADE_5J_SQL, DOMINO_STORE_UPGRADE_6_SQL, DOMINO_STORE_UPGRADE_9_SQL, DOMINO_STORE_UPGRADE_9B_SQL } from '../src/games/domino/store/dominoStoreSchema.js'
 import { createDominoHistoryFixture, type DominoHistoryFixture } from './dominoHistoryFixture.js'
 import { createIsolatedDominoTestDb, type DominoTestDb } from './dominoTestDb.js'
 
@@ -161,6 +161,7 @@ await check('[1] схема: колона-снимка, индекс по про
     oldConnection.exec(DOMINO_STORE_UPGRADE_5J_SQL)
     oldConnection.exec(DOMINO_STORE_UPGRADE_6_SQL) // Етап 6: финансовите таблици и тригери (добавя само нови обекти; идемпотентно)
     oldConnection.exec(DOMINO_STORE_UPGRADE_9_SQL) // Етап 9А: известието за анулиран мач (две колони върху участниците + частичен индекс)
+    oldConnection.exec(DOMINO_STORE_UPGRADE_9B_SQL) // Етап 9Б: покриващият индекс за админ отчета „Изиграни игри“
     oldConnection.exec('COMMIT;')
     const upgradedSchema = (c: DatabaseSync): Record<string, string> => Object.fromEntries((c.prepare("SELECT type, name, sql FROM sqlite_master WHERE type IN ('trigger', 'index') AND name LIKE '%domino%' ORDER BY name").all() as Array<{ type: string; name: string; sql: string | null }>).map((row) => [`${row.type}:${row.name}`, (row.sql ?? '').replace(/\s+/g, ' ').trim()]))
     eq(upgradedSchema(oldConnection), upgradedSchema(connection), 'the upgraded triggers and indexes are identical to the fresh schema')
@@ -479,7 +480,7 @@ await check('[7] помощници и документация: точна за
   const scripts = (JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts
   eq(scripts['check:domino-deletion-stage5j'], 'tsx scripts/checkDominoDeletionStage5J.ts')
   // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; доказва се в check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане. Други няма.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
 })
 
 console.log(`\n${passedChecks} passed, ${failedChecks} failed, ${assertions} assertions, ${((Date.now() - startedAt) / 1000).toFixed(1)} s`)

@@ -442,6 +442,14 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       if (orchestrator === null) throw new Error('domino match module is not active')
       orchestrator.onStartClaimed(claim)
     },
+    /** Етап 9Б: входът на масата от трайния запис на мача (за кампаниите при приключване); `unavailable` — хранилището не е достъпно (повторен опит); никога не хвърля. */
+    readEntryFee: (matchId: string): { status: 'ok'; value: number | null } | { status: 'unavailable' } => {
+      if (store === null || state === 'failed' || state === 'stopped' || state === 'disabled') return { status: 'unavailable' }
+      try {
+        const record = store.getTableRecord(matchId)
+        return record.status === 'ok' ? { status: 'ok', value: record.value === null ? null : record.value.entryFee } : { status: 'unavailable' }
+      } catch (cause) { report(cause); return { status: 'unavailable' } }
+    },
     /** Етап 9А: админ изглед САМО ЗА ЧЕТЕНЕ на активните мачове (публични данни; никога не хвърля; недостъпно хранилище → `available: false`). */
     adminMatches: (): DominoAdminMatchesResult => listDominoAdminMatches(state === 'failed' || state === 'stopped' || state === 'disabled' ? null : store, runtime === null ? null : { getDelivery: (matchId, viewerId) => runtime!.getDelivery(matchId, viewerId) }),
     /** Диагностика: състояние, причина за повреда, отчет на възстановяването и на спирането, броячи на оркестратора и runtime. */

@@ -32,6 +32,8 @@ export type CampaignTableKindFilter = { includePrivate: boolean; includeRandom: 
 export const LUDO_MATCH_TABLE_KIND: CampaignTableKind = 'private'
 /** Видът на масата за всеки мач на „Свара“ (само създадени от играч маси). */
 export const SVARA_MATCH_TABLE_KIND: CampaignTableKind = 'private'
+/** Етап 9Б: видът на масата за всеки мач на „Домино“ (само маси, създадени от играч — случайни маси няма). */
+export const DOMINO_MATCH_TABLE_KIND: CampaignTableKind = 'private'
 
 type BelotRoomOrigin = Pick<ServerRoomConfig, 'isPrivateTableOrigin' | 'isMatchmakingOrigin' | 'isTournamentMatchOrigin' | 'isGuestTrial'>
 

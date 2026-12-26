@@ -1,13 +1,14 @@
 export type AdminCampaignStatus = 'draft' | 'scheduled' | 'active' | 'finished' | 'stopped'
-export type AdminCampaignGameKind = 'belot' | 'ludo' | 'svara'
+export type AdminCampaignGameKind = 'belot' | 'ludo' | 'svara' | 'domino'
 
-export const ADMIN_CAMPAIGN_GAME_KINDS: readonly AdminCampaignGameKind[] = ['belot', 'ludo', 'svara']
+export const ADMIN_CAMPAIGN_GAME_KINDS: readonly AdminCampaignGameKind[] = ['belot', 'ludo', 'svara', 'domino']
 
 /** Видимите имена на игрите в админ панела. */
 export const ADMIN_CAMPAIGN_GAME_LABELS: Record<AdminCampaignGameKind, string> = {
   belot: 'Белот',
   ludo: 'Не се сърди човече',
   svara: 'Свара',
+  domino: 'Домино',
 }
 export type AdminCampaignRewardType = 'yellow_coins' | 'vip_days' | 'gift_item'
 export type AdminCampaignThemeAssetKind = 'unit_icon' | 'table_bg_desktop' | 'table_bg_mobile' | 'card_back'
@@ -32,6 +33,8 @@ export type AdminCampaignArchivalReadiness = {
   pendingBelotLegacy: number
   pendingLudoWin: number
   pendingSvaraWin: number
+  /** Етап 9Б: недоставени събития „мачът е приключил“ на Домино в периода (по-стар сървър без полето → 0). */
+  pendingDominoWin?: number
   pendingPurchaseCoin: number
   pendingPurchaseBundle: number
   pendingPurchaseVip: number
@@ -46,6 +49,8 @@ export type AdminCampaignArchiveSummary = {
   unitsFromBelot: number
   unitsFromLudo: number
   unitsFromSvara: number
+  /** Етап 9Б: единици от „Домино“ (по-стар сървър без полето → 0). */
+  unitsFromDomino?: number
   unitsFromPurchases: number
   unitsFromAdminAdjustments: number
   rewardsGrantedCount: number
@@ -95,6 +100,8 @@ export type AdminCampaignDefaultRule = {
   belot: boolean
   ludo: boolean
   svara: boolean
+  /** Етап 9Б: „Домино“ (по-стар сървър без полето → изключено). */
+  domino?: boolean
   unitsPerWin: number
   creditMode: AdminCampaignEarnRuleCreditMode
 }
@@ -184,6 +191,8 @@ export type AdminCampaignReferenceData = {
     belot: number[]
     ludo: number[]
     svara: number[]
+    /** Етап 9Б: „Домино“ — целият общ каталог (по-стар сървър без полето → празно). */
+    domino?: number[]
   }
   purchasePackages: AdminCampaignPurchasePackage[]
   giftItems: AdminCampaignGiftItem[]

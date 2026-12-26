@@ -89,7 +89,7 @@ try {
   await check('[D1] нова кампания без настройки: общото правило включено, само частни маси, без индивидуални правила', () => {
     const result = adminStore.saveCampaignConfiguration(input(), actor)
     assert(result.ok, `запис: ${!result.ok ? result.reason : ''}`)
-    eq(result.value.defaultRule, { enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only' }, 'общо правило')
+    eq(result.value.defaultRule, { enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }, 'общо правило (Етап 9Б: нова кампания включва и „Домино“)')
     eq(result.value.tableKinds, { private: true, random: false }, 'видове маси')
     eq(result.value.earnRules, [], 'без индивидуални правила')
   })
@@ -175,7 +175,7 @@ try {
     }, actor)
     assert(edited.ok, `редакция: ${!edited.ok ? edited.reason : ''}`)
     eq(edited.value.tableKinds, { private: true, random: false }, 'видовете маси — заключени')
-    eq(edited.value.defaultRule, { enabled: true, belot: true, ludo: false, svara: true, unitsPerWin: 4, creditMode: 'winner_only' }, 'creditMode заключен, останалото — променено')
+    eq(edited.value.defaultRule, { enabled: true, belot: true, ludo: false, svara: true, domino: false, unitsPerWin: 4, creditMode: 'winner_only' }, 'creditMode заключен, останалото — променено (липсващо „domino“ от по-стар клиент → изключено, никога тихо включено)')
     campaignsStore.stopCampaign(created.value.campaignId, actor)
   })
 

@@ -27,6 +27,11 @@ CREATE TABLE IF NOT EXISTS domino_match_snapshots (
 CREATE INDEX IF NOT EXISTS idx_domino_match_snapshots_active
   ON domino_match_snapshots(match_id) WHERE match_status = 'in-progress';
 
+-- Етап 9Б: административният отчет „Изиграни игри“ брои приключилите мачове по момента на приключване. Частичният покриващ индекс (като на другите игри) не чете snapshot_json — иначе всяко отваряне на отчета би
+-- обхождало таблицата заедно с голямите записи. Не е в задължителните обекти на store-а: стара изолирана база без него работи (отчетът е само по-бавен).
+CREATE INDEX IF NOT EXISTS idx_domino_match_snapshots_finished_at
+  ON domino_match_snapshots(finished_at_ms, match_id) WHERE match_status = 'finished';
+
 CREATE TABLE IF NOT EXISTS domino_match_tables (
   match_id TEXT PRIMARY KEY REFERENCES domino_match_snapshots(match_id),
   table_id TEXT NOT NULL UNIQUE CHECK (length(table_id) BETWEEN 1 AND 128),

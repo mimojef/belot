@@ -160,6 +160,15 @@ ${DOMINO_CANCEL_NOTICE_INDEX_SQL}
 `
 
 /**
+ * Надграждане на стара ИЗОЛИРАНА база до схемата на Етап 9Б: покриващият частичен индекс за админ отчета „Изиграни игри“ (идемпотентно; не е в задължителните обекти на store-а). Не е миграция —
+ * production миграцията е `20261226_001_create_domino_store.sql` (свежата схема, вече с индекса).
+ */
+export const DOMINO_STORE_UPGRADE_9B_SQL = `
+CREATE INDEX IF NOT EXISTS idx_domino_match_snapshots_finished_at
+  ON domino_match_snapshots(finished_at_ms, match_id) WHERE match_status = 'finished';
+`
+
+/**
  * Финансовите регистри на Домино (Етап 6) — в СЪЩИЯ файл и в СЪЩАТА транзакция на store-а (ефектите пишат в тях заедно със snapshot-а).
  * Основа на всяка сума е ledger-ът (R3): удръжка, награда и връщане се четат от неговите редове, не от участниците, snapshot-а или входа на масата.
  *   • domino_match_financial_terms — фиксираните при старта условия (вход, брой платени входове, комисиона, фонд, награда) и състоянието
@@ -281,6 +290,11 @@ CREATE TABLE IF NOT EXISTS domino_match_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_domino_match_snapshots_active
   ON domino_match_snapshots(match_id) WHERE match_status = 'in-progress';
+
+-- Етап 9Б: административният отчет „Изиграни игри“ брои приключилите мачове по момента на приключване. Частичният покриващ индекс (като на другите игри) не чете snapshot_json — иначе всяко отваряне на отчета би
+-- обхождало таблицата заедно с голямите записи. Не е в задължителните обекти на store-а: стара изолирана база без него работи (отчетът е само по-бавен).
+CREATE INDEX IF NOT EXISTS idx_domino_match_snapshots_finished_at
+  ON domino_match_snapshots(finished_at_ms, match_id) WHERE match_status = 'finished';
 
 CREATE TABLE IF NOT EXISTS domino_match_tables (
   match_id TEXT PRIMARY KEY REFERENCES domino_match_snapshots(match_id),

@@ -277,6 +277,8 @@ const DEPENDENT_MIGRATION_FILENAMES = [
   '20261201_001_campaigns_svara_default_rule_table_kinds.sql',
   '20261201_002_campaign_rule_versions.sql',
   '20261207_001_campaign_unit_ledger_profile_source_index.sql',
+  // Етап 9Б: „Домино“ в кампаниите — пренаписва campaign_earn_rules/campaign_unit_ledger и добавя колони към campaigns/campaign_archive_summary — същата hard dependency.
+  '20261226_003_campaigns_domino.sql',
 ]
 {
   const beforeFileNames = realMigrationFileNames.filter(

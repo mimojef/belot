@@ -450,6 +450,7 @@ export function renderAdminCampaignsPanel(state: AdminCampaignsPanelState, isMob
         <div style="display:flex;flex-wrap:wrap;gap:8px;color:rgba(255,255,255,0.44);font-size:11px;font-weight:800;">
           <span>Входове: ${referenceData.allowedStakes.belot.map(formatNumber).join(', ') || 'няма'}</span>
           <span>Свара: ${(referenceData.allowedStakes.svara ?? []).map(formatNumber).join(', ') || 'няма'}</span>
+          <span>Домино: ${(referenceData.allowedStakes.domino ?? []).map(formatNumber).join(', ') || 'няма'}</span>
           <span>Пакети: ${referenceData.purchasePackages.length}</span>
           <span>Подаръци: ${referenceData.giftItems.filter((gift) => gift.isActive).length}</span>
           <span>Marketing профили: ${referenceData.marketingProfiles.length}</span>
@@ -477,7 +478,7 @@ function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEdit
     const before = previous.earnRuleGroups[Number(row.dataset.index)]
     const stakeAmount = selectedNumber(row, '[data-admin-campaign-earn-stake="1"]', before?.stakeAmount ?? 0)
     const stakeChanged = before === undefined || before.stakeAmount !== stakeAmount
-    const games = { belot: false, ludo: false, svara: false } as Record<AdminCampaignGameKind, boolean>
+    const games = { belot: false, ludo: false, svara: false, domino: false } as Record<AdminCampaignGameKind, boolean>
     for (const gameKind of ADMIN_CAMPAIGN_GAME_KINDS) {
       const checked = isChecked(row, `[data-admin-campaign-earn-game="${gameKind}"]`, false)
       // Сменен вход → остават само игрите, които го поддържат.
@@ -498,6 +499,7 @@ function collectDraftFromForm(form: HTMLFormElement, previous: AdminCampaignEdit
     belot: isChecked(form, '[data-admin-campaign-default-game="belot"]', previous.defaultRule.belot),
     ludo: isChecked(form, '[data-admin-campaign-default-game="ludo"]', previous.defaultRule.ludo),
     svara: isChecked(form, '[data-admin-campaign-default-game="svara"]', previous.defaultRule.svara),
+    domino: isChecked(form, '[data-admin-campaign-default-game="domino"]', previous.defaultRule.domino === true),
     unitsPerWin: Number.isInteger(defaultUnits) && defaultUnits >= 1 ? defaultUnits : previous.defaultRule.unitsPerWin,
     creditMode: isChecked(form, '[data-admin-campaign-default-winner-only="1"]', previous.defaultRule.creditMode !== 'all_participants') ? 'winner_only' as const : 'all_participants' as const,
   }

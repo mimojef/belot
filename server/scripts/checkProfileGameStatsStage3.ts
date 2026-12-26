@@ -72,16 +72,18 @@ seed('gs-bot', 'bot', { c: 12, w: 5, bc: 12, bw: 5, sc: 0, sw: 0, lc: 0, lw: 0 }
 seed('gs-new', 'human', null)
 
 await check('[G1] gameStats стига до публичния профил през всички пътища; всички 9 SELECT-а носят шестте брояча', () => {
-  const expected = { belot: { completedGamesCount: 120, wonGamesCount: 70 }, svara: { completedGamesCount: 40, wonGamesCount: 10 }, ludo: { completedGamesCount: 33, wonGamesCount: 20 } }
+  // Етап 9Б: + „Домино“ (нови колони, 0 за профил без мачове на Домино).
+  const zero = { completedGamesCount: 0, wonGamesCount: 0 }
+  const expected = { belot: { completedGamesCount: 120, wonGamesCount: 70 }, svara: { completedGamesCount: 40, wonGamesCount: 10 }, ludo: { completedGamesCount: 33, wonGamesCount: 20 }, domino: zero }
   assert.deepEqual(store.getPublicProfile('gs-human')!.gameStats, expected)
   assert.deepEqual(store.getVisiblePublicProfile('gs-human')!.gameStats, expected)
   assert.deepEqual(store.getPublicProfilesByIds(['gs-human']).get('gs-human')!.gameStats, expected)
-  assert.deepEqual(store.getPublicProfile('gs-bot')!.gameStats, { belot: { completedGamesCount: 12, wonGamesCount: 5 }, svara: { completedGamesCount: 0, wonGamesCount: 0 }, ludo: { completedGamesCount: 0, wonGamesCount: 0 } })
+  assert.deepEqual(store.getPublicProfile('gs-bot')!.gameStats, { belot: { completedGamesCount: 12, wonGamesCount: 5 }, svara: { completedGamesCount: 0, wonGamesCount: 0 }, ludo: { completedGamesCount: 0, wonGamesCount: 0 }, domino: zero })
 
   const src = readFileSync(resolve(__dirname, '../src/db/playerProgressStore.ts'), 'utf8')
   const selects = src.match(/pp\.rank_games_offset,/g) ?? []
   assert.ok(selects.length >= 9)
-  for (const game of ['belot', 'svara', 'ludo']) {
+  for (const game of ['belot', 'svara', 'ludo', 'domino']) {
     for (const kind of ['completed', 'won']) {
       const column = src.match(new RegExp(`pp\\.${game}_${kind}_games_count,`, 'g')) ?? []
       assert.equal(column.length, selects.length, `всеки SELECT носи pp.${game}_${kind}_games_count`)
@@ -91,9 +93,10 @@ await check('[G1] gameStats стига до публичния профил пр
   assert.ok(!/gameStats[\s\S]{0,200}database\.prepare/.test(src), 'mapper-ът не прави заявки')
 })
 
-await check('[G2] Четирите опции: Белот / Свара / Не се сърди човече от gameStats, Обща статистика от общите броячи', () => {
+await check('[G2] Петте опции: Белот / Свара / Не се сърди човече / Домино от gameStats, Обща статистика от общите броячи', () => {
   const profile = store.getPublicProfile('gs-human')!
-  const view = (game: 'belot' | 'svara' | 'ludo' | 'all') => getProfileGameStatsView(profile as never, game)
+  const view = (game: 'belot' | 'svara' | 'ludo' | 'domino' | 'all') => getProfileGameStatsView(profile as never, game)
+  assert.deepEqual(view('domino'), { games: '0', wins: '0', rate: '—' }, 'Етап 9Б: Домино без мачове')
   assert.deepEqual(view('belot'), { games: '120', wins: '70', rate: '58%' })
   assert.deepEqual(view('svara'), { games: '40', wins: '10', rate: '25%' })
   assert.deepEqual(view('ludo'), { games: '33', wins: '20', rate: '61%' })
@@ -121,7 +124,7 @@ await check('[G3] gameStats не променя нивото, ранга, про
     [rank.currentRankGames, rank.nextRankGames, rank.gamesUntilNextRank, rank.progressRatio],
   )
   const fresh = store.getPublicProfile('gs-new')!
-  assert.deepEqual(fresh.gameStats, { belot: { completedGamesCount: 0, wonGamesCount: 0 }, svara: { completedGamesCount: 0, wonGamesCount: 0 }, ludo: { completedGamesCount: 0, wonGamesCount: 0 } })
+  assert.deepEqual(fresh.gameStats, { belot: { completedGamesCount: 0, wonGamesCount: 0 }, svara: { completedGamesCount: 0, wonGamesCount: 0 }, ludo: { completedGamesCount: 0, wonGamesCount: 0 }, domino: { completedGamesCount: 0, wonGamesCount: 0 } })
   assert.equal(fresh.completedGamesCount, 0)
 })
 

@@ -32,8 +32,9 @@ function eq(actual: unknown, expected: unknown, message: string): void {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error(`${message}: ${JSON.stringify(actual)} ≠ ${JSON.stringify(expected)}`)
 }
 
-const ALL_GAMES: CampaignDefaultEarnRule = { enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only' }
-const NO_DEFAULT: CampaignDefaultEarnRule = { enabled: false, belot: false, ludo: false, svara: false, unitsPerWin: 1, creditMode: 'winner_only' }
+// Етап 9Б: „всички игри“ включва и „Домино“ (общият текст без изброяване важи, когато печелят ВСИЧКИ игри).
+const ALL_GAMES: CampaignDefaultEarnRule = { enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }
+const NO_DEFAULT: CampaignDefaultEarnRule = { enabled: false, belot: false, ludo: false, svara: false, domino: false, unitsPerWin: 1, creditMode: 'winner_only' }
 const PRIVATE_ONLY = { includePrivate: true, includeRandom: false }
 
 function rules(input: {
@@ -75,16 +76,19 @@ await check('[P5] нито един вид маса → без текст', () =
   eq(hint(rules({ tableKinds: { includePrivate: false, includeRandom: false } })), null, 'нищо')
 })
 await check('[P6] част от игрите → изброяване с правилни съюзи', () => {
-  eq(hint(rules({ defaultRule: { svara: false } })), 'Всяка победа в Белот и „Не се сърди човече“ на частна маса ви носи 1 ботуш.', 'две игри')
-  eq(hint(rules({ defaultRule: { belot: false, ludo: false } })), 'Всяка победа в Свара на частна маса ви носи 1 ботуш.', 'една игра')
+  eq(hint(rules({ defaultRule: { svara: false, domino: false } })), 'Всяка победа в Белот и „Не се сърди човече“ на частна маса ви носи 1 ботуш.', 'две игри')
+  eq(hint(rules({ defaultRule: { belot: false, ludo: false, domino: false } })), 'Всяка победа в Свара на частна маса ви носи 1 ботуш.', 'една игра')
+  // Етап 9Б: „Домино“ е част от изброяването (и единственият печеливш е също позволен).
+  eq(hint(rules({ defaultRule: { belot: false } })), 'Всяка победа в Свара, „Не се сърди човече“ и Домино на частна маса ви носи 1 ботуш.', 'три игри, сред тях Домино')
+  eq(hint(rules({ defaultRule: { belot: false, ludo: false, svara: false } })), 'Всяка победа в Домино на частна маса ви носи 1 ботуш.', 'само Домино')
 })
 await check('[P7] общо правило включено, но без игри / изключено → без текст', () => {
-  eq(hint(rules({ defaultRule: { belot: false, ludo: false, svara: false } })), null, 'без игри')
+  eq(hint(rules({ defaultRule: { belot: false, ludo: false, svara: false, domino: false } })), null, 'без игри')
   eq(hint(rules({ defaultRule: { enabled: false } })), null, 'изключено')
 })
 await check('[P8] индивидуално правило с друга бройка → без обещание за точен брой', () => {
   eq(hint(rules({ individual: [['belot:500', 3]] })), 'Победите на частни маси ви носят ботуши според играта и входа.', 'Белот 1/3')
-  eq(hint(rules({ defaultRule: { svara: false, ludo: false }, individual: [['belot:500', 3]] })),
+  eq(hint(rules({ defaultRule: { svara: false, ludo: false, domino: false }, individual: [['belot:500', 3]] })),
     'Победите в Белот на частни маси ви носят ботуши според входа.', 'само Белот 1/3')
 })
 await check('[P9] индивидуално изключение (0) на платен вход → „при определени входове“', () => {
@@ -144,15 +148,15 @@ const earnHint = () => credit.getProfileCampaignSummary(profileId).active?.earnH
 
 await check('[S1] настоящата конфигурация (общо правило, трите игри, частни маси) → точният текст', () => {
   insertCampaign('xmas', 'active', {
-    default_rule_enabled: 1, default_rule_belot: 1, default_rule_ludo: 1, default_rule_svara: 1,
+    default_rule_enabled: 1, default_rule_belot: 1, default_rule_ludo: 1, default_rule_svara: 1, default_rule_domino: 1,
     default_rule_units_per_win: 1, default_rule_credit_mode: 'winner_only', include_private_tables: 1, include_random_tables: 0,
   })
   eq(earnHint(), 'Всяка победа на частна маса ви носи 1 ботуш.', 'текст')
 })
 await check('[S2] промяна на настройките → следващото отваряне на профила показва новия текст', () => {
-  raw.prepare(`UPDATE campaigns SET include_random_tables = 1, default_rule_svara = 0 WHERE campaign_id = 'xmas'`).run()
+  raw.prepare(`UPDATE campaigns SET include_random_tables = 1, default_rule_svara = 0, default_rule_domino = 0 WHERE campaign_id = 'xmas'`).run()
   eq(earnHint(), 'Всяка победа в Белот и „Не се сърди човече“ ви носи 1 ботуш.', 'след промяна')
-  raw.prepare(`UPDATE campaigns SET include_random_tables = 0, default_rule_svara = 1 WHERE campaign_id = 'xmas'`).run()
+  raw.prepare(`UPDATE campaigns SET include_random_tables = 0, default_rule_svara = 1, default_rule_domino = 1 WHERE campaign_id = 'xmas'`).run()
   eq(earnHint(), 'Всяка победа на частна маса ви носи 1 ботуш.', 'обратно')
 })
 await check('[S3] покупки с единици се добавят; пакет с 0 — не', () => {
@@ -163,7 +167,7 @@ await check('[S3] покупки с единици се добавят; паке
   raw.prepare(`DELETE FROM campaign_package_earn_rules WHERE campaign_id = 'xmas'`).run()
 })
 await check('[S4] версии на правилата: важи версията към момента (не бъдещата и не текущите колони)', () => {
-  const v1 = '{"format":1,"individual":[],"defaultRule":{"enabled":true,"belot":true,"ludo":true,"svara":true,"unitsPerWin":1,"creditMode":"winner_only"},"tableKinds":{"includePrivate":true,"includeRandom":false}}'
+  const v1 = '{"format":1,"individual":[],"defaultRule":{"enabled":true,"belot":true,"ludo":true,"svara":true,"domino":true,"unitsPerWin":1,"creditMode":"winner_only"},"tableKinds":{"includePrivate":true,"includeRandom":false}}'
   const v2 = '{"format":1,"individual":[],"defaultRule":{"enabled":true,"belot":true,"ludo":false,"svara":false,"unitsPerWin":2,"creditMode":"winner_only"},"tableKinds":{"includePrivate":true,"includeRandom":true}}'
   raw.prepare(`INSERT INTO campaign_rule_versions (campaign_id, version_no, effective_from, rules_json) VALUES ('xmas', 1, '', ?), ('xmas', 2, ?, ?)`).run(v1, iso(nowMs + 3_600_000), v2)
   raw.prepare(`UPDATE campaigns SET default_rule_units_per_win = 7 WHERE campaign_id = 'xmas'`).run()

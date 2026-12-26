@@ -74,6 +74,8 @@ export type PlayerGameStatsSnapshot = {
   belot: PlayerGameStatsEntry
   svara: PlayerGameStatsEntry
   ludo: PlayerGameStatsEntry
+  /** Етап 9Б: Домино — приключили мачове (рундовете не се броят); победа само ако победителят не е управляван от бот при приключването. */
+  domino: PlayerGameStatsEntry
 }
 
 export type PlayerPublicProfileSnapshot = {

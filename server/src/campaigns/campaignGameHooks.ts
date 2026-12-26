@@ -68,7 +68,7 @@ import { isCampaignsFeatureEnabled } from './campaignsFeatureFlag.js'
 import type { CampaignCreditScanHints, CampaignCreditStore } from './campaignCreditStore.js'
 import { isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
 import { msUntilNextSlot } from '../utils/alignedInterval.js'
-import { LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
+import { DOMINO_MATCH_TABLE_KIND, LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
 // type-only — campaignPurchaseHooks.ts самата ИМПОРТИРА cursor helper-ите
 // от тоя файл (виж по-долу); пълен VALUE import тук би създал circular
 // runtime dependency между двата модула. Самата reconcile функция се
@@ -306,6 +306,63 @@ export function recordSvaraMatchForCampaign(deps: {
     return allOk
   } catch (error) {
     console.error('[campaign-game-hooks] unexpected error crediting svara match (fast-path miss — reconciliation job ще го довърши)', error)
+    return false
+  }
+}
+
+/**
+ * „Домино“ (Етап 9Б) — вика се от обработчика на приключил мач на потребителя на outbox на Домино (integration/dominoCompletion.ts). Фактите (участници, победител, фиксиран вход и момент на приключване)
+ * идват от трайното събитие „мачът е приключил“ и от записа на масата — същите при всяко повторение. Анулираните мачове никога не стигат дотук (събитието е друго).
+ *
+ * Правило на собственика: победа под управление на бот не носи кампания за победа — победителят, управляван от бот, не е участник в начисляването (останалите участници — както винаги).
+ * Всички участници — ЕДНА транзакция; повторението е идемпотентно (UNIQUE по кампания, профил, вид и мач). Домино НЕ влиза в периодичната повторна обработка: трайният outbox повтаря до успех,
+ * вкл. след рестарт (раздел 8 на docs/domino-architecture.md). Връща `false` САМО при временна грешка (обработчикът връща `retry`); очакваните откази (няма кампания, недопустим профил) са `true`.
+ * Никога не хвърля.
+ */
+export function recordDominoMatchForCampaign(deps: {
+  campaignCreditStore: CampaignCreditStore
+  matchId: string
+  entryFee: number
+  /** Действителният момент на приключване (Unix ms) — по него се определя периодът на кампанията. */
+  finishedAtMs: number
+  winnerProfileId: string
+  winnerControlledByBot: boolean
+  participants: readonly string[]
+  /** Фаза 9 — виж doc коментара на recordBelotMatchForCampaign-ия еднакъв параметър по-горе. */
+  onRewardNotification?: (profileId: string, notification: import('./campaignCreditStore.js').CampaignRewardNotificationForPush) => void
+}): boolean {
+  try {
+    if (!isCampaignsFeatureEnabled()) return true
+    const { campaignCreditStore, matchId, onRewardNotification } = deps
+    // Без кандидат-кампания (вкл. приключила неархивирана) — нищо за записване.
+    if (!campaignCreditStore.hasCreditCandidateCampaign()) return true
+    if (!Number.isSafeInteger(deps.entryFee) || deps.entryFee <= 0) return true
+    const eventAt = new Date(deps.finishedAtMs)
+    if (!Number.isFinite(eventAt.getTime())) return true
+    const results = campaignCreditStore.creditMatchParticipants({
+      sourceType: 'domino_win',
+      sourceId: matchId,
+      eventAt,
+      stakeAmount: deps.entryFee,
+      tableKind: DOMINO_MATCH_TABLE_KIND,
+      participants: deps.participants
+        .filter((profileId) => !(deps.winnerControlledByBot && profileId === deps.winnerProfileId))
+        .map((profileId) => ({ profileId, didWin: profileId === deps.winnerProfileId })),
+    })
+    let allOk = true
+    for (const { profileId, result } of results) {
+      if (!result.ok && !isExpectedCampaignCreditSkip(result.reason)) {
+        console.error(`[campaign-game-hooks] domino campaign credit failed match=${matchId} profile=${profileId} reason=${result.reason} (the durable outbox retries)`)
+        allOk = false
+        continue
+      }
+      if (result.ok && result.notification !== null) {
+        onRewardNotification?.(profileId, result.notification)
+      }
+    }
+    return allOk
+  } catch (error) {
+    console.error('[campaign-game-hooks] unexpected error crediting domino match (the durable outbox retries)', error)
     return false
   }
 }

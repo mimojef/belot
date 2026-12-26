@@ -327,7 +327,7 @@ await check('[1] схема и връзка: PRAGMA, задължителни о
     ok(true, 'busyTimeoutMs 50 accepted')
   } finally { configured.dispose() }
   // Схемата не е в миграциите на сървъра и store-ът няма път за прилагането ѝ.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
   ok(DOMINO_STORE_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS domino_match_snapshots'), 'schema text is available for tests')
 })
 
@@ -1695,9 +1695,15 @@ await check('[19] изолация: store-ът ползва само двига�
     if (relative.startsWith('games/domino/finance/')) continue
     // Етап 5Д: модулът на мачовете и оркестраторът (integration/) са единствените потребители на store-а извън Етап 4 — те свързват лобито с runtime, възстановяването и спирането.
     if (relative === 'games/domino/integration/dominoMatchModule.ts' || relative === 'games/domino/integration/dominoMatchOrchestrator.ts' || relative === 'games/domino/integration/dominoMatchChannel.ts' || relative === 'games/domino/integration/dominoProfileDeletion.ts') continue
+    // Етап 9Б: общата статистика само БРОИ приключилите мачове за админ отчета „Изиграни игри“ (един COUNT върху `domino_match_snapshots` по индекса за приключване; не импортира store-а и нищо не пише).
+    if (relative === 'db/playerProgressStore.ts') {
+      const code = stripComments(readFileSync(file, 'utf8'))
+      ok(!/domino\/store|\.\.\/store\/|dominoMatchStore/.test(code), `${relative}: does not import the domino store`)
+      continue
+    }
     ok(!/domino\/store|\.\.\/store\/|dominoMatchStore|domino_match_snapshots/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the domino store`)
   }
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-store-stage4b'], 'tsx scripts/checkDominoStoreStage4B.ts')
   eq(packageJson.scripts['bench:domino-store'], 'tsx scripts/benchDominoStore.ts')

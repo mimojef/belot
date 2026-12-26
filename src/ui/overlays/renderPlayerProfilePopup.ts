@@ -459,12 +459,14 @@ function renderOwnRankCard(profile: PlayerPublicProfileSnapshot): string {
 // Менюто сменя САМО Игри / Победи / Успех (нивото, рангът, прогресът и партньорската оценка не се
 // пипат). Данните на всички опции вече са в снимката на профила (gameStats + общите броячи), затова
 // смяната е чисто локална: без заявка, без презареждане и без нов render на целия профил.
-export type ProfileStatsGameKey = 'belot' | 'svara' | 'ludo' | 'all'
+export type ProfileStatsGameKey = 'belot' | 'svara' | 'ludo' | 'domino' | 'all'
 
 const PROFILE_STATS_GAME_OPTIONS: ReadonlyArray<{ key: ProfileStatsGameKey; label: string }> = [
   { key: 'belot', label: 'Белот' },
   { key: 'svara', label: 'Свара' },
   { key: 'ludo', label: 'Не се сърди човече' },
+  // Етап 9Б: Домино — собствен брояч по игра (приключили мачове; победа само ако победителят не е бил управляван от бот).
+  { key: 'domino', label: 'Домино' },
   { key: 'all', label: 'Обща статистика' },
 ]
 

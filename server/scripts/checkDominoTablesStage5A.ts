@@ -523,7 +523,7 @@ await check('[8] общите регистри: идентификаторът �
   // 5А не регистрира нищо в общите услуги (това е 5В–5Е): нито един файл извън Домино не споменава играта.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(`${join('games', 'domino')}`))
   const mentions = outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
-  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['db/adminSettingsStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V (and 5E: the net-flag catalogue name `dominoCtx` in the diagnostics whitelist) only the server entry, the two protocol hooks and the diagnostics whitelist mention Domino (no shared registry, service, notice or voice module)')
+  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['campaigns/campaignAdminStore.ts', 'campaigns/campaignArchiveStore.ts', 'campaigns/campaignCreditStore.ts', 'campaigns/campaignEarnHint.ts', 'campaigns/campaignEarnRuleSet.ts', 'campaigns/campaignGameHooks.ts', 'campaigns/campaignTableKind.ts', 'campaigns/campaignsStore.ts', 'core/serverTypes.ts', 'db/adminSettingsStore.ts', 'db/playerProgressStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V (and 5E: the net-flag catalogue name `dominoCtx` in the diagnostics whitelist) only the server entry, the two protocol hooks and the diagnostics whitelist mention Domino (no shared registry, service, notice or voice module)')
 })
 
 // ── [9] Изолация и документация ─────────────────────────────────────────────
@@ -548,7 +548,7 @@ await check('[9] изолация и документация: само чист
     else ok(!/process\.env/.test(code), `${file}: no environment access`)
   }
   // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-tables-stage5a'], 'tsx scripts/checkDominoTablesStage5A.ts')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')

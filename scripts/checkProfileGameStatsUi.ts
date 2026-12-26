@@ -53,6 +53,7 @@ const EXPECTED = {
   belot: { games: '120', wins: '70', rate: '58%' },
   svara: { games: '40', wins: '10', rate: '25%' },
   ludo: { games: '33', wins: '20', rate: '61%' },
+  domino: { games: '12', wins: '9', rate: '75%' }, // Етап 9Б
   all: { games: '200', wins: '100', rate: '50%' }, // общите броячи (≠ сбора по игри 193)
 } as const
 type GameKey = keyof typeof EXPECTED
@@ -85,14 +86,14 @@ async function runMode(page: Page, label: string, opts: { own: boolean; light: b
     const options = await page.locator(`${SELECT} option`).evaluateAll((els) => els.map((e) => ({ value: (e as HTMLOptionElement).value, label: e.textContent })))
     assert(JSON.stringify(options) === JSON.stringify([
       { value: 'belot', label: 'Белот' }, { value: 'svara', label: 'Свара' },
-      { value: 'ludo', label: 'Не се сърди човече' }, { value: 'all', label: 'Обща статистика' },
+      { value: 'ludo', label: 'Не се сърди човече' }, { value: 'domino', label: 'Домино' }, { value: 'all', label: 'Обща статистика' },
     ]), `unexpected options: ${JSON.stringify(options)}`)
     assert(JSON.stringify(await shown(page)) === JSON.stringify(EXPECTED.belot), `belot values: ${JSON.stringify(await shown(page))}`)
   })
 
   await check(`[${tag}] [S2] Правилни данни за четирите опции`, async () => {
     await mount(page, opts)
-    for (const game of ['svara', 'ludo', 'all', 'belot'] as GameKey[]) {
+    for (const game of ['svara', 'ludo', 'domino', 'all', 'belot'] as GameKey[]) {
       await page.locator(SELECT).selectOption(game)
       const got = await shown(page)
       assert(JSON.stringify(got) === JSON.stringify(EXPECTED[game]), `${game}: ${JSON.stringify(got)} != ${JSON.stringify(EXPECTED[game])}`)
@@ -115,7 +116,7 @@ async function runMode(page: Page, label: string, opts: { own: boolean; light: b
         }
       }).observe(root, { subtree: true, childList: true, characterData: true, attributes: true })
     }, SELECT)
-    for (const game of ['svara', 'ludo', 'all', 'belot'] as GameKey[]) {
+    for (const game of ['svara', 'ludo', 'domino', 'all', 'belot'] as GameKey[]) {
       await page.locator(SELECT).selectOption(game)
       assert((await outsideStatsHtml(page)) === beforeHtml, `${game}: съдържанието извън „Статистика“ е променено`)
     }

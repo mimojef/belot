@@ -69,6 +69,12 @@ export const GAMES_PLAYED_SQL = {
           FROM svara_match_snapshots
           WHERE match_status = 'finished'
             AND finished_at >= ? AND finished_at < ?`,
+  // Етап 9Б: Домино — приключилите мачове (анулираните са със статус 'cancelled' и не се броят); finished_at_ms е Unix ms (целочислено),
+  // затова границите се подават в милисекунди (виж getUserGamesPlayedStats). Частичен индекс не е нужен: таблицата е малка и ред има само за мач.
+  domino: `SELECT COUNT(*) AS count
+          FROM domino_match_snapshots
+          WHERE match_status = 'finished'
+            AND finished_at_ms >= ? AND finished_at_ms < ?`,
   ludo: `SELECT COUNT(*) AS count
          FROM ludo_room_matches
          WHERE status = 'finished'
@@ -81,6 +87,7 @@ export type UserGamesPlayedPeriod = {
   belot: number
   svara: number
   ludo: number
+  domino: number
 }
 
 export type UserGamesPlayedStats = {
@@ -98,11 +105,13 @@ export type RegisteredProfileListRow = {
 
 // Етап 1 (статистика по игри): ledger source -> игра за отделните броячи. Непознат source
 // (напр. тестов) увеличава само общите броячи, както и преди.
-export type ProfileStatsGame = 'belot' | 'svara' | 'ludo'
+export type ProfileStatsGame = 'belot' | 'svara' | 'ludo' | 'domino'
 const PROFILE_STATS_GAME_BY_SOURCE: Readonly<Record<string, ProfileStatsGame>> = {
   belot_match: 'belot',
   svara_match: 'svara',
   ludo_match: 'ludo',
+  // Етап 9Б: един приключил мач = +1 изигран мач за всеки участник (рундовете не се броят), source = 'domino_match', scope = matchId.
+  domino_match: 'domino',
 }
 export const BELOT_MATCH_LEDGER_SOURCE = 'belot_match'
 export const PROFILE_STATS_V2_CUTOVER_SETTING_KEY = 'profile_stats_v2_cutover_ms'
@@ -380,6 +389,7 @@ function toGameStatsSnapshot(row: Parameters<typeof toPublicProfileSnapshot>[0])
     belot: { completedGamesCount: count(row.belot_completed_games_count), wonGamesCount: count(row.belot_won_games_count) },
     svara: { completedGamesCount: count(row.svara_completed_games_count), wonGamesCount: count(row.svara_won_games_count) },
     ludo: { completedGamesCount: count(row.ludo_completed_games_count), wonGamesCount: count(row.ludo_won_games_count) },
+    domino: { completedGamesCount: count(row.domino_completed_games_count), wonGamesCount: count(row.domino_won_games_count) },
   }
 }
 
@@ -404,6 +414,9 @@ function toPublicProfileSnapshot(row: {
   svara_won_games_count?: number | null
   ludo_completed_games_count?: number | null
   ludo_won_games_count?: number | null
+  // Етап 9Б: Домино — същият ред на profile_progress.
+  domino_completed_games_count?: number | null
+  domino_won_games_count?: number | null
   won_games_count: number | null
   gender: string | null
 }, galleryImages: ProfileGalleryImageRow[] = []): PlayerPublicProfileSnapshot {
@@ -603,6 +616,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -652,6 +667,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -693,6 +710,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -755,6 +774,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -794,6 +815,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -834,6 +857,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -873,6 +898,8 @@ export async function createPlayerProgressStore(
       pp.svara_won_games_count,
       pp.ludo_completed_games_count,
       pp.ludo_won_games_count,
+      pp.domino_completed_games_count,
+      pp.domino_won_games_count,
       pp.won_games_count,
       p.gender
     FROM profiles p
@@ -1107,7 +1134,7 @@ export async function createPlayerProgressStore(
   // Етап 1: общ + per-game брояч в ЕДИН UPDATE (колоните идват само от фиксирания тип
   // ProfileStatsGame — никога от вход). Общите стойности остават абсолютни (както преди);
   // per-game са инкрементални.
-  const profileStatsGames: readonly ProfileStatsGame[] = ['belot', 'svara', 'ludo']
+  const profileStatsGames: readonly ProfileStatsGame[] = ['belot', 'svara', 'ludo', 'domino']
   const updateProgressForGameStatements = Object.fromEntries(
     profileStatsGames.map((game) => [
       game,
@@ -1457,6 +1484,8 @@ export async function createPlayerProgressStore(
           pp.svara_won_games_count,
           pp.ludo_completed_games_count,
           pp.ludo_won_games_count,
+          pp.domino_completed_games_count,
+          pp.domino_won_games_count,
           pp.won_games_count,
           p.gender
         FROM profiles p
@@ -1580,6 +1609,8 @@ export async function createPlayerProgressStore(
         pp.svara_won_games_count,
         pp.ludo_completed_games_count,
         pp.ludo_won_games_count,
+        pp.domino_completed_games_count,
+        pp.domino_won_games_count,
         pp.won_games_count,
         p.gender
       FROM profiles p
@@ -2063,6 +2094,7 @@ export async function createPlayerProgressStore(
   // време) → жив път: мачът приключва сега и дава мисии.
   let svaraFinishedAtStatement: ReturnType<SqliteDatabase['prepare']> | null = null
   let ludoFinishedAtStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+  let dominoFinishedAtStatement: ReturnType<SqliteDatabase['prepare']> | null = null
 
   function parseDbTimestampMs(value: string | null | undefined): number | null {
     if (typeof value !== 'string' || value.length === 0) return null
@@ -2078,6 +2110,13 @@ export async function createPlayerProgressStore(
         )
         const row = svaraFinishedAtStatement.get(scopeId) as { finished_at: string | null } | undefined
         return parseDbTimestampMs(row?.finished_at)
+      }
+      if (game === 'domino') {
+        // Етап 9Б: finished_at_ms е Unix ms (записва се веднъж при приключването и оцелява рестарт); липсва таблица/ред → „не се знае“ (жив път).
+        dominoFinishedAtStatement ??= database.prepare(`SELECT finished_at_ms FROM domino_match_snapshots WHERE match_id = ? LIMIT 1;`)
+        const row = dominoFinishedAtStatement.get(scopeId) as { finished_at_ms: number | null } | undefined
+        const value = row?.finished_at_ms
+        return typeof value === 'number' && Number.isFinite(value) ? value : null
       }
       if (game === 'ludo') {
         ludoFinishedAtStatement ??= database.prepare(`
@@ -2707,6 +2746,8 @@ export async function createPlayerProgressStore(
     belot: ReturnType<SqliteDatabase['prepare']>
     svara: ReturnType<SqliteDatabase['prepare']>
     ludo: ReturnType<SqliteDatabase['prepare']>
+    /** Етап 9Б: null — таблицата на Домино още не съществува (миграцията не е приложена) → 0, не грешка. */
+    domino: ReturnType<SqliteDatabase['prepare']> | null
   } | null = null
 
   function getGamesPlayedStatements() {
@@ -2715,6 +2756,9 @@ export async function createPlayerProgressStore(
         belot: database.prepare(GAMES_PLAYED_SQL.belot),
         svara: database.prepare(GAMES_PLAYED_SQL.svara),
         ludo: database.prepare(GAMES_PLAYED_SQL.ludo),
+        domino: (() => {
+          try { return database.prepare(GAMES_PLAYED_SQL.domino) } catch { return null }
+        })(),
       }
     }
     return gamesPlayedStatements
@@ -2728,7 +2772,9 @@ export async function createPlayerProgressStore(
       const belot = (statements.belot.get(toIsoBound(start), toIsoBound(end)) as { count: number }).count
       const svara = (statements.svara.get(start, end) as { count: number }).count
       const ludo = (statements.ludo.get(start, end) as { count: number }).count
-      return { total: belot + svara + ludo, belot, svara, ludo }
+      // Домино пази времето в Unix ms; `start`/`end` са UTC „YYYY-MM-DD HH:MM:SS“ (като останалите игри).
+      const domino = statements.domino === null ? 0 : (statements.domino.get(Date.parse(`${toIsoBound(start)}Z`), Date.parse(`${toIsoBound(end)}Z`)) as { count: number }).count
+      return { total: belot + svara + ludo + domino, belot, svara, ludo, domino }
     }
 
     return {

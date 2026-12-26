@@ -11989,6 +11989,7 @@ export function renderAdminInfoPanel(state: LobbyScreenState): string {
               { label: 'Белот', today: stats.gamesPlayed?.belotGamesToday, yesterday: stats.gamesPlayed?.belotGamesYesterday, strong: false },
               { label: 'Свара', today: stats.gamesPlayed?.svaraGamesToday, yesterday: stats.gamesPlayed?.svaraGamesYesterday, strong: false },
               { label: 'Не се сърди човече', today: stats.gamesPlayed?.ludoGamesToday, yesterday: stats.gamesPlayed?.ludoGamesYesterday, strong: false },
+              { label: 'Домино', today: stats.gamesPlayed?.dominoGamesToday, yesterday: stats.gamesPlayed?.dominoGamesYesterday, strong: false },
             ]).map((row) => `
               <span style="font-size:11px;color:rgba(255,255,255,${row.strong ? '0.75' : '0.45'});">${row.label}</span>
               <span style="font-size:${row.strong ? 20 : 16}px;font-weight:${row.strong ? 900 : 700};color:#d4a520;text-align:right;">${(row.today ?? 0).toLocaleString('bg-BG')}</span>

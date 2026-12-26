@@ -75,6 +75,8 @@ export type PlayerGameStatsSnapshot = {
   belot: PlayerGameStatsEntry
   svara: PlayerGameStatsEntry
   ludo: PlayerGameStatsEntry
+  /** Етап 9Б: Домино — приключили мачове (рундовете не се броят). */
+  domino: PlayerGameStatsEntry
 }
 
 export type PlayerPublicProfileSnapshot = {
@@ -644,7 +646,7 @@ export type AdminProfileLinkedProfileRow = {
 }
 
 export type AdminGamesPlayedStats = {
-  /** Общо завършени мачове (Белот + Свара + Човече), без гост-пробните. */
+  /** Общо завършени мачове (Белот + Свара + Човече + Домино), без гост-пробните. */
   userGamesToday: number
   userGamesYesterday: number
   belotGamesToday?: number
@@ -653,6 +655,9 @@ export type AdminGamesPlayedStats = {
   svaraGamesYesterday?: number
   ludoGamesToday?: number
   ludoGamesYesterday?: number
+  /** Етап 9Б: приключили мачове на Домино (анулираните не се броят). */
+  dominoGamesToday?: number
+  dominoGamesYesterday?: number
   guestTrialGamesToday: number
   guestTrialGamesYesterday: number
 }

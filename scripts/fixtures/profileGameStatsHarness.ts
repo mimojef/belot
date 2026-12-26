@@ -25,6 +25,7 @@ function buildProfile(profileId: string): PlayerPublicProfileSnapshot {
       belot: { completedGamesCount: 120, wonGamesCount: 70 },
       svara: { completedGamesCount: 40, wonGamesCount: 10 },
       ludo: { completedGamesCount: 33, wonGamesCount: 20 },
+      domino: { completedGamesCount: 12, wonGamesCount: 9 },
     },
     averageRating: 4.5,
     totalRatingsCount: 12,

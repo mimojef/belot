@@ -23,7 +23,7 @@ import { campaignTableKindFilterFromColumns, isCampaignTableKindEligible } from 
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
-export type CampaignGameKind = 'belot' | 'ludo' | 'svara'
+export type CampaignGameKind = 'belot' | 'ludo' | 'svara' | 'domino'
 export type CampaignCreditMode = 'winner_only' | 'all_participants'
 
 export type CampaignIndividualEarnRule = { unitsPerWin: number; creditMode: CampaignCreditMode }
@@ -33,6 +33,8 @@ export type CampaignDefaultEarnRule = {
   belot: boolean
   ludo: boolean
   svara: boolean
+  /** Етап 9Б: общото правило важи и за „Домино“ (липсва в стари версии → false). */
+  domino: boolean
   unitsPerWin: number
   creditMode: CampaignCreditMode
 }
@@ -58,7 +60,7 @@ export type CampaignGameCreditDecision =
   | { kind: 'units'; units: number; source: 'individual' | 'default' | 'none' }
 
 const DISABLED_DEFAULT_RULE: CampaignDefaultEarnRule = {
-  enabled: false, belot: false, ludo: false, svara: false, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: false, belot: false, ludo: false, svara: false, domino: false, unitsPerWin: 1, creditMode: 'winner_only',
 }
 
 export function campaignIndividualRuleKey(gameKind: CampaignGameKind, stakeAmount: number): string {
@@ -87,7 +89,7 @@ export function campaignRuleSetLetsLosersEarn(rules: CampaignEarnRuleSet): boole
   }
   const defaultRule = rules.defaultRule
   return defaultRule.enabled && defaultRule.creditMode === 'all_participants' && defaultRule.unitsPerWin > 0 &&
-    (defaultRule.belot || defaultRule.ludo || defaultRule.svara)
+    (defaultRule.belot || defaultRule.ludo || defaultRule.svara || defaultRule.domino)
 }
 
 // ─── Сериализация (campaign_rule_versions.rules_json) ───
@@ -95,7 +97,8 @@ export function campaignRuleSetLetsLosersEarn(rules: CampaignEarnRuleSet): boole
 type RuleSetJson = {
   format: 1
   individual: Array<{ gameKind: CampaignGameKind; stakeAmount: number; unitsPerWin: number; creditMode: CampaignCreditMode }>
-  defaultRule: CampaignDefaultEarnRule
+  /** `domino` липсва във версиите, записани преди Етап 9Б (чете се като false). */
+  defaultRule: Omit<CampaignDefaultEarnRule, 'domino'> & { domino?: boolean }
   tableKinds: { includePrivate: boolean; includeRandom: boolean } | null
 }
 
@@ -116,7 +119,8 @@ export function serializeCampaignEarnRuleSet(rules: CampaignEarnRuleSet): string
   const json: RuleSetJson = {
     format: 1,
     individual,
-    defaultRule: { enabled: d.enabled, belot: d.belot, ludo: d.ludo, svara: d.svara, unitsPerWin: d.unitsPerWin, creditMode: d.creditMode },
+    // Етап 9Б: `domino` се записва САМО когато е включено — наборите без Домино остават с байт по байт същия JSON като преди (иначе всеки досегашен набор би създал фалшива нова версия при първото сравнение).
+    defaultRule: { enabled: d.enabled, belot: d.belot, ludo: d.ludo, svara: d.svara, ...(d.domino ? { domino: true } : {}), unitsPerWin: d.unitsPerWin, creditMode: d.creditMode },
     tableKinds: rules.tableKinds === null ? null : { includePrivate: rules.tableKinds.includePrivate, includeRandom: rules.tableKinds.includeRandom },
   }
   return JSON.stringify(json)
@@ -139,7 +143,7 @@ export function parseCampaignEarnRuleSet(rulesJson: string): CampaignEarnRuleSet
   const individual = new Map<string, CampaignIndividualEarnRule>()
   for (const rule of parsed.individual) {
     if (
-      (rule?.gameKind !== 'belot' && rule?.gameKind !== 'ludo' && rule?.gameKind !== 'svara') ||
+      (rule?.gameKind !== 'belot' && rule?.gameKind !== 'ludo' && rule?.gameKind !== 'svara' && rule?.gameKind !== 'domino') ||
       !isNonNegativeInteger(rule.stakeAmount) || !isNonNegativeInteger(rule.unitsPerWin) || !isCreditMode(rule.creditMode)
     ) {
       throw new Error('campaign_rule_version_invalid')
@@ -149,7 +153,8 @@ export function parseCampaignEarnRuleSet(rulesJson: string): CampaignEarnRuleSet
   const d = parsed.defaultRule
   if (
     d === null || typeof d !== 'object' || typeof d.enabled !== 'boolean' || typeof d.belot !== 'boolean' ||
-    typeof d.ludo !== 'boolean' || typeof d.svara !== 'boolean' || !isNonNegativeInteger(d.unitsPerWin) || !isCreditMode(d.creditMode)
+    typeof d.ludo !== 'boolean' || typeof d.svara !== 'boolean' || (d.domino !== undefined && typeof d.domino !== 'boolean') ||
+    !isNonNegativeInteger(d.unitsPerWin) || !isCreditMode(d.creditMode)
   ) {
     throw new Error('campaign_rule_version_invalid')
   }
@@ -159,7 +164,7 @@ export function parseCampaignEarnRuleSet(rulesJson: string): CampaignEarnRuleSet
   }
   return {
     individual,
-    defaultRule: { enabled: d.enabled, belot: d.belot, ludo: d.ludo, svara: d.svara, unitsPerWin: d.unitsPerWin, creditMode: d.creditMode },
+    defaultRule: { enabled: d.enabled, belot: d.belot, ludo: d.ludo, svara: d.svara, domino: d.domino === true, unitsPerWin: d.unitsPerWin, creditMode: d.creditMode },
     tableKinds: t === null || t === undefined ? null : { includePrivate: t.includePrivate, includeRandom: t.includeRandom },
   }
 }
@@ -203,7 +208,7 @@ export function createCampaignRuleSetReader(database: SqliteDatabase): CampaignR
     SELECT game_kind, stake_amount, units_per_win, credit_mode FROM campaign_earn_rules WHERE campaign_id = ?;
   `)
   const selectLiveSettingsStatement = database.prepare(`
-    SELECT default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara,
+    SELECT default_rule_enabled, default_rule_belot, default_rule_ludo, default_rule_svara, default_rule_domino,
            default_rule_units_per_win, default_rule_credit_mode, include_private_tables, include_random_tables
     FROM campaigns WHERE campaign_id = ? LIMIT 1;
   `)
@@ -236,7 +241,7 @@ export function createCampaignRuleSetReader(database: SqliteDatabase): CampaignR
     }
     const settings = selectLiveSettingsStatement.get(campaignId) as
       | {
-          default_rule_enabled: number; default_rule_belot: number; default_rule_ludo: number; default_rule_svara: number
+          default_rule_enabled: number; default_rule_belot: number; default_rule_ludo: number; default_rule_svara: number; default_rule_domino: number
           default_rule_units_per_win: number; default_rule_credit_mode: string
           include_private_tables: number | null; include_random_tables: number | null
         }
@@ -249,6 +254,7 @@ export function createCampaignRuleSetReader(database: SqliteDatabase): CampaignR
         belot: settings.default_rule_belot === 1,
         ludo: settings.default_rule_ludo === 1,
         svara: settings.default_rule_svara === 1,
+        domino: settings.default_rule_domino === 1,
         unitsPerWin: settings.default_rule_units_per_win,
         creditMode: settings.default_rule_credit_mode === 'all_participants' ? 'all_participants' : 'winner_only',
       },

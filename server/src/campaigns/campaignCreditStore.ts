@@ -51,9 +51,9 @@ import { describeCampaignEarnHint } from './campaignEarnHint.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
-export type CampaignEventSourceType = 'belot_win' | 'ludo_win' | 'svara_win' | 'package_purchase' | 'admin_adjustment'
+export type CampaignEventSourceType = 'belot_win' | 'ludo_win' | 'svara_win' | 'domino_win' | 'package_purchase' | 'admin_adjustment'
 
-export type CampaignGameSourceType = 'belot_win' | 'ludo_win' | 'svara_win'
+export type CampaignGameSourceType = 'belot_win' | 'ludo_win' | 'svara_win' | 'domino_win'
 
 export type CreditGameOrPurchaseEventInput =
   // didWin е ЗАДЪЛЖИТЕЛЕН за игрови събития — "Само при победа" checkbox
@@ -646,7 +646,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     | { ok: true; campaign: CampaignRow; unitsAmount: number }
 
   function gameKindOfSource(sourceType: CampaignGameSourceType): CampaignGameKind {
-    return sourceType === 'belot_win' ? 'belot' : sourceType === 'ludo_win' ? 'ludo' : 'svara'
+    return sourceType === 'belot_win' ? 'belot' : sourceType === 'ludo_win' ? 'ludo' : sourceType === 'domino_win' ? 'domino' : 'svara'
   }
 
   /**

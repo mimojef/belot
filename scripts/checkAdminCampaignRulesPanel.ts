@@ -100,7 +100,7 @@ try {
     await page.click('[data-admin-campaign-table-random="1"]')
     await submit()
     const [last] = (await saved()).slice(-1) as Array<{ defaultRule: unknown; tableKinds: unknown; earnRuleGroups: unknown[] }>
-    eq([last!.defaultRule, last!.tableKinds, last!.earnRuleGroups], [{ enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only' }, { private: true, random: true }, []], 'записът')
+    eq([last!.defaultRule, last!.tableKinds, last!.earnRuleGroups], [{ enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }, { private: true, random: true }, []], 'записът (Етап 9Б: общото правило на нова кампания включва и „Домино“)')
   })
 
   const grouped: Rule[] = [

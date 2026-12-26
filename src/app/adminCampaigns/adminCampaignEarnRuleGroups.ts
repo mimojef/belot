@@ -12,15 +12,15 @@ import {
   type AdminCampaignReferenceData,
 } from './adminCampaignTypes'
 
-/** Общото правило на нова кампания: трите игри, 1 единица, само при победа. */
+/** Общото правило на нова кампания: всички игри (вкл. „Домино“), 1 единица, само при победа. */
 export const NEW_CAMPAIGN_DEFAULT_RULE: AdminCampaignDefaultRule = {
-  enabled: true, belot: true, ludo: true, svara: true, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only',
 }
 
 /** Нова кампания: единици от частни маси — да; от случайни — не. */
 export const NEW_CAMPAIGN_TABLE_KINDS = { private: true, random: false } as const
 
-const noGames = (): Record<AdminCampaignGameKind, boolean> => ({ belot: false, ludo: false, svara: false })
+const noGames = (): Record<AdminCampaignGameKind, boolean> => ({ belot: false, ludo: false, svara: false, domino: false })
 
 export function groupEarnRules(rules: readonly AdminCampaignEarnRule[]): AdminCampaignEarnRuleGroup[] {
   const groups = new Map<string, AdminCampaignEarnRuleGroup>()
@@ -57,8 +57,8 @@ export function findDuplicateEarnRuleKeys(groups: readonly AdminCampaignEarnRule
 
 /** Всички входове от каталога (обединение за трите игри), възходящо. */
 export function allCatalogStakes(referenceData: AdminCampaignReferenceData): number[] {
-  const { belot, ludo, svara } = referenceData.allowedStakes
-  return [...new Set([...belot, ...ludo, ...(svara ?? [])])].sort((a, b) => a - b)
+  const { belot, ludo, svara, domino } = referenceData.allowedStakes
+  return [...new Set([...belot, ...ludo, ...(svara ?? []), ...(domino ?? [])])].sort((a, b) => a - b)
 }
 
 export function isStakeSupported(referenceData: AdminCampaignReferenceData, gameKind: AdminCampaignGameKind, stakeAmount: number): boolean {

@@ -21,12 +21,13 @@ export type CampaignEarnHintInput = {
 }
 
 /** Ред на изброяване в текста. */
-const GAME_ORDER: readonly CampaignGameKind[] = ['belot', 'svara', 'ludo']
+const GAME_ORDER: readonly CampaignGameKind[] = ['belot', 'svara', 'ludo', 'domino']
 
 const GAME_LABEL: Record<CampaignGameKind, string> = {
   belot: 'Белот',
   svara: 'Свара',
   ludo: '„Не се сърди човече“',
+  domino: 'Домино',
 }
 
 type GameEarning = {
@@ -46,7 +47,7 @@ function uniqueSorted<T extends number | string>(values: readonly T[]): T[] {
 function isGameTableKindAllowed(rules: CampaignEarnRuleSet, game: CampaignGameKind): boolean {
   const filter = rules.tableKinds
   if (filter === null) return true
-  // „Свара“ и „Не се сърди човече“ — само създадени от играч (частни) маси.
+  // „Свара“, „Не се сърди човече“ и „Домино“ — само създадени от играч (частни) маси.
   return game === 'belot' ? filter.includePrivate || filter.includeRandom : filter.includePrivate
 }
 
