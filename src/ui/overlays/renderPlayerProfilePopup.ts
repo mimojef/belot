@@ -470,6 +470,18 @@ const PROFILE_STATS_GAME_OPTIONS: ReadonlyArray<{ key: ProfileStatsGameKey; labe
   { key: 'all', label: 'Обща статистика' },
 ]
 
+// Етап 10 (затворено тестване): „Домино“ присъства само там, където зрителят има достъп до играта — опцията в менюто се показва САМО при сървърния сигнал за достъп (като картата в „Игри“). Броячите са в снимката на
+// профила и без това; тук се скрива само изборът. Извън достъпа опцията не съществува, а избрано „Домино“ се връща на „Белот“.
+let dominoStatsVisible = false
+
+export function setProfileStatsDominoVisible(visible: boolean): void {
+  dominoStatsVisible = visible === true
+}
+
+function visibleStatsGameOptions(): ReadonlyArray<{ key: ProfileStatsGameKey; label: string }> {
+  return PROFILE_STATS_GAME_OPTIONS.filter((option) => option.key !== 'domino' || dominoStatsVisible)
+}
+
 // Избраната игра живее само докато профилът е отворен (при async re-render не се губи) и е вързана
 // към конкретния профил; при всяко ново отваряне / друг профил по подразбиране е „Белот“.
 let selectedStatsGame: ProfileStatsGameKey = 'belot'
@@ -481,11 +493,12 @@ export function resetProfileStatsSelection(): void {
 }
 
 function getSelectedStatsGame(profile: PlayerPublicProfileSnapshot): ProfileStatsGameKey {
-  return selectedStatsProfileKey === (profile.profileId ?? '') ? selectedStatsGame : 'belot'
+  if (selectedStatsProfileKey !== (profile.profileId ?? '')) return 'belot'
+  return selectedStatsGame === 'domino' && !dominoStatsVisible ? 'belot' : selectedStatsGame
 }
 
 function normalizeStatsGame(value: string): ProfileStatsGameKey {
-  return PROFILE_STATS_GAME_OPTIONS.some((option) => option.key === value) ? (value as ProfileStatsGameKey) : 'belot'
+  return visibleStatsGameOptions().some((option) => option.key === value) ? (value as ProfileStatsGameKey) : 'belot'
 }
 
 export type ProfileGameStatsView = { games: string; wins: string; rate: string }
@@ -537,7 +550,7 @@ function renderStatsGameSelect(selected: ProfileStatsGameKey, rich: boolean): st
         aria-label="Статистика по игра"
         style="appearance:none;-webkit-appearance:none;margin:0;height:${rich ? 34 : 28}px;max-width:100%;min-width:0;padding:0 ${rich ? 30 : 26}px 0 ${rich ? 12 : 10}px;border-radius:${rich ? '10px' : '8px'};border:1px solid ${themed('rgba(212,165,32,0.42)', '#D9CCFA')};background:${themed('rgba(255,255,255,0.05)', '#FFFFFF')};color:${themed('#f8fafc', LIGHT_TEXT)};font-family:inherit;font-size:${rich ? 16 : 13}px;font-weight:${rich ? 700 : 500};line-height:1;cursor:pointer;outline:none;text-overflow:ellipsis;"
       >
-        ${PROFILE_STATS_GAME_OPTIONS.map((option) => `<option value="${option.key}"${option.key === selected ? ' selected' : ''}${optionStyle}>${escapeHtml(option.label)}</option>`).join('')}
+        ${visibleStatsGameOptions().map((option) => `<option value="${option.key}"${option.key === selected ? ' selected' : ''}${optionStyle}>${escapeHtml(option.label)}</option>`).join('')}
       </select>
       <span style="position:absolute;right:${rich ? 10 : 8}px;top:50%;transform:translateY(-50%);pointer-events:none;color:${themed('#d4a520', LIGHT_VIOLET)};display:flex;">${lucideIcon(LUCIDE_CHEVRON_DOWN, rich ? 16 : 14, 3)}</span>
     </span>

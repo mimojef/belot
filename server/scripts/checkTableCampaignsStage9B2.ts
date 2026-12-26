@@ -182,8 +182,9 @@ function createCampaign(env: Env, options: Parameters<typeof saveInput>[0]): str
   assert(activated.ok, `activate: ${JSON.stringify(activated)}`)
   return saved.value.campaignId
 }
-const winnerOnly = { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'winner_only' as const, unitsPerWin: 2 }
-const allParticipants = { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'all_participants' as const, unitsPerWin: 2 }
+// „Домино“ се включва ИЗРИЧНО: по подразбиране нова кампания не го включва, докато е в затворен тест (Етап 10).
+const winnerOnly = { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true, creditMode: 'winner_only' as const, unitsPerWin: 2 }
+const allParticipants = { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true, creditMode: 'all_participants' as const, unitsPerWin: 2 }
 
 // ── [1] ──────────────────────────────────────────────────────────────────────────────────────────────
 

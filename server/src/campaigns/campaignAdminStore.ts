@@ -61,9 +61,12 @@ export type CampaignAdminDefaultRule = {
  */
 export type CampaignAdminTableKinds = { private: boolean; random: boolean } | null
 
-/** Нова кампания: общото правило е включено за всички игри (вкл. „Домино“), 1 единица, само при победа. */
+/**
+ * Нова кампания: общото правило е включено за Белот, Човече и Свара, 1 единица, само при победа. „Домино“ НЕ е включено по подразбиране, докато играта е в затворен тест (Етап 10, решение на собственика
+ * от 27.12.2026) — администраторът го избира ИЗРИЧНО (чекбокс „Домино“ в общото правило или индивидуално правило за „Домино“). Стойността се сменя на `true` при публичното пускане (Етап 12).
+ */
 export const NEW_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {
-  enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: true, belot: true, ludo: true, svara: true, domino: false, unitsPerWin: 1, creditMode: 'winner_only',
 }
 /** Досегашна кампания (миграцията): общото правило е изключено. */
 export const LEGACY_CAMPAIGN_DEFAULT_RULE: CampaignAdminDefaultRule = {

@@ -8,22 +8,34 @@
 
 export const DOMINO_PAID_MATCHES_AVAILABLE = false as boolean
 
+// Етап 10 (подготовка за затворено тестване): преградата може да бъде отворена НА ЖИВО от администратора през настройката „Домино — платени мачове“ (admin_settings.domino_paid_matches_enabled;
+// ИЗКЛЮЧЕНА по подразбиране, fail-closed). Константата по-горе остава затворена — кодът сам не отваря нищо; провайдерът е единственият начин и е същият шев (само тук). Отварянето НЕ заобикаля нищо: флагът
+// DOMINO_TEST_ENABLED и достъпът по роли (или публичният режим) са по-ранни бариери; „Нови мачове“ е по-горна авариена спирачка (нови маси/сядане/старт се отказват, започналите продължават).
+// Затварянето важи за НОВИ маси, сядане и старт; започналите мачове се довършват и уреждат (удръжка/награда/връщане) независимо от настройката.
+let paidMatchesProvider: () => boolean = () => false
+
+/** Подава текущата стойност на „Домино — платени мачове“ (по подразбиране — изключено). */
+export function setDominoPaidMatchesProvider(provider: () => boolean): void {
+  paidMatchesProvider = provider
+}
+
 export type DominoPaidMatchGateDecision =
   | { ok: true }
   | { ok: false; code: 'domino_paid_matches_unavailable'; message: string }
 
 /**
- * Етап 9А: само ПОКАЗВАНЕ в админ прегледа (само за четене) дали преградата е отворена. Шевът остава вътре в tables/: извън тази папка нищо не споменава константата и нищо не я променя; отварянето на платените
+ * Дали преградата е отворена В МОМЕНТА: константата (затворена) или администраторската настройка (грешка при четене → затворена). Етап 9А: показва се и в админ прегледа (само за четене). Шевът остава вътре в tables/: извън тази папка нищо не споменава константата и нищо не я променя; отварянето на платените
  * мачове е отделно решение на собственика и се прави само тук.
  */
 export function areDominoPaidMatchesOpen(): boolean {
-  return DOMINO_PAID_MATCHES_AVAILABLE === true
+  if (DOMINO_PAID_MATCHES_AVAILABLE === true) return true
+  try { return paidMatchesProvider() === true } catch { return false }
 }
 
 export const DOMINO_PAID_MATCHES_UNAVAILABLE_MESSAGE = 'Игра на Домино с вход все още не е достъпна.'
 
 /** Платен е всеки вход > 0; недопустима стойност (не е цяло неотрицателно число) се третира като платена — fail-closed. */
-export function evaluateDominoPaidMatchGate(entryFee: unknown, paidMatchesAvailable: boolean = DOMINO_PAID_MATCHES_AVAILABLE): DominoPaidMatchGateDecision {
+export function evaluateDominoPaidMatchGate(entryFee: unknown, paidMatchesAvailable: boolean = areDominoPaidMatchesOpen()): DominoPaidMatchGateDecision {
   const free = typeof entryFee === 'number' && Number.isSafeInteger(entryFee) && entryFee === 0
   if (free || paidMatchesAvailable === true) return { ok: true }
   return { ok: false, code: 'domino_paid_matches_unavailable', message: DOMINO_PAID_MATCHES_UNAVAILABLE_MESSAGE }

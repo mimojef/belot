@@ -2,6 +2,7 @@
 // Ползва ДИРЕКТНО реалния syncProfilePopup (render + реалната wiring верига), без мок.
 import { syncProfilePopup, type ProfilePopupCallbacks } from '/src/app/lobby/renderLobbyScreen.ts'
 import type { PlayerPublicProfileSnapshot } from '/src/app/network/createGameServerClient.ts'
+import { setProfileStatsDominoVisible } from '/src/ui/overlays/renderPlayerProfilePopup.ts'
 
 let profile: PlayerPublicProfileSnapshot | null = null
 let isOwnProfile = false
@@ -51,8 +52,10 @@ function render(): void {
 }
 
 /** Ново отваряне на профила (затваря предишния). light = светлият мобилен профил (в прод: лобито слага маркер data-lobby-member-mobile-light). */
-function mount(opts: { own?: boolean; light?: boolean; profileId?: string }): void {
+function mount(opts: { own?: boolean; light?: boolean; profileId?: string; domino?: boolean }): void {
   close()
+  // Етап 10: „Домино“ в менюто само за зрител с достъп (по подразбиране в оснасткáта — с достъп, както досега).
+  setProfileStatsDominoVisible(opts.domino !== false)
   document.querySelectorAll('[data-lobby-member-mobile-light]').forEach((el) => el.remove())
   if (opts.light === true) {
     const marker = document.createElement('div')

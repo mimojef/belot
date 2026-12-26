@@ -178,7 +178,7 @@ import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel } from '.
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
-import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
+import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPaidMatchesProvider, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
 import { createDominoAdminControl } from './games/domino/integration/dominoAdminControl.js'
 import { createDominoCompletionHandler, DOMINO_COMPLETION_SOURCE, type DominoCompletionCampaignInput } from './games/domino/integration/dominoCompletion.js'
 import { buildDominoAdminOverview } from './games/domino/integration/dominoAdminOverview.js'
@@ -1429,6 +1429,7 @@ const dominoAdmin = createDominoAdminControl({
   onError: (error) => console.error('[domino-admin] failed', error instanceof Error ? error.message : String(error)),
 })
 setDominoPublicAccessProvider(() => dominoAdmin.isPublicAccessEnabled())
+setDominoPaidMatchesProvider(() => dominoAdmin.isPaidMatchesEnabled())
 // "Визия на Белот" — ръчна приоритетна визия (admin_settings ключове).
 const belotVisualOverrideStore = await createBelotVisualOverrideStore(databaseBootstrap.databaseFilePath)
 // "Персонализация на профила" — store-ът се създава винаги (само схема и
@@ -16245,7 +16246,8 @@ async function handleProfileCampaignSummaryRequest(
     return true
   }
 
-  const summary = campaignCreditStore.getProfileCampaignSummary(profileId)
+  // Етап 10: подсказката „какво носи единици“ не споменава играта, ако зрителят няма достъп до нея (затворено тестване); при достъп/публичен режим — както винаги.
+  const summary = campaignCreditStore.getProfileCampaignSummary(profileId, { includeDomino: canSessionAccessDomino(session) })
   sendJsonResponse(res, 200, { ok: true, summary })
   return true
 }
@@ -23452,6 +23454,14 @@ async function handleAdminSettingsRequest(
       }
       nextDominoPublicAccessEnabled = body.dominoPublicAccessEnabled
     }
+    let nextDominoPaidMatchesEnabled: boolean | undefined
+    if ('dominoPaidMatchesEnabled' in body) {
+      if (typeof body.dominoPaidMatchesEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "dominoPaidMatchesEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextDominoPaidMatchesEnabled = body.dominoPaidMatchesEnabled
+    }
 
     // „VIP ограничения за общуване“: превключвател (boolean) + незадължителна дата на автоматично възстановяване
     // (UTC ISO или null). Двойка — датата без превключвателя се отказва; store-ът валидира срока (бъдеще, ≤365 дни).
@@ -23483,6 +23493,7 @@ async function handleAdminSettingsRequest(
       svaraBotRulesEnabled: nextSvaraBotRulesEnabled,
       dominoNewMatchesEnabled: nextDominoNewMatchesEnabled,
       dominoPublicAccessEnabled: nextDominoPublicAccessEnabled,
+      dominoPaidMatchesEnabled: nextDominoPaidMatchesEnabled,
       // Цели 10..1000 — store-ът отказва всичко друго (400). Важи само за мачове, които започват СЛЕД промяната.
       dominoTargetScore2Players: getNumberField(body, 'dominoTargetScore2Players') ?? undefined,
       dominoTargetScore4Players: getNumberField(body, 'dominoTargetScore4Players') ?? undefined,

@@ -150,6 +150,11 @@ classify_path() {
       # инсталира; backend-ът само парсва метриката от съществуващия Node
       # Exporter отговор (server/src/voice/voiceVpsMetrics.ts).
       echo "non-runtime" ;;
+    ops/domino-measure/run-domino-measure.sh)
+      # Етап 10 (подготовка): опаковащият скрипт за безопасните измервания на VPS за Домино (docs/domino-vps-measurements.md). Пуска се РЪЧНО от собствен чист checkout (`npm ci`
+      # там), извън production release-а; игровият deploy не го чете, не го пуска и не го инсталира; не е build вход (нищо в src/ и server/src/ не го импортира). Само това точно
+      # име — друг файл под ops/domino-measure/ остава "unclassified" -> STOP.
+      echo "non-runtime" ;;
     temp/*.png)
       # Дизайн source изображения (напр. 3574009 — 27 PNG икони, mobile
       # redesign art). Проверено: temp/ НЕ е build/runtime вход — frontend

@@ -823,7 +823,8 @@ await check('[8] изолация и документация: общите гл
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring never passes the paid-match seam (the gate stays closed until Stage 6)')
   // 5Д добави свързването на модула на мачовете (≈ +43), 5Е — канала, ангажиментите и защитите (≈ +45 споменавания); границата пази намерението — логиката не се връща в index.ts.
   // 9А добави админ настройките и прегледа (≈ +65 споменавания: полетата на PATCH, регистрацията на контролния модул и на маршрута); логиката е в integration/dominoAdminControl.ts и dominoAdminOverview.ts.
-  ok((indexSource.match(/domino/gi) ?? []).length < 300, 'index.ts keeps only registrations and glue')
+  // Етап 10 добави ≈ +13 споменавания (PATCH на настройката „платени мачове“, провайдерът на преградата, подсказката на кампаниите по достъп) — все регистрации/glue; логиката е в tables/ и integration/.
+  ok((indexSource.match(/domino/gi) ?? []).length < 330, 'index.ts keeps only registrations and glue')
   // Новите модули са чисти: без таймери, случайност, логове, база, мрежа; не знаят за другите игри.
   for (const file of ['integration/dominoTableCommunication.ts', 'integration/dominoVoiceSettings.ts']) {
     const source = read(`src/games/domino/${file}`).replace(/\/\/.*$/gm, '')

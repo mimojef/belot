@@ -13094,6 +13094,7 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
     // Домино (Етап 9А): fallback, консистентен със server DEFAULT_SETTINGS.
     dominoNewMatchesEnabled: true,
     dominoPublicAccessEnabled: false,
+    dominoPaidMatchesEnabled: false,
     dominoTargetScore2Players: 50,
     dominoTargetScore4Players: 100,
     // Fallback, консистентен със server DEFAULT_SETTINGS (ограниченията действат, без дата).
@@ -13342,6 +13343,13 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
               <select name="dominoPublicAccessEnabled" data-admin-domino-public-access="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
                 <option value="0" ${settings.dominoPublicAccessEnabled ? '' : 'selected'}>Не — само служебните роли</option>
                 <option value="1" ${settings.dominoPublicAccessEnabled ? 'selected' : ''}>Да — всички регистрирани профили</option>
+              </select>
+            </label>
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Домино — платени мачове
+              <select name="dominoPaidMatchesEnabled" data-admin-domino-paid-matches="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="0" ${settings.dominoPaidMatchesEnabled ? '' : 'selected'}>Не — затворени (по подразбиране)</option>
+                <option value="1" ${settings.dominoPaidMatchesEnabled ? 'selected' : ''}>Да — реални входове и награди за достъпните профили</option>
               </select>
             </label>
           </div>
@@ -20434,6 +20442,13 @@ export function renderLobbyScreen(
         return
       }
 
+      // Домино (Етап 10): включването на платените мачове е ИЗРИЧНО потвърдено (реални жълтици); изключването е без потвърждение (авариен път — започналите мачове не се прекъсват).
+      const dominoPaidMatchesEnabled = String(data.get('dominoPaidMatchesEnabled') ?? '0') === '1'
+      const dominoPaidMatchesWasOn = form.querySelector<HTMLOptionElement>('[data-admin-domino-paid-matches] option[value="1"]')?.defaultSelected === true
+      if (dominoPaidMatchesEnabled && !dominoPaidMatchesWasOn && !confirm('Включване на платените мачове на Домино: ще се удържат и изплащат РЕАЛНИ жълтици за профилите с достъп. Продължаваш ли?')) {
+        return
+      }
+
       // „VIP ограничения за общуване“: превключвател + незадължителна дата (Europe/Sofia → UTC ISO). Включени
       // ограничения винаги носят null дата; изключени без дата = до ръчно включване. Сървърът валидира срока
       // (бъдеще, най-много 365 дни) и връща ясно съобщение — клиентът не налага собствени граници.
@@ -20466,6 +20481,7 @@ export function renderLobbyScreen(
         svaraBotRulesEnabled: String(data.get('svaraBotRulesEnabled') ?? '0') === '1',
         dominoNewMatchesEnabled: String(data.get('dominoNewMatchesEnabled') ?? '1') !== '0',
         dominoPublicAccessEnabled: String(data.get('dominoPublicAccessEnabled') ?? '0') === '1',
+        dominoPaidMatchesEnabled,
         dominoTargetScore2Players,
         dominoTargetScore4Players,
         vipCommunicationRestrictionsEnabled: vipCommunicationRestrictionsEnabled,

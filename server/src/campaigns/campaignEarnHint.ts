@@ -18,6 +18,11 @@ export type CampaignEarnHintInput = {
   purchaseUnits: readonly number[]
   unitNameSingular: string
   unitNamePlural: string
+  /**
+   * Етап 10 (затворено тестване): false → „Домино“ не съществува за този зрител (няма достъп до играта) — текстът се изгражда САМО по останалите игри, точно както преди Домино (нито споменава играта, нито
+   * променя изброяването). По подразбиране true (зрител с достъп / публичен режим).
+   */
+  includeDomino?: boolean
 }
 
 /** Ред на изброяване в текста. */
@@ -98,13 +103,14 @@ function tablePhrase(rules: CampaignEarnRuleSet, plural: boolean): string {
   return plural ? ' на случайни маси' : ' на случайна маса'
 }
 
-function describeGames(rules: CampaignEarnRuleSet, singular: string, plural: string): string | null {
-  const earnings = GAME_ORDER.map((game) => analyzeGame(rules, game)).filter((entry): entry is GameEarning => entry !== null)
+function describeGames(rules: CampaignEarnRuleSet, singular: string, plural: string, includeDomino: boolean): string | null {
+  const universe = includeDomino ? GAME_ORDER : GAME_ORDER.filter((game) => game !== 'domino')
+  const earnings = universe.map((game) => analyzeGame(rules, game)).filter((entry): entry is GameEarning => entry !== null)
   if (earnings.length === 0) return null
 
   const modes = uniqueSorted(earnings.flatMap((entry) => entry.modes))
   const allUnits = uniqueSorted(earnings.flatMap((entry) => entry.units))
-  const gamesPhrase = earnings.length === GAME_ORDER.length ? '' : ` в ${joinBulgarian(earnings.map((entry) => GAME_LABEL[entry.game]))}`
+  const gamesPhrase = earnings.length === universe.length ? '' : ` в ${joinBulgarian(earnings.map((entry) => GAME_LABEL[entry.game]))}`
 
   if (modes.length > 1) {
     return `Игрите${gamesPhrase}${tablePhrase(rules, true)} ви носят ${plural} според играта, входа и резултата.`
@@ -140,7 +146,7 @@ export function describeCampaignEarnHint(input: CampaignEarnHintInput): string |
   const singular = lower(input.unitNameSingular)
   const plural = lower(input.unitNamePlural)
   if (singular === '' || plural === '') return null
-  const games = describeGames(input.rules, singular, plural)
+  const games = describeGames(input.rules, singular, plural, input.includeDomino !== false)
   const purchases = describePurchases(input.purchaseUnits, singular, plural, games !== null)
   const parts = [games, purchases].filter((part): part is string => part !== null)
   return parts.length === 0 ? null : parts.join(' ')

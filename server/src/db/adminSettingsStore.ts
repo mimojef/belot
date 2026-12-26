@@ -134,6 +134,12 @@ export type AdminSettingsSnapshot = {
    */
   dominoPublicAccessEnabled: boolean
   /**
+   * „Домино — платени мачове“ (Етап 10, подготовка за затворено тестване) — SERVER-AUTHORITATIVE, default false (преградата за платени мачове е затворена). true → нови платени маси, сядане и старт са позволени
+   * САМО за профилите с достъп (служебните роли, а при публичен достъп — всички); реални удръжки, награди и статистика. false → нови платени маси/сядане/старт се отказват; започналите мачове продължават и се уреждат.
+   * Само точно '1' отваря (fail-closed). Важи веднага (без рестарт).
+   */
+  dominoPaidMatchesEnabled: boolean
+  /**
    * „Домино — цел в точки“ (раздел 4; Етап 9А): цели числа от DOMINO_TARGET_SCORE_MIN до DOMINO_TARGET_SCORE_MAX (10..1000), default 50 (2 играчи) и 100 (4 играчи). Четат се САМО при реалния старт на мач
    * и се фиксират в състоянието му — започналите мачове запазват първоначалните си параметри.
    */
@@ -258,6 +264,7 @@ const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   // Домино (Етап 9А): липсващ ред → новите мачове са разрешени (само точно '0' ги изключва); публичният достъп е изключен (само точно '1' го включва); целите — раздел 4.
   dominoNewMatchesEnabled: true,
   dominoPublicAccessEnabled: false,
+  dominoPaidMatchesEnabled: false,
   dominoTargetScore2Players: DOMINO_TARGET_SCORE_2_PLAYERS_DEFAULT,
   dominoTargetScore4Players: DOMINO_TARGET_SCORE_4_PLAYERS_DEFAULT,
   // Липсващ ред или невалидна стойност → ограниченията ДЕЙСТВАТ (само точно '0' ги изключва).
@@ -284,6 +291,7 @@ const SETTING_KEYS = {
   svaraBotRulesEnabled: 'svara_bot_rules_enabled',
   dominoNewMatchesEnabled: 'domino_new_matches_enabled',
   dominoPublicAccessEnabled: 'domino_public_access_enabled',
+  dominoPaidMatchesEnabled: 'domino_paid_matches_enabled',
   dominoTargetScore2Players: 'domino_target_score_2_players',
   dominoTargetScore4Players: 'domino_target_score_4_players',
   vipCommunicationRestrictionsEnabled: VIP_COMMUNICATION_RESTRICTIONS_ENABLED_KEY,
@@ -436,6 +444,7 @@ export async function createAdminSettingsStore(
       'svara_bot_rules_enabled',
       'domino_new_matches_enabled',
       'domino_public_access_enabled',
+      'domino_paid_matches_enabled',
       'domino_target_score_2_players',
       'domino_target_score_4_players',
       'vip_communication_restrictions_enabled',
@@ -534,6 +543,7 @@ export async function createAdminSettingsStore(
       // Домино (Етап 9А): само точно '0' спира новите мачове; само точно '1' отваря публичния достъп; целите — само цели числа в границите, иначе стойността по подразбиране.
       dominoNewMatchesEnabled: values.get(SETTING_KEYS.dominoNewMatchesEnabled) !== '0',
       dominoPublicAccessEnabled: values.get(SETTING_KEYS.dominoPublicAccessEnabled) === '1',
+      dominoPaidMatchesEnabled: values.get(SETTING_KEYS.dominoPaidMatchesEnabled) === '1',
       dominoTargetScore2Players: parseStoredDominoTargetScore(values.get(SETTING_KEYS.dominoTargetScore2Players), DEFAULT_SETTINGS.dominoTargetScore2Players),
       dominoTargetScore4Players: parseStoredDominoTargetScore(values.get(SETTING_KEYS.dominoTargetScore4Players), DEFAULT_SETTINGS.dominoTargetScore4Players),
       ...((policy) => ({ vipCommunicationRestrictionsEnabled: policy.restrictionsEnabled, vipCommunicationRestoreAt: policy.restoreAt }))(
@@ -720,6 +730,9 @@ export async function createAdminSettingsStore(
     if (input.dominoPublicAccessEnabled !== undefined && typeof input.dominoPublicAccessEnabled !== 'boolean') {
       return { ok: false, message: '„Домино — Достъпно за всички“ трябва да е включено или изключено.' }
     }
+    if (input.dominoPaidMatchesEnabled !== undefined && typeof input.dominoPaidMatchesEnabled !== 'boolean') {
+      return { ok: false, message: '„Домино — платени мачове“ трябва да са включени или изключени.' }
+    }
     const nextDominoTargetScore2 = input.dominoTargetScore2Players === undefined ? undefined : normalizeSettingNumber(input.dominoTargetScore2Players, DOMINO_TARGET_SCORE_MIN, DOMINO_TARGET_SCORE_MAX)
     const nextDominoTargetScore4 = input.dominoTargetScore4Players === undefined ? undefined : normalizeSettingNumber(input.dominoTargetScore4Players, DOMINO_TARGET_SCORE_MIN, DOMINO_TARGET_SCORE_MAX)
     if (input.dominoTargetScore2Players !== undefined && nextDominoTargetScore2 === null) {
@@ -856,6 +869,10 @@ export async function createAdminSettingsStore(
 
       if (input.dominoPublicAccessEnabled !== undefined) {
         upsertSettingStatement.run(SETTING_KEYS.dominoPublicAccessEnabled, input.dominoPublicAccessEnabled ? '1' : '0')
+      }
+
+      if (input.dominoPaidMatchesEnabled !== undefined) {
+        upsertSettingStatement.run(SETTING_KEYS.dominoPaidMatchesEnabled, input.dominoPaidMatchesEnabled ? '1' : '0')
       }
 
       if (nextDominoTargetScore2 !== undefined && nextDominoTargetScore2 !== null) {

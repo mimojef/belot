@@ -576,6 +576,8 @@ export type AdminSettingsSnapshot = {
   dominoNewMatchesEnabled: boolean
   /** „Домино — Достъпно за всички“ — default false (само служебните роли). SERVER-AUTHORITATIVE; важи веднага; не отваря платените мачове. */
   dominoPublicAccessEnabled: boolean
+  /** „Домино — платени мачове“ (Етап 10) — default false (преградата е затворена). SERVER-AUTHORITATIVE; важи веднага; за НОВИ маси/сядане/старт — започналите мачове се довършват. Не заобикаля ролите. */
+  dominoPaidMatchesEnabled: boolean
   /** „Домино — цел в точки“ — цели числа 10..1000, default 50 (2 играча) / 100 (4 играча). SERVER-AUTHORITATIVE; важи само за мачове, които започват след промяната. */
   dominoTargetScore2Players: number
   dominoTargetScore4Players: number

@@ -515,5 +515,23 @@ check('[9b] Сходни имена под ops/voice-livekit-version/ остав
   }
 })
 
+// ─── [10] Домино: ops/domino-measure (Етап 5Ж → подготовка за Етап 10) ────────────────────────
+// Smart Deploy би спрял (STOP) на пътя в delta-та на feature/domino: ops/domino-measure/run-domino-measure.sh беше "unclassified".
+check('[10a] ops/domino-measure/run-domino-measure.sh е "non-runtime"', () => {
+  const classified = classifyPaths(['ops/domino-measure/run-domino-measure.sh'])
+  assert(classified.get('ops/domino-measure/run-domino-measure.sh') === 'non-runtime', `-> ${classified.get('ops/domino-measure/run-domino-measure.sh')}`)
+})
+
+check('[10b] Сходни имена под ops/domino-measure/ остават "unclassified" (точен списък, не wildcard)', () => {
+  const paths = [
+    'ops/domino-measure/run-domino-measure.sh.bak',
+    'ops/domino-measure/run-domino-measure-heavy.sh',
+    'ops/domino-measure/install.sh',
+    'ops/domino-measure/systemd/domino-measure.timer',
+  ]
+  const classified = classifyPaths(paths)
+  for (const p of paths) assert(classified.get(p) === 'unclassified', `${p} -> ${classified.get(p)}, очаквах "unclassified"`)
+})
+
 console.log(`\n${passed} passed, ${failed} failed`)
 if (failed > 0) process.exit(1)

@@ -195,6 +195,21 @@ async function run(): Promise<void> {
     await page.goto(`http://127.0.0.1:${port}/scripts/fixtures/profileGameStatsHarness.html`)
     await page.waitForFunction(() => (window as any).__profileGameStatsHarness?.mount !== undefined, undefined, { timeout: 15_000 })
     for (const mode of run.modes) await runMode(page, run.label, mode, run.width)
+    // Етап 10 (затворено тестване): профил БЕЗ достъп до Домино не вижда играта в менюто; останалите опции и данни са непроменени.
+    await check(`[${run.label}] [S6] без достъп до Домино: менюто няма „Домино“; останалите опции работят; брояча на Домино не се показва`, async () => {
+      await page.evaluate((light) => (window as any).__profileGameStatsHarness.mount({ own: false, light, domino: false }), run.mobile)
+      await page.locator(SELECT).waitFor({ state: 'visible' })
+      const options = await page.locator(`${SELECT} option`).evaluateAll((els) => els.map((e) => ({ value: (e as HTMLOptionElement).value, label: e.textContent })))
+      assert(JSON.stringify(options) === JSON.stringify([
+        { value: 'belot', label: 'Белот' }, { value: 'svara', label: 'Свара' }, { value: 'ludo', label: 'Не се сърди човече' }, { value: 'all', label: 'Обща статистика' },
+      ]), `unexpected options: ${JSON.stringify(options)}`)
+      assert(!(await page.locator('[data-player-profile-game-stats="1"]').first().innerText()).includes('Домино'), 'the block does not mention Domino')
+      await page.locator(SELECT).selectOption('svara')
+      assert(JSON.stringify(await shown(page)) === JSON.stringify(EXPECTED.svara), 'the other options keep working')
+      // Връщане на достъпа (оснасткáта по подразбиране) — менюто пак е с Домино.
+      await mount(page, { own: false, light: run.mobile })
+      assert((await page.locator(`${SELECT} option[value="domino"]`).count()) === 1, 'with access the option is back')
+    })
     await check(`[${run.label}] Няма JS грешки`, () => { assert(jsErrors.length === 0, `JS грешки: ${jsErrors.join('; ')}`) })
     await context.close()
   }

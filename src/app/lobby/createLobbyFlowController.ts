@@ -113,6 +113,7 @@ import {
   type ProfilePopupCallbacks,
 } from './renderLobbyScreen'
 import type { PlayerAccountRole } from '../../ui/overlays/renderPlayerProfilePopup'
+import { setProfileStatsDominoVisible } from '../../ui/overlays/renderPlayerProfilePopup'
 import type { ProfileAccessBlockCode, ProfileAccessBlockPopupState } from '../../ui/overlays/renderProfileAccessBlockPopup'
 import type { GuestTrialPopupState } from './renderGuestTrialPopup'
 import { patchRegistrationVerificationCountdown, type RegistrationVerificationPopupState } from './renderRegistrationVerificationPopup'
@@ -6647,6 +6648,8 @@ export function createLobbyFlowController(
 
   function buildLobbyScreenState(): LobbyScreenState {
     const authSession = options.getAuthSession?.() ?? null
+    // Етап 10: „Домино“ в менюто за статистика по игра — само за профили с достъп до играта (същият сървърен сигнал като картата в „Игри“).
+    setProfileStatsDominoVisible(canShowDominoEntry(authSession))
     const scopedProfilePopupModeration = getScopedProfilePopupModeration(authSession)
     const friendshipAction = createProfileFriendshipAction(authSession)
     const acceptedRelationship =

@@ -100,7 +100,7 @@ try {
     await page.click('[data-admin-campaign-table-random="1"]')
     await submit()
     const [last] = (await saved()).slice(-1) as Array<{ defaultRule: unknown; tableKinds: unknown; earnRuleGroups: unknown[] }>
-    eq([last!.defaultRule, last!.tableKinds, last!.earnRuleGroups], [{ enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }, { private: true, random: true }, []], 'записът (Етап 9Б: общото правило на нова кампания включва и „Домино“)')
+    eq([last!.defaultRule, last!.tableKinds, last!.earnRuleGroups], [{ enabled: true, belot: true, ludo: true, svara: true, domino: false, unitsPerWin: 1, creditMode: 'winner_only' }, { private: true, random: true }, []], 'записът (Етап 9Б: общото правило на нова кампания включва и „Домино“)')
   })
 
   const grouped: Rule[] = [
@@ -109,6 +109,20 @@ try {
     { gameKind: 'svara', stakeAmount: 100, unitsPerWin: 1, creditMode: 'winner_only' },
     { gameKind: 'belot', stakeAmount: 500, unitsPerWin: 3, creditMode: 'all_participants' },
   ]
+
+  await check('[P12] Домино (затворен тест): нова кампания го има НЕОТМЕТНАТО, но може да се избира — отметнато влиза в записа на общото правило; другите игри и правилата остават', async () => {
+    await mount({ status: null })
+    eq(await checked('[data-admin-campaign-default-game="domino"]'), false, 'Домино не е включено по подразбиране')
+    assert((await text()).includes('Домино'), 'играта присъства като избор')
+    await page.click('[data-admin-campaign-default-game="domino"]')
+    eq(await checked('[data-admin-campaign-default-game="domino"]'), true, 'може да се отметне')
+    await submit()
+    const [last] = (await saved()).slice(-1) as Array<{ defaultRule: unknown }>
+    eq(last!.defaultRule, { enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }, 'избраното Домино стига до записа')
+    // Нова форма: подразбиращата се стойност отново е без Домино (изборът не се „залепва“ между кампаниите).
+    await mount({ status: null })
+    eq(await checked('[data-admin-campaign-default-game="domino"]'), false, 'нова кампания — пак неотметнато')
+  })
 
   await check('[P2] групиране само визуално: един ред за еднакъв вход/единици/режим; записът връща същите правила', async () => {
     await mount({ status: 'draft', earnRules: grouped })

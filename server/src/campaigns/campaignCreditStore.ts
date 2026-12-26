@@ -386,7 +386,7 @@ export type CampaignCreditStore = {
    * просто връща ТОЧНО тематичните данни на подадения profileId, без да
    * разкрива финансови журнали/admin настройки (§8/§9).
    */
-  getProfileCampaignSummary: (profileId: string) => PlayerCampaignProfileSummary
+  getProfileCampaignSummary: (profileId: string, options?: { includeDomino?: boolean }) => PlayerCampaignProfileSummary
   /**
    * Read-only lookup за ЕДИН конкретен (profileId, sourceType, sourceId)
    * campaign_unit_ledger ред — caller-ът (index.ts's WS handler) ВИНАГИ
@@ -1639,7 +1639,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
   `)
 
   /** Текстът по правилата, действащи в момента. Грешка в правилата → без текст (обобщението не се проваля). */
-  function describeActiveCampaignEarnHint(campaign: CampaignBasicSummaryRow): string | null {
+  function describeActiveCampaignEarnHint(campaign: CampaignBasicSummaryRow, includeDomino: boolean): string | null {
     try {
       return describeCampaignEarnHint({
         rules: ruleSetReader.ruleSetAt(campaign.campaign_id, new Date().toISOString()),
@@ -1647,6 +1647,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
           .map((row) => row.units_per_purchase),
         unitNameSingular: campaign.unit_name_singular,
         unitNamePlural: campaign.unit_name_plural,
+        includeDomino,
       })
     } catch (error) {
       console.error(`[campaign-credit-store] earn hint failed campaign=${campaign.campaign_id}`, error)
@@ -1654,7 +1655,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
     }
   }
 
-  function getProfileCampaignSummary(profileId: string): PlayerCampaignProfileSummary {
+  function getProfileCampaignSummary(profileId: string, options?: { includeDomino?: boolean }): PlayerCampaignProfileSummary {
     const activeCampaignRow = selectActiveCampaignForProfileSummaryStatement.get() as CampaignBasicSummaryRow | undefined
     let active: ActiveCampaignProfileProgress | null = null
     if (activeCampaignRow !== undefined) {
@@ -1670,7 +1671,7 @@ export async function createCampaignCreditStore(databaseFilePath: string): Promi
         unitsTotal,
         tiers,
         nextIncompleteTier,
-        earnHint: describeActiveCampaignEarnHint(activeCampaignRow),
+        earnHint: describeActiveCampaignEarnHint(activeCampaignRow, options?.includeDomino !== false),
       }
     }
 

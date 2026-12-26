@@ -247,7 +247,8 @@ await check('[3б] контролният модул: кешът е верен �
   eq(control.isNewMatchesEnabled(), false, 'the cache is right even though closing failed')
   eq(errors.length, 1, 'the failure was reported')
   ok(logs[logs.length - 1]!.endsWith('waiting tables closed=0 deferred=0'), logs[logs.length - 1])
-  eq(control.snapshot(), { dominoNewMatchesEnabled: false, dominoPublicAccessEnabled: true, dominoTargetScore2Players: 30, dominoTargetScore4Players: 120 })
+  // Етап 10: снимката носи и платените мачове (липсващо поле в по-старата форма на настройките = затворено).
+  eq(control.snapshot(), { dominoNewMatchesEnabled: false, dominoPublicAccessEnabled: true, dominoPaidMatchesEnabled: false, dominoTargetScore2Players: 30, dominoTargetScore4Players: 120 })
   // Сглобяването на прегледа: имената не пречат на отговора; платените мачове са само показване.
   const overview = buildDominoAdminOverview({
     now: () => 1234,

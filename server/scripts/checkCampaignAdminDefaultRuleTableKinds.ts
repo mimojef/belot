@@ -89,7 +89,7 @@ try {
   await check('[D1] нова кампания без настройки: общото правило включено, само частни маси, без индивидуални правила', () => {
     const result = adminStore.saveCampaignConfiguration(input(), actor)
     assert(result.ok, `запис: ${!result.ok ? result.reason : ''}`)
-    eq(result.value.defaultRule, { enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only' }, 'общо правило (Етап 9Б: нова кампания включва и „Домино“)')
+    eq(result.value.defaultRule, { enabled: true, belot: true, ludo: true, svara: true, domino: false, unitsPerWin: 1, creditMode: 'winner_only' }, 'общо правило (Етап 9Б: нова кампания включва и „Домино“)')
     eq(result.value.tableKinds, { private: true, random: false }, 'видове маси')
     eq(result.value.earnRules, [], 'без индивидуални правила')
   })

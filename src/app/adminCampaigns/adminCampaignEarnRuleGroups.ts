@@ -12,9 +12,9 @@ import {
   type AdminCampaignReferenceData,
 } from './adminCampaignTypes'
 
-/** Общото правило на нова кампания: всички игри (вкл. „Домино“), 1 единица, само при победа. */
+/** Общото правило на нова кампания: Белот, Човече и Свара, 1 единица, само при победа. „Домино“ се избира изрично (не е включено по подразбиране, докато е в затворен тест — Етап 10); огледало на сървъра. */
 export const NEW_CAMPAIGN_DEFAULT_RULE: AdminCampaignDefaultRule = {
-  enabled: true, belot: true, ludo: true, svara: true, domino: true, unitsPerWin: 1, creditMode: 'winner_only',
+  enabled: true, belot: true, ludo: true, svara: true, domino: false, unitsPerWin: 1, creditMode: 'winner_only',
 }
 
 /** Нова кампания: единици от частни маси — да; от случайни — не. */

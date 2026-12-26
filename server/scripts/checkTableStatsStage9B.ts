@@ -513,8 +513,13 @@ await check('[8] кампании: общо/индивидуално прави�
     } finally { env.close() }
   }
   // (а) Нова кампания: общото правило е включено и за „Домино“ (по подразбиране), 1 единица, само при победа; каталогът е ОБЩИЯТ.
-  ok(NEW_CAMPAIGN_DEFAULT_RULE.domino === true, 'the new-campaign default rule includes Domino')
-  await scenario({}, (env, campaignId, { handler, errors }) => {
+  // Етап 10 (решение на собственика, 27.12.2026): докато Домино е в затворен тест, нова кампания НЕ го включва по подразбиране, но може да се избере. Поведението на самото включване се проверява изрично.
+  ok(NEW_CAMPAIGN_DEFAULT_RULE.domino === false, 'the new-campaign default rule does not include Domino while it is in closed testing')
+  await scenario({}, (env, _campaignId, { handler }) => {
+    handler.handle(finishedEvent('c-0', fourPlayers, 'b', false))
+    eq(unitsOf(env, 'c-0'), [], 'a campaign created with the defaults earns nothing for Domino')
+  })
+  await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true } }, (env, campaignId, { handler, errors }) => {
     const reference = env.admin.getSnapshot().referenceData
     eq(reference.allowedStakes.domino, reference.allowedStakes.belot, 'Domino uses the SHARED catalog — no separate list')
     ok(reference.allowedStakes.domino.includes(5000), 'the shared catalog entry is offered for Domino')
@@ -535,14 +540,14 @@ await check('[8] кампании: общо/индивидуално прави�
     ok(all !== null && !all.includes('в Белот'), `all four games earn → no per-game list: ${all}`)
   })
   // (б) „Всички участници“, 2 единици: всички получават; победителят с бот също получава КАТО ИЗИГРАН МАЧ (кампанията „за победа“ — „Само при победа“ — него не го начислява; виж check:domino-campaigns-stage9b2 [2]).
-  await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
+  await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
     handler.handle(finishedEvent('c-4', fourPlayers, 'c', false))
     eq(unitsOf(env, 'c-4'), [['a', 2], ['b', 2], ['c', 2], ['d', 2]], 'all-participants mode: everyone earns')
     handler.handle(finishedEvent('c-5', fourPlayers, 'c', true))
     eq(unitsOf(env, 'c-5'), [['a', 2], ['b', 2], ['c', 2], ['d', 2]], 'a bot-controlled winner is still a participant (a played match); the others earn as usual')
   })
   // (в) Индивидуално правило за „Домино“ и вход 5000 (5 единици само при победа) замества общото.
-  await scenario({ earnRules: [{ gameKind: 'domino', stakeAmount: 5000, unitsPerWin: 5, creditMode: 'winner_only' }], defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
+  await scenario({ earnRules: [{ gameKind: 'domino', stakeAmount: 5000, unitsPerWin: 5, creditMode: 'winner_only' }], defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
     handler.handle(finishedEvent('c-6', fourPlayers, 'd', false))
     eq(unitsOf(env, 'c-6'), [['d', 5]], 'the individual rule replaces the default one')
   })
@@ -554,7 +559,7 @@ await check('[8] кампании: общо/индивидуално прави�
     ok(hint !== null && !hint.includes('Домино'), `the hint does not promise Domino: ${hint}`)
   })
   // (д) Само „Домино“ в общото правило: подсказката го назовава.
-  await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, belot: false, ludo: false, svara: false } }, (env, campaignId, { handler }) => {
+  await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, belot: false, ludo: false, svara: false, domino: true } }, (env, campaignId, { handler }) => {
     handler.handle(finishedEvent('c-8', fourPlayers, 'a', false))
     eq(unitsOf(env, 'c-8'), [['a', 1]])
     const hint = describeCampaignEarnHint({ rules: readLiveRules(env, campaignId), purchaseUnits: [], unitNameSingular: 'тиква', unitNamePlural: 'тикви' })
@@ -591,7 +596,8 @@ await check('[8б] архив: единиците от Домино в обоб�
   const env = await makeEnv()
   try {
     for (const id of ['a', 'b']) profile(env, id)
-    const campaignId = createCampaign(env, {})
+    // Домино се включва изрично (по подразбиране нова кампания не го включва — Етап 10).
+    const campaignId = createCampaign(env, { defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, domino: true } })
     const { handler } = realHandler(env, { campaigns: true })
     handler.handle(finishedEvent('ar-1', ['a', 'b'], 'a', false))
     handler.handle(finishedEvent('ar-2', ['a', 'b'], 'b', false))
