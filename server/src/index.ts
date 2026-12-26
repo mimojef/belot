@@ -149,7 +149,7 @@ import {
 } from './profileCustomization/profileCustomizationCatalog.js'
 import { resolveBelotVisual, type BelotVisualAssets } from './belotVisual/resolveBelotVisual.js'
 import { processBelotVisualImageToWebp } from './belotVisual/belotVisualImageProcessing.js'
-import { createCampaignCreditStore } from './campaigns/campaignCreditStore.js'
+import { campaignGameSourceTypeOfGameKind, createCampaignCreditStore } from './campaigns/campaignCreditStore.js'
 import { createCampaignsStore } from './campaigns/campaignsStore.js'
 import { createCampaignAdminStore, type CampaignAdminSaveInput, type CampaignThemeAssetKind, type CampaignAdminCampaignSnapshot } from './campaigns/campaignAdminStore.js'
 import { createCampaignArchiveStore, type CampaignArchiveStore } from './campaigns/campaignArchiveStore.js'
@@ -30941,13 +30941,13 @@ function handleWsConnectionAuthenticated(
           return
         }
 
-        // gameKind === 'ludo' / 'svara' — roomId тук носи matchId (виж
+        // gameKind === 'ludo' / 'svara' / (по-нови игри) — roomId тук носи matchId (виж
         // messageTypes.ts doc коментара). Няма event_at проверка —
         // matchId вече е match-unique при самото създаване (randomUUID()
         // per match; „Свара“ — един мач на маса).
         const credit = campaignCreditStore.getMatchCreditSnapshot(
           latestConnection.profileId,
-          message.gameKind === 'svara' ? 'svara_win' : 'ludo_win',
+          campaignGameSourceTypeOfGameKind(message.gameKind),
           message.roomId,
           null,
         )

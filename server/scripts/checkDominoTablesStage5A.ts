@@ -548,7 +548,7 @@ await check('[9] изолация и документация: само чист
     else ok(!/process\.env/.test(code), `${file}: no environment access`)
   }
   // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql', '20261226_004_campaigns_domino_reconciliation_cursor.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-tables-stage5a'], 'tsx scripts/checkDominoTablesStage5A.ts')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')

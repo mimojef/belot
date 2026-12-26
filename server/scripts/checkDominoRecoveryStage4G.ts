@@ -1603,7 +1603,7 @@ await check('[14] изолация: възстановяването ползв�
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-recovery-stage4g'], 'tsx scripts/checkDominoRecoveryStage4G.ts')
   eq(packageJson.scripts['bench:domino-recovery'], 'tsx scripts/benchDominoRecovery.ts')
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql', '20261226_004_campaigns_domino_reconciliation_cursor.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
   for (const phrase of [
     '## 30. Етап 4Г', 'check:domino-recovery-stage4g', 'bench:domino-recovery', 'module-not-ready', 'match-recovered', 'restoreMatch', 'startup barrier', 'initialization', 'recovering', 'stoppedAt', 'savedAt',

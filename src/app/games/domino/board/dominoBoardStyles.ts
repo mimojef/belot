@@ -155,6 +155,8 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-btn--danger { border-color:#ff8f8f; background:linear-gradient(180deg,#d6453d,#8e1f1a); }
 .dmx-btn[disabled] { opacity:.55; cursor:default; }
 .dmx-trophy { font-size:${p(120)}; line-height:1; margin-bottom:${p(8)}; }
+.dmx-campaign { display:flex; align-items:center; justify-content:center; gap:${p(14)}; margin:0 0 ${p(18)}; font-size:${p(40)}; font-weight:800; color:${GOLD}; }
+.dmx-campaign img { width:${p(56)}; height:${p(56)}; object-fit:contain; }
 .dmx-table { width:100%; border-collapse:collapse; margin:${p(14)} 0 ${p(6)}; font-size:${p(34)}; }
 .dmx-table td { padding:${p(7)} ${p(10)}; border-top:${p(2)} solid rgba(137,170,255,.3); text-align:left; }
 .dmx-table td:last-child { text-align:right; font-weight:800; font-variant-numeric:tabular-nums; }

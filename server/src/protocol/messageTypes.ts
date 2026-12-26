@@ -625,8 +625,9 @@ export type ClientMessage =
       // параметър вече nullable).
       // „Свара“ (Етап 2 на кампаниите) — като Ludo: roomId носи matchId
       // (уникален за мача, source_id на 'svara_win'), без matchEndedAt.
+      // „Домино“ (Етап 9Б) — като Ludo/„Свара“: roomId носи matchId (source_id на 'domino_win'), без matchEndedAt.
       type: 'request_campaign_match_credit'
-      gameKind: 'belot' | 'ludo' | 'svara'
+      gameKind: 'belot' | 'ludo' | 'svara' | 'domino'
       roomId: RoomId
       matchEndedAt?: number
     }

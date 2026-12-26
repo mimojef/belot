@@ -15,6 +15,8 @@ let resultsRequests = 0
 // Етап 9А: известия за анулиран мач — потвържденията към сървъра и заявките за известия (записват се; „сървърът“ е тестът).
 const cancelAcks: string[] = []
 let cancelRequests = 0
+// Етап 9Б: заявките за кампанийни единици към сървъра (записват се; „сървърът“ е тестът). Включва се само с `?credit=1`, за да не се променя поведението на останалите проверки.
+const creditRequests: string[] = []
 let soundEnabled = true
 let landing = false
 let signedIn = true
@@ -24,6 +26,7 @@ const params = new URLSearchParams(window.location.search)
 const localProfileId = params.get('me') ?? 'ann'
 // `?legacy=1` — без задължителния прозорец (досегашният път: директно състояние).
 const withMandatory = params.get('legacy') !== '1'
+const withCampaignCredit = params.get('credit') === '1'
 
 const audioPort: DominoMatchAudioPort = {
   prime: () => { audio.push('prime') },
@@ -58,6 +61,7 @@ const screen = createDominoMatchScreen({
   requestResults: () => { resultsRequests += 1 },
   acknowledgeCancellation: (matchId) => { cancelAcks.push(matchId) },
   requestCancellations: () => { cancelRequests += 1 },
+  ...(withCampaignCredit ? { requestCampaignCredit: (matchId: string) => { creditRequests.push(matchId) } } : {}),
   ...(withMandatory
     ? {
         onReturnRequired: (matchId: string) => mandatory.note(matchId),
@@ -81,6 +85,8 @@ const screen = createDominoMatchScreen({
   resultsRequests: () => resultsRequests,
   cancelAcks,
   cancelRequests: () => cancelRequests,
+  creditRequests,
+  applyCampaignCredit: (id: string, credit: Parameters<typeof screen.applyCampaignCredit>[1]) => screen.applyCampaignCredit(id, credit),
   setProfiles(entries: Array<[string, { displayName: string; avatarUrl: string | null }]>) { profiles.clear(); for (const [id, info] of entries) profiles.set(id, info) },
   setNow(value: number) { serverNow = value },
   setLanding(value: boolean) { landing = value; mandatory.sync() },

@@ -105,6 +105,22 @@ export type SvaraSettledMatchForCampaign = {
 }
 
 /**
+ * Видът начисление в справката „спечелени единици“ по вид игра на съобщението request_campaign_match_credit (gameKind → source_type на ledger-а). Единствено място на съпоставянето —
+ * протоколът добавя вид игра тук, без да пипа обработчика на съобщението.
+ */
+export function campaignGameSourceTypeOfGameKind(gameKind: 'belot' | 'ludo' | 'svara' | 'domino'): CampaignGameSourceType {
+  return gameKind === 'belot' ? 'belot_win' : gameKind === 'svara' ? 'svara_win' : gameKind === 'domino' ? 'domino_win' : 'ludo_win'
+}
+
+/**
+ * „Домино“: участникът печели за кампаниите САМО ако е победителят И не е бил управляван от бот при приключването — едно и също правило за незабавното начисляване (outbox), повторната обработка
+ * и готовността за архивиране. Победителят, управляван от бот, остава участник: наградата и „изиграният мач“ (кампания „Всички участници“, като мисиите „изиграй мач“) се запазват, победата — не.
+ */
+export function isDominoCampaignWin(profileId: string, winnerProfileId: string, winnerControlledByBot: boolean): boolean {
+  return profileId === winnerProfileId && !winnerControlledByBot
+}
+
+/**
  * Подсказка за повторната обработка: кои видове маси приема ПОНЕ ЕДНА
  * кандидат-кампания (по всички нейни версии). Ред с вид, който никоя не
  * приема, винаги завършва без запис (table_kind_excluded/no_eligible_campaign)

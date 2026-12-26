@@ -480,7 +480,7 @@ await check('[7] помощници и документация: точна за
   const scripts = (JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }).scripts
   eq(scripts['check:domino-deletion-stage5j'], 'tsx scripts/checkDominoDeletionStage5J.ts')
   // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; доказва се в check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане. Други няма.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql', '20261226_004_campaigns_domino_reconciliation_cursor.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns)')
 })
 
 console.log(`\n${passedChecks} passed, ${failedChecks} failed, ${assertions} assertions, ${((Date.now() - startedAt) / 1000).toFixed(1)} s`)

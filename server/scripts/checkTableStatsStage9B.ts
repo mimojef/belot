@@ -525,7 +525,7 @@ await check('[8] кампании: общо/индивидуално прави�
     eq(Number(one<{ n: number }>(env.raw, "SELECT COUNT(*) AS n FROM campaign_unit_ledger WHERE source_id = 'c-1'").n), 1)
     // Победа под управление на бот: БЕЗ кампания за победа (победителят) — останалите са „не победители“ при „само при победа“.
     handler.handle(finishedEvent('c-2', fourPlayers, 'a', true))
-    eq(unitsOf(env, 'c-2'), [], 'a bot-controlled victory earns no campaign units')
+    eq(unitsOf(env, 'c-2'), [], 'a bot-controlled victory earns no campaign units under „only on a win“')
     // Периодът се определя от действителния момент на приключване, не от „сега“.
     handler.handle(finishedEvent('c-3', fourPlayers, 'a', false, T0 - 10 * DAY))
     eq(unitsOf(env, 'c-3'), [], 'a match that finished before the campaign started earns nothing, whenever it is processed')
@@ -534,12 +534,12 @@ await check('[8] кампании: общо/индивидуално прави�
     const all = describeCampaignEarnHint({ rules: readLiveRules(env, campaignId), purchaseUnits: [], unitNameSingular: 'тиква', unitNamePlural: 'тикви' })
     ok(all !== null && !all.includes('в Белот'), `all four games earn → no per-game list: ${all}`)
   })
-  // (б) „Всички участници“, 2 единици: всички получават; победителят с бот — не (изключен от начисляването), останалите — както винаги.
+  // (б) „Всички участници“, 2 единици: всички получават; победителят с бот също получава КАТО ИЗИГРАН МАЧ (кампанията „за победа“ — „Само при победа“ — него не го начислява; виж check:domino-campaigns-stage9b2 [2]).
   await scenario({ defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
     handler.handle(finishedEvent('c-4', fourPlayers, 'c', false))
     eq(unitsOf(env, 'c-4'), [['a', 2], ['b', 2], ['c', 2], ['d', 2]], 'all-participants mode: everyone earns')
     handler.handle(finishedEvent('c-5', fourPlayers, 'c', true))
-    eq(unitsOf(env, 'c-5'), [['a', 2], ['b', 2], ['d', 2]], 'a bot-controlled winner is excluded; the others earn as usual')
+    eq(unitsOf(env, 'c-5'), [['a', 2], ['b', 2], ['c', 2], ['d', 2]], 'a bot-controlled winner is still a participant (a played match); the others earn as usual')
   })
   // (в) Индивидуално правило за „Домино“ и вход 5000 (5 единици само при победа) замества общото.
   await scenario({ earnRules: [{ gameKind: 'domino', stakeAmount: 5000, unitsPerWin: 5, creditMode: 'winner_only' }], defaultRule: { ...NEW_CAMPAIGN_DEFAULT_RULE, creditMode: 'all_participants', unitsPerWin: 2 } }, (env, _id, { handler }) => {
@@ -600,19 +600,23 @@ await check('[8б] архив: единиците от Домино в обоб�
     env.raw.prepare('UPDATE campaigns SET ends_at = ? WHERE campaign_id = ?').run(iso(T0 + DAY), campaignId)
     const finished = env.campaigns.finishCampaign(campaignId, new Date(), { type: 'admin', profileId: 'admin-9b' })
     assert(finished.ok, `finish: ${JSON.stringify(finished)}`)
-    env.raw.prepare(`INSERT INTO domino_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256, created_at_ms, updated_at_ms, finished_at_ms) VALUES ('ar-pending', 1, 2, 'finished', '{}', ?, 1, 1, ?)`).run('0'.repeat(64), T0 + 1000)
-    env.raw.prepare(`INSERT INTO domino_outbox (match_id, event_type, idempotency_key, payload_json, created_at_ms) VALUES ('ar-pending', 'match-finished', 'domino:match-finished:ar-pending', ?, ?)`)
-      .run(JSON.stringify({ v: 1, event: 'match-finished', matchId: 'ar-pending', finishedAt: T0 + 1000 }), T0 + 1000)
+    // Приключил мач на Домино в периода, който още НЯМА начисление (outbox не е стигнал/не е успял) → готовността го вижда от реалните мачове и чака (Етап 9Б, допълнение).
+    const pendingAt = T0 + 1000
+    env.raw.prepare(`INSERT INTO domino_match_snapshots (match_id, format_version, revision, match_status, snapshot_json, snapshot_sha256, created_at_ms, updated_at_ms, finished_at_ms) VALUES ('ar-pending', 1, 2, 'finished', '{}', ?, 1, 1, ?)`).run('0'.repeat(64), pendingAt)
+    env.raw.prepare(`INSERT INTO domino_match_tables (match_id, table_id, creator_profile_id, entry_fee, capacity, turn_seconds, target_score, settings_json, started_at_ms) VALUES ('ar-pending', 'table-ar-pending', 'a', 5000, 2, 15, 100, '{}', 1)`).run()
+    for (const [seat, id] of ['a', 'b'].entries()) env.raw.prepare(`INSERT INTO domino_match_players (match_id, profile_id, seat, status, commitment, final_score) VALUES ('ar-pending', ?, ?, 'active', 0, 10)`).run(id, seat)
+    env.raw.prepare(`INSERT INTO domino_match_results (match_id, winner_profile_id, reason, winner_controlled_by_bot, initial_player_count, final_revision, finished_at_ms) VALUES ('ar-pending', 'a', 'target', 0, 2, 2, ?)`).run(pendingAt)
     const blocked = env.archive.getArchivalReadiness(campaignId)
-    ok(blocked.ok && blocked.readiness.pendingDominoWin === 1, `a pending Domino event blocks the archive: ${JSON.stringify(blocked)}`)
-    eq(env.archive.archiveCampaign(campaignId, { type: 'admin', profileId: 'admin-9b' }, null).ok, false, 'archiving is refused while the credit is still in flight')
-    env.raw.prepare(`UPDATE domino_outbox SET delivered_at_ms = ? WHERE match_id = 'ar-pending'`).run(T0 + 2000)
+    ok(blocked.ok && blocked.readiness.pendingDominoWin === 1, `a finished match without its credit blocks the archive: ${JSON.stringify(blocked)}`)
+    eq(env.archive.archiveCampaign(campaignId, { type: 'admin', profileId: 'admin-9b' }, null).ok, false, 'archiving is refused while the credit is missing')
+    // Начислението се довършва (outbox пътят) → няма какво да чака.
+    eq(handler.handle(finishedEvent('ar-pending', ['a', 'b'], 'a', false, pendingAt)), 'done')
     const clear = env.archive.getArchivalReadiness(campaignId)
-    ok(clear.ok && clear.readiness.pendingDominoWin === 0, 'delivered → not pending')
+    ok(clear.ok && clear.readiness.pendingDominoWin === 0, 'credited → not pending')
     const archived = env.archive.archiveCampaign(campaignId, { type: 'admin', profileId: 'admin-9b' }, null)
     ok(archived.ok, `archive: ${JSON.stringify(archived)}`)
     if (archived.ok) {
-      eq([archived.detail.summary.unitsFromDomino, archived.detail.summary.totalUnits, archived.detail.summary.unitsFromBelot], [2, 2, 0], 'the Domino units are in the summary and in the total')
+      eq([archived.detail.summary.unitsFromDomino, archived.detail.summary.totalUnits, archived.detail.summary.unitsFromBelot], [3, 3, 0], 'the Domino units are in the summary and in the total')
     }
   } finally { env.close() }
 })
@@ -660,7 +664,8 @@ await check('[10] клиент и документация (статично): �
   const campaignsPanel = read('src', 'app', 'adminCampaigns', 'adminCampaignTypes.ts')
   ok(campaignsPanel.includes("'belot' | 'ludo' | 'svara' | 'domino'") && campaignsPanel.includes("domino: 'Домино'"), 'the admin campaign panel offers Domino')
   const hooks = read('server', 'src', 'campaigns', 'campaignGameHooks.ts')
-  ok(!/domino_win/.test(hooks.slice(hooks.indexOf('export type ReconciliationSourceType'), hooks.indexOf('export type ReconciliationSourceType') + 400)), 'Domino is not part of the periodic reconciliation (the durable outbox retries)')
+  // Допълнение към 9Б: „Домино“ Е част от периодичната повторна обработка (кампания със задна дата) — виж check:domino-campaigns-stage9b2.
+  ok(/domino_win/.test(hooks.slice(hooks.indexOf('export type ReconciliationSourceType'), hooks.indexOf('export type ReconciliationSourceType') + 400)), 'Domino is part of the periodic reconciliation (back-dated campaigns)')
   const handler = read('server', 'src', 'games', 'domino', 'integration', 'dominoCompletion.ts')
   ok(!/\b(ELO|elo|submitPartnerRating|skill_rating)\b/.test(handler.replace(/\/\/[^\n]*/g, '')), 'no ELO and no partner rating for Domino')
   const docs = read('docs', 'domino-architecture.md')

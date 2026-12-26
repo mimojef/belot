@@ -6,6 +6,7 @@
 // локално състояние преди отговора на сървъра (никакъв оптимистичен ход). Неясен изход (`pending`) не се повтаря автоматично — чака се окончателният резултат/новото състояние.
 
 import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
+import type { CampaignMatchCreditSnapshot } from '../../../network/createGameServerClient'
 import { readDominoBoardView, type DominoBoardMove, type DominoBoardView } from './dominoBoardTypes'
 import {
   buildDominoDrawCommand,
@@ -103,6 +104,8 @@ export type DominoMatchScreenDeps = {
   onBoardOpened?: (matchId: string) => void
   /** Етап 9А: играчът затвори прозореца за анулиран мач — потвърждението отива към сървъра (трайно; след него известието не се праща повече). */
   acknowledgeCancellation?: (matchId: string) => void
+  /** Етап 9Б: заявка за спечелените кампанийни единици за приключил мач (общото съобщение request_campaign_match_credit, gameKind „domino“, matchId). Липсва → без ред за кампании. Отговорът идва през applyCampaignCredit. */
+  requestCampaignCredit?: (matchId: string) => void
   /** Етап 9А: заявка за непотвърдените известия за анулиран мач (при заподозряно липсващ мач — сървърът е авторитетът, не изводът на клиента). */
   requestCancellations?: () => void
   /** Мястото на монтиране (по подразбиране document.body). */
@@ -177,6 +180,41 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let standaloneCancellation: CancellationNotice | null = null
   let queuedCancellations: CancellationNotice[] = []
   const acknowledgedCancellations = new Set<string>()
+  // ── Кампании (Етап 9Б): спечелените тематични единици за приключил мач — само сървърният отговор за ЛОКАЛНИЯ профил (независимо от изхода: при правило „Всички участници“ единици получава и загубилият; бот-победителят — само
+  // ако правилото не е „Само при победа“). Начислението минава през трайния outbox и може да закъснее с секунди → ограничени повторни опити (без безкрайно питане); null отговор не изтрива получен вече.
+  const CAMPAIGN_CREDIT_RETRY_DELAYS_MS = [1500, 3000, 6000]
+  let campaignCreditState: { matchId: string; credit: CampaignMatchCreditSnapshot | null; retries: number; timer: ReturnType<typeof setTimeout> | null } | null = null
+  function clearCampaignCreditTimer(): void {
+    if (campaignCreditState?.timer) { clearTimeout(campaignCreditState.timer); campaignCreditState.timer = null }
+  }
+  function scheduleCampaignCreditRetry(): void {
+    const state = campaignCreditState
+    if (state === null || state.credit !== null || state.retries >= CAMPAIGN_CREDIT_RETRY_DELAYS_MS.length) return
+    const delay = CAMPAIGN_CREDIT_RETRY_DELAYS_MS[state.retries]!
+    state.retries += 1
+    state.timer = setTimeout(() => {
+      state.timer = null
+      if (campaignCreditState !== state || state.credit !== null || closed) return
+      try { deps.requestCampaignCredit?.(state.matchId) } catch { /* без значение */ }
+      scheduleCampaignCreditRetry()
+    }, delay)
+  }
+  function requestCampaignCredit(id: string): void {
+    if (deps.requestCampaignCredit === undefined) return
+    if (campaignCreditState?.matchId === id) return
+    clearCampaignCreditTimer()
+    campaignCreditState = { matchId: id, credit: null, retries: 0, timer: null }
+    try { deps.requestCampaignCredit(id) } catch { /* без значение */ }
+    scheduleCampaignCreditRetry()
+  }
+  /** Редът „+N единици“ в прозореца на приключил мач (празно без начисление/0). */
+  function campaignLineHtml(id: string): string {
+    const credit = campaignCreditState !== null && campaignCreditState.matchId === id ? campaignCreditState.credit : null
+    if (credit === null || !Number.isSafeInteger(credit.unitsAmount) || credit.unitsAmount <= 0) return ''
+    const unitLabel = credit.unitsAmount === 1 ? credit.unitNameSingular : credit.unitNamePlural
+    const icon = credit.unitIconUrl ? `<img src="${esc(credit.unitIconUrl)}" alt="" aria-hidden="true" onerror="this.style.display='none'">` : ''
+    return `<div class="dmx-campaign" data-dm-campaign-unit-line="${credit.unitsAmount}">${icon}<span>+${esc(amountFormatter.format(credit.unitsAmount))} ${esc(unitLabel)}</span></div>`
+  }
   /** Мачът, за който сървърът каза „не е намерен“: изчаква се списъкът с резултати (приключил ли е), преди да се обяви анулиране. */
   let goneProbe: string | null = null
   /** Етап 7Г: вече звучали събития (рундове/край) — повторно състояние не ги повтаря. */
@@ -814,12 +852,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const winnerName = esc(profileOf(result.winnerId).displayName)
     const table = computeDominoScoreboard(v, deps.localProfileId).sort((a, b) => b.score - a.score).map((row) => `<tr class="${row.playerId === result.winnerId ? 'is-win' : ''}"><td>${esc(profileOf(row.playerId).displayName)}</td><td>${row.score}</td></tr>`).join('')
     const reason = result.reason === 'last-remaining' ? 'Останалите играчи напуснаха.' : `Достигнати са ${v.targetScore} точки.`
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${won ? `${reason} Наградата е отразена по сметката ти.` : `Победител: ${winnerName}. ${reason}`}</p><table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${won ? `${reason} Наградата е отразена по сметката ти.` : `Победител: ${winnerName}. ${reason}`}</p>${campaignLineHtml(v.matchId)}<table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
   }
 
   function standaloneResultHtml(result: StandaloneResult): string {
     const won = result.winnerId === deps.localProfileId
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>Мачът е приключил.${won ? '' : ` Победител: ${esc(profileOf(result.winnerId).displayName)}.`}${result.reason === 'last-remaining' ? ' Останалите играчи напуснаха.' : result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>Мачът е приключил.${won ? '' : ` Победител: ${esc(profileOf(result.winnerId).displayName)}.`}${result.reason === 'last-remaining' ? ' Останалите играчи напуснаха.' : result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}</p>${campaignLineHtml(result.matchId)}<div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
   }
 
   // ── Верига ──
@@ -1056,6 +1094,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const next = queuedResults.shift()
     if (next === undefined) { showNextQueuedCancellation(); return }
     standaloneResult = next
+    requestCampaignCredit(next.matchId)
     ensureProfiles([next.winnerId])
     matchId = null
     closed = false
@@ -1231,6 +1270,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     annulled = false
     annulledNotice = null
     goneProbe = null
+    clearCampaignCreditTimer()
+    campaignCreditState = null
     root?.remove()
     root = null
     layer = null
@@ -1295,11 +1336,23 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         else if (type === 'player-left' && playerId !== '' && playerId !== deps.localProfileId) showToast(`${profileOf(playerId).displayName} напусна мача`)
       }
       if (next.phase === 'finished') deps.onWalletRefresh?.()
+      if (next.phase === 'finished' && next.result !== null) requestCampaignCredit(next.matchId)
       // Звуци само за живо `update` (възстановено/поискано състояние е безмълвно). `previousView` е изгледът ПРЕДИ това състояние.
       playTransitionSounds(next, message.events, message.cause === 'update')
       render()
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
       if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
+    },
+    /**
+     * Етап 9Б: отговор на request_campaign_match_credit (gameKind „domino“; roomId носи matchId). Чужд/стар мач и null се игнорират (null означава „още нищо за показване“ — повторните опити продължават);
+     * получената награда се показва като ред „+N единици“ в прозореца на приключилия мач.
+     */
+    applyCampaignCredit(id: string, credit: CampaignMatchCreditSnapshot | null): void {
+      const state = campaignCreditState
+      if (state === null || state.matchId !== id || credit === null || !Number.isSafeInteger(credit.unitsAmount) || credit.unitsAmount <= 0) return
+      state.credit = credit
+      clearCampaignCreditTimer()
+      if (root !== null && !closed) schedule()
     },
     /** Емотикон на играч към масата (domino_emoji_reaction). Само за отворения мач. */
     applyEmojiReaction(message: DominoEmojiReactionMessage): void {

@@ -66,7 +66,7 @@ import { dbDateToUtc } from '../db/dbDate.js'
 import { getRoomStakeLedgerScope } from '../db/matchEconomyStore.js'
 import { isCampaignsFeatureEnabled } from './campaignsFeatureFlag.js'
 import type { CampaignCreditScanHints, CampaignCreditStore } from './campaignCreditStore.js'
-import { isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
+import { isDominoCampaignWin, isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
 import { msUntilNextSlot } from '../utils/alignedInterval.js'
 import { DOMINO_MATCH_TABLE_KIND, LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
 // type-only — campaignPurchaseHooks.ts самата ИМПОРТИРА cursor helper-ите
@@ -314,10 +314,11 @@ export function recordSvaraMatchForCampaign(deps: {
  * „Домино“ (Етап 9Б) — вика се от обработчика на приключил мач на потребителя на outbox на Домино (integration/dominoCompletion.ts). Фактите (участници, победител, фиксиран вход и момент на приключване)
  * идват от трайното събитие „мачът е приключил“ и от записа на масата — същите при всяко повторение. Анулираните мачове никога не стигат дотук (събитието е друго).
  *
- * Правило на собственика: победа под управление на бот не носи кампания за победа — победителят, управляван от бот, не е участник в начисляването (останалите участници — както винаги).
- * Всички участници — ЕДНА транзакция; повторението е идемпотентно (UNIQUE по кампания, профил, вид и мач). Домино НЕ влиза в периодичната повторна обработка: трайният outbox повтаря до успех,
- * вкл. след рестарт (раздел 8 на docs/domino-architecture.md). Връща `false` САМО при временна грешка (обработчикът връща `retry`); очакваните откази (няма кампания, недопустим профил) са `true`.
- * Никога не хвърля.
+ * Правило на собственика: победа под управление на бот не носи кампания за ПОБЕДА — победителят, управляван от бот, е участник с didWin=false: правило „Само при победа“ не му начислява нищо, а
+ * правило „Всички участници“ (кампания за изигран мач) го начислява като всеки друг участник (както мисиите: „изиграй мач“ се брои, „спечели мач“ — не). Останалите участници — както винаги.
+ * Всички участници — ЕДНА транзакция; повторението е идемпотентно (UNIQUE по кампания, профил, вид и мач). Освен от трайния outbox на Домино (повтаря се до успех, вкл. след рестарт), пропуснатите
+ * начисления (и кампания със задна дата) се довършват от периодичната повторна обработка (reconcileMissingDominoCampaignCredits) — със СЪЩИТЕ факти и СЪЩОТО решение за победа.
+ * Връща `false` САМО при временна грешка (обработчикът връща `retry`); очакваните откази (няма кампания, недопустим профил) са `true`. Никога не хвърля.
  */
 export function recordDominoMatchForCampaign(deps: {
   campaignCreditStore: CampaignCreditStore
@@ -345,9 +346,7 @@ export function recordDominoMatchForCampaign(deps: {
       eventAt,
       stakeAmount: deps.entryFee,
       tableKind: DOMINO_MATCH_TABLE_KIND,
-      participants: deps.participants
-        .filter((profileId) => !(deps.winnerControlledByBot && profileId === deps.winnerProfileId))
-        .map((profileId) => ({ profileId, didWin: profileId === deps.winnerProfileId })),
+      participants: deps.participants.map((profileId) => ({ profileId, didWin: isDominoCampaignWin(profileId, deps.winnerProfileId, deps.winnerControlledByBot) })),
     })
     let allOk = true
     for (const { profileId, result } of results) {
@@ -515,7 +514,7 @@ const RECONCILIATION_INITIAL_CURSOR = { eventAt: '', sourceId: '', profileId: ''
 // doc коментара за пълния "защо" (без собствен cursor, постоянно
 // недопустим prefix на пагинацията би блокирал напредването към следващи,
 // допустими редове).
-export type ReconciliationSourceType = 'belot_win' | 'belot_win_legacy' | 'ludo_win' | 'svara_win' | 'package_purchase_coin' | 'package_purchase_bundle' | 'package_purchase_vip'
+export type ReconciliationSourceType = 'belot_win' | 'belot_win_legacy' | 'ludo_win' | 'svara_win' | 'domino_win' | 'package_purchase_coin' | 'package_purchase_bundle' | 'package_purchase_vip'
 
 export type ReconciliationCursor = {
   eventAt: string
@@ -701,10 +700,25 @@ export function reconciliationEventWindowClause(
   }
 }
 
-export type ReconciliationRowSource = 'belotPrimary' | 'belotLegacy' | 'ludo' | 'svara' | 'coin' | 'bundle' | 'vip'
+/**
+ * Същият прозорец като reconciliationEventWindowClause, но за колона с Unix ms (целочислена; „Домино“): границите 'YYYY-MM-DD' (UTC дни) се превръщат в ms.
+ * '' (без долна граница) → 0; '99999' (без горна граница) → най-голямото безопасно цяло число; непарсваема граница → без филтър (fail-open, както за останалите).
+ */
+export function reconciliationEventWindowMsClause(
+  column: string,
+  window: ReconciliationEventWindow | undefined,
+): { sql: string; params: number[] } {
+  if (window === undefined) return { sql: '', params: [] }
+  const from = window.fromInclusive === RECONCILIATION_UNBOUNDED_FROM ? 0 : Date.parse(`${window.fromInclusive}T00:00:00.000Z`)
+  const to = window.toExclusive === RECONCILIATION_UNBOUNDED_TO ? Number.MAX_SAFE_INTEGER : Date.parse(`${window.toExclusive}T00:00:00.000Z`)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return { sql: '', params: [] }
+  return { sql: `\n        AND ${column} >= ? AND ${column} < ?`, params: [from, to] }
+}
+
+export type ReconciliationRowSource = 'belotPrimary' | 'belotLegacy' | 'ludo' | 'svara' | 'domino' | 'coin' | 'bundle' | 'vip'
 
 export const RECONCILIATION_ROW_SOURCES: readonly ReconciliationRowSource[] = [
-  'belotPrimary', 'belotLegacy', 'ludo', 'svara', 'coin', 'bundle', 'vip',
+  'belotPrimary', 'belotLegacy', 'ludo', 'svara', 'domino', 'coin', 'bundle', 'vip',
 ]
 
 export type ReconciliationSliceStats = {
@@ -764,8 +778,8 @@ export function createReconciliationSliceController(
     sqlTotalMs: 0,
     maxSqlMs: 0,
     maxSqlLabel: null,
-    rowsBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, coin: 0, bundle: 0, vip: 0 },
-    examinedBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, coin: 0, bundle: 0, vip: 0 },
+    rowsBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, domino: 0, coin: 0, bundle: 0, vip: 0 },
+    examinedBySource: { belotPrimary: 0, belotLegacy: 0, ludo: 0, svara: 0, domino: 0, coin: 0, bundle: 0, vip: 0 },
   }
   let sliceStartedAt = options.nowMs()
   let rowsInSlice = 0
@@ -1780,6 +1794,165 @@ export async function reconcileMissingSvaraCampaignCredits(
   return result
 }
 
+export type DominoCampaignReconciliationResult = {
+  scanned: number
+  credited: number
+  skippedInvalid: number
+  failed: number
+  cursorWrapped: boolean
+}
+
+/** Таблиците на Домино, от които чете повторната обработка. Липсва някоя (стара база без Домино) → нищо за обработване. */
+const DOMINO_RECONCILIATION_TABLES = ['domino_match_snapshots', 'domino_match_results', 'domino_match_tables', 'domino_match_players'] as const
+const DOMINO_FINISHED_AT_INDEX = 'idx_domino_match_snapshots_finished_at'
+
+/**
+ * „Домино“ reconciliation (Етап 9Б, допълнение) — довършва пропуснатите кампанийни начисления и начислява за кампания със ЗАДНА дата (мачове, приключили преди кампанията да е създадена или
+ * променена). Трайните източници са таблиците на самия мач: приключилият snapshot (момент на приключване в Unix ms; приключилият запис е неизменен), крайният резултат (победител и
+ * „управляван от бот“), условията на масата (фиксираният вход) и участниците (ВСИЧКИ първоначални — и напусналите, и заместените от бот). Анулираните мачове (match_status ≠ 'finished'), безплатните
+ * мачове (вход 0) и мачовете без запис за резултат не се броят. Тежкият snapshot_json НЕ се чете. Курсорът 'domino_win' е по (finished_at_ms, match_id, участник) — seek по
+ * idx_domino_match_snapshots_finished_at (частичен, match_status='finished'); без индекса (стара изолирана база) заявката е същата, само без подсказката.
+ *
+ * Решението е СЪЩОТО като при незабавното начисляване от outbox-а: победа само за победител, който не е бил управляван от бот (isDominoCampaignWin); бот-победителят остава участник (кампания „Всички
+ * участници“ го начислява като изигран мач). Начисляването е идемпотентно (UNIQUE по кампания, профил, вид и мач) — повторният проход и съвпадението с outbox-а никога не удвояват.
+ */
+export async function reconcileMissingDominoCampaignCredits(
+  databaseFilePath: string,
+  campaignCreditStore: CampaignCreditStore,
+  bounds: ReconciliationBounds = {},
+): Promise<DominoCampaignReconciliationResult> {
+  const result: DominoCampaignReconciliationResult = { scanned: 0, credited: 0, skippedInvalid: 0, failed: 0, cursorWrapped: false }
+
+  if (!isCampaignsFeatureEnabled()) return result
+
+  const sinceIso = bounds.sinceIso ?? RECONCILIATION_UNBOUNDED_SINCE_ISO
+  const limit = normalizeReconciliationLimit(bounds.limit ?? RECONCILIATION_DEFAULT_LIMIT)
+  const slicer = bounds.slicer
+  const paging = resolveReconciliationPaging(bounds)
+
+  const database = await openReconciliationDatabase(databaseFilePath, slicer)
+
+  try {
+    const present = new Set((database.prepare(
+      `SELECT name FROM sqlite_master WHERE (type = 'table' AND name IN (${DOMINO_RECONCILIATION_TABLES.map(() => '?').join(', ')})) OR (type = 'index' AND name = ?)`,
+    ).all(...DOMINO_RECONCILIATION_TABLES, DOMINO_FINISHED_AT_INDEX) as Array<{ name: string }>).map((row) => row.name))
+    if (!DOMINO_RECONCILIATION_TABLES.every((name) => present.has(name))) return result
+    const indexHint = present.has(DOMINO_FINISHED_AT_INDEX) ? ` INDEXED BY ${DOMINO_FINISHED_AT_INDEX}` : ''
+
+    type DominoMissingCreditRow = {
+      match_id: string
+      participant_profile_id: string
+      winner_profile_id: string
+      winner_controlled_by_bot: number
+      entry_fee: unknown
+      finished_at_ms: unknown
+    }
+
+    const dominoWindow = reconciliationEventWindowMsClause('s.finished_at_ms', bounds.eventWindow)
+    const NOT_ALREADY_CREDITED_DOMINO_SQL = `
+          NOT EXISTS (
+            SELECT 1 FROM campaign_unit_ledger cul
+            WHERE cul.source_type = 'domino_win'
+              AND cul.source_id = s.match_id
+              AND cul.profile_id = p.profile_id
+          )`
+    // CROSS JOIN: тръгва се от приключилите мачове по момента на приключване (частичният индекс), после по PK към резултата, масата и участниците.
+    const DOMINO_FROM_SQL = `
+      FROM domino_match_snapshots s${indexHint}
+      CROSS JOIN domino_match_results r ON r.match_id = s.match_id
+      CROSS JOIN domino_match_tables t ON t.match_id = s.match_id
+      CROSS JOIN domino_match_players p ON p.match_id = s.match_id
+      WHERE s.match_status = 'finished' AND s.finished_at_ms IS NOT NULL AND t.entry_fee > 0`
+    const DOMINO_COLUMNS_SQL = `s.match_id AS match_id, p.profile_id AS participant_profile_id, r.winner_profile_id AS winner_profile_id,
+             r.winner_controlled_by_bot AS winner_controlled_by_bot, t.entry_fee AS entry_fee, s.finished_at_ms AS finished_at_ms`
+
+    const selectMissingCreditsSinceStatement = database.prepare(`
+      SELECT ${DOMINO_COLUMNS_SQL}
+      ${DOMINO_FROM_SQL}${dominoWindow.sql}
+        AND s.finished_at_ms >= ?
+        AND ${NOT_ALREADY_CREDITED_DOMINO_SQL}
+      ORDER BY s.finished_at_ms ASC, s.match_id ASC, p.profile_id ASC
+      LIMIT ?;
+    `)
+
+    // finished_at_ms е цяло число, а курсорът е текст (общата таблица): само първият компонент се превръща в число (началният курсор '' не стига дотук — той е „без долна граница“).
+    const DOMINO_AFTER_CURSOR_SQL = `
+        AND (s.finished_at_ms, s.match_id, p.profile_id) > (CAST(? AS INTEGER), ?, ?)`
+    const DOMINO_THROUGH_CURSOR_SQL = `
+        AND (s.finished_at_ms, s.match_id, p.profile_id) <= (CAST(? AS INTEGER), ?, ?)`
+    type DominoPageRow = DominoMissingCreditRow & { needs_credit: number }
+    const selectDominoPage = createReconciliationPageSelector<DominoPageRow>(database, (hasLower, hasUpper) => `
+      SELECT ${DOMINO_COLUMNS_SQL},
+             CASE WHEN ? AND ${NOT_ALREADY_CREDITED_DOMINO_SQL} THEN 1 ELSE 0 END AS needs_credit
+      ${DOMINO_FROM_SQL}${dominoWindow.sql}${hasLower ? DOMINO_AFTER_CURSOR_SQL : ''}${hasUpper ? DOMINO_THROUGH_CURSOR_SQL : ''}
+      ORDER BY s.finished_at_ms ASC, s.match_id ASC, p.profile_id ASC
+      LIMIT ?;
+    `, [scanHintParams(bounds.scanHints).privateParam, ...dominoWindow.params])
+
+    const processDominoRow = (row: DominoMissingCreditRow): void => {
+      result.scanned += 1
+
+      try {
+        const entryFee = Number(row.entry_fee)
+        const finishedAtMs = Number(row.finished_at_ms)
+        const eventAt = new Date(finishedAtMs)
+        if (!Number.isSafeInteger(entryFee) || entryFee <= 0 || !Number.isSafeInteger(finishedAtMs) || !Number.isFinite(eventAt.getTime())) {
+          result.skippedInvalid += 1
+          console.error(`[campaign-game-hooks] domino reconciliation: invalid finished match row match=${row.match_id} — skipping`)
+          return
+        }
+        const creditResult = campaignCreditStore.creditCampaignUnits({
+          profileId: row.participant_profile_id,
+          sourceType: 'domino_win',
+          sourceId: row.match_id,
+          eventAt,
+          stakeAmount: entryFee,
+          didWin: isDominoCampaignWin(row.participant_profile_id, row.winner_profile_id, row.winner_controlled_by_bot === 1),
+          tableKind: DOMINO_MATCH_TABLE_KIND,
+        })
+
+        if (creditResult.ok) {
+          result.credited += 1
+        } else if (!isExpectedCampaignCreditSkip(creditResult.reason)) {
+          console.error(
+            `[campaign-game-hooks] domino reconciliation credit failed match=${row.match_id} profile=${row.participant_profile_id} reason=${creditResult.reason}`,
+          )
+        }
+      } catch (error) {
+        result.failed += 1
+        console.error(
+          `[campaign-game-hooks] domino reconciliation unexpected failure match=${row.match_id} profile=${row.participant_profile_id}`,
+          error,
+        )
+      }
+    }
+
+    if (bounds.useDurableCursor === true) {
+      const scanResult = await runBoundedReconciliationScan<DominoPageRow>({
+        database,
+        slicer,
+        rowSource: 'domino',
+        cursorSourceType: 'domino_win',
+        limit,
+        ...paging,
+        selectPage: selectDominoPage,
+        keyOf: (row) => ({ eventAt: String(row.finished_at_ms), sourceId: row.match_id, profileId: row.participant_profile_id }),
+        needsCredit: (row) => row.needs_credit === 1,
+        processRow: processDominoRow,
+      })
+      if (scanResult.cursorWrapped) result.cursorWrapped = true
+    } else {
+      const sinceMs = Date.parse(sinceIso)
+      const rows = selectMissingCreditsSinceStatement.all(...dominoWindow.params, Number.isFinite(sinceMs) ? sinceMs : 0, limit) as DominoMissingCreditRow[]
+      runReconciliationBatch(rows, processDominoRow, null)
+    }
+  } finally {
+    database.close()
+  }
+
+  return result
+}
+
 // ─── Периодичен reconciliation job (§2 от одитната задача) ───
 //
 // Архитектурен модел — mirror на campaignScheduler.ts: setInterval tick,
@@ -1805,6 +1978,7 @@ export type CampaignCreditReconciliationHealth = {
   lastBelotResult: BelotCampaignReconciliationResult | null
   lastLudoResult: LudoCampaignReconciliationResult | null
   lastSvaraResult: SvaraCampaignReconciliationResult | null
+  lastDominoResult: DominoCampaignReconciliationResult | null
   lastPurchaseResult: PurchaseCampaignReconciliationResult | null
   /** Последният tick е пропуснал историческите сканирания и защо (null = изпълнен). */
   lastSkipReason: 'no_credit_candidate_campaign' | null
@@ -1955,6 +2129,7 @@ export function createCampaignCreditReconciliationJob(
   let lastBelotResult: BelotCampaignReconciliationResult | null = null
   let lastLudoResult: LudoCampaignReconciliationResult | null = null
   let lastSvaraResult: SvaraCampaignReconciliationResult | null = null
+  let lastDominoResult: DominoCampaignReconciliationResult | null = null
   let lastPurchaseResult: PurchaseCampaignReconciliationResult | null = null
   let lastSkipReason: CampaignCreditReconciliationHealth['lastSkipReason'] = null
   let alignTimeoutId: ReturnType<typeof globalThis.setTimeout> | null = null
@@ -2094,18 +2269,29 @@ export function createCampaignCreditReconciliationJob(
     lastSvaraResult = svaraResult
     if (stopped) return
     await slicer.checkpoint()
+    const dominoResult = await reconcileMissingDominoCampaignCredits(
+      deps.databaseFilePath, deps.campaignCreditStore, { limit, useDurableCursor: true, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, scanHints, verification },
+    )
+    lastDominoResult = dominoResult
+    if (stopped) return
+    await slicer.checkpoint()
     const purchaseResult = deps.reconcilePurchases
       ? await deps.reconcilePurchases(deps.databaseFilePath, deps.campaignCreditStore, { limit, eventWindow, slicer, pageSize: deps.pageSize, maxExaminedRows: deps.maxExaminedRows, verification })
       : null
     lastPurchaseResult = purchaseResult
     // Грешка при начисляване (напр. временен SQLITE_BUSY): cursor-ът вече е минал
     // реда, затова следващият tick започва нов проход и опитва пак (идемпотентно).
-    const failedInTick = belotResult.failed + ludoResult.failed + svaraResult.failed
+    const failedInTick = belotResult.failed + ludoResult.failed + svaraResult.failed + dominoResult.failed
       + (purchaseResult === null ? 0 : purchaseResult.coin.failed + purchaseResult.bundle.failed + purchaseResult.vip.failed)
     if (failedInTick > 0) passState.clear()
     if (svaraResult.scanned > 0) {
       console.log(
         `[campaign-credit-reconciliation] svara scanned=${svaraResult.scanned} credited=${svaraResult.credited} skippedInvalid=${svaraResult.skippedInvalid} failed=${svaraResult.failed} wrapped=${svaraResult.cursorWrapped ? 1 : 0}`,
+      )
+    }
+    if (dominoResult.scanned > 0) {
+      console.log(
+        `[campaign-credit-reconciliation] domino scanned=${dominoResult.scanned} credited=${dominoResult.credited} skippedInvalid=${dominoResult.skippedInvalid} failed=${dominoResult.failed} wrapped=${dominoResult.cursorWrapped ? 1 : 0}`,
       )
     }
     if (belotResult.scanned > 0 || ludoResult.scanned > 0) {
@@ -2227,6 +2413,7 @@ export function createCampaignCreditReconciliationJob(
       lastBelotResult,
       lastLudoResult,
       lastSvaraResult,
+      lastDominoResult,
       lastPurchaseResult,
       lastSkipReason,
       lastTickDurationMs: lastTickDurationMs === null ? null : roundMs(lastTickDurationMs),

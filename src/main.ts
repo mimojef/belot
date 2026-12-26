@@ -9431,6 +9431,8 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       // Етап 7Г: звукове, проверка за приключил/анулиран мач и задължителният прозорец за връщане.
       audio: dominoAudio,
       requestResults: () => { if (client.isConnected()) client.requestDominoResults() },
+      // Етап 9Б: спечелените кампанийни единици за приключил мач — общото съобщение (gameKind „domino“, matchId); отговорът идва като campaign_match_credit_result (виж onMessage).
+      requestCampaignCredit: (matchId) => { if (client.isConnected()) client.requestCampaignMatchCredit('domino', matchId) },
       // Етап 9А: известието за анулиран мач се потвърждава изрично (сървърът го пази, докато не бъде потвърдено) и се иска от сървъра при заподозряно липсващ мач.
       acknowledgeCancellation: (matchId) => { if (client.isConnected()) client.acknowledgeDominoCancellation(matchId) },
       requestCancellations: () => { if (client.isConnected()) client.requestDominoCancellations() },
@@ -10757,6 +10759,8 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (message.type === 'connected' && dominoVoice !== null) { dominoVoiceAwaiting = dominoVoice.phase === 'waiting' ? { phase: 'waiting', roomId: dominoVoice.roomId } : { phase: 'match', matchId: dominoVoice.matchId }; dominoVoice = null }
     // Етап 7В: гласът на мача на „Домино“ следва авторитетното domino_match_state (само следене — съобщението продължава към екрана).
     try { trackDominoMatchVoice(message) } catch { /* гласът никога не прекъсва играта */ }
+    // Етап 9Б: отговорът за кампанийните единици на мач на „Домино“ (roomId носи matchId) — само към вече зареденото поле; съобщението продължава към общите контролери (чужд мач се игнорира и от двете страни).
+    if (message.type === 'campaign_match_credit_result') dominoMatchScreenRef?.applyCampaignCredit(message.roomId, message.credit)
     // Решението за говорене преди включване (voiceSpeak / voice_speak_access_updated /
     // voice_presence_result) — преди контролера, който поглъща гласовите съобщения.
     if (voiceSpeakPreview.applyServerMessage(message)) scheduleVoiceUiRefresh()

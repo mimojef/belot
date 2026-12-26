@@ -199,7 +199,7 @@ function hoursFromNow(hours: number): string {
 // конкретна dispatch/authorization проверка.
 function seedCampaignAndCredit(
   databaseFile: string,
-  opts: { profileId: string; sourceType: 'belot_win' | 'ludo_win'; sourceId: string; eventAtIso: string; unitsAmount: number },
+  opts: { profileId: string; sourceType: 'belot_win' | 'ludo_win' | 'domino_win'; sourceId: string; eventAtIso: string; unitsAmount: number },
 ): { campaignId: string } {
   const db = new DatabaseSync(databaseFile, { open: true, timeout: 10_000 })
   db.exec('PRAGMA foreign_keys = ON;')
@@ -290,6 +290,16 @@ const { serverDir, databaseFile, cleanup } = await createIsolatedServerRoot(sour
       unitsAmount: 10,
     })
 
+    // Етап 9Б: „Домино“ — roomId носи matchId (като Ludo/„Свара“), source_type 'domino_win'.
+    const dominoMatchIdA = `domino-match-${randomUUID()}`
+    seedCampaignAndCredit(databaseFile, {
+      profileId: userA.profileId,
+      sourceType: 'domino_win',
+      sourceId: dominoMatchIdA,
+      eventAtIso: new Date(Date.now() - 45_000).toISOString(),
+      unitsAmount: 7,
+    })
+
     const clientA = await connectClient(port, userA, 'A')
     const clientB = await connectClient(port, userB, 'B')
 
@@ -349,6 +359,46 @@ const { serverDir, databaseFile, cleanup } = await createIsolatedServerRoot(sour
       assert(server.child.exitCode === null, 'сървърът не бива да срива на malformed заявка')
     })
 
+    await check('[W8] Домино: автентикиран профил с реален domino_win ред -> коректен credit (общото съобщение, gameKind \'domino\')', async () => {
+      const before = clientA.frames.length
+      send(clientA, { type: 'request_campaign_match_credit', gameKind: 'domino', roomId: dominoMatchIdA })
+      const frame = await waitForFrame(clientA, (f) => f.type === 'campaign_match_credit_result' && f.roomId === dominoMatchIdA, 10_000, 'domino credit result', before)
+      assert(frame.credit !== null, `expected non-null Domino credit, got ${JSON.stringify(frame.credit)}`)
+      assert(frame.credit.unitsAmount === 7, `expected 7 units, got ${frame.credit.unitsAmount}`)
+      assert(frame.credit.unitNameSingular === 'тиква' && frame.credit.unitNamePlural === 'тикви', 'unit names mismatch')
+    })
+
+    await check('[W9] Домино: профил B пита за matchId на A -> null; несъществуващ matchId -> null; ludo/svara не виждат domino_win редове', async () => {
+      let before = clientB.frames.length
+      send(clientB, { type: 'request_campaign_match_credit', gameKind: 'domino', roomId: dominoMatchIdA })
+      const frame = await waitForFrame(clientB, (f) => f.type === 'campaign_match_credit_result' && f.roomId === dominoMatchIdA, 10_000, 'domino cross-profile result', before)
+      assert(frame.credit === null, `profile B must never see profile A's Domino credit, got ${JSON.stringify(frame.credit)}`)
+      before = clientA.frames.length
+      const fakeMatchId = `domino-match-${randomUUID()}`
+      send(clientA, { type: 'request_campaign_match_credit', gameKind: 'domino', roomId: fakeMatchId })
+      const fake = await waitForFrame(clientA, (f) => f.type === 'campaign_match_credit_result' && f.roomId === fakeMatchId, 10_000, 'domino nonexistent result', before)
+      assert(fake.credit === null, 'expected null for a nonexistent Domino matchId')
+      // Видът е част от ключа: същият matchId, поискан като ludo/svara, не намира domino_win реда.
+      for (const gameKind of ['ludo', 'svara']) {
+        before = clientA.frames.length
+        send(clientA, { type: 'request_campaign_match_credit', gameKind, roomId: dominoMatchIdA })
+        const other = await waitForFrame(clientA, (f) => f.type === 'campaign_match_credit_result' && f.roomId === dominoMatchIdA, 10_000, `${gameKind} on a domino match`, before)
+        assert(other.credit === null, `${gameKind} must not see a domino_win row`)
+      }
+    })
+
+    await check('[W10] Домино: заявката е read-only (броят редове непроменен); непознат вид игра се отхвърля тихо — сървърът не сривa', async () => {
+      const ledgerBefore = countLedgerRows(databaseFile)
+      send(clientA, { type: 'request_campaign_match_credit', gameKind: 'domino', roomId: dominoMatchIdA })
+      await waitForFrame(clientA, (f) => f.type === 'campaign_match_credit_result' && f.roomId === dominoMatchIdA, 10_000, 'domino read-only result', clientA.frames.length)
+      assert(countLedgerRows(databaseFile) === ledgerBefore, 'a Domino lookup must not write')
+      const framesBefore = clientA.frames.length
+      send(clientA, { type: 'request_campaign_match_credit', gameKind: 'chess', roomId: dominoMatchIdA })
+      await sleep(500)
+      assert(!clientA.frames.slice(framesBefore).some((f) => f.type === 'campaign_match_credit_result'), 'an unknown game kind gets no result')
+      assert(server.child.exitCode === null, 'сървърът не бива да срива на непознат вид игра')
+    })
+
     await closeClient(clientA)
     await closeClient(clientB)
   } finally {
@@ -373,6 +423,14 @@ const { serverDir, databaseFile, cleanup } = await createIsolatedServerRoot(sour
       eventAtIso: new Date().toISOString(),
       unitsAmount: 25,
     })
+    const dominoMatchIdC = `domino-match-${randomUUID()}`
+    seedCampaignAndCredit(databaseFile, {
+      profileId: userC.profileId,
+      sourceType: 'domino_win',
+      sourceId: dominoMatchIdC,
+      eventAtIso: new Date().toISOString(),
+      unitsAmount: 7,
+    })
     const clientC = await connectClient(port, userC, 'C')
 
     await check('[W7] Feature flag OFF -> credit:null за ОБА gameKind клона, независимо от съществуващ ledger ред', async () => {
@@ -384,6 +442,13 @@ const { serverDir, databaseFile, cleanup } = await createIsolatedServerRoot(sour
       send(clientC, { type: 'request_campaign_match_credit', gameKind: 'belot', roomId: 'irrelevant-room', matchEndedAt: Date.now() })
       const belotFrame = await waitForFrame(clientC, (f) => f.type === 'campaign_match_credit_result' && f.roomId === 'irrelevant-room', 10_000, 'flag-off belot result', before)
       assert(belotFrame.credit === null, 'expected null when CAMPAIGNS_FEATURE_ENABLED is off (belot)')
+    })
+
+    await check('[W11] Feature flag OFF -> credit:null и за „Домино“, независимо от съществуващ domino_win ред', async () => {
+      const before = clientC.frames.length
+      send(clientC, { type: 'request_campaign_match_credit', gameKind: 'domino', roomId: dominoMatchIdC })
+      const frame = await waitForFrame(clientC, (f) => f.type === 'campaign_match_credit_result' && f.roomId === dominoMatchIdC, 10_000, 'flag-off domino result', before)
+      assert(frame.credit === null, 'expected null when CAMPAIGNS_FEATURE_ENABLED is off (domino)')
     })
 
     await closeClient(clientC)

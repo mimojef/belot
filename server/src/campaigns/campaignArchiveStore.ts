@@ -37,7 +37,7 @@
 import { randomUUID } from 'node:crypto'
 import type { CampaignActionActor, CampaignId } from './campaignsStore.js'
 import type { CampaignCreditStore } from './campaignCreditStore.js'
-import { parseSvaraSettledMatchRow } from './campaignCreditStore.js'
+import { isDominoCampaignWin, parseSvaraSettledMatchRow } from './campaignCreditStore.js'
 import { dbDateToUtc } from '../db/dbDate.js'
 import {
   campaignRuleSetAt,
@@ -48,6 +48,7 @@ import {
   type CampaignGameKind,
 } from './campaignEarnRuleSet.js'
 import {
+  DOMINO_MATCH_TABLE_KIND,
   isCampaignTableKindEligible,
   LUDO_MATCH_TABLE_KIND,
   SVARA_MATCH_TABLE_KIND,
@@ -392,27 +393,43 @@ export async function createCampaignArchiveStore(
     return selectPendingSvaraWinCandidatesStatement
   }
 
-  // Етап 9Б: „Домино“ се отчита от ТРАЙНОТО събитие „мачът е приключил“ (outbox на Домино — повтаря се до успех, вкл. след рестарт), не от периодичната повторна обработка. Затова готовността за
-  // архивиране е „няма недоставено такова събитие в периода“ (отчитането е още в ход): само ограничено четене по частичния индекс на недоставените, без сканиране на мачовете. Липсва таблица → 0.
+  // „Домино“ (Етап 9Б): само приключили мачове (match_status='finished') с платен вход, по действителния момент на приключване (finished_at_ms, Unix ms — покрива го частичният индекс
+  // idx_domino_match_snapshots_finished_at). Разгъва се по участник (ВСИЧКИ първоначални участници); тежкият snapshot_json не се чете. Видът маса — винаги частна. Решението „победа“ е на isDominoCampaignWin
+  // (победител, управляван от бот, остава участник с didWin=false). Параметри: начало, край (включително, ms), флагове. Липсва таблица/индекс → null (нищо не блокира). Анулираните мачове не са тук.
   let selectPendingDominoWinStatement: ReturnType<SqliteDatabase['prepare']> | null | undefined
-  function countPendingDominoWin(startMs: number, endMs: number): number {
-    if (selectPendingDominoWinStatement === undefined) {
+  function pendingDominoWinCandidatesStatement(): ReturnType<SqliteDatabase['prepare']> | null {
+    if (selectPendingDominoWinStatement !== undefined) return selectPendingDominoWinStatement
+    const build = (indexHint: string): ReturnType<SqliteDatabase['prepare']> => database.prepare(`
+      SELECT s.match_id AS match_id, p.profile_id AS profile_id, r.winner_profile_id AS winner_profile_id,
+             r.winner_controlled_by_bot AS winner_controlled_by_bot, t.entry_fee AS entry_fee, s.finished_at_ms AS finished_at_ms
+      FROM domino_match_snapshots s${indexHint}
+      CROSS JOIN domino_match_results r ON r.match_id = s.match_id
+      CROSS JOIN domino_match_tables t ON t.match_id = s.match_id
+      CROSS JOIN domino_match_players p ON p.match_id = s.match_id
+      WHERE s.match_status = 'finished' AND s.finished_at_ms IS NOT NULL
+        AND s.finished_at_ms >= ? AND s.finished_at_ms <= ?
+        AND t.entry_fee > 0
+        AND (p.profile_id = r.winner_profile_id OR ?)
+        AND ?
+        AND EXISTS (
+          SELECT 1 FROM profiles pr
+          WHERE pr.profile_id = p.profile_id AND pr.profile_kind = 'human' AND pr.is_temporary = 0
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM campaign_unit_ledger cul
+          WHERE cul.source_type = 'domino_win' AND cul.source_id = s.match_id AND cul.profile_id = p.profile_id
+        );
+    `)
+    try {
+      selectPendingDominoWinStatement = build(' INDEXED BY idx_domino_match_snapshots_finished_at')
+    } catch {
       try {
-        selectPendingDominoWinStatement = database.prepare(`
-          SELECT COUNT(*) AS c FROM domino_outbox
-          WHERE event_type = 'match-finished' AND delivered_at_ms IS NULL
-            AND CAST(json_extract(payload_json, '$.finishedAt') AS INTEGER) >= ? AND CAST(json_extract(payload_json, '$.finishedAt') AS INTEGER) <= ?;
-        `)
+        selectPendingDominoWinStatement = build('') // стара изолирана база без индекса за приключване
       } catch {
-        selectPendingDominoWinStatement = null
+        selectPendingDominoWinStatement = null // няма таблици на Домино
       }
     }
-    if (selectPendingDominoWinStatement === null || !Number.isFinite(startMs) || !Number.isFinite(endMs)) return 0
-    try {
-      return (selectPendingDominoWinStatement.get(startMs, endMs) as { c: number }).c
-    } catch {
-      return 0
-    }
+    return selectPendingDominoWinStatement
   }
 
   // packageKeyColumn — същата колона, която campaignPurchaseHooks.ts
@@ -511,12 +528,28 @@ export async function createCampaignArchiveStore(
       }
     }
 
+    let pendingDominoWin = 0
+    const dominoStatement = pendingDominoWinCandidatesStatement()
+    if (dominoStatement !== null && Number.isFinite(startMs) && Number.isFinite(endMs)) {
+      for (const row of dominoStatement.all(startMs, endMs, losersFlag, privateFlag) as Array<{
+        match_id: string; profile_id: string; winner_profile_id: string; winner_controlled_by_bot: number; entry_fee: number; finished_at_ms: number
+      }>) {
+        if (isDue({
+          gameKind: 'domino',
+          eventAt: new Date(Number(row.finished_at_ms)),
+          stakeAmount: Number(row.entry_fee),
+          didWin: isDominoCampaignWin(row.profile_id, row.winner_profile_id, row.winner_controlled_by_bot === 1),
+          tableKind: DOMINO_MATCH_TABLE_KIND,
+        })) pendingDominoWin += 1
+      }
+    }
+
     return {
       pendingBelotWin,
       pendingBelotLegacy,
       pendingLudoWin,
       pendingSvaraWin,
-      pendingDominoWin: countPendingDominoWin(startMs, endMs),
+      pendingDominoWin,
       pendingPurchaseCoin: one(countPendingCoinStatement),
       pendingPurchaseBundle: one(countPendingBundleStatement),
       pendingPurchaseVip: one(countPendingVipStatement),

@@ -348,6 +348,10 @@ check('[6] изолация: двигателят, протоколът, runtime
     'server/src/games/domino/integration/dominoLobby.ts', 'server/src/games/domino/integration/dominoMatchModule.ts', 'server/src/games/domino/integration/dominoMatchOrchestrator.ts', 'server/src/games/domino/integration/index.ts',
     'server/src/games/domino/protocol/dominoLobbyProtocol.ts', 'server/src/games/domino/store/dominoMatchStore.ts', 'server/src/games/domino/store/dominoStoreSchema.ts', 'server/src/games/domino/store/dominoStoreTypes.ts',
     'server/src/games/domino/tables/dominoAccess.ts', 'server/src/games/domino/tables/dominoEntryCatalog.ts', 'server/src/games/domino/tables/dominoPaidMatchGate.ts', 'server/src/games/domino/tables/dominoWaitingRoomsStore.ts',
+    // Новите файлове на 9А (админ настройките и прегледът) — липсваха в списъка (заварен провал на проверката след 9А).
+    'server/src/games/domino/integration/dominoAdminControl.ts', 'server/src/games/domino/integration/dominoAdminOverview.ts',
+    // Етап 9Б (общите системи): новият чист обработчик на приключил мач и неговият порт за входа в модула на мачовете (вече в списъка по-горе).
+    'server/src/games/domino/integration/dominoCompletion.ts',
   ])
   if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V and the listed Stage 9A files changed)')
   const boardDir = join(root, 'src', 'app', 'games', 'domino', 'board')

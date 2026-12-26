@@ -917,7 +917,7 @@ await check('[12] изолация и документация: единстве
   ok(glueLines <= 205, `index.ts keeps only registrations and glue (${glueLines} lines mention Domino)`)
   ok(!/paidMatchesAvailable/.test(indexSource), 'the production wiring does not open the paid-match gate')
   // Миграции, скрипт и документация.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql', '20261226_002_add_domino_profile_stats_counters.sql', '20261226_003_campaigns_domino.sql', '20261226_004_campaigns_domino_reconciliation_cursor.sql'], 'only the prepared Domino migrations exist (9A store; 9B statistics counters and campaigns) (proven in check:domino-cancel-notice-stage9a [9])')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-lobby-stage5v'], 'tsx scripts/checkTableLobbyStage5V.ts')
   eq(packageJson.scripts['check:domino-lobby-real-stage5v'], 'tsx scripts/checkTableLobbyRealStage5V.ts')

@@ -279,6 +279,8 @@ const DEPENDENT_MIGRATION_FILENAMES = [
   '20261207_001_campaign_unit_ledger_profile_source_index.sql',
   // Етап 9Б: „Домино“ в кампаниите — пренаписва campaign_earn_rules/campaign_unit_ledger и добавя колони към campaigns/campaign_archive_summary — същата hard dependency.
   '20261226_003_campaigns_domino.sql',
+  // Етап 9Б (допълнение): курсорът 'domino_win' на повторната обработка пренаписва campaign_credit_reconciliation_state — същата hard dependency.
+  '20261226_004_campaigns_domino_reconciliation_cursor.sql',
 ]
 {
   const beforeFileNames = realMigrationFileNames.filter(
