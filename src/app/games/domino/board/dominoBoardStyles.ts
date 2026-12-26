@@ -13,7 +13,10 @@ const GOLD = '#f4c95b'
 const GREEN = '#3dff6b'
 
 const css = `
-.dmx { position:fixed; inset:0; z-index:1500; display:flex; flex-direction:column; overflow:hidden; color:#fff; font-family:inherit; background:#0a1668 center/cover no-repeat; -webkit-tap-highlight-color:transparent; touch-action:manipulation; user-select:none; -webkit-user-select:none; overscroll-behavior:contain; box-sizing:border-box; }
+/* Safe areas (изрез, островче, лента за жестове): вътрешни полета на корена — фонът остава на цял екран, съдържанието е в безопасната зона. Стойностите са 0, когато страницата не е с viewport-fit=cover; --dm-test-* е куката за проверките. */
+.dmx { --dm-sat:var(--dm-test-sat,env(safe-area-inset-top,0px)); --dm-sab:var(--dm-test-sab,env(safe-area-inset-bottom,0px)); --dm-sal:var(--dm-test-sal,env(safe-area-inset-left,0px)); --dm-sar:var(--dm-test-sar,env(safe-area-inset-right,0px)); position:fixed; inset:0; z-index:1500; display:flex; flex-direction:column; overflow:hidden; padding:var(--dm-sat) var(--dm-sar) var(--dm-sab) var(--dm-sal); color:#fff; font-family:inherit; background:#0a1668 center/cover no-repeat; -webkit-tap-highlight-color:transparent; touch-action:none; user-select:none; -webkit-user-select:none; overscroll-behavior:none; box-sizing:border-box; }
+/* Докато полето е отворено, страницата зад него не се скролира (нито дърпане за опресняване, нито свиване на адресната лента). */
+html.dmx-open, html.dmx-open body { overflow:hidden; overscroll-behavior:none; }
 .dmx *, .dmx *::before, .dmx *::after { box-sizing:border-box; }
 .dmx[data-dm-bg="mobile"] { background-image:url(${BG_MOBILE}); }
 .dmx[data-dm-bg="desktop"] { background-image:url(${BG_DESKTOP}); }
@@ -22,6 +25,7 @@ const css = `
 /* ── Горна лента ── */
 .dmx-head { position:relative; flex:0 0 auto; height:${pd(160)}; }
 .dmx-round { position:absolute; top:${p(20)}; width:${p(92)}; height:${p(92)}; border-radius:50%; border:${p(4)} solid rgba(137,170,255,.85); background:radial-gradient(circle at 35% 28%,#4a6cf0 0%,#2037b4 62%,#16248a 100%); box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.35); display:flex; align-items:center; justify-content:center; padding:0; }
+.dmx-round::before { content:''; position:absolute; inset:-7px; border-radius:50%; }
 .dmx-round svg { width:${p(46)}; height:${p(46)}; }
 .dmx-back { left:${p(28)}; }
 .dmx-menu { right:${p(28)}; }
@@ -103,7 +107,7 @@ const css = `
 .dmx-me-row .dmx-name { max-width:${p(300)}; }
 
 /* ── Масата с веригата ── */
-.dmx-chain { position:absolute; top:0; bottom:max(${p(80)},28px); left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
+.dmx-chain { position:absolute; top:0; bottom:calc(max(${p(80)},28px) + var(--dm-chain-extra,0px)); left:var(--dm-side-l,${p(30)}); right:var(--dm-side-r,${p(30)}); }
 .dmx-chain .dt { position:absolute; }
 .dmx-note { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); padding:${p(10)} ${p(28)}; border-radius:999px; background:rgba(8,16,78,.72); border:${p(3)} solid rgba(137,170,255,.35); font-size:${p(34)}; font-weight:700; color:#d6e3ff; white-space:nowrap; pointer-events:none; }
 .dmx-end { position:absolute; z-index:6; display:flex; align-items:center; justify-content:center; border-radius:50%; border:3px solid ${GREEN}; background:rgba(61,255,107,.2); box-shadow:0 0 18px ${GREEN}, inset 0 0 12px rgba(61,255,107,.55); color:#fff; font-weight:900; padding:0; animation:dmx-pulse 1s ease-in-out infinite; }
@@ -121,6 +125,7 @@ const css = `
 .dt-v .dt-line { top:50%; left:12%; right:12%; height:max(2px,calc(var(--u)*.05)); transform:translateY(-50%); }
 .dp { position:absolute; width:calc(var(--u)*.215); height:calc(var(--u)*.215); margin:calc(var(--u)*-.1075) 0 0 calc(var(--u)*-.1075); border-radius:50%; background:radial-gradient(circle at 34% 28%,#777 0%,#1a1a1a 38%,#000 100%); box-shadow:inset 0 calc(var(--u)*-.025) calc(var(--u)*.03) rgba(255,255,255,.18), 0 calc(var(--u)*.012) 0 rgba(255,255,255,.7); }
 .dt--playable { box-shadow:0 0 0 calc(var(--u)*.055) ${GREEN}, 0 0 calc(var(--u)*.34) calc(var(--u)*.08) rgba(61,255,107,.85), 0 calc(var(--u)*.09) 0 #b9c0d6, 0 calc(var(--u)*.16) calc(var(--u)*.22) rgba(5,10,60,.55); cursor:pointer; }
+.dt { transition:transform .12s ease-out; }
 .dt--selected { transform:translateY(calc(var(--u)*-.28)); box-shadow:0 0 0 calc(var(--u)*.07) #fff, 0 0 calc(var(--u)*.42) calc(var(--u)*.12) rgba(61,255,107,.95), 0 calc(var(--u)*.16) calc(var(--u)*.22) rgba(5,10,60,.55); }
 .dt--idle { filter:brightness(.95); }
 .dt--new { animation:dt-in .35s ease-out; }
@@ -135,17 +140,17 @@ button.dtb { cursor:pointer; }
 button.dtb:hover { filter:brightness(1.15); }
 
 /* ── Ръка ── */
-.dmx-hand { display:flex; flex-wrap:wrap; justify-content:center; align-items:flex-end; gap:calc(var(--hu,50px)*.16) calc(var(--hu,50px)*.18); min-height:calc(var(--hu,50px)*2.35); }
+.dmx-hand { display:flex; flex-wrap:wrap; justify-content:center; align-items:flex-end; gap:calc(var(--hu,50px)*.16) calc(var(--hu,50px)*.18); min-height:calc(var(--hu,50px)*2.35); margin:0 auto; max-width:calc(var(--hu,50px)*(1.18*var(--cols,99) - .18) + 1px); }
 .dmx-hand .dt { --u:var(--hu,50px); width:var(--hu,50px); height:calc(var(--hu,50px)*2); }
 .dmx-hand-rail { position:absolute; left:${p(36)}; right:${p(36)}; bottom:${p(28)}; height:${p(10)}; border-radius:99px; background:linear-gradient(90deg,rgba(60,90,230,.2),rgba(110,140,255,.9),rgba(60,90,230,.2)); box-shadow:0 0 ${p(16)} rgba(100,140,255,.6); pointer-events:none; }
 
 /* ── Диалози ── */
-.dmx-modal { position:absolute; inset:0; z-index:40; display:flex; align-items:center; justify-content:center; padding:${p(40)}; background:rgba(4,9,50,.62); }
-.dmx-card { width:min(100%,calc(var(--k)*760px)); max-height:100%; overflow:auto; border-radius:${p(34)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,rgba(26,46,150,.97) 0%,rgba(10,20,96,.97) 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); padding:${p(36)} ${p(40)}; text-align:center; }
+.dmx-modal { position:absolute; inset:0; z-index:40; display:flex; align-items:center; justify-content:center; padding:calc(${p(40)} + var(--dm-sat)) calc(${p(40)} + var(--dm-sar)) calc(${p(40)} + var(--dm-sab)) calc(${p(40)} + var(--dm-sal)); background:rgba(4,9,50,.62); }
+.dmx-card { width:min(100%,calc(var(--k)*760px)); max-height:100%; overflow:auto; overscroll-behavior:contain; touch-action:pan-y; border-radius:${p(34)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,rgba(26,46,150,.97) 0%,rgba(10,20,96,.97) 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); padding:${p(36)} ${p(40)}; text-align:center; }
 .dmx-card h2 { margin:0 0 ${p(14)}; font-size:${p(56)}; font-weight:800; line-height:1.15; }
 .dmx-card p { margin:0 0 ${p(20)}; font-size:${p(36)}; line-height:1.4; color:#dbe6ff; }
 .dmx-actions { display:flex; gap:${p(20)}; justify-content:center; flex-wrap:wrap; margin-top:${p(22)}; }
-.dmx-btn { min-width:${p(250)}; height:${p(92)}; padding:0 ${p(36)}; border-radius:${p(22)}; border:${p(4)} solid rgba(137,170,255,.7); background:linear-gradient(180deg,#314fc8,#1a2c92); font-size:${p(38)}; font-weight:800; box-shadow:0 ${p(6)} ${p(12)} rgba(0,0,40,.5); }
+.dmx-btn { min-width:${p(250)}; height:max(${p(92)},44px); padding:0 ${p(36)}; border-radius:${p(22)}; border:${p(4)} solid rgba(137,170,255,.7); background:linear-gradient(180deg,#314fc8,#1a2c92); font-size:${p(38)}; font-weight:800; box-shadow:0 ${p(6)} ${p(12)} rgba(0,0,40,.5); }
 .dmx-btn--gold { border-color:${GOLD}; background:linear-gradient(180deg,#f6d27a,#c98f13); color:#1a1200; }
 .dmx-btn--danger { border-color:#ff8f8f; background:linear-gradient(180deg,#d6453d,#8e1f1a); }
 .dmx-btn[disabled] { opacity:.55; cursor:default; }
@@ -156,16 +161,16 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-table tr.is-win td { color:${GOLD}; }
 .dmx-draw-grid { display:flex; flex-wrap:wrap; justify-content:center; gap:${p(18)}; margin:${p(22)} 0 ${p(10)}; }
 .dmx-draw-grid .dtb { width:${p(100)}; height:${p(156)}; }
-.dmx-toast { position:absolute; left:50%; bottom:${p(380)}; transform:translateX(-50%); z-index:50; max-width:86%; padding:${p(16)} ${p(34)}; border-radius:${p(22)}; background:rgba(8,16,82,.96); border:${p(4)} solid #7fa0ff; box-shadow:0 ${p(8)} ${p(20)} rgba(0,0,40,.6); font-size:${p(34)}; font-weight:700; text-align:center; pointer-events:none; }
+.dmx-toast { position:absolute; left:50%; bottom:calc(${p(380)} + var(--dm-sab)); transform:translateX(-50%); z-index:50; max-width:86%; padding:${p(16)} ${p(34)}; border-radius:${p(22)}; background:rgba(8,16,82,.96); border:${p(4)} solid #7fa0ff; box-shadow:0 ${p(8)} ${p(20)} rgba(0,0,40,.6); font-size:${p(34)}; font-weight:700; text-align:center; pointer-events:none; }
 .dmx-toast--error { border-color:#ff8f8f; }
-.dmx-menu-sheet { position:absolute; right:${p(24)}; top:${p(124)}; z-index:45; min-width:${p(420)}; border-radius:${p(24)}; border:${p(4)} solid #7fa0ff; background:rgba(10,20,96,.98); box-shadow:0 ${p(12)} ${p(30)} rgba(0,0,40,.7); padding:${p(12)}; }
+.dmx-menu-sheet { position:absolute; right:calc(${p(24)} + var(--dm-sar)); top:calc(${p(124)} + var(--dm-sat)); z-index:45; min-width:${p(420)}; border-radius:${p(24)}; border:${p(4)} solid #7fa0ff; background:rgba(10,20,96,.98); box-shadow:0 ${p(12)} ${p(30)} rgba(0,0,40,.7); padding:${p(12)}; }
 .dmx-menu-sheet button { display:block; width:100%; text-align:left; padding:${p(22)} ${p(28)}; border:0; background:transparent; font-size:${p(38)}; font-weight:700; border-radius:${p(16)}; }
 .dmx-menu-sheet button:hover { background:rgba(120,150,255,.2); }
 
 /* ── Общуване (Етап 7В): бутоните от макета (чат, емотикони) + гласовият бутон на общата гласова услуга; чатът и емотиконите са върху постоянен слой, който не се прерисува със състоянието ── */
 .dmx-layer { position:absolute; inset:0; z-index:30; pointer-events:none; }
 .dmx-layer[data-dm-layer-hidden="1"] { display:none; }
-.dmx-ctl-col { position:absolute; right:${p(28)}; bottom:var(--dm-ctl-bottom,${p(300)}); display:flex; flex-direction:column; align-items:center; gap:${p(16)}; pointer-events:auto; }
+.dmx-ctl-col { position:absolute; right:calc(${p(28)} + var(--dm-sar)); bottom:var(--dm-ctl-bottom,${p(300)}); display:flex; flex-direction:column; align-items:center; gap:${p(16)}; pointer-events:auto; }
 .dmx-ctl { position:relative; flex:0 0 auto; width:max(${p(92)},42px); height:max(${p(92)},42px); border-radius:50%; border:${p(4)} solid rgba(137,170,255,.85); background:radial-gradient(circle at 35% 28%,#4a6cf0 0%,#2037b4 62%,#16248a 100%); box-shadow:0 ${p(6)} ${p(14)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.35); display:flex; align-items:center; justify-content:center; padding:0; color:#fff; }
 .dmx-ctl svg { width:${p(48)}; height:${p(48)}; min-width:22px; min-height:22px; }
 .dmx-ctl--busy { opacity:.55; }
@@ -175,19 +180,20 @@ button.dtb:hover { filter:brightness(1.15); }
 /* Гласовият бутон (общата гласова услуга) стои до бутоните „Чат“ и „Емотикони“: в портрет — вляво от „Емотикони“ (в свободното място до таймера), в хоризонтален изглед — първи в реда; празен (мач без глас) — скрит. */
 .dmx-voice-slot { position:absolute; right:calc(100% + ${p(16)}); bottom:0; }
 .dmx-voice-slot:empty { display:none; }
-.dmx[data-dm-layout="landscape"] .dmx-voice-slot { position:relative; right:auto; bottom:auto; }
+.dmx[data-dm-layout="landscape"] .dmx-voice-slot, .dmx[data-dm-ctl-stack="1"] .dmx-voice-slot { position:relative; right:auto; bottom:auto; }
+.dmx[data-dm-ctl-stack="1"] .dmx-voice-slot { order:-1; }
 .dmx-voice-slot .pvg.pvg--anchored { position:relative; width:100%; height:100%; margin:0; border:0; background:transparent; box-shadow:none; border-radius:50%; }
 .dmx-voice-slot .pvg.pvg--anchored svg { width:52%; height:52%; }
 .dmx-av { position:relative; display:flex; flex:0 0 auto; }
-.dmx-sheet-backdrop { position:absolute; inset:0; display:flex; align-items:flex-start; justify-content:center; padding:max(${p(180)},56px) ${p(20)} ${p(20)}; background:rgba(4,9,50,.45); pointer-events:auto; }
+.dmx-sheet-backdrop { position:absolute; left:0; right:0; top:var(--dm-vv-top,0px); height:var(--dm-vv-h,100%); display:flex; align-items:flex-start; justify-content:center; padding:calc(max(${p(180)},56px) + var(--dm-sat)) calc(${p(20)} + var(--dm-sar)) calc(${p(20)} + var(--dm-sab)) calc(${p(20)} + var(--dm-sal)); background:rgba(4,9,50,.45); pointer-events:auto; }
 .dmx-sheet-backdrop[hidden] { display:none; }
 .dmx-sheet { width:min(100%,430px); max-height:100%; display:flex; flex-direction:column; border-radius:${p(30)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,#1a2e96 0%,#0a1460 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); overflow:hidden; }
 .dmx-sheet-head { display:flex; align-items:center; justify-content:space-between; padding:${p(14)} ${p(28)}; font-size:max(${p(40)},15px); font-weight:800; }
 .dmx-sheet-close { width:max(${p(64)},32px); height:max(${p(64)},32px); border-radius:50%; border:${p(3)} solid rgba(137,170,255,.8); background:rgba(8,16,78,.9); color:#fff; font-size:max(${p(40)},16px); line-height:1; padding:0; display:flex; align-items:center; justify-content:center; }
-.dmx-sheet .tcp--inline { height:min(300px,46vh); border-radius:0; border:0; }
+.dmx-sheet .tcp--inline { height:min(300px,calc(var(--dm-vv-h,100dvh)*.46)); border-radius:0; border:0; }
 .dmx-sheet .tcp-head { display:none; }
 .dmx-sheet .tcp { grid-template-rows:minmax(0,1fr) auto auto; }
-.dmx-emoji-picker { position:absolute; display:grid; gap:4px; padding:10px; border-radius:16px; background:rgba(14,22,96,.97); border:2px solid rgba(137,170,255,.7); box-shadow:0 8px 28px rgba(0,0,40,.6); pointer-events:auto; max-height:min(60vh,340px); overflow-y:auto; z-index:2; }
+.dmx-emoji-picker { position:absolute; display:grid; gap:4px; padding:10px; border-radius:16px; background:rgba(14,22,96,.97); border:2px solid rgba(137,170,255,.7); box-shadow:0 8px 28px rgba(0,0,40,.6); pointer-events:auto; max-height:min(60dvh,340px); overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y; z-index:2; }
 .dmx-emoji-picker[hidden] { display:none; }
 .dmx-emoji-pick { width:46px; height:46px; border:0; border-radius:10px; background:transparent; padding:2px; display:flex; align-items:center; justify-content:center; }
 .dmx-emoji-pick:hover { background:rgba(255,255,255,.16); }
@@ -196,11 +202,14 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-bubble img { width:94%; height:94%; object-fit:contain; }
 @keyframes dmx-emoji-fade { 0% { opacity:0; transform:scale(.7); } 6% { opacity:1; transform:scale(1); } 90% { opacity:1; } 100% { opacity:0; } }
 
+/* Нисък хоризонтален екран (телефон в пейзаж): по-широка карта, за да не се скролира в нея (напр. 14 плочки за теглене) */
+@media (orientation:landscape) and (max-height:520px) { .dmx-card { width:min(100%,560px); } .dmx-card h2 { font-size:max(${p(56)},20px); } .dmx-card p { font-size:max(${p(36)},14px); } .dmx-trophy { font-size:max(${p(120)},40px); } .dmx-draw-grid .dtb { width:max(${p(100)},34px); height:max(${p(156)},52px); } }
+
 /* ── Хоризонтален (десктоп) изглед: същата структура, по-малка височина на редовете ── */
 /* Десктоп: бутоните са в горната лента, вляво от „Меню“ (долу вдясно ръката и страничните панели заемат мястото на широк и на малък екран) */
-.dmx[data-dm-layout="landscape"] .dmx-ctl-col { flex-direction:row; right:calc(var(--k)*136px); bottom:auto; top:${p(20)}; gap:${p(16)}; }
+.dmx[data-dm-layout="landscape"] .dmx-ctl-col { flex-direction:row; right:calc(var(--k)*136px + var(--dm-sar)); bottom:auto; top:calc(${p(20)} + var(--dm-sat)); gap:${p(16)}; }
 .dmx[data-dm-layout="landscape"] .dmx-bottom { padding-bottom:${p(34)}; }
-.dmx[data-dm-layout="landscape"] .dmx-chain { bottom:max(${p(72)},40px); }
+.dmx[data-dm-layout="landscape"] .dmx-chain { bottom:calc(max(${p(72)},40px) + var(--dm-chain-extra,0px)); }
 .dmx[data-dm-layout="landscape"] .dmx-seat--left .dtb, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dtb { margin-bottom:${p(-22)}; }
 .dmx[data-dm-layout="landscape"] .dmx-seat--left .dmx-backs, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dmx-backs { padding-bottom:${p(26)}; margin-top:${p(12)}; }
 .dmx[data-dm-layout="landscape"] .dmx-bottom { display:flex; align-items:flex-end; justify-content:center; gap:${p(60)}; }

@@ -164,6 +164,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   /** Етап 7Г: вече звучали събития (рундове/край) — повторно състояние не ги повтаря. */
   const soundedKeys = new Set<string>()
   let audioPrimed = false
+  /** Измерена реална ширина за плочките на ръката при даден размер на екрана (виж verifyHandFit). */
+  let handAvail: { key: string; value: number } | null = null
   // Общуване (Етап 7В): постоянен слой (не се прерисува със състоянието — въведеният текст, отвореният чат/гласов панел и емотиконите се запазват).
   let layer: HTMLElement | null = null
   let chatOpen = false
@@ -195,9 +197,17 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   }
 
   // ── Рамка и размери ──
+  /** Вътрешните полета на корена (safe areas) в px: съдържанието е само вътре в тях. */
+  function insets(): { t: number; r: number; b: number; l: number } {
+    if (root === null) return { t: 0, r: 0, b: 0, l: 0 }
+    const style = getComputedStyle(root)
+    return { t: parseFloat(style.paddingTop) || 0, r: parseFloat(style.paddingRight) || 0, b: parseFloat(style.paddingBottom) || 0, l: parseFloat(style.paddingLeft) || 0 }
+  }
+
   function metrics(): { width: number; height: number; landscape: boolean; k: number; d: number } {
-    const width = root?.clientWidth || window.innerWidth
-    const height = root?.clientHeight || window.innerHeight
+    const inset = insets()
+    const width = (root?.clientWidth || window.innerWidth) - inset.l - inset.r
+    const height = (root?.clientHeight || window.innerHeight) - inset.t - inset.b
     const landscape = width / Math.max(1, height) > 1.15
     // k — px на пиксел от макета (портрет: макетът е 941 широк; хоризонтално: опорна височина 941, ограничена от ширината).
     const k = landscape ? Math.min(height / 1000, width / 1700) : Math.min(width / 941, height / 1480)
@@ -228,7 +238,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (timer.kind === 'turn' && timer.playerId === playerId) {
       const low = timer.remainingMs <= 5000
       const cls = `dmx-timer${mine ? '' : ' dmx-timer--other'}${low ? ' dmx-timer--low' : ''}`
-      return `<div class="${cls}" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" data-owner="${esc(playerId)}" style="--frac:${timer.fraction.toFixed(4)}">${STOPWATCH_SVG}<span data-dm-clock>${formatDominoClock(timer.remainingMs)}</span></div>`
+      return `<div class="${cls}" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" data-owner="${esc(playerId)}" style="--frac:1">${STOPWATCH_SVG}<span data-dm-clock></span></div>`
     }
     if (timer.kind === 'bot' && timer.playerId === playerId) return `<div class="dmx-timer dmx-timer--other dmx-timer--bot dmx-timer--text" data-dm-timer="bot">Ботът играе</div>`
     return ''
@@ -256,7 +266,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return `<section class="dmx-score" data-dm-scoreboard="1" aria-label="Резултат"><div class="dmx-score-head">${TROPHY_SVG}<span>До ${v.targetScore}</span></div>${rows}</section>`
   }
 
-  function handHtml(v: DominoBoardView, canAct: boolean, movesByTile: Set<number>, hu: number, fresh: Set<number>): string {
+  function handHtml(v: DominoBoardView, canAct: boolean, movesByTile: Set<number>, hu: number, cols: number, fresh: Set<number>): string {
     const own = v.round.own
     if (own === null) return ''
     const tiles = own.hand.map((id) => {
@@ -265,14 +275,29 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const { low, high } = dominoTileValues(id)
       return renderDominoTileHtml({ first: low, second: high, orient: 'v', tag: 'button', classes, attrs: `data-dm-tile="${id}"${playable ? '' : ' aria-disabled="true"'}` })
     }).join('')
-    return `<div class="dmx-hand" data-dm-hand style="--hu:${hu}px">${tiles}</div>`
+    return `<div class="dmx-hand" data-dm-hand style="--hu:${hu}px;--cols:${cols}">${tiles}</div>`
   }
 
-  function handUnit(count: number, width: number, k: number, landscape: boolean): { hu: number; perRow: number } {
+  /**
+   * Размер на плочките в ръката: най-малкият брой редове (1…3), при който плочката е удобна за натискане (≥ 36 px на ширина в портрет, ≥ 32 в пейзаж — или максималната за екрана), в рамките на височинен
+   * бюджет за ръката (за да не изяжда веригата). Редовете са равни (по `--cols`). Ако никой вариант не е удобен (много изтеглени плочки на малък екран) — най-големият възможен.
+   */
+  function handUnit(count: number, width: number, height: number, k: number, landscape: boolean, measuredAvail: number | null): { hu: number; perRow: number } {
     const maxU = (landscape ? 92 : 116) * k
-    const perRow = count <= 10 ? Math.max(1, count) : Math.ceil(count / 2)
-    const avail = Math.max(120, width - (landscape ? 420 * k : 48 * k))
-    return { hu: Math.floor(Math.max(26, Math.min(maxU, avail / (perRow * 1.2)))), perRow }
+    const avail = measuredAvail ?? Math.max(120, width - (landscape ? 420 * k : 48 * k))
+    const budget = height * (landscape ? 0.3 : 0.34)
+    // „Удобна“: най-малко 36 px (32 в пейзаж), а на голям екран — поне 75 % от най-голямата плочка (таблет/десктоп не получава дребни плочки, когато има място за по-големи)
+    const comfortable = Math.min(maxU, Math.max(landscape ? 32 : 36, maxU * 0.75))
+    let best = { hu: 0, perRow: Math.max(1, count) }
+    for (let rows = 1; rows <= 3; rows += 1) {
+      const perRow = Math.max(1, Math.ceil(count / rows))
+      const byWidth = avail / (perRow * 1.2)
+      const byHeight = budget / (2 * rows + 0.16 * (rows - 1))
+      const hu = Math.floor(Math.max(20, Math.min(maxU, byWidth, byHeight)))
+      if (hu >= comfortable) return { hu, perRow }
+      if (hu > best.hu) best = { hu, perRow }
+    }
+    return best
   }
 
   function render(): void {
@@ -285,7 +310,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
     root.dataset.dmBg = m.landscape ? 'desktop' : 'mobile'
-    if (v === null) { setStageHtml(standaloneResult === null ? '' : standaloneResultHtml(standaloneResult)); syncControls(null); wire(); return }
+    if (v === null) { setStageParts(standaloneResult === null ? [] : [{ key: 'overlay', html: standaloneResultHtml(standaloneResult) }]); syncControls(null); wire(); return }
     const { seats } = computeDominoSeats(v, deps.localProfileId)
     const turn = computeDominoTurnInfo(v, deps.localProfileId)
     const selfStatus = computeDominoSelfStatus(v, deps.localProfileId)
@@ -301,7 +326,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const opponents = seats.filter((seat) => seat.slot !== 'bottom')
     const bySlot = (slot: string): DominoSeat | undefined => opponents.find((seat) => seat.slot === slot)
     const ownCount = v.round.own?.hand.length ?? 0
-    const { hu } = handUnit(ownCount, m.width, m.k, m.landscape)
+    const handKey = `${Math.round(m.width)}x${Math.round(m.height)}:${m.landscape ? 'l' : 'p'}`
+    const { hu, perRow } = handUnit(ownCount, m.width, m.height, m.k, m.landscape, handAvail !== null && handAvail.key === handKey ? handAvail.value : null)
     const fresh = new Set<number>()
     if (previousView !== null && previousView.matchId === v.matchId && previousView.roundNo === v.roundNo && v.round.own !== null) {
       const before = new Set(previousView.round.own?.hand ?? [])
@@ -316,38 +342,85 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const sideL = bySlot('left') ? `${(150 + 40) * m.k}px` : `${30 * m.k}px`
     const sideR = bySlot('right') ? `${(150 + 40) * m.k}px` : `${30 * m.k}px`
 
-    setStageHtml(`
-      <header class="dmx-head">
+    setStageParts([
+      { key: 'head', html: `<header class="dmx-head">
         <button type="button" class="dmx-round dmx-back" data-dm-back aria-label="Назад">${BACK_SVG}</button>
         <div class="dmx-brand"><div class="dmx-brand-row"><span class="dmx-brand-crown">${CROWN_SVG}</span><img class="dmx-logo" src="/assets/lobby-mobile/logo-pika-text.webp" alt="Pika.bg"></div><div class="dmx-title" data-dm-title><span class="dmx-title-laurel">${LAUREL_SVG}</span>${TITLE_TILE_HTML}<span>Домино</span><span class="dmx-title-laurel dmx-title-laurel--r">${LAUREL_SVG}</span></div></div>
         <button type="button" class="dmx-round dmx-menu" data-dm-menu aria-label="Меню">${MENU_SVG}</button>
-      </header>
-      <div class="dmx-top" style="--rows:${v.players.length}">${scoreboardHtml(v)}${topSeat ? seatHtml(topSeat, timer) : ''}</div>
-      <div class="dmx-mid" data-dm-mid>
-        ${bySlot('left') ? seatHtml(bySlot('left')!, timer) : ''}${bySlot('right') ? seatHtml(bySlot('right')!, timer) : ''}
-        <div class="dmx-chain" data-dm-chain style="--dm-side-l:${sideL};--dm-side-r:${sideR}"></div>
-      </div>
-      <div class="dmx-bottom" data-dm-bottom>${meRow}${handHtml(v, canAct, moveTiles, hu, fresh)}<div class="dmx-hand-rail"></div></div>
-      ${overlaysHtml(v, turn, selfStatus, timer)}
-      ${toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : ''}`)
+      </header>` },
+      { key: 'top', html: `<div class="dmx-top" style="--rows:${v.players.length}">${scoreboardHtml(v)}${topSeat ? seatHtml(topSeat, timer) : ''}</div>` },
+      { key: 'mid', html: `<div class="dmx-mid" data-dm-mid>${bySlot('left') ? seatHtml(bySlot('left')!, timer) : ''}${bySlot('right') ? seatHtml(bySlot('right')!, timer) : ''}<div class="dmx-chain" data-dm-chain style="--dm-side-l:${sideL};--dm-side-r:${sideR}"></div></div>` },
+      { key: 'bottom', html: `<div class="dmx-bottom" data-dm-bottom>${meRow}${handHtml(v, canAct, moveTiles, hu, perRow, fresh)}<div class="dmx-hand-rail"></div></div>` },
+      { key: 'overlay', html: overlaysHtml(v, turn, selfStatus, timer).trim() },
+      { key: 'toast', html: toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : '' },
+    ])
     // Мащабът на плочките в ръката е в px; веригата се подрежда след като мястото е измерено.
-    renderChain(v, turn.isMyTurn && !replaced && v.phase === 'round-active', turn.moves)
+    const chainArea = root.querySelector<HTMLElement>('[data-dm-chain]')
+    if (chainArea !== null && chainArea.style.getPropertyValue('--dm-chain-extra') !== '') chainArea.style.removeProperty('--dm-chain-extra')
+    const chainArgs = chainArgsOf(v)
+    renderChain(...chainArgs)
     syncControls(m)
+    keepChainClearOfControls(chainArgs)
     fitSideSeats(m.k)
+    fitTopSeat(m.k)
     positionBubbles()
     wire()
     updateTimers()
     previousView = v
+    if (m.landscape) verifyHandFit(handKey, hu, perRow)
+  }
+
+  /**
+   * Мястото за ръката в хоризонтален изглед зависи от реда с аватара и таймера (не е точно изчислимо предварително). Ако плочките не се побират на изчисленото число в ред (прескачат), реалната
+   * ширина се измерва и ръката се оразмерява наново — веднъж за даден размер на екрана.
+   */
+  function verifyHandFit(key: string, hu: number, cols: number): void {
+    if (root === null) return
+    const hand = root.querySelector<HTMLElement>('[data-dm-hand]')
+    if (hand === null) return
+    const need = hu * (1.18 * cols - 0.18)
+    const have = hand.clientWidth
+    if (have <= 0 || have + 1 >= need) return
+    if (handAvail !== null && handAvail.key === key) return
+    handAvail = { key, value: have }
+    schedule()
   }
 
   // ── Общуване: чат, емотикони, глас (Етап 7В) ──
   /** Съдържанието на екрана се подменя БЕЗ да се докосва постоянният слой (иначе въведеният текст, фокусът и отвореният панел се губят при всяко ново състояние). */
-  function setStageHtml(html: string): void {
+  /** Последната маркировка на всяка секция на екрана (по ключ): секция с непроменена маркировка не се пресъздава (без пребоядисване; възлите и слушателите остават). */
+  const partHtml = new Map<string, string>()
+
+  function setStageParts(parts: ReadonlyArray<{ key: string; html: string }>): void {
     if (root === null) return
+    const existing = new Map<string, HTMLElement>()
+    for (const child of Array.from(root.children) as HTMLElement[]) {
+      if (child === layer) continue
+      const key = child.dataset.dmPart
+      if (key === undefined || existing.has(key) || !parts.some((part) => part.key === key && part.html !== '')) child.remove()
+      else existing.set(key, child)
+    }
     const template = document.createElement('template')
-    template.innerHTML = html
-    for (const child of Array.from(root.children)) if (child !== layer) child.remove()
-    root.insertBefore(template.content, layer)
+    const wanted: HTMLElement[] = []
+    for (const part of parts) {
+      if (part.html === '') { partHtml.delete(part.key); continue }
+      let node = existing.get(part.key)
+      if (node === undefined || partHtml.get(part.key) !== part.html) {
+        template.innerHTML = part.html
+        const fresh = template.content.firstElementChild as HTMLElement
+        fresh.dataset.dmPart = part.key
+        node?.replaceWith(fresh)
+        node = fresh
+        partHtml.set(part.key, part.html)
+      }
+      wanted.push(node)
+    }
+    let index = 0
+    for (const node of wanted) {
+      const at = root.children[index] as HTMLElement | undefined
+      if (at !== node) root.insertBefore(node, at ?? layer)
+      index += 1
+    }
   }
 
   function buildLayer(): HTMLElement {
@@ -358,6 +431,22 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const emojiButton = deps.sendEmojiReaction === undefined ? '' : `<button type="button" class="dmx-ctl" data-dm-emoji-button aria-label="Емотикони" aria-expanded="false">${SMILE_SVG}</button>`
     // Мястото на гласовия бутон — до „Чат“ и „Емотикони“ (общият voiceMobileUi го вгражда само при маса с глас; празно → скрито).
     element.innerHTML = `<div class="dmx-ctl-col" data-dm-controls><span class="dmx-ctl dmx-voice-slot" data-dm-voice-slot data-voice-game-anchor="1"></span>${chatButton}${emojiButton}</div><div class="dmx-sheet-backdrop" data-dm-chat-sheet hidden><div class="dmx-sheet" role="dialog" aria-label="Чат на масата"><div class="dmx-sheet-head"><span>Чат на масата</span><button type="button" class="dmx-sheet-close" data-dm-chat-close aria-label="Затвори чата">×</button></div><div data-dm-chat-host></div></div></div><div class="dmx-emoji-picker" data-dm-emoji-picker hidden></div><div data-dm-bubbles></div>`
+    const voiceSlot = element.querySelector('[data-dm-voice-slot]')
+    if (voiceSlot !== null && typeof MutationObserver !== 'undefined') {
+      voiceSlotObserver = new MutationObserver(() => {
+        if (root === null || closed || view === null) return
+        const m = metrics()
+        if (!m.landscape) fitControlsBesideMe(m.k)
+        fitSideSeats(m.k)
+        const area = root.querySelector<HTMLElement>('[data-dm-chain]')
+        if (area === null) return
+        area.style.removeProperty('--dm-chain-extra')
+        const args = chainArgsOf(view)
+        renderChain(...args)
+        keepChainClearOfControls(args)
+      })
+      voiceSlotObserver.observe(voiceSlot, { childList: true })
+    }
     element.querySelector('[data-dm-chat-button]')?.addEventListener('click', () => { if (chatOpen) closeChat(); else openChat() })
     element.querySelector('[data-dm-emoji-button]')?.addEventListener('click', () => { if (emojiOpen) closeEmoji(); else openEmoji() })
     element.querySelector('[data-dm-chat-close]')?.addEventListener('click', () => closeChat())
@@ -385,9 +474,34 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     emojiButton?.classList.toggle('dmx-ctl--busy', emojiBusyUntil > Date.now())
   }
 
+  let viewportListener: (() => void) | null = null
+  let voiceSlotObserver: MutationObserver | null = null
+  /** Видимата част на екрана (visualViewport): при отворена екранна клавиатура чат прозорецът се побира над нея и полето за писане остава видимо. */
+  function syncViewportVars(): void {
+    const vv = window.visualViewport
+    if (layer === null || vv === null || vv === undefined) return
+    layer.style.setProperty('--dm-vv-top', `${Math.max(0, Math.round(vv.offsetTop))}px`)
+    layer.style.setProperty('--dm-vv-h', `${Math.round(vv.height)}px`)
+  }
+  function trackViewport(on: boolean): void {
+    const vv = window.visualViewport
+    if (vv === null || vv === undefined) return
+    if (on) {
+      if (viewportListener === null) { viewportListener = syncViewportVars; vv.addEventListener('resize', viewportListener); vv.addEventListener('scroll', viewportListener) }
+      syncViewportVars()
+    } else if (viewportListener !== null) {
+      vv.removeEventListener('resize', viewportListener)
+      vv.removeEventListener('scroll', viewportListener)
+      viewportListener = null
+      layer?.style.removeProperty('--dm-vv-top')
+      layer?.style.removeProperty('--dm-vv-h')
+    }
+  }
+
   function openChat(): void {
     if (layer === null || deps.chat === undefined || chatTargetId === null) return
     closeEmoji()
+    trackViewport(true)
     chatOpen = true
     unreadChat = 0
     const sheet = layer.querySelector<HTMLElement>('[data-dm-chat-sheet]')
@@ -398,6 +512,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   }
   function closeChat(): void {
     chatOpen = false
+    trackViewport(false)
     layer?.querySelector<HTMLElement>('[data-dm-chat-sheet]')?.setAttribute('hidden', '')
     updateControlState()
   }
@@ -512,11 +627,86 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (!visible) { if (chatOpen) closeChat(); if (emojiOpen) closeEmoji(); return }
     if (m !== null && !m.landscape) {
       const me = root.querySelector<HTMLElement>('[data-dm-me]')
-      if (me !== null) layer.style.setProperty('--dm-ctl-bottom', `${Math.max(0, Math.round(root.getBoundingClientRect().bottom - me.getBoundingClientRect().bottom))}px`)
+      if (me !== null) {
+        const bottom = `${Math.max(0, Math.round(root.getBoundingClientRect().bottom - me.getBoundingClientRect().bottom))}px`
+        if (layer.style.getPropertyValue('--dm-ctl-bottom') !== bottom) layer.style.setProperty('--dm-ctl-bottom', bottom)
+      }
+      fitControlsBesideMe(m.k)
     } else {
       layer.style.removeProperty('--dm-ctl-bottom')
+      root.removeAttribute('data-dm-ctl-stack')
     }
     updateControlState()
+  }
+
+  /**
+   * Портрет: бутоните са вдясно над собствения ред; гласовият стои вляво от „Емотикони“ — на тесен екран там е таймерът. Ако съдържанието на реда (аватар, име, точки, таймер) стига до гласовия бутон,
+   * той се подрежда над „Чат“ (колона от три) и до таймера остава само колоната от две.
+   */
+  function fitControlsBesideMe(k: number): void {
+    if (root === null) return
+    root.removeAttribute('data-dm-ctl-stack')
+    const slot = root.querySelector<HTMLElement>('[data-dm-voice-slot]')
+    const me = root.querySelector<HTMLElement>('[data-dm-me]')
+    if (slot === null || me === null) return
+    const voice = slot.getBoundingClientRect()
+    if (voice.width < 1) return
+    const row = me.getBoundingClientRect()
+    if (!(voice.top < row.bottom && voice.bottom > row.top)) return
+    const id = me.querySelector<HTMLElement>('.dmx-me-id')?.getBoundingClientRect()
+    const timer = me.querySelector<HTMLElement>('[data-dm-timer]')?.getBoundingClientRect()
+    const reach = Math.max(id?.right ?? 0, timer?.right ?? 0)
+    if (reach + Math.max(6, 8 * k) > voice.left) root.setAttribute('data-dm-ctl-stack', '1')
+  }
+
+  function chainArgsOf(v: DominoBoardView): readonly [DominoBoardView, boolean, readonly DominoBoardMove[]] {
+    const turn = computeDominoTurnInfo(v, deps.localProfileId)
+    const replaced = computeDominoSelfStatus(v, deps.localProfileId)?.replaced === true
+    return [v, turn.isMyTurn && !replaced && v.phase === 'round-active', turn.moves]
+  }
+
+  /**
+   * Веригата не влиза под колоната с бутони (чат/емотикони/глас): само ако плочка реално пада под нея (нисък екран, много изтеглени плочки), долният ръб на мястото на веригата се вдига точно толкова и
+   * веригата се подрежда наново (по-малък мащаб) — иначе мястото остава непроменено.
+   */
+  function keepChainClearOfControls(args: readonly [DominoBoardView, boolean, readonly DominoBoardMove[]]): void {
+    if (root === null || layer === null || layer.getAttribute('data-dm-layer-hidden') === '1') return
+    const area = root.querySelector<HTMLElement>('[data-dm-chain]')
+    const col = root.querySelector<HTMLElement>('[data-dm-controls]')
+    if (area === null || col === null) return
+    // Колоната и гласовият бутон (вляво от нея, докато не е подреден над „Чат“) — и двете са зони, в които не бива да пада плочка.
+    const boxes = [col, ...Array.from(col.querySelectorAll<HTMLElement>('.dmx-ctl'))].map((element) => element.getBoundingClientRect()).filter((rect) => rect.width >= 1)
+    if (boxes.length === 0) return
+    let need = 0
+    for (const tile of Array.from(area.querySelectorAll<HTMLElement>('[data-dm-chain-tile]'))) {
+      const r = tile.getBoundingClientRect()
+      for (const box of boxes) if (r.right > box.left - 2 && r.left < box.right + 2 && r.bottom > box.top + 1 && r.top < box.bottom) need = Math.max(need, area.getBoundingClientRect().bottom - box.top + 4)
+    }
+    if (need <= 0) return
+    area.style.setProperty('--dm-chain-extra', `${Math.ceil(need)}px`)
+    renderChain(args[0], args[1], args[2])
+  }
+
+  /** Четири играча в портрет: горният играч не стои под скоринг таблото — измества се вдясно от него (и при нужда се смалява); при двама остава центриран както в макета. */
+  function fitTopSeat(k: number): void {
+    if (root === null) return
+    const seat = root.querySelector<HTMLElement>('.dmx-seat--top')
+    const score = root.querySelector<HTMLElement>('[data-dm-scoreboard]')
+    if (seat === null || score === null) return
+    seat.style.transform = ''
+    seat.style.transformOrigin = ''
+    const s = seat.getBoundingClientRect()
+    const b = score.getBoundingClientRect()
+    if (s.width < 1 || !(s.top < b.bottom - 1 && s.bottom > b.top + 1)) return
+    const gap = Math.max(6, 8 * k)
+    if (s.left >= b.right + gap - 0.5) return
+    const inset = insets()
+    const rootRect = root.getBoundingClientRect()
+    const left = b.right + gap
+    const room = rootRect.right - inset.r - gap - left
+    const scale = Math.max(0.6, Math.min(1, room / s.width))
+    seat.style.transformOrigin = 'left top'
+    seat.style.transform = `translateX(${(left - s.left).toFixed(1)}px)${scale < 0.999 ? ` scale(${scale.toFixed(3)})` : ''}`
   }
 
   /**
@@ -535,7 +725,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     for (const seat of seats) {
       const rect = seat.getBoundingClientRect()
       if (rect.height < 1) continue
-      let limit = rootRect.bottom - clearance
+      let limit = rootRect.bottom - insets().b - clearance
       for (const item of bottomItems) {
         // Само елементи, които започват под началото на панела (горната лента с бутоните е над него и не го ограничава).
         if (item.top > rect.top && item.left < rect.right + clearance && item.right > rect.left - clearance) limit = Math.min(limit, item.top - clearance)
@@ -569,7 +759,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (v.phase === 'round-pause' && v.lastRound !== null) return roundEndHtml(v, timer)
     if (turn.drawSlotIds !== null && turn.canAct && pending === null) {
       const slots = turn.drawSlotIds.map((slotId) => renderDominoBackHtml({ orient: 'v', tag: 'button', attrs: `data-dm-draw="${esc(slotId)}"` })).join('')
-      return `<div class="dmx-modal" data-dm-modal="draw"><div class="dmx-card"><h2>Теглене</h2><p>Нямаш ход. Избери плочка от купчината.</p><div class="dmx-draw-grid">${slots}</div>${timer.kind === 'turn' ? `<div class="dmx-timer" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" style="--frac:${timer.fraction.toFixed(4)};margin-top:calc(var(--k)*8px)">${STOPWATCH_SVG}<span data-dm-clock>${formatDominoClock(timer.remainingMs)}</span></div>` : ''}</div></div>`
+      return `<div class="dmx-modal" data-dm-modal="draw"><div class="dmx-card"><h2>Теглене</h2><p>Нямаш ход. Избери плочка от купчината.</p><div class="dmx-draw-grid">${slots}</div>${timer.kind === 'turn' ? `<div class="dmx-timer" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" style="--frac:1;margin-top:calc(var(--k)*8px)">${STOPWATCH_SVG}<span data-dm-clock></span></div>` : ''}</div></div>`
     }
     return ''
   }
@@ -612,6 +802,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (chain.tiles.length === 0) {
       const text = v.phase === 'round-active' && v.round.status === 'playing' ? (myTurn ? 'Постави първата плочка' : 'Очаква се първата плочка') : v.timing?.kind === 'deal' ? 'Раздаване…' : ''
       area.innerHTML = text === '' ? '' : `<div class="dmx-note">${esc(text)}</div>`
+      chainCache.clear()
       return
     }
     const wantsChoice = myTurn && selectedTile !== null && dominoEndsForTile(moves, selectedTile).length >= 2
@@ -619,37 +810,62 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const choice = chooseDominoLayout(chain, { width, height }, { padding: 8 * m.k + 4, maxUnit, minUnit: 8, endMarkers: myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2), previousRowTiles: rowTiles })
     rowTiles = choice.layout.rowTiles
     const newFrom = previousView !== null && previousView.matchId === v.matchId && previousView.roundNo === v.roundNo ? previousView.round.chain.tiles.length : chain.tiles.length
-    area.innerHTML = chainHtml(choice.layout, choice.fit, newFrom, wantsChoice)
+    applyChainParts(area, chainParts(choice.layout, choice.fit, newFrom, wantsChoice))
     layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
   }
 
-  function chainHtml(layout: DominoChainLayout, fit: DominoFit, newFrom: number, markers: boolean): string {
+  /** Плочките на веригата от предишното рисуване (по номер): непроменените се преизползват (с мястото и вида им), строи се само новото — не се пресъздава цялата верига при всяко състояние. */
+  const chainCache = new Map<number, { html: string; node: HTMLElement }>()
+
+  function applyChainParts(area: HTMLElement, built: { tiles: Array<{ tile: number; html: string; isNew: boolean }>; markers: string }): void {
+    const template = document.createElement('template')
+    const nodes: HTMLElement[] = []
+    const next = new Map<number, { html: string; node: HTMLElement }>()
+    for (const part of built.tiles) {
+      const cached = chainCache.get(part.tile)
+      let node: HTMLElement
+      if (cached !== undefined && cached.html === part.html) { node = cached.node; node.classList.remove('dt--new') } else { template.innerHTML = part.html; node = template.content.firstElementChild as HTMLElement }
+      if (part.isNew) node.classList.add('dt--new')
+      next.set(part.tile, { html: part.html, node })
+      nodes.push(node)
+    }
+    const keep = new Set<Element>(nodes)
+    for (const child of Array.from(area.children)) if (!keep.has(child)) child.remove()
+    for (const node of nodes) if (node.parentNode !== area) area.appendChild(node)
+    if (built.markers !== '') area.insertAdjacentHTML('beforeend', built.markers)
+    chainCache.clear()
+    for (const [tile, entry] of next) chainCache.set(tile, entry)
+  }
+
+  function chainParts(layout: DominoChainLayout, fit: DominoFit, newFrom: number, markers: boolean): { tiles: Array<{ tile: number; html: string; isNew: boolean }>; markers: string } {
     const unit = fit.unit
     const px = (value: number): number => Math.round(value)
-    const parts: string[] = layout.tiles.map((placed) => {
+    const tiles = layout.tiles.map((placed) => {
       const left = px(fit.offsetX + (placed.x - 0) * unit)
       const top = px(fit.offsetY + (placed.y - 0) * unit)
       const right = px(fit.offsetX + (placed.x + placed.w) * unit)
       const bottom = px(fit.offsetY + (placed.y + placed.h) * unit)
-      return renderDominoTileHtml({
+      const html = renderDominoTileHtml({
         first: placed.first,
         second: placed.second,
         orient: placed.orient,
-        classes: placed.index >= newFrom ? 'dt--new' : '',
+        classes: '',
         style: `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px;--u:${unit.toFixed(2)}px`,
         attrs: `data-dm-chain-tile="${placed.tile}"`,
       })
+      return { tile: placed.tile, html, isNew: placed.index >= newFrom }
     })
+    const markerParts: string[] = []
     if (markers && layout.ends !== null) {
-      const size = Math.round(unit * 1.1)
+      const size = Math.max(Math.round(unit * 1.1), 40)
       for (const side of ['left', 'right'] as const) {
         const end = layout.ends[side]
         const cx = fit.offsetX + (end.x + end.dx * 1) * unit
         const cy = fit.offsetY + (end.y + end.dy * 1) * unit
-        parts.push(`<button type="button" class="dmx-end" data-dm-end="${side}" aria-label="${side === 'left' ? 'Ляв' : 'Десен'} край (${end.value})" style="left:${Math.round(cx - size / 2)}px;top:${Math.round(cy - size / 2)}px;width:${size}px;height:${size}px;--u:${unit.toFixed(2)}px"><span>+</span></button>`)
+        markerParts.push(`<button type="button" class="dmx-end" data-dm-end="${side}" aria-label="${side === 'left' ? 'Ляв' : 'Десен'} край (${end.value})" style="left:${Math.round(cx - size / 2)}px;top:${Math.round(cy - size / 2)}px;width:${size}px;height:${size}px;--u:${(size / 1.1).toFixed(2)}px"><span>+</span></button>`)
       }
     }
-    return parts.join('')
+    return { tiles, markers: markerParts.join('') }
   }
 
   // ── Таймери ──
@@ -717,7 +933,19 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
     // Два допустими края: избор върху кой да се постави (повторно натискане отменя избора).
     selectedTile = selectedTile === tile ? null : tile
-    schedule()
+    refreshSelection()
+  }
+
+  /** Изборът на плочка с два допустими края се показва на място: само класът на плочката и маркерите на веригата — без прерисуване на целия екран (плавно издигане, без премигване). */
+  function refreshSelection(): void {
+    if (root === null || closed || view === null) return
+    for (const element of Array.from(root.querySelectorAll<HTMLElement>('[data-dm-hand] [data-dm-tile]'))) element.classList.toggle('dt--selected', Number(element.dataset.dmTile) === selectedTile)
+    renderChain(...chainArgsOf(view))
+    wireEnds()
+  }
+
+  function wireEnds(): void {
+    root?.querySelectorAll<HTMLElement>('[data-dm-end]').forEach((element) => onClick(element, () => onEndTap(element.dataset.dmEnd as 'left' | 'right')))
   }
 
   function onEndTap(end: 'left' | 'right'): void {
@@ -813,35 +1041,43 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function wire(): void {
     if (root === null) return
     const q = <T extends HTMLElement = HTMLElement>(selector: string): T | null => root!.querySelector<T>(selector)
-    q('[data-dm-back]')?.addEventListener('click', () => { requestBack() })
-    q('[data-dm-menu]')?.addEventListener('click', () => { modal = modal === 'menu' ? null : 'menu'; schedule() })
-    root.querySelectorAll<HTMLElement>('[data-dm-menu-close]').forEach((element) => element.addEventListener('click', (event) => {
+    onClick(q('[data-dm-back]'), () => { requestBack() })
+    onClick(q('[data-dm-menu]'), () => { modal = modal === 'menu' ? null : 'menu'; schedule() })
+    root.querySelectorAll<HTMLElement>('[data-dm-menu-close]').forEach((element) => onClick(element, (event) => {
       if (event.target !== element) return
       modal = null; schedule()
     }))
-    q('[data-dm-open-leave]')?.addEventListener('click', () => { modal = 'leave'; schedule() })
-    q('[data-dm-stay]')?.addEventListener('click', () => { modal = null; schedule() })
-    q('[data-dm-leave-confirm]')?.addEventListener('click', () => {
+    onClick(q('[data-dm-open-leave]'), () => { modal = 'leave'; schedule() })
+    onClick(q('[data-dm-stay]'), () => { modal = null; schedule() })
+    onClick(q('[data-dm-leave-confirm]'), () => {
       if (pending !== null) return
       modal = null
       send({ type: 'leave' }, 'leave')
     })
-    q('[data-dm-resume]')?.addEventListener('click', () => {
+    onClick(q('[data-dm-resume]'), () => {
       const status = view === null ? null : computeDominoSelfStatus(view, deps.localProfileId)
       if (status === null || !status.canResume) return
       send({ type: 'resume', controlEpoch: status.controlEpoch }, 'resume')
     })
-    q('[data-dm-close-screen]')?.addEventListener('click', () => finishAndClose('closed'))
-    q('[data-dm-annulled-close]')?.addEventListener('click', () => closeAnnulled())
-    q('[data-dm-sound-toggle]')?.addEventListener('click', () => { if (deps.audio === undefined) return; deps.audio.setEnabled(!deps.audio.isEnabled()); schedule() })
-    q('[data-dm-finish]')?.addEventListener('click', () => finishAndClose('finished'))
-    root.querySelectorAll<HTMLElement>('[data-dm-tile]').forEach((element) => element.addEventListener('click', () => onTileTap(Number(element.dataset.dmTile))))
-    root.querySelectorAll<HTMLElement>('[data-dm-end]').forEach((element) => element.addEventListener('click', () => onEndTap(element.dataset.dmEnd as 'left' | 'right')))
-    root.querySelectorAll<HTMLElement>('[data-dm-draw]').forEach((element) => element.addEventListener('click', () => {
+    onClick(q('[data-dm-close-screen]'), () => finishAndClose('closed'))
+    onClick(q('[data-dm-annulled-close]'), () => closeAnnulled())
+    onClick(q('[data-dm-sound-toggle]'), () => { if (deps.audio === undefined) return; deps.audio.setEnabled(!deps.audio.isEnabled()); schedule() })
+    onClick(q('[data-dm-finish]'), () => finishAndClose('finished'))
+    root.querySelectorAll<HTMLElement>('[data-dm-tile]').forEach((element) => onClick(element, () => onTileTap(Number(element.dataset.dmTile))))
+    wireEnds()
+    root.querySelectorAll<HTMLElement>('[data-dm-draw]').forEach((element) => onClick(element, () => {
       if (view === null || pending !== null) return
       const command = buildDominoDrawCommand(computeDominoTurnInfo(view, deps.localProfileId), element.dataset.dmDraw ?? '')
       if (command !== null) send(command, 'draw')
     }))
+  }
+
+  /** Слушател на натискане, закачан най-много веднъж на възел (секциите на екрана се преизползват между рисуванията). */
+  const wiredElements = new WeakSet<Element>()
+  function onClick(element: HTMLElement | null, handler: (event: MouseEvent) => void): void {
+    if (element === null || wiredElements.has(element)) return
+    wiredElements.add(element)
+    element.addEventListener('click', handler)
   }
 
   function requestBack(): void {
@@ -885,6 +1121,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.setAttribute('role', 'application')
     root.setAttribute('aria-label', 'Домино')
     host.appendChild(root)
+    document.documentElement.classList.add('dmx-open')
     layer = buildLayer()
     root.appendChild(layer)
     // Отвореният избор на емотикон се затваря при натискане другаде; първият жест отключва звука.
@@ -919,6 +1156,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     emojiOpen = false
     unreadChat = 0
     try { deps.audio?.stop() } catch { /* без значение */ }
+    trackViewport(false)
+    chainCache.clear()
+    partHtml.clear()
+    voiceSlotObserver?.disconnect()
+    voiceSlotObserver = null
+    document.documentElement.classList.remove('dmx-open')
     standaloneResult = null
     annulled = false
     goneProbe = null
