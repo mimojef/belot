@@ -207,7 +207,7 @@ await check('[1] създаване: само от потребител; 2 и 4 
 await check('[2] само 2 или 4 играча, без отбори, без ботове, без случайни маси: структура на API; старт само при точно запълнена маса', () => {
   const ctx = makeCtx()
   eq(Object.keys(ctx.store).sort(), [
-    'abortStart', 'authorizeProfile', 'createRoom', 'detachConnection', 'expireIfDue', 'finalizeStart', 'getRoomByConnectionId', 'getRoomById', 'getRoomByProfileId', 'holdStart',
+    'abortStart', 'authorizeProfile', 'clearDeferredClose', 'closeAllWaiting', 'createRoom', 'detachConnection', 'expireIfDue', 'finalizeStart', 'getRoomByConnectionId', 'getRoomById', 'getRoomByProfileId', 'holdStart',
     'joinRoom', 'kickMember', 'leaveRoom', 'listRooms', 'reconnectMember', 'releaseProfile', 'releaseStartHold', 'retryAutoStart', 'shutdown', 'startRoom', 'stats',
   ].sort(), 'the whole surface: no way to add a bot, form a team, fill a table or open a random one')
   // 4-местна маса: нито ръчен, нито автоматичен старт с 2 или 3 играчи; старт само при точно 4.
@@ -1236,8 +1236,9 @@ await check('[15] изолация и документация: чисти мо�
   ok(/from 'node:util'/.test(readFileSync(joinPath(tablesDir, 'dominoWaitingRoomsStore.ts'), 'utf8')) && !/node:util/.test(readFileSync(joinPath(tablesDir, 'dominoWaitingRoomViews.ts'), 'utf8')), 'only the store inspects an untrusted request')
   // Свързването е Етап 5В: извън Домино играта се споменава само от сървърния вход и двете протоколни куки; регистърът на масите, поканите, известията, гласът и икономиката не са докосвани.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(joinPath('games', 'domino')))
-  eq(outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(), ['db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'only the server entry, the two protocol hooks and the diagnostics whitelist (5E: dominoCtx) mention Domino (5V)')
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8')))).map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(), ['db/adminSettingsStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'only the server entry, the two protocol hooks and the diagnostics whitelist (5E: dominoCtx) mention Domino (5V)')
+  // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане.
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-tables-stage5b'], 'tsx scripts/checkDominoTablesStage5B.ts')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')

@@ -49,6 +49,11 @@ export type DominoMatchOrchestratorDeps = {
   scheduler: DominoOrchestratorScheduler
   /** Ефектите на старта в САМАТА транзакция на създаването (Етап 6: удръжка на входовете). Липсва → без ефекти. Изключение → старт „недостъпен“ (повторение). */
   startEffects?: (claim: DominoStartClaim) => readonly DominoStoreEffect[] | undefined
+  /**
+   * Етап 9А: целта в точки по настройката на администратора („Домино — цел в точки“, раздел 4), прочетена САМО при реалния старт на мач и фиксирана в състоянието му (започналите мачове запазват
+   * параметрите си). Липсва, връща undefined или хвърля → целта по подразбиране на двигателя (50 / 100).
+   */
+  targetScoreFor?: (capacity: 2 | 4) => number | undefined
   /** Асинхронен неуспех на старта: седналите в масата се уведомяват, че масата продължава да чака. */
   notifyStartFailure: (roomId: string) => void
   onError: (cause: unknown) => void
@@ -236,11 +241,19 @@ export function createDominoMatchOrchestrator(deps: DominoMatchOrchestratorDeps)
     }
 
     // 3) Старт: един запис, един COMMIT.
+    let targetScore: number | undefined
+    try {
+      const configured = deps.targetScoreFor?.(claim.capacity)
+      if (typeof configured === 'number' && Number.isSafeInteger(configured) && configured >= 1) targetScore = configured
+    } catch (cause) {
+      report(cause) // нечетима настройка → целта по подразбиране; мачът не се спира заради нея
+    }
     state.phase = 'calling'
     const result = deps.runtime.startMatch({
       matchId: claim.matchId,
       playerIds: [...claim.profileIds],
       turnSeconds: claim.turnSeconds,
+      ...(targetScore === undefined ? {} : { targetScore }),
       table: { tableId: claim.roomId, creatorProfileId: claim.creatorProfileId, entryFee: claim.entryFee, settings: dominoVoiceTableSettings(claim.voiceTableId) },
       ...(effects === undefined ? {} : { effects: [...effects] }),
     })

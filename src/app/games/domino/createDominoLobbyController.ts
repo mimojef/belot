@@ -85,6 +85,7 @@ export function describeDominoRoomLeft(reason: DominoRoomLeftReason): { text: st
     case 'expired': return { text: 'Времето за изчакване изтече — масата беше закрита. Входът не е удържан.', kind: 'warning' }
     case 'released': return { text: 'Бяхте освободен от масата — вече не отговаряте на условията (баланс, ниво или участие в друга игра). Входът не е удържан.', kind: 'warning' }
     case 'started': return { text: 'Мачът започна. Входът е удържан.', kind: 'info' }
+    case 'disabled': return { text: 'Новите мачове на Домино са временно спрени — масата беше закрита. Входът не е удържан.', kind: 'warning' }
     default: return null
   }
 }

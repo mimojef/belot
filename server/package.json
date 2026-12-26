@@ -517,6 +517,9 @@
     "check:domino-deletion-real-stage5j": "tsx scripts/checkTableProfileDeletionStage5J.ts --server-root=.",
     "check:domino-cross-game-real-stage5j": "tsx scripts/checkTableCrossGameRealStage5J.ts",
     "check:domino-finance-stage6": "tsx scripts/checkDominoFinanceStage6.ts",
+    "check:domino-cancel-notice-stage9a": "tsx scripts/checkTableCancelNoticeStage9A.ts",
+    "check:domino-admin-stage9a": "tsx scripts/checkTableAdminStage9A.ts",
+    "check:domino-admin-real-stage9a": "tsx scripts/checkTableAdminRealStage9A.ts",
     "check:domino-ui-stage7a": "tsx scripts/checkDominoUiStage7A.ts",
     "visual:domino-lobby": "tsx scripts/dominoLobbyVisualTest.ts"
   },

@@ -78,6 +78,7 @@ let adminSettingsSnapshot: any = {
   registrationVerificationMode: 'direct', antiBadLuckThreshold: 5, physicalShuffleMode: 'RANDOM_INSERT',
   belotRandomTableWaitSeconds: 180, svaraAnteIncreaseIntervalMinutes: 10,
   svaraPublicAccessEnabled: false, svaraBotStrategy: 'aggressive', svaraBotRulesEnabled: false,
+  dominoNewMatchesEnabled: true, dominoPublicAccessEnabled: false, dominoTargetScore2Players: 50, dominoTargetScore4Players: 100,
   vipCommunicationRestrictionsEnabled: true, vipCommunicationRestoreAt: null,
 }
 const adminSubmitLog: any[] = []

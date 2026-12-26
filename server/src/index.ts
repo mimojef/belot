@@ -174,11 +174,13 @@ import { createDominoMatchModule, openDominoMatchStoreForServer, type DominoMatc
 import { probeDominoSchema } from './games/domino/integration/dominoProfileDeletion.js'
 import { createDominoCommitmentFinder } from './games/domino/integration/dominoCommitment.js'
 import { createDominoFinancePort } from './games/domino/finance/dominoFinanceEffects.js'
-import { createDominoMatchChannel } from './games/domino/integration/dominoMatchChannel.js'
+import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel } from './games/domino/integration/dominoMatchChannel.js'
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
-import { canSessionAccessDomino, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled } from './games/domino/tables/index.js'
+import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
+import { createDominoAdminControl } from './games/domino/integration/dominoAdminControl.js'
+import { buildDominoAdminOverview } from './games/domino/integration/dominoAdminOverview.js'
 import { handleDominoHttpRequest } from './games/domino/integration/dominoHttp.js'
 import { handleSvaraHttpRequest } from './games/svara/handleSvaraHttpRequest.js'
 import { createPersistentSvaraLobby } from './games/svara/createPersistentSvaraLobby.js'
@@ -1214,6 +1216,9 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'request_domino_match_state':
     case 'request_domino_results':
     case 'acknowledge_domino_result':
+    // Домино (Етап 9А): известие за анулиран мач — същият канал (маршрутизира се преди защитата; каналът отговаря server_unavailable при спиране).
+    case 'request_domino_cancellations':
+    case 'acknowledge_domino_cancellation':
     case 'request_svara_tables_list':
     case 'subscribe_svara_waiting_tables_count':
     case 'create_svara_table':
@@ -1413,6 +1418,15 @@ const adminSettingsStore = await createAdminSettingsStore(
 // съобщение), обновява се веднага при запис от админ панела — без рестарт.
 let svaraPublicAccessEnabled = adminSettingsStore.getSettings().svaraPublicAccessEnabled
 setSvaraPublicAccessProvider(() => svaraPublicAccessEnabled)
+// Домино (Етап 9А): настройките на администратора на живо (кеш в паметта — бариерите го четат при всяко действие; обновява се веднага при запис от админ панела, без рестарт) и ефектите на промяната.
+const dominoAdmin = createDominoAdminControl({
+  initial: adminSettingsStore.getSettings(),
+  closeWaitingTables: () => dominoLobby.store.closeAllWaiting(),
+  reopenWaitingTables: () => dominoLobby.store.clearDeferredClose(),
+  log: (line) => console.log(line),
+  onError: (error) => console.error('[domino-admin] failed', error instanceof Error ? error.message : String(error)),
+})
+setDominoPublicAccessProvider(() => dominoAdmin.isPublicAccessEnabled())
 // "Визия на Белот" — ръчна приоритетна визия (admin_settings ключове).
 const belotVisualOverrideStore = await createBelotVisualOverrideStore(databaseBootstrap.databaseFilePath)
 // "Персонализация на профила" — store-ът се създава винаги (само схема и
@@ -8676,7 +8690,8 @@ const dominoLobby = createDominoLobby({
       },
     },
     createId: () => randomUUID(),
-    isAdmissionOpen: () => isDominoTestFeatureEnabled() && !isServerShuttingDown,
+    // Нови маси и сядане: флагът И разрешени нови мачове (админ настройката „Домино — нови мачове“, Етап 9А) И сървърът не се спира.
+    isAdmissionOpen: () => isDominoTestFeatureEnabled() && dominoAdmin.isNewMatchesEnabled() && !isServerShuttingDown,
     // Старт само при готов модул на мачовете (възстановяването при старт е приключило, не се спира, не е повреден) — иначе претенция не се създава (Етап 5Д).
     isStartOpen: () => dominoMatchModule.isStartOpen(),
     checkParticipation: dominoParticipationCheck,
@@ -8755,9 +8770,15 @@ const dominoMatchModule = createDominoMatchModule({
   outbox: {
     now: () => Date.now(),
     onUnsettled: (event, codes) => console.error(`[domino-finance] unsettled outbox event=${event.outboxId} type=${event.eventType} match=${event.matchId} codes=${codes.join(',')}`),
+    // Етап 9А: анулиран мач в работещ процес → непотвърденото известие отива на живо към свързаните участници. Истината е в хранилището (известието е трайно и се праща и при удостоверяване);
+    // обработчикът е само „опит за доставка на живо“ и винаги е 'done' — не блокира финансовото потвърждение на събитието.
+    handlers: [createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => dominoMatchChannel.onMatchCancelled(ids, matchId) }, (error) => console.error('[domino-channel] cancel notice live delivery failed', error instanceof Error ? error.message : String(error)))],
   },
   // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
-  startsAllowed: () => isDominoTestFeatureEnabled(),
+  // Етап 9А: и администраторът може да спре новите мачове (започнатите продължават и се довършват).
+  startsAllowed: () => isDominoTestFeatureEnabled() && dominoAdmin.isNewMatchesEnabled(),
+  // Етап 9А: целта в точки от админ настройката — чете се само при реалния старт и се фиксира в мача.
+  targetScoreFor: (capacity) => dominoAdmin.targetScoreFor(capacity),
   openIndependentReader: openDominoIndependentReader,
   openStore: () => {
     if (dominoOpenedStore === null) throw dominoOpenError ?? new Error('the domino match store is not open')
@@ -23299,6 +23320,8 @@ async function handleAdminSettingsRequest(
       'freeTopicsVipDays',
       'belotRandomTableWaitSeconds',
       'svaraAnteIncreaseIntervalMinutes',
+      'dominoTargetScore2Players',
+      'dominoTargetScore4Players',
     ] as const
     for (const key of numericFieldKeys) {
       if (key in body && getNumberField(body, key) === null) {
@@ -23392,6 +23415,24 @@ async function handleAdminSettingsRequest(
       nextSvaraPublicAccessEnabled = body.svaraPublicAccessEnabled
     }
 
+    // „Домино“ (Етап 9А): нови мачове и публичен достъп — само true/false (целите в точки са числови полета по-горе; store-ът валидира границите).
+    let nextDominoNewMatchesEnabled: boolean | undefined
+    if ('dominoNewMatchesEnabled' in body) {
+      if (typeof body.dominoNewMatchesEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "dominoNewMatchesEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextDominoNewMatchesEnabled = body.dominoNewMatchesEnabled
+    }
+    let nextDominoPublicAccessEnabled: boolean | undefined
+    if ('dominoPublicAccessEnabled' in body) {
+      if (typeof body.dominoPublicAccessEnabled !== 'boolean') {
+        sendJsonResponse(res, 400, { ok: false, message: 'Полето "dominoPublicAccessEnabled" трябва да е true или false.' })
+        return true
+      }
+      nextDominoPublicAccessEnabled = body.dominoPublicAccessEnabled
+    }
+
     // „VIP ограничения за общуване“: превключвател (boolean) + незадължителна дата на автоматично възстановяване
     // (UTC ISO или null). Двойка — датата без превключвателя се отказва; store-ът валидира срока (бъдеще, ≤365 дни).
     let nextVipCommunicationRestrictionsEnabled: boolean | undefined
@@ -23420,6 +23461,11 @@ async function handleAdminSettingsRequest(
       svaraPublicAccessEnabled: nextSvaraPublicAccessEnabled,
       svaraBotStrategy: nextSvaraBotStrategy,
       svaraBotRulesEnabled: nextSvaraBotRulesEnabled,
+      dominoNewMatchesEnabled: nextDominoNewMatchesEnabled,
+      dominoPublicAccessEnabled: nextDominoPublicAccessEnabled,
+      // Цели 10..1000 — store-ът отказва всичко друго (400). Важи само за мачове, които започват СЛЕД промяната.
+      dominoTargetScore2Players: getNumberField(body, 'dominoTargetScore2Players') ?? undefined,
+      dominoTargetScore4Players: getNumberField(body, 'dominoTargetScore4Players') ?? undefined,
       signupBonusYellowCoins: getNumberField(body, 'signupBonusYellowCoins') ?? undefined,
       profileNameChangePrice: getNumberField(body, 'profileNameChangePrice') ?? undefined,
       vipPrice30DaysCents: getNumberField(body, 'vipPrice30DaysCents') ?? undefined,
@@ -23450,6 +23496,9 @@ async function handleAdminSettingsRequest(
       // току-що (без привилегирована роля). Изключване → нищо (доставките спират сами).
       if (svaraPublicAccessEnabled) svaraLobby.resyncSubscribers({ gainedByPublicAccess: true })
     }
+
+    // Домино (Етап 9А): кешът се обновява ПРЕДИ действията (важи веднага); при спрени нови мачове чакащите маси се затварят безопасно, без удръжка.
+    dominoAdmin.apply(result.settings, session.profile.profileId ?? 'unknown')
 
     if (nextVipCommunicationRestrictionsEnabled !== undefined) {
       // Административният лог (формат като останалите настройки): кой и какво промени — стойността ПРЕди/СЛЕД.
@@ -28068,6 +28117,8 @@ function adminMatchRoomsPayload() {
       stakeAmount: room.stakeAmount,
       svara: { 2: prizeFor(room.stakeAmount, 2), 3: prizeFor(room.stakeAmount, 3), 4: prizeFor(room.stakeAmount, 4) },
       ludo: { 2: computeLudoFormulaPrize(room.stakeAmount, 2, room.siteCommissionBps), 4: computeLudoFormulaPrize(room.stakeAmount, 4, room.siteCommissionBps) },
+      // Домино (Етап 9А): СЪЩИЯТ общ каталог и обща формула — само преглед на наградата за 2 и 4 платени входа (отделен каталог няма).
+      domino: { 2: computeDominoFormulaPrize(room.stakeAmount, 2, room.siteCommissionBps), 4: computeDominoFormulaPrize(room.stakeAmount, 4, room.siteCommissionBps) },
     })),
   }
 }
@@ -28102,6 +28153,37 @@ async function handleAdminSvaraStuckMatchesRequest(req: IncomingMessage, res: Se
     return true
   }
   sendJsonResponse(res, 200, { ok: true, serverNow: Date.now(), stuck: svaraService.lobby.getStuckMatches() })
+  return true
+}
+
+/**
+ * Етап 9А: админ изглед САМО ЗА ЧЕТЕНЕ на Домино — настройки, състояние на модула, чакащи маси и активни мачове (публични данни; никога ръце или купчина; раздел 53.1.5). Без действия върху мачове (раздел 27.1: няма
+ * админ уреждане). Само пълен admin; хранилището не се променя. Недостъпно хранилище → `matches.available: false` (празният списък не е доказателство).
+ */
+async function handleAdminDominoOverviewRequest(req: IncomingMessage, res: ServerResponse, pathname: string): Promise<boolean> {
+  if (pathname !== '/api/admin/domino/overview') return false
+  const session = authStore.getSession(getSessionTokenFromCookieHeader(req.headers.cookie))
+  if (!isFullAdminSession(session)) {
+    sendJsonResponse(res, 403, { ok: false, message: 'Forbidden' })
+    return true
+  }
+  if (req.method !== 'GET') {
+    sendJsonResponse(res, 405, { ok: false, message: 'Method not allowed' })
+    return true
+  }
+  sendJsonResponse(res, 200, buildDominoAdminOverview({
+    now: () => Date.now(),
+    moduleState: () => dominoMatchModule.readiness(),
+    featureFlagEnabled: () => isDominoTestFeatureEnabled(),
+    settings: () => {
+      const values = dominoAdmin.snapshot()
+      return { newMatchesEnabled: values.dominoNewMatchesEnabled, publicAccessEnabled: values.dominoPublicAccessEnabled, targetScore2Players: values.dominoTargetScore2Players, targetScore4Players: values.dominoTargetScore4Players }
+    },
+    paidMatchesOpen: () => areDominoPaidMatchesOpen(),
+    rooms: () => dominoLobby.store.listRooms(),
+    matches: () => dominoMatchModule.adminMatches(),
+    displayNameOf: (profileId) => playerProgressStore.getPublicProfile(profileId)?.displayName ?? null,
+  }))
   return true
 }
 
@@ -29380,6 +29462,10 @@ async function handleHttpRequest(
   }
 
   if (await handleAdminSvaraStuckMatchesRequest(req, res, requestUrl.pathname)) {
+    return
+  }
+
+  if (await handleAdminDominoOverviewRequest(req, res, requestUrl.pathname)) {
     return
   }
 

@@ -35,6 +35,7 @@ export const HTTP_ROUTE_TEMPLATES: readonly string[] = [
   '/api/admin/coin-packages/:id/top-offer',
   '/api/admin/daily-rewards',
   '/api/admin/daily-rewards/:id',
+  '/api/admin/domino/overview',
   '/api/admin/gift-items',
   '/api/admin/gift-items/:id',
   '/api/admin/gift-items/:id/status',

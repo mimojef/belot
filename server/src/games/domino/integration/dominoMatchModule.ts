@@ -29,6 +29,7 @@ import { readDominoVoiceTableId } from './dominoVoiceSettings.js'
 import { findDominoActiveMatchInSharedDatabase, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
 import { createDominoFinanceSettlementHandler, createDominoOutboxProcessor, type DominoOutboxHandler, type DominoOutboxProcessor } from '../finance/dominoOutboxProcessor.js'
 import type { DominoOutboxEvent } from '../store/dominoStoreTypes.js'
+import { listDominoAdminMatches, type DominoAdminMatchesResult } from './dominoAdminOverview.js'
 
 
 /**
@@ -87,6 +88,8 @@ export type DominoMatchModuleDeps = {
    * (`isStartOpen`) е затворена: няма нови претенции за старт; възстановяването, runtime и ангажиментите по профил работят. По подразбиране — true.
    */
   startsAllowed?: () => boolean
+  /** Етап 9А: целта в точки по настройката на администратора, за мач с `capacity` играчи (чете се само при реалния старт; виж оркестратора). */
+  targetScoreFor?: (capacity: 2 | 4) => number | undefined
   /**
    * Етап 6: потребителят на outbox. Липсва → няма потребител (досегашното поведение на тестовете). Присъства → терминалните събития се обработват от ВСИЧКИ обработчици и
    * се маркират като доставени САМО когато всеки е 'done' (недоставеното блокира изтриването на профил — 5Ж). По подразбиране се включва вграденият обработчик на финансите
@@ -203,6 +206,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
         notifyStartFailure: deps.notifyStartFailure,
         onError: deps.onError,
         ...(deps.startEffects === undefined ? {} : { startEffects: deps.startEffects }),
+        ...(deps.targetScoreFor === undefined ? {} : { targetScoreFor: deps.targetScoreFor }),
         ...(deps.retryDelaysMs === undefined ? {} : { retryDelaysMs: deps.retryDelaysMs }),
         ...(deps.heldPollMs === undefined ? {} : { heldPollMs: deps.heldPollMs }),
         ...(deps.onMatchStarted === undefined ? {} : { onMatchStarted: deps.onMatchStarted }),
@@ -423,11 +427,23 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       if (store === null) return unavailable
       try { return store.markResultSeen(matchId, profileId, seenAt) } catch (cause) { report(cause); return unavailable }
     },
+    /** Етап 9А: непотвърдените известия за анулиран мач на профила (трайни; сумата е от ledger-а). */
+    findUnseenCancellations: (profileId: string): ReturnType<DominoMatchStore['findUnseenCancellations']> => {
+      if (store === null) return { status: 'unavailable', reason: 'io-error', retryable: true }
+      try { return store.findUnseenCancellations(profileId) } catch (cause) { report(cause); return { status: 'unavailable', reason: 'io-error', retryable: true } }
+    },
+    markCancellationSeen: (matchId: string, profileId: string, seenAt: number): ReturnType<DominoMatchStore['markCancellationSeen']> => {
+      const unavailable = { status: 'failed' as const, reason: 'io-error' as const, outcome: 'not-written' as const, retryable: true }
+      if (store === null) return unavailable
+      try { return store.markCancellationSeen(matchId, profileId, seenAt) } catch (cause) { report(cause); return unavailable }
+    },
     /** Входът на лобито: претенция за старт. Никога не хвърля. Без активен модул претенцията се връща (лобито уведомява участниците). */
     onStartClaimed: (claim: DominoStartClaim): void => {
       if (orchestrator === null) throw new Error('domino match module is not active')
       orchestrator.onStartClaimed(claim)
     },
+    /** Етап 9А: админ изглед САМО ЗА ЧЕТЕНЕ на активните мачове (публични данни; никога не хвърля; недостъпно хранилище → `available: false`). */
+    adminMatches: (): DominoAdminMatchesResult => listDominoAdminMatches(state === 'failed' || state === 'stopped' || state === 'disabled' ? null : store, runtime === null ? null : { getDelivery: (matchId, viewerId) => runtime!.getDelivery(matchId, viewerId) }),
     /** Диагностика: състояние, причина за повреда, отчет на възстановяването и на спирането, броячи на оркестратора и runtime. */
     describe: () => ({
       state: readiness(),

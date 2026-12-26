@@ -242,6 +242,19 @@ export type DominoUnseenResult = {
   participant: DominoStoredParticipant
 }
 
+/**
+ * Етап 9А: непотвърдено известие за анулиран мач на профил. `refunded`/`amount` са от ФИНАНСОВИЯ ledger (`domino_stake_refund` на профила в мача), не от предположение или копие: безплатен мач (без финансов ред) →
+ * `refunded: false, amount: 0`; платен → реално върнатата сума.
+ */
+export type DominoUnseenCancellation = {
+  matchId: string
+  cancelledAt: number
+  refunded: boolean
+  amount: number
+}
+
+export type DominoMarkCancellationSeen = 'marked' | 'already-seen' | 'not-due' | 'not-found'
+
 export type DominoOutboxEventType = 'match-finished' | 'match-cancelled'
 
 export type DominoOutboxEvent = {

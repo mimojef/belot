@@ -1120,7 +1120,7 @@ await check('[13] изолация: спирането ползва store и run
   }
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-shutdown-stage4d'], 'tsx scripts/checkDominoShutdownStage4D.ts')
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
   for (const phrase of [
     '## 31. Етап 4Д', 'check:domino-shutdown-stage4d', 'beginStop', 'settleForStop', 'getStopManifest', 'maxStopMs', 'stoppedAt', 'savedAt', 'неясен COMMIT', 'blockedSince', 'infrastructure-pause',

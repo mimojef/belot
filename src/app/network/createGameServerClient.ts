@@ -37,6 +37,8 @@ export type AdminMatchRoomGamePrizes = {
   /** null — входът не се предлага в „Свара“ (несъвместим). */
   svara: Record<'2' | '3' | '4', number | null>
   ludo: Record<'2' | '4', number | null>
+  /** Етап 9А: Домино — наградата по общата формула за същия вход от общия каталог (само преглед; няма отделен каталог). Липсва при стар сървър. */
+  domino?: Record<'2' | '4', number | null>
 }
 
 export type AdminMatchRoomInput = {
@@ -568,6 +570,13 @@ export type AdminSettingsSnapshot = {
   svaraBotStrategy: 'cautious' | 'normal' | 'aggressive'
   /** „Свара — нови правила със заместващи ботове“ — изключвател, default false. SERVER-AUTHORITATIVE; важи само за НОВОзапочнати мачове (започнатите пазят правилата си). */
   svaraBotRulesEnabled: boolean
+  /** „Домино — нови мачове“ (Етап 9А) — авариен превключвател, default true. false → нови маси/сядане/старт се отказват и чакащите маси се затварят без удръжка; започналите мачове продължават. SERVER-AUTHORITATIVE; важи веднага. */
+  dominoNewMatchesEnabled: boolean
+  /** „Домино — Достъпно за всички“ — default false (само служебните роли). SERVER-AUTHORITATIVE; важи веднага; не отваря платените мачове. */
+  dominoPublicAccessEnabled: boolean
+  /** „Домино — цел в точки“ — цели числа 10..1000, default 50 (2 играча) / 100 (4 играча). SERVER-AUTHORITATIVE; важи само за мачове, които започват след промяната. */
+  dominoTargetScore2Players: number
+  dominoTargetScore4Players: number
   /** „VIP ограничения за общуване“ — ЕФЕКТИВНА стойност, default true. false = регистрираните без VIP пишат в Лафче/Теми и говорят в гласови маси (създаването на гласова маса и „Гледай“ остават VIP). SERVER-AUTHORITATIVE; важи веднага. */
   vipCommunicationRestrictionsEnabled: boolean
   /** UTC ISO на автоматичното възстановяване (само при изключени ограничения); null = до ръчно включване. SERVER-AUTHORITATIVE (бъдеще, най-много 365 дни напред). */
@@ -2720,7 +2729,7 @@ export type DominoLobbyOutgoingMessage =
   | { type: 'start_domino_room'; requestId?: string; roomId: string }
   | { type: 'remove_domino_room_player'; requestId?: string; roomId: string; targetProfileId: string }
 /** Защо масата вече не е на играча (left — сам напусна; removed — премахнат от създателя; released — освободен без наказание; closed — създателят напусна; expired — изтече срокът; started — мачът започна). */
-export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
+export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started' | 'disabled'
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: DominoRoomView[]; ownRoomId: string | null }
 /** Решението за говорене преди включване на микрофона (Етап 5Г; като при Свара и Човече). `voiceTableId` и `voiceSpeak` са само за седнал участник в маса с глас — никога в списъка. */
 export type DominoRoomVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
@@ -2748,6 +2757,9 @@ export type DominoMatchOutgoingMessage =
   | { type: 'request_domino_match_state'; requestId?: string; matchId?: string }
   | { type: 'request_domino_results'; requestId?: string }
   | { type: 'acknowledge_domino_result'; requestId?: string; matchId: string }
+  /** Етап 9А: непотвърдените известия за анулиран мач и изричното потвърждение на едно от тях. */
+  | { type: 'request_domino_cancellations'; requestId?: string }
+  | { type: 'acknowledge_domino_cancellation'; requestId?: string; matchId: string }
   /** Етап 7В: емотикон към масата (мимолетно събитие; общият каталог „01“…„24“). */
   | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
 export type DominoMatchPlayerView = { playerId: string; status: 'active' | 'leaving' | 'eliminated'; control: 'human' | 'bot'; controlEpoch: number; canResume: boolean; resumePending: boolean; score: number }
@@ -2776,9 +2788,13 @@ export type DominoMatchNoneMessage = { type: 'domino_match_none'; requestId?: st
 export type DominoWireResult = { matchId: string; winnerProfileId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean; finishedAt: number; finalScore: number | null; resultDue: boolean }
 export type DominoResultsMessage = { type: 'domino_results'; requestId?: string; results: DominoWireResult[] }
 export type DominoResultAcknowledgedMessage = { type: 'domino_result_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
+/** Етап 9А: известие за анулиран мач. `refunded`/`amount` са от финансовия ledger на сървъра (реално върнатият вход); безплатен мач → `refunded: false, amount: 0`. */
+export type DominoWireCancellation = { matchId: string; cancelledAt: number; refunded: boolean; amount: number }
+export type DominoCancellationsMessage = { type: 'domino_cancellations'; requestId?: string; cancellations: DominoWireCancellation[] }
+export type DominoCancellationAcknowledgedMessage = { type: 'domino_cancellation_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
 export type DominoMatchErrorMessage = { type: 'domino_match_error'; code: 'unauthenticated' | 'domino_not_available' | 'server_unavailable' | 'invalid_input' | 'match_not_found' | 'not_a_participant' | 'busy'; message: string; requestId?: string; matchId?: string }
-export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage | DominoEmojiReactionMessage
-const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction'])
+export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage | DominoEmojiReactionMessage | DominoCancellationsMessage | DominoCancellationAcknowledgedMessage
+const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction', 'domino_cancellations', 'domino_cancellation_acknowledged'])
 export function isDominoMatchServerMessage(message: { type: string }): message is DominoMatchServerMessage {
   return DOMINO_MATCH_SERVER_TYPES.has(message.type)
 }
@@ -4379,6 +4395,8 @@ export type GameServerClient = {
   submitDominoCommand: (matchId: string, command: DominoWireCommand, requestId?: string) => void
   requestDominoResults: (requestId?: string) => void
   acknowledgeDominoResult: (matchId: string, requestId?: string) => void
+  requestDominoCancellations: (requestId?: string) => void
+  acknowledgeDominoCancellation: (matchId: string, requestId?: string) => void
   /** Етап 7В: емотикон към масата на мача (без отговор). */
   sendDominoEmojiReaction: (matchId: string, emojiId: string) => void
   /** Етап 6Б6Б: само броячът на чакащите маси (изход от режима „пълен списък“). Само към сървър с connected.svaraWaitingTablesCount. */
@@ -4941,6 +4959,8 @@ export function createGameServerClient(
   function submitDominoCommand(matchId: string, command: DominoWireCommand, requestId?: string): void { send({ type: 'submit_domino_command', ...(requestId === undefined ? {} : { requestId }), matchId, command }) }
   function requestDominoResults(requestId?: string): void { send({ type: 'request_domino_results', ...(requestId === undefined ? {} : { requestId }) }) }
   function acknowledgeDominoResult(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_result', ...(requestId === undefined ? {} : { requestId }), matchId }) }
+  function requestDominoCancellations(requestId?: string): void { send({ type: 'request_domino_cancellations', ...(requestId === undefined ? {} : { requestId }) }) }
+  function acknowledgeDominoCancellation(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_cancellation', ...(requestId === undefined ? {} : { requestId }), matchId }) }
   function sendDominoEmojiReaction(matchId: string, emojiId: string): void { send({ type: 'send_domino_emoji_reaction', matchId, emojiId }) }
   function subscribeSvaraWaitingTablesCount(): void { send({ type: 'subscribe_svara_waiting_tables_count' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
@@ -5207,6 +5227,8 @@ export function createGameServerClient(
     submitDominoCommand,
     requestDominoResults,
     acknowledgeDominoResult,
+    requestDominoCancellations,
+    acknowledgeDominoCancellation,
     sendDominoEmojiReaction,
     subscribeSvaraWaitingTablesCount,
     createSvaraTable,

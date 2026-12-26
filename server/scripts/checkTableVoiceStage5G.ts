@@ -575,7 +575,8 @@ await check('[V9] преградата за платени мачове (product
 
 await check('[V10] без миграции и без промяна на общите гласови модули: game_id приема „domino“ без миграция; нищо за Домино във файловете на общите услуги', () => {
   const migrations = joinPath(serverRoot, 'database', 'migrations')
-  for (const file of readdirSync(migrations).filter((name) => name.endsWith('.sql'))) {
+  // Етап 9А: хранилището на мачовете има собствена миграция (първата за Домино) — тя няма нищо общо с гласа; всички останали остават без Домино.
+  for (const file of readdirSync(migrations).filter((name) => name.endsWith('.sql') && name !== '20261226_001_create_domino_store.sql')) {
     ok(!/domino/i.test(readFileSync(joinPath(migrations, file), 'utf8')), `${file} does not mention Domino (no migration is needed or added)`)
   }
   const gameIdMigration = readFileSync(joinPath(migrations, '20261128_001_voice_tables_game_id.sql'), 'utf8')

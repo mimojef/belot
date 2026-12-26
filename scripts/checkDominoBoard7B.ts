@@ -342,7 +342,14 @@ check('[6] изолация: двигателят, протоколът, runtime
   // Етап 7В добавя общуването в мача САМО в протокола на мача, канала и комуникационния слой (емотикони, глас в състоянието, членство в чата); двигателят, runtime, хранилището, трайността, финансите,
   // възстановяването, спирането и масите остават непроменени.
   const socialStage = new Set(['server/src/games/domino/protocol/dominoMatchProtocol.ts', 'server/src/games/domino/integration/dominoMatchChannel.ts', 'server/src/games/domino/integration/dominoTableCommunication.ts'])
-  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V changed)')
+  // Етап 9А (админ функции + известие за анулиран мач): изрично изброени файлове на хранилището на мачовете (двете колони на участниците), протокола/канала/лобито/модула/оркестратора (известието, целта в точки, спрените
+  // нови мачове) и масите (публичният достъп, затварянето на чакалните, преглед на наградата). Двигателят, runtime, трайността (persistence), възстановяването, спирането и финансите остават непроменени — те не са в списъка.
+  const stage9a = new Set([
+    'server/src/games/domino/integration/dominoLobby.ts', 'server/src/games/domino/integration/dominoMatchModule.ts', 'server/src/games/domino/integration/dominoMatchOrchestrator.ts', 'server/src/games/domino/integration/index.ts',
+    'server/src/games/domino/protocol/dominoLobbyProtocol.ts', 'server/src/games/domino/store/dominoMatchStore.ts', 'server/src/games/domino/store/dominoStoreSchema.ts', 'server/src/games/domino/store/dominoStoreTypes.ts',
+    'server/src/games/domino/tables/dominoAccess.ts', 'server/src/games/domino/tables/dominoEntryCatalog.ts', 'server/src/games/domino/tables/dominoPaidMatchGate.ts', 'server/src/games/domino/tables/dominoWaitingRoomsStore.ts',
+  ])
+  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V and the listed Stage 9A files changed)')
   const boardDir = join(root, 'src', 'app', 'games', 'domino', 'board')
   // Етап 7В: общите услуги на платформата (каталог на анимираните емотикони, индикатор „говори“ на гласовия интерфейс) — единствените допустими външни модули освен мрежовите типове.
   const SHARED_SERVICES = ['animatedEmoji/animatedEmojiAssets', 'voice/ui/voiceSpeakingIndicator']

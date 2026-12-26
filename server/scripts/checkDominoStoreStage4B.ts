@@ -327,7 +327,7 @@ await check('[1] схема и връзка: PRAGMA, задължителни о
     ok(true, 'busyTimeoutMs 50 accepted')
   } finally { configured.dispose() }
   // Схемата не е в миграциите на сървъра и store-ът няма път за прилагането ѝ.
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no domino migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   ok(DOMINO_STORE_SCHEMA_SQL.includes('CREATE TABLE IF NOT EXISTS domino_match_snapshots'), 'schema text is available for tests')
 })
 
@@ -1697,7 +1697,7 @@ await check('[19] изолация: store-ът ползва само двига�
     if (relative === 'games/domino/integration/dominoMatchModule.ts' || relative === 'games/domino/integration/dominoMatchOrchestrator.ts' || relative === 'games/domino/integration/dominoMatchChannel.ts' || relative === 'games/domino/integration/dominoProfileDeletion.ts') continue
     ok(!/domino\/store|\.\.\/store\/|dominoMatchStore|domino_match_snapshots/.test(stripComments(readFileSync(file, 'utf8'))), `${relative}: does not use the domino store`)
   }
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-store-stage4b'], 'tsx scripts/checkDominoStoreStage4B.ts')
   eq(packageJson.scripts['bench:domino-store'], 'tsx scripts/benchDominoStore.ts')

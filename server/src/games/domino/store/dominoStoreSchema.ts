@@ -1,7 +1,6 @@
-// Домино — схемата на устойчивото съхранение (Етап 4Б). САМО за изолирана тестова база: това НЕ е production миграция и не се намира в
-// `server/database/migrations` (решение на собственика — раздел 27.1/27.10 от docs/domino-architecture.md). В кода на сървъра няма функция,
-// която да прилага схемата: тестовете я прилагат през `scripts/dominoTestDb.ts`; store-ът само ПРОВЕРЯВА, че всички обекти съществуват
-// (`schema-missing` иначе). Production миграция се прави едва по изрично нареждане — тогава този текст се пренася като миграция.
+// Домино — схемата на устойчивото съхранение (Етап 4Б). Това е ИЗТОЧНИКЪТ на схемата: тестовете я прилагат през `scripts/dominoTestDb.ts`, а в кода на сървъра няма функция, която да я прилага — store-ът само ПРОВЕРЯВА,
+// че всички обекти съществуват (`schema-missing` иначе). По нареждане на собственика (Етап 9А, 26.12.2026) текстът е пренесен като ПОДГОТВЕНА production миграция `server/database/migrations/20261226_001_create_domino_store.sql`
+// (точно `DOMINO_STORE_SCHEMA_SQL`; проверката `check:domino-cancel-notice-stage9a` пази двата текста еднакви). Изпълнението ѝ върху production е отделно решение; миграцията се прилага от общия runner при старт на сървъра.
 //
 // Принципи на схемата:
 //   • Един собственик на транзакцията: всички таблици са на ЕДНА връзка и се променят в една `BEGIN IMMEDIATE` транзакция.
@@ -10,6 +9,8 @@
 //   • Крайният резултат и данните за масата са ИЗВЪН игровия snapshot (четими и при повреден snapshot).
 //   • Outbox с два вида краен ефект (`match-finished`, `match-cancelled`) и най-много един краен ефект на мач (частичен UNIQUE индекс).
 //   • Доказателствата не се изтриват и крайните редове не се променят — тригери на ниво база (втора защита след кода).
+//   • Известие за анулиран мач (Етап 9А, раздел 53): `domino_match_players.cancel_due` / `cancel_seen_at_ms` — същата жизнена линия като `result_due` / `result_seen_at_ms`: записва се в СЪЩАТА транзакция, която анулира мача
+//     (`cancelMatch`), не се губи при рестарт и се потвърждава изрично от играча. Сумата НЕ се копира в известието — чете се от финансовия ledger (`domino_stake_refund`) в момента на показването.
 //   • Изтриване на профил (Етап 5Ж, R4): единственото разрешено изменение на приключен мач е АНОНИМИЗАЦИЯ — профилът се заменя с несвързан заместител `deleted-` + 32 hex (нов за всеки мач, като
 //     `ludo_room_matches`), а оригиналният идентификатор остава само в `domino_match_players.deleted_profile_id_snapshot` (атрибуция на доказателствата, като `deleted_profile_id_snapshot` на
 //     финансовите регистри). Тригерите допускат точно тази форма (приключен мач, непразна снимка, заместител в точния формат, същият заместител във всички редове на мача) и нищо друго.
@@ -38,6 +39,7 @@ export const DOMINO_STORE_REQUIRED_OBJECTS: readonly DominoStoreRequiredObject[]
   { type: 'index', name: 'ux_domino_players_active_profile' },
   { type: 'index', name: 'idx_domino_players_unseen' },
   { type: 'index', name: 'idx_domino_players_profile' },
+  { type: 'index', name: 'idx_domino_players_cancel_unseen' },
   { type: 'index', name: 'idx_domino_outbox_pending' },
   { type: 'index', name: 'ux_domino_outbox_terminal_per_match' },
   { type: 'trigger', name: 'trg_domino_snapshots_terminal_immutable' },
@@ -132,6 +134,29 @@ export const DOMINO_STORE_UPGRADE_5J_SQL = `
 ALTER TABLE domino_match_players ADD COLUMN deleted_profile_id_snapshot TEXT NULL CHECK (deleted_profile_id_snapshot IS NULL OR length(deleted_profile_id_snapshot) BETWEEN 1 AND 128);
 CREATE INDEX IF NOT EXISTS idx_domino_players_profile ON domino_match_players(profile_id);
 ${buildAnonymizationAwareTriggersSql(false)}
+`
+
+/**
+ * Етап 9А: известието за анулиран мач — две колони върху участниците (по участник, както `result_due`/`result_seen_at_ms`) и частичен индекс само за непотвърдените. Една и съща дефиниция на колоните е
+ * и в свежата схема, и в надграждането (ALTER TABLE ADD COLUMN допуска колонен CHECK, включително към другата колона), за да са двете схеми идентични.
+ */
+const DOMINO_CANCEL_NOTICE_COLUMNS_SQL = {
+  cancelDue: 'cancel_due INTEGER NOT NULL DEFAULT 0 CHECK (cancel_due IN (0, 1))',
+  cancelSeen: 'cancel_seen_at_ms INTEGER NULL CHECK (cancel_seen_at_ms IS NULL OR cancel_due = 1)',
+} as const
+
+const DOMINO_CANCEL_NOTICE_INDEX_SQL = `CREATE INDEX IF NOT EXISTS idx_domino_players_cancel_unseen
+  ON domino_match_players(profile_id) WHERE cancel_due = 1 AND cancel_seen_at_ms IS NULL;`
+
+/**
+ * Надграждане на стара ИЗОЛИРАНА база (Етап 4Б–8) до схемата на Етап 9А: две колони върху участниците и индексът за непотвърдените известия. Подготвено и тествано върху изолирано копие с данни
+ * (`check:domino-cancel-notice-stage9a`); **не се прилага от сървъра** — production миграцията е `server/database/migrations/20261226_001_create_domino_store.sql` (свежата схема, вече с всичко това).
+ * НЕ е идемпотентно: `ALTER TABLE ADD COLUMN` се изпълнява веднъж — извикващият проверява `pragma_table_info`. Съществуващите редове получават `cancel_due = 0` (за вече анулирани мачове известие няма — те не са виждани от клиент).
+ */
+export const DOMINO_STORE_UPGRADE_9_SQL = `
+ALTER TABLE domino_match_players ADD COLUMN ${DOMINO_CANCEL_NOTICE_COLUMNS_SQL.cancelDue};
+ALTER TABLE domino_match_players ADD COLUMN ${DOMINO_CANCEL_NOTICE_COLUMNS_SQL.cancelSeen};
+${DOMINO_CANCEL_NOTICE_INDEX_SQL}
 `
 
 /**
@@ -279,6 +304,8 @@ CREATE TABLE IF NOT EXISTS domino_match_players (
   result_due INTEGER NOT NULL DEFAULT 0 CHECK (result_due IN (0, 1)),
   result_seen_at_ms INTEGER NULL,
   deleted_profile_id_snapshot TEXT NULL CHECK (deleted_profile_id_snapshot IS NULL OR length(deleted_profile_id_snapshot) BETWEEN 1 AND 128),
+  ${DOMINO_CANCEL_NOTICE_COLUMNS_SQL.cancelDue},
+  ${DOMINO_CANCEL_NOTICE_COLUMNS_SQL.cancelSeen},
   PRIMARY KEY (match_id, profile_id),
   CHECK (commitment = 0 OR status = 'active'),
   CHECK (result_seen_at_ms IS NULL OR result_due = 1)
@@ -292,6 +319,8 @@ CREATE INDEX IF NOT EXISTS idx_domino_players_unseen
 
 CREATE INDEX IF NOT EXISTS idx_domino_players_profile
   ON domino_match_players(profile_id);
+
+${DOMINO_CANCEL_NOTICE_INDEX_SQL}
 
 CREATE TABLE IF NOT EXISTS domino_match_results (
   match_id TEXT PRIMARY KEY REFERENCES domino_match_snapshots(match_id),

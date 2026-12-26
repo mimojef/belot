@@ -8,14 +8,17 @@
 //   • Активният мач се открива по ПРОФИЛ в трайното хранилище (не по връзка, браузър, устройство или сесия, и независимо от продължителността на прекъсването); при удостоверяване на връзката сървърът праща
 //     `domino_active_match` (задължителното известие за връщане в играта — визуалният попъп е Етап 7), а при непоказани резултати — `domino_results`.
 //   • Потвърждението на резултата от играча (`acknowledge_domino_result` → `markResultSeen`) е отделно от потвърждението на outbox към финансите.
+//   • Етап 9А: известието за АНУЛИРАН мач е трайно по профил (записано с анулирането) и се праща като `domino_cancellations` при удостоверяване на връзката, при заявка и на живо (`onMatchCancelled`, от потребителя на outbox);
+//     сумата е от финансовия ledger (идва готова от хранилището); потвърждава се от играча (`acknowledge_domino_cancellation` → `markCancellationSeen`) и повече не се праща.
 //   • Без време, таймери и случайност (часът се подава); грешка на получател или модул никога не се разпространява към другите игри: всяко съобщение се обработва в защитена обвивка.
 
 import type { DominoMatchEventView, DominoMatchView } from '../engine/index.js'
+import type { DominoOutboxHandler } from '../finance/dominoOutboxProcessor.js'
 import type { DominoRuntimeCommandResult, DominoRuntimeDelivery, DominoRuntimeNotification } from '../runtime/index.js'
-import type { DominoMarkResultSeen, DominoStoreActionResult, DominoStoreRead, DominoUnseenResult } from '../store/index.js'
+import type { DominoMarkCancellationSeen, DominoMarkResultSeen, DominoStoreActionResult, DominoStoreRead, DominoUnseenCancellation, DominoUnseenResult } from '../store/index.js'
 import { evaluateDominoAccess, type DominoAccessSession } from '../tables/dominoAccess.js'
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
-import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
+import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCancellation, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
 import { readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
 
 export type DominoChannelConnection = { profileId: string | null; status: string }
@@ -31,6 +34,9 @@ export type DominoChannelModulePort = {
   findActiveMatchOf: (profileId: string) => { status: 'ok'; matchId: string | null } | { status: 'unavailable' }
   findUnseenResults: (profileId: string) => DominoStoreRead<readonly DominoUnseenResult[]>
   markResultSeen: (matchId: string, profileId: string, seenAt: number) => DominoStoreActionResult<DominoMarkResultSeen>
+  /** Етап 9А: непотвърдените известия за анулиран мач (трайни; сумата е от леджъра на финансите) и потвърждението им от играча. */
+  findUnseenCancellations: (profileId: string) => DominoStoreRead<readonly DominoUnseenCancellation[]>
+  markCancellationSeen: (matchId: string, profileId: string, seenAt: number) => DominoStoreActionResult<DominoMarkCancellationSeen>
 }
 
 /** Гласът на мача (Етап 7В): гласовата маса и решението за говорене за активен участник; null — без глас (структурно: `DominoTableCommunication`). */
@@ -220,7 +226,16 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     }
     const results = unseenResults(profileId)
     if (results !== null && results.length > 0) send(connectionId, { type: 'domino_results', results })
+    const cancellations = unseenCancellations(profileId)
+    if (cancellations !== null && cancellations.length > 0) send(connectionId, { type: 'domino_cancellations', cancellations })
     return hasMatch
+  }
+
+  /** Етап 9А: непотвърдените известия за анулиран мач (null — хранилището е недостъпно; празният списък е „няма“). Сумите са от леджъра на финансите. */
+  function unseenCancellations(profileId: string): DominoWireCancellation[] | null {
+    const unseen = deps.module.findUnseenCancellations(profileId)
+    if (unseen.status !== 'ok') return null
+    return unseen.value.map((item) => ({ matchId: item.matchId, cancelledAt: item.cancelledAt, refunded: item.refunded, amount: item.amount }))
   }
 
   function unseenResults(profileId: string): DominoWireResult[] | null {
@@ -376,6 +391,18 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
           send(connectionId, { type: 'domino_results', ...withRequest(requestId), results })
           return
         }
+        case 'request_domino_cancellations': {
+          const cancellations = unseenCancellations(profileId)
+          if (cancellations === null) { sendError(connectionId, 'server_unavailable', withRequest(requestId)); return }
+          send(connectionId, { type: 'domino_cancellations', ...withRequest(requestId), cancellations })
+          return
+        }
+        case 'acknowledge_domino_cancellation': {
+          const marked = deps.module.markCancellationSeen(message.matchId, profileId, deps.nowMs())
+          if (marked.status !== 'done') { sendError(connectionId, 'server_unavailable', { ...withRequest(requestId), matchId: message.matchId }); return }
+          send(connectionId, { type: 'domino_cancellation_acknowledged', ...withRequest(requestId), matchId: message.matchId, status: marked.value })
+          return
+        }
         case 'send_domino_emoji_reaction': {
           // Като командите: профил без право на Домино ползва само собствения си активен мач; всичко недопустимо се отпада тихо (мимолетно събитие).
           if (!access.entitled) {
@@ -487,6 +514,28 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     }
   }
 
+  /**
+   * Етап 9А: мачът е доказано анулиран в работещия процес (събитието `match-cancelled` от outbox): непотвърденото известие отива на живо към връзките на участниците. Хранилището е истината — никога от
+   * паметта; профил без жива връзка го получава при удостоверяване. Никога не хвърля; безсилно повторение (повторен опит на outbox) е безвредно — клиентът пази известието по `matchId`.
+   */
+  function onMatchCancelled(participantProfileIds: readonly string[], matchId: string): void {
+    try {
+      if (stopped) return
+      for (const profileId of participantProfileIds) {
+        const connectionId = liveConnectionOf(profileId)
+        if (connectionId === undefined) continue
+        const connection = deps.getConnection(connectionId)
+        if (connection === null || connection.status !== 'connected' || connection.profileId !== profileId) continue
+        const cancellations = unseenCancellations(profileId)?.filter((item) => item.matchId === matchId)
+        if (cancellations === undefined || cancellations.length === 0) continue
+        matchOfProfile.delete(profileId)
+        send(connectionId, { type: 'domino_cancellations', cancellations })
+      }
+    } catch (cause) {
+      report(cause)
+    }
+  }
+
   function shutdown(): void {
     stopped = true
     liveByProfile.clear()
@@ -503,6 +552,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     onConnectionClosed,
     onNotification,
     onMatchStarted,
+    onMatchCancelled,
     findChatMembership,
     shutdown,
     stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size }),
@@ -510,3 +560,24 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
 }
 
 export type DominoMatchChannel = ReturnType<typeof createDominoMatchChannel>
+
+/**
+ * Етап 9А: обработчикът на outbox „опит за доставка на живо“ на известието за анулиран мач. Истината е в хранилището (известието е трайно и се праща и при удостоверяване), затова обработчикът е САМО опит към
+ * свързаните участници: винаги връща `done` (никога не блокира финансовото потвърждение на събитието) и никога не хвърля. Събитие, което не е `match-cancelled`, се пропуска.
+ */
+export function createDominoCancelNoticeLiveHandler(channel: Pick<DominoMatchChannel, 'onMatchCancelled'>, onError: (cause: unknown) => void): DominoOutboxHandler {
+  return {
+    name: 'cancel-notice-live',
+    handle: (event) => {
+      if (event.eventType !== 'match-cancelled') return 'done'
+      try {
+        const payload = event.payload as { participants?: Array<{ profileId?: unknown }> } | null
+        const ids = (payload?.participants ?? []).map((item) => item.profileId).filter((id): id is string => typeof id === 'string')
+        channel.onMatchCancelled(ids, event.matchId)
+      } catch (cause) {
+        try { onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
+      }
+      return 'done'
+    },
+  }
+}

@@ -58,7 +58,9 @@ async function createIsolatedServerRoot(): Promise<Isolated> {
   await mkdir(serverDir, { recursive: true })
   for (const folder of ['src', 'dist']) await cp(join(sourceServerRoot, folder), join(serverDir, folder), { recursive: true, preserveTimestamps: true })
   await mkdir(join(serverDir, 'database', 'data'), { recursive: true })
-  await cp(join(sourceServerRoot, 'database', 'migrations'), join(serverDir, 'database', 'migrations'), { recursive: true, preserveTimestamps: true })
+  // Етап 9А: сценариите R0/R1 доказват „production БЕЗ схема на Домино“; подготвената миграция `…_create_domino_store.sql` затова НЕ се копира в това изолирано копие (самата миграция и реалният старт с нея се доказват
+  // в check:domino-cancel-notice-stage9a [9] и check:domino-admin-real-stage9a). Останалите миграции са всички.
+  await cp(join(sourceServerRoot, 'database', 'migrations'), join(serverDir, 'database', 'migrations'), { recursive: true, preserveTimestamps: true, filter: (source) => !source.endsWith('_create_domino_store.sql') })
   await cp(join(sourceServerRoot, 'package.json'), join(serverDir, 'package.json'), { preserveTimestamps: true })
   const linkType = process.platform === 'win32' ? 'junction' : 'dir'
   const serverModules = join(serverDir, 'node_modules')

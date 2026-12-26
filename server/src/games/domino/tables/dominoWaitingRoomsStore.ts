@@ -56,7 +56,8 @@ export const DOMINO_WAITING_ROOM_LIMITS: Readonly<DominoWaitingRoomLimits> = Obj
 
 export type DominoStartState = 'idle' | 'starting' | 'held'
 export type DominoStartTrigger = 'auto' | 'manual'
-export type DominoRoomCloseReason = 'started' | 'expired' | 'creator_left'
+/** 'disabled' (Етап 9А) — администраторът спря новите мачове: чакащата маса се затваря безопасно (нищо не е удържано; входът се удържа едва при реалния старт). */
+export type DominoRoomCloseReason = 'started' | 'expired' | 'creator_left' | 'disabled'
 export type DominoMemberLeaveReason = 'left' | 'removed' | 'released' | 'room_closed'
 /** Причина за освобождаване БЕЗ наказание (reason = 'released'). */
 export type DominoReleaseCause = 'commitment_conflict' | 'ineligible_at_start'
@@ -227,6 +228,8 @@ type RoomState = {
   authorized: Set<string>
   removed: Set<string>
   start: { state: 'starting' | 'held'; claim: DominoStartClaim } | null
+  /** Етап 9А: масата има жива претенция/задържане, докато новите мачове бъдат спрени — затваря се веднага щом претенцията падне (не се прекъсва започнат старт). */
+  closeWhenIdle: boolean
 }
 
 const ID_MAX_LENGTH = 128
@@ -519,6 +522,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
           authorized: request.locked ? new Set([input.profileId]) : new Set(),
           removed: new Set(),
           start: null,
+          closeWhenIdle: false,
         }
         // Таймерът е ПЪРВИ (единственото, което може да хвърли): масата се регистрира едва когато нищо вече не може да се провали.
         scheduleExpiry(room)
@@ -664,6 +668,43 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
   }
 
   // ── Живот на претенцията ──
+  /** Претенцията е паднала (масата пак чака): или се затваря (администраторът е спрял новите мачове междувременно), или се възстановява срокът. */
+  function afterClaimDropped(room: RoomState): { ok: true; room: DominoWaitingRoom } {
+    const final = snapshot(room)
+    if (room.closeWhenIdle) {
+      closeRoom(room, 'disabled')
+      return { ok: true as const, room: final }
+    }
+    scheduleExpiry(room)
+    return { ok: true as const, room: final }
+  }
+
+  /**
+   * Етап 9А: администраторът спря новите мачове — всички чакащи маси се затварят безопасно (причина 'disabled'): нищо не е удържано (входът се удържа едва при реалния старт), участниците се освобождават,
+   * гласът и поканите приключват по общия път (room_closed). Маса с жива претенция/задържане НЕ се прекъсва — затваря се веднага щом претенцията падне (afterClaimDropped).
+   */
+  function closeAllWaiting(): { closed: number; deferred: number } {
+    return run(() => {
+      let closed = 0
+      let deferred = 0
+      for (const room of [...rooms.values()]) {
+        if (room.start === null) {
+          closeRoom(room, 'disabled')
+          closed += 1
+        } else {
+          room.closeWhenIdle = true
+          deferred += 1
+        }
+      }
+      return { closed, deferred }
+    })
+  }
+
+  /** Новите мачове са разрешени отново, преди отложеното затваряне да е станало: масите с жива претенция остават (отложеното затваряне се отменя). */
+  function clearDeferredClose(): void {
+    for (const room of rooms.values()) room.closeWhenIdle = false
+  }
+
   function claimedRoom(roomId: string, claimId: string): RoomState | null {
     const room = rooms.get(roomId)
     return room !== undefined && room.start !== null && room.start.claim.claimId === claimId ? room : null
@@ -685,8 +726,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       const room = claimedRoom(roomId, claimId)
       if (room === null || room.start === null || room.start.state !== 'starting') return fail('domino_room_claim_mismatch')
       setStartState(room, null)
-      scheduleExpiry(room)
-      return { ok: true as const, room: snapshot(room) }
+      return afterClaimDropped(room)
     })
   }
 
@@ -696,8 +736,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       const room = claimedRoom(roomId, claimId)
       if (room === null || room.start === null || room.start.state !== 'held') return fail('domino_room_claim_mismatch')
       setStartState(room, null)
-      scheduleExpiry(room)
-      return { ok: true as const, room: snapshot(room) }
+      return afterClaimDropped(room)
     })
   }
 
@@ -792,6 +831,8 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     detachConnection,
     reconnectMember,
     expireIfDue: (roomId: string): boolean => run(() => expireIfDue(roomId)),
+    closeAllWaiting,
+    clearDeferredClose,
     shutdown,
     getRoomById: (roomId: string): DominoWaitingRoom | null => lookup(roomId),
     getRoomByConnectionId: (connectionId: string): DominoWaitingRoom | null => lookup(byConnection.get(connectionId)),

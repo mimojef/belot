@@ -12,6 +12,14 @@ export type DominoPaidMatchGateDecision =
   | { ok: true }
   | { ok: false; code: 'domino_paid_matches_unavailable'; message: string }
 
+/**
+ * Етап 9А: само ПОКАЗВАНЕ в админ прегледа (само за четене) дали преградата е отворена. Шевът остава вътре в tables/: извън тази папка нищо не споменава константата и нищо не я променя; отварянето на платените
+ * мачове е отделно решение на собственика и се прави само тук.
+ */
+export function areDominoPaidMatchesOpen(): boolean {
+  return DOMINO_PAID_MATCHES_AVAILABLE === true
+}
+
 export const DOMINO_PAID_MATCHES_UNAVAILABLE_MESSAGE = 'Игра на Домино с вход все още не е достъпна.'
 
 /** Платен е всеки вход > 0; недопустима стойност (не е цяло неотрицателно число) се третира като платена — fail-closed. */

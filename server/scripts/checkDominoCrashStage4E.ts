@@ -1005,7 +1005,7 @@ await check('[14] изолация: само изолирана база във 
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-crash-stage4e'], 'tsx scripts/checkDominoCrashStage4E.ts')
   eq(packageJson.scripts['bench:domino-reliability'], 'tsx scripts/benchDominoReliability.ts')
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
   for (const phrase of [
     '## 32. Етап 4Е', 'check:domino-crash-stage4e', 'bench:domino-reliability', 'отделни процеси', 'SIGKILL', 'преди COMMIT', 'след COMMIT', 'преди ACK', 'преди промяната на RAM',

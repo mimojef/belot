@@ -47,6 +47,7 @@ import type {
   DominoLoadActiveResult,
   DominoLoadResult,
   DominoMarkOutboxDelivered,
+  DominoMarkCancellationSeen,
   DominoMarkResultSeen,
   DominoMarkStoppedResult,
   DominoOutboxEvent,
@@ -73,6 +74,7 @@ import type {
   DominoTableSettingValue,
   DominoTransitionInput,
   DominoUnconfirmedResolution,
+  DominoUnseenCancellation,
   DominoUnseenResult,
 } from './dominoStoreTypes.js'
 
@@ -245,6 +247,12 @@ export type DominoMatchStore = {
   findUnseenResults(profileId: string): DominoStoreRead<readonly DominoUnseenResult[]>
   /** Изрично затваряне на резултата от играча (НЕ зависи от outbox). Идемпотентно. */
   markResultSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkResultSeen>
+  /**
+   * Етап 9А: непотвърдените известия за анулиран мач на профила (по ред на анулирането). Записани атомарно с анулирането, не се губят при рестарт; сумата е от ledger-а (`domino_stake_refund`) в момента на четенето.
+   */
+  findUnseenCancellations(profileId: string): DominoStoreRead<readonly DominoUnseenCancellation[]>
+  /** Изрично потвърждение на известието за анулиран мач от играча. Идемпотентно (повторение → 'already-seen'). */
+  markCancellationSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkCancellationSeen>
 
   listPendingOutbox(limit: number): DominoStoreRead<readonly DominoOutboxEvent[]>
   getOutboxForMatch(matchId: string): DominoStoreRead<readonly DominoOutboxEvent[]>
@@ -906,7 +914,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       if (participants.length === 0) throw refusal('participants-mismatch')
       const changes = run("UPDATE domino_match_snapshots SET match_status = 'cancelled', cancelled_at_ms = ?, updated_at_ms = ? WHERE match_id = ? AND match_status = 'in-progress'", at, clockAt, matchId)
       if (changes !== 1) throw refusal('revision-conflict')
-      run('UPDATE domino_match_players SET commitment = 0, result_due = 0 WHERE match_id = ?', matchId)
+      // Етап 9А: известието за анулиране (`cancel_due`) се записва в СЪЩАТА транзакция — по участник, без значение дали още е на линия.
+      run('UPDATE domino_match_players SET commitment = 0, result_due = 0, cancel_due = 1 WHERE match_id = ?', matchId)
       const payload = JSON.stringify({
         v: 1, event: 'match-cancelled', matchId, reason: input.reason, ...(input.detail === undefined ? {} : { detail: input.detail }), cancelledAt: at,
         initialPlayerCount: initial?.capacity ?? participants.length,
@@ -1248,6 +1257,39 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     }
   }
 
+  const ledgerPresent = present.has('table:domino_match_economy_ledger')
+  /** Сумата е от ledger-а: реалният ред `domino_stake_refund` на профила в мача (стара изолирана база без финансови таблици → безплатен мач, без сума). */
+  const UNSEEN_CANCELLATIONS_SQL = ledgerPresent
+    ? `SELECT p.match_id AS match_id, s.cancelled_at_ms AS cancelled_at_ms, l.amount AS refund_amount
+         FROM domino_match_players p
+         JOIN domino_match_snapshots s ON s.match_id = p.match_id AND s.match_status = 'cancelled'
+         LEFT JOIN domino_match_economy_ledger l ON l.match_id = p.match_id AND l.profile_id = p.profile_id AND l.entry_type = 'domino_stake_refund'
+        WHERE p.profile_id = ? AND p.cancel_due = 1 AND p.cancel_seen_at_ms IS NULL ORDER BY s.cancelled_at_ms, p.match_id`
+    : `SELECT p.match_id AS match_id, s.cancelled_at_ms AS cancelled_at_ms, NULL AS refund_amount
+         FROM domino_match_players p
+         JOIN domino_match_snapshots s ON s.match_id = p.match_id AND s.match_status = 'cancelled'
+        WHERE p.profile_id = ? AND p.cancel_due = 1 AND p.cancel_seen_at_ms IS NULL ORDER BY s.cancelled_at_ms, p.match_id`
+
+  function markCancellationSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkCancellationSeen> {
+    assertOpen()
+    if (!validId(matchId) || !validId(profileId) || typeof seenAt !== 'number' || !Number.isSafeInteger(seenAt) || seenAt < 0) throw new DominoStoreError('invalid-argument')
+    stats.writes += 1
+    const exec = execute('domino.markCancellationSeen', undefined, (): DominoMarkCancellationSeen => {
+      const item = row<{ cancel_due: number; cancel_seen_at_ms: number | null }>('SELECT cancel_due, cancel_seen_at_ms FROM domino_match_players WHERE match_id = ? AND profile_id = ?', matchId, profileId)
+      if (item === undefined) return 'not-found'
+      if (Number(item.cancel_due) !== 1) return 'not-due'
+      if (item.cancel_seen_at_ms !== null) return 'already-seen'
+      run('UPDATE domino_match_players SET cancel_seen_at_ms = ? WHERE match_id = ? AND profile_id = ? AND cancel_due = 1 AND cancel_seen_at_ms IS NULL', seenAt, matchId, profileId)
+      return 'marked'
+    })
+    switch (exec.status) {
+      case 'committed': stats.committed += 1; return { status: 'done', value: exec.value }
+      case 'refused':
+      case 'failed': return failedResult(exec.failed)
+      case 'unknown': stats.unknownCommits += 1; return failedResult(failedFromError(exec.error, 'unknown')) // идемпотентно: повторението дава 'already-seen'
+    }
+  }
+
   function markOutboxDelivered(outboxId: number, deliveredAt: number): DominoStoreActionResult<DominoMarkOutboxDelivered> {
     assertOpen()
     if (!Number.isSafeInteger(outboxId) || outboxId < 1 || typeof deliveredAt !== 'number' || !Number.isSafeInteger(deliveredAt) || deliveredAt < 0) throw new DominoStoreError('invalid-argument')
@@ -1287,7 +1329,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         if (parsed.status !== 'valid') problems.push(`snapshot:${id}`)
         else if ((match.match_status === 'finished') !== (parsed.snapshot.state.phase === 'finished')) problems.push(`status:${id}`)
         else if (match.format_version !== parsed.snapshot.version) problems.push(`format-version-column:${id}`)
-        const players = rows<{ status: string; commitment: number; result_due: number }>('SELECT status, commitment, result_due FROM domino_match_players WHERE match_id = ?', id)
+        const players = rows<{ status: string; commitment: number; result_due: number; cancel_due: number }>('SELECT status, commitment, result_due, cancel_due FROM domino_match_players WHERE match_id = ?', id)
         const table = row<{ capacity: number }>('SELECT capacity FROM domino_match_tables WHERE match_id = ?', id)
         if (table === undefined || players.length !== table.capacity) problems.push(`participants:${id}`)
         const committedCount = players.filter((item) => Number(item.commitment) === 1).length
@@ -1301,6 +1343,8 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
         if (match.match_status === 'in-progress' && (events.length > 0 || hasResult)) problems.push(`terminal-artifacts:${id}`)
         if (match.match_status === 'finished' && (!hasResult || events.length !== 1 || events[0]!.event_type !== 'match-finished')) problems.push(`finish-artifacts:${id}`)
         if (match.match_status === 'cancelled' && (hasResult || events.length !== 1 || events[0]!.event_type !== 'match-cancelled')) problems.push(`cancel-artifacts:${id}`)
+        // Етап 9А: анулиран мач ⇒ известие за всеки участник (записано с анулирането); неанулиран мач никога няма известие за анулиране.
+        if (match.match_status === 'cancelled' ? !players.every((item) => Number(item.cancel_due) === 1) : players.some((item) => Number(item.cancel_due) === 1)) problems.push(`cancel-notices:${id}`)
       }
       return { ok: problems.length === 0, problems, matches: matches.length, inProgress, finished, cancelled }
     })
@@ -1334,6 +1378,13 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       profileId,
     ).map((item) => ({ matchId: String(item.match_id), result: resultOf(item), participant: participantOf(item) }))),
     markResultSeen,
+    findUnseenCancellations: (profileId) => read(() => rows<{ match_id: string; cancelled_at_ms: number; refund_amount: number | null }>(UNSEEN_CANCELLATIONS_SQL, profileId).map((item): DominoUnseenCancellation => ({
+      matchId: String(item.match_id),
+      cancelledAt: Number(item.cancelled_at_ms),
+      refunded: item.refund_amount !== null,
+      amount: item.refund_amount === null ? 0 : Number(item.refund_amount),
+    }))),
+    markCancellationSeen,
     listPendingOutbox: (limit) => read(() => {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new DominoStoreError('invalid-argument')
       return rows<Record<string, unknown>>(`SELECT ${OUTBOX_COLUMNS} FROM domino_outbox WHERE delivered_at_ms IS NULL ORDER BY outbox_id LIMIT ?`, limit).map(outboxOf)

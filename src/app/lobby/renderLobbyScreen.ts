@@ -3,6 +3,7 @@ import { renderTableListVoiceBadge } from '../tables/tableListVoiceBadge'
 import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, MOBILE_CREATE_ICONS, renderMobileCreateHeader, renderMobileCreateSelect, renderMobileCreateSubmit, renderMobileCreateToggleRow } from './mobileCreateForm'
 import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, renderMobileEntryPickerField, renderMobileEntryPickerScreen, type MobileEntryPickerConfig } from './mobileEntryPicker'
 import { bindAdminSvaraHeldSection, renderAdminSvaraHeldSection, type AdminSvaraHeldCallbacks, type AdminSvaraHeldState } from './adminSvaraHeldPayouts'
+import { bindAdminDominoOverviewSection, renderAdminDominoOverviewSection } from './adminDominoOverview'
 import {
   DEFAULT_HUMAN_TURN_TIMEOUT_MS,
   HUMAN_TURN_TIMEOUT_OPTIONS_MS,
@@ -3022,7 +3023,9 @@ function renderAdminRoomGamePrizes(room: MatchRoomSnapshot, prizes: readonly Adm
     ? `Свара: 2 играчи ${prize(entry.svara['2'])} · 3 играчи ${prize(entry.svara['3'])} · 4 играчи ${prize(entry.svara['4'])}`
     : 'Свара: не се предлага за този вход'
   const ludo = `Не се сърди човече: 2 играчи ${prize(entry.ludo['2'])} · 4 играчи ${prize(entry.ludo['4'])}`
-  return `<div>${belot}</div><div>${svara}</div><div>${ludo}</div>`
+  // Етап 9А: Домино — същият общ каталог и обща формула (платените мачове остават затворени; това е само преглед на наградата).
+  const domino = entry.domino === undefined ? '' : `<div>Домино: 2 играчи ${prize(entry.domino['2'])} · 4 играчи ${prize(entry.domino['4'])}</div>`
+  return `<div>${belot}</div><div>${svara}</div><div>${ludo}</div>${domino}`
 }
 
 // Оферти в лобито — сумата (+ евентуален кампаниен "+X <икона>") се свива
@@ -13087,6 +13090,11 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
     // Fallback, консистентен със server DEFAULT_SETTINGS (агресивна).
     svaraBotStrategy: 'aggressive',
     svaraBotRulesEnabled: false,
+    // Домино (Етап 9А): fallback, консистентен със server DEFAULT_SETTINGS.
+    dominoNewMatchesEnabled: true,
+    dominoPublicAccessEnabled: false,
+    dominoTargetScore2Players: 50,
+    dominoTargetScore4Players: 100,
     // Fallback, консистентен със server DEFAULT_SETTINGS (ограниченията действат, без дата).
     vipCommunicationRestrictionsEnabled: true,
     vipCommunicationRestoreAt: null,
@@ -13318,6 +13326,37 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
           </div>
           <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Изключвател: важи само за мачове, които започват след промяната — започнатите продължават по правилата, по които са започнали (и след рестарт). Масите с тестови ботове винаги са по старите правила.</div>
         </div>
+        <div data-lobby-admin-domino-settings="1" style="border-top:1px solid rgba(212,165,32,0.22);padding-top:14px;display:grid;gap:14px;">
+          <div style="font-size:15px;font-weight:900;color:#f8fafc;">Домино</div>
+          <div style="${settingsGridStyle}">
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Домино — нови мачове
+              <select name="dominoNewMatchesEnabled" data-admin-domino-new-matches="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="1" ${settings.dominoNewMatchesEnabled ? 'selected' : ''}>Разрешени (по подразбиране)</option>
+                <option value="0" ${settings.dominoNewMatchesEnabled ? '' : 'selected'}>СПРЕНИ — без нови маси и старт</option>
+              </select>
+            </label>
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Домино — Достъпно за всички
+              <select name="dominoPublicAccessEnabled" data-admin-domino-public-access="1" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+                <option value="0" ${settings.dominoPublicAccessEnabled ? '' : 'selected'}>Не — само служебните роли</option>
+                <option value="1" ${settings.dominoPublicAccessEnabled ? 'selected' : ''}>Да — всички регистрирани профили</option>
+              </select>
+            </label>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">„Нови мачове“ е авариен превключвател, важи веднага: при „Спрени“ нови маси, сядане и старт се отказват, а чакащите маси се затварят безопасно — входът се удържа едва при реалния старт, затова нищо не е удържано и нищо не се връща; започналите мачове продължават и се довършват. „Достъпно за всички“ се отнася за достъпа до играта и НЕ отваря платените мачове — те остават затворени до отделно решение. Входовете и комисионите са от общия каталог (по-горе) — Домино няма собствен каталог.</div>
+          <div style="${settingsGridStyle}">
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Цел в точки — 2 играча
+              <input name="dominoTargetScore2Players" data-admin-domino-target-2="1" type="number" min="10" max="1000" step="1" required value="${settings.dominoTargetScore2Players}" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+            </label>
+            <label style="display:grid;gap:7px;font-size:12px;font-weight:900;letter-spacing:0.08em;text-transform:uppercase;color:#d4a520;">
+              Цел в точки — 4 играча
+              <input name="dominoTargetScore4Players" data-admin-domino-target-4="1" type="number" min="10" max="1000" step="1" required value="${settings.dominoTargetScore4Players}" style="width:100%;box-sizing:border-box;height:44px;border-radius:8px;border:1px solid rgba(212,165,32,0.34);background:#050505;color:#ffffff;padding:0 12px;font-size:15px;font-weight:800;outline:none;">
+            </label>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:rgba(255,255,255,0.42);">Цели числа от 10 до 1000 (по подразбиране 50 и 100). Важи само за мачове, които започват след промяната — започналите запазват първоначалната си цел.</div>
+        </div>
         <div style="border-top:1px solid rgba(212,165,32,0.22);padding-top:14px;display:grid;gap:14px;" data-admin-vip-communication-section="1">
           <div style="font-size:15px;font-weight:900;color:#f8fafc;">VIP ограничения за общуване</div>
           <div style="${settingsGridStyle}">
@@ -13361,6 +13400,8 @@ export function renderAdminPanel(state: LobbyScreenState, isMobile = false): str
       </form>
 
       ${renderAdminSvaraHeldSection(state.adminSvaraHeld)}
+
+      ${renderAdminDominoOverviewSection()}
 
       ${renderAdminBelotVisualSection(state, isMobile)}
 
@@ -20385,6 +20426,13 @@ export function renderLobbyScreen(
       }
       const svaraBotStrategy: AdminSettingsSnapshot['svaraBotStrategy'] = svaraBotStrategyRaw
 
+      // Домино (Етап 9А): цели числа 10..1000 (сървърът re-validate-ва); невалидна стойност → submit-ът се отказва.
+      const dominoTargetScore2Players = Number(data.get('dominoTargetScore2Players'))
+      const dominoTargetScore4Players = Number(data.get('dominoTargetScore4Players'))
+      if (!Number.isInteger(dominoTargetScore2Players) || dominoTargetScore2Players < 10 || dominoTargetScore2Players > 1000 || !Number.isInteger(dominoTargetScore4Players) || dominoTargetScore4Players < 10 || dominoTargetScore4Players > 1000) {
+        return
+      }
+
       // „VIP ограничения за общуване“: превключвател + незадължителна дата (Europe/Sofia → UTC ISO). Включени
       // ограничения винаги носят null дата; изключени без дата = до ръчно включване. Сървърът валидира срока
       // (бъдеще, най-много 365 дни) и връща ясно съобщение — клиентът не налага собствени граници.
@@ -20415,12 +20463,17 @@ export function renderLobbyScreen(
         svaraPublicAccessEnabled: String(data.get('svaraPublicAccessEnabled') ?? '0') === '1',
         svaraBotStrategy,
         svaraBotRulesEnabled: String(data.get('svaraBotRulesEnabled') ?? '0') === '1',
+        dominoNewMatchesEnabled: String(data.get('dominoNewMatchesEnabled') ?? '1') !== '0',
+        dominoPublicAccessEnabled: String(data.get('dominoPublicAccessEnabled') ?? '0') === '1',
+        dominoTargetScore2Players,
+        dominoTargetScore4Players,
         vipCommunicationRestrictionsEnabled: vipCommunicationRestrictionsEnabled,
         vipCommunicationRestoreAt,
       })
     })
 
   bindAdminSvaraHeldSection(root, state.adminSvaraHeld, options)
+  bindAdminDominoOverviewSection(root, state.apiBaseUrl)
 
   // Live „Минути и секунди“ преглед до полето за изчакване на случайна маса.
   const adminRandomTableWaitInput = root.querySelector<HTMLInputElement>(

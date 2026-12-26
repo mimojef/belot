@@ -137,8 +137,9 @@ await check('[1] достъп: флагът е първи (OFF → отказ з
   // Грешка при четене на флага → изключен (fail-closed).
   eq(evaluateDominoAccess(session('admin'), () => { throw new Error('flag store down') }), { allowed: false, reason: 'feature_disabled' })
   eq(evaluateDominoAccess(session('admin'), () => 'yes' as unknown as boolean), { allowed: false, reason: 'feature_disabled' }, 'only a real true enables')
-  // Публичен режим няма: нито износ, нито параметър, който го включва.
-  ok(Object.keys(accessModule).every((name) => !/public/i.test(name)), 'no public-access export')
+  // Етап 9А: публичният режим е САМО доставчик (кеш от админ настройката), по подразбиране ЗАТВОРЕН; единственият износ с „public“ е този доставчик и четецът му — няма параметър, който го включва безусловно.
+  eq(Object.keys(accessModule).filter((name) => /public/i.test(name)).sort(), ['isDominoPublicAccessEnabled', 'setDominoPublicAccessProvider'], 'the only public-access exports are the provider and its reader')
+  ok(!accessModule.isDominoPublicAccessEnabled(), 'the public mode is closed by default')
   eq(evaluateDominoAccess(session('user'), () => true), { allowed: false, reason: 'forbidden_role' }, 'an enabled flag alone never admits an ordinary role')
 })
 
@@ -522,7 +523,7 @@ await check('[8] общите регистри: идентификаторът �
   // 5А не регистрира нищо в общите услуги (това е 5В–5Е): нито един файл извън Домино не споменава играта.
   const outside = walk(srcDir).filter((path) => path.endsWith('.ts') && !path.includes(`${join('games', 'domino')}`))
   const mentions = outside.filter((file) => /domino/i.test(stripComments(readFileSync(file, 'utf8'))))
-  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V (and 5E: the net-flag catalogue name `dominoCtx` in the diagnostics whitelist) only the server entry, the two protocol hooks and the diagnostics whitelist mention Domino (no shared registry, service, notice or voice module)')
+  eq(mentions.map((file) => file.slice(srcDir.length + 1).replace(/\\/g, '/')).sort(),['db/adminSettingsStore.ts', 'db/profileDeletionExecutor.ts', 'db/profileDeletionParticipationChecks.ts', 'db/profileHardDeleteService.ts', 'diagnostics/netDiagSummary.ts', 'index.ts', 'monitoring/httpRouteClassifier.ts', 'protocol/messageTypes.ts', 'protocol/parseClientMessage.ts'], 'since 5V (and 5E: the net-flag catalogue name `dominoCtx` in the diagnostics whitelist) only the server entry, the two protocol hooks and the diagnostics whitelist mention Domino (no shared registry, service, notice or voice module)')
 })
 
 // ── [9] Изолация и документация ─────────────────────────────────────────────
@@ -532,7 +533,7 @@ await check('[9] изолация и документация: само чист
   eq(readdirSync(tablesDir).sort(), ['dominoAccess.ts', 'dominoEntryCatalog.ts', 'dominoFeatureFlag.ts', 'dominoPaidMatchGate.ts', 'dominoParticipation.ts', 'dominoTableConfig.ts', 'dominoWaitingRoomViews.ts', 'dominoWaitingRoomsStore.ts', 'index.ts'])
   eq(readdirSync(resolve(srcDir, 'games/domino')).sort(), ['engine', 'finance', 'integration', 'persistence', 'protocol', 'recovery', 'runtime', 'shutdown', 'store', 'tables'])
   const allowedImports = new Set([
-    'node:util', '../../../economy/entryLevelCatalog.js', '../../../economy/entryLevelCatalogReader.js', '../../../economy/privateRoomStakeEligibility.js',
+    'node:util', '../../../economy/entryLevelCatalog.js', '../../../economy/entryLevelCatalogReader.js', '../../../economy/privateRoomStakeEligibility.js', '../../../economy/prizeFormula.js', '../../../economy/entryLevelPolicy.js',
     '../../../tables/tableWaitTimeout.js', '../engine/index.js',
   ])
   for (const file of readdirSync(tablesDir)) {
@@ -546,7 +547,8 @@ await check('[9] изолация и документация: само чист
     if (file === 'dominoFeatureFlag.ts') ok(/process\.env\[ENV_FLAG_NAME\]/.test(code) && code.includes("'DOMINO_TEST_ENABLED'"), 'the flag is the only environment read')
     else ok(!/process\.env/.test(code), `${file}: no environment access`)
   }
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  // Етап 9А: подготвена е ЕДНА миграция — първата за Домино (точно свежата схема; check:domino-cancel-notice-stage9a [9]); изпълнението върху production е по нареждане.
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-tables-stage5a'], 'tsx scripts/checkDominoTablesStage5A.ts')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')

@@ -5,7 +5,7 @@
 // Сървърът е авторитетен: екранът НЕ решава правила и не променя състоянието — показва последния изглед и праща команди (`submit_domino_command`) с идентичността на хода. Нищо не се пише в
 // локално състояние преди отговора на сървъра (никакъв оптимистичен ход). Неясен изход (`pending`) не се повтаря автоматично — чака се окончателният резултат/новото състояние.
 
-import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
+import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
 import { readDominoBoardView, type DominoBoardMove, type DominoBoardView } from './dominoBoardTypes'
 import {
   buildDominoDrawCommand,
@@ -31,6 +31,12 @@ export type DominoProfileInfo = { displayName: string; avatarUrl: string | null 
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
 /** Непоказан резултат на приключил мач (след прекъсване) — кратък прозорец с победителя, докато няма отворено поле. */
 type StandaloneResult = { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining' }
+
+/**
+ * Етап 9А: известие за анулиран мач от СЪРВЪРА (трайно по участник). `refunded`/`amount` са от финансовия ledger на сървъра (реално върнатият вход) — клиентът нищо не пресмята; безплатен мач → `refunded: false`.
+ * Показва се и когато играчът е бил извън линия при анулирането (при удостоверяване сървърът го праща отново, докато играчът не го потвърди).
+ */
+type CancellationNotice = { matchId: string; refunded: boolean; amount: number }
 
 /** Текстовият чат на мача (Етап 7В): общият панел на масите (gameId „domino“, tableId = matchId); панелът е един и се вгражда в постоянния слой на екрана. */
 export type DominoMatchChatPort = {
@@ -95,11 +101,17 @@ export type DominoMatchScreenDeps = {
   onReturnSettled?: (matchId: string | null) => void
   /** Етап 7Г: полето се отвори за мача (прозорецът за връщане се маха). */
   onBoardOpened?: (matchId: string) => void
+  /** Етап 9А: играчът затвори прозореца за анулиран мач — потвърждението отива към сървъра (трайно; след него известието не се праща повече). */
+  acknowledgeCancellation?: (matchId: string) => void
+  /** Етап 9А: заявка за непотвърдените известия за анулиран мач (при заподозряно липсващ мач — сървърът е авторитетът, не изводът на клиента). */
+  requestCancellations?: () => void
   /** Мястото на монтиране (по подразбиране document.body). */
   host?: HTMLElement
 }
 
 const esc = (value: unknown): string => String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!)
+/** Сумите се показват както в лобито на Домино: разделител на хилядите, bg-BG. */
+const amountFormatter = new Intl.NumberFormat('bg-BG', { useGrouping: 'always' })
 const CROWN_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18l-1.4-9.2-4.4 3.7L12 5.5 8.8 12.5 4.4 8.8z" fill="currentColor"/><rect x="3.5" y="19" width="17" height="2" rx="1" fill="currentColor"/></svg>'
 const TROPHY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3h10v4a5 5 0 0 1-10 0z M5 4H2v2a4 4 0 0 0 4 4 M19 4h3v2a4 4 0 0 1-4 4 M10 13h4v3h3v3H7v-3h3z" fill="currentColor"/></svg>'
 const STOPWATCH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="13.5" r="7.5"/><path d="M12 9v4.5l3 2M9.5 2.5h5M12 2.5V6"/></svg>'
@@ -159,6 +171,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let queuedResults: StandaloneResult[] = []
   /** Етап 7Г: сървърът не познава вече този мач (анулиран): прозорец „Мачът е анулиран“. */
   let annulled = false
+  /** Етап 9А: известието на сървъра за отворения (анулиран) мач — със сумата от ledger-а; докато липсва, прозорецът е общият (изводът от „мачът не е намерен“). */
+  let annulledNotice: CancellationNotice | null = null
+  /** Етап 9А: известия за анулиран мач без отворено поле (повторно влизане, друго устройство): показват се един по един; потвърдените отпадат. */
+  let standaloneCancellation: CancellationNotice | null = null
+  let queuedCancellations: CancellationNotice[] = []
+  const acknowledgedCancellations = new Set<string>()
   /** Мачът, за който сървърът каза „не е намерен“: изчаква се списъкът с резултати (приключил ли е), преди да се обяви анулиране. */
   let goneProbe: string | null = null
   /** Етап 7Г: вече звучали събития (рундове/край) — повторно състояние не ги повтаря. */
@@ -310,7 +328,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
     root.dataset.dmBg = m.landscape ? 'desktop' : 'mobile'
-    if (v === null) { setStageParts(standaloneResult === null ? [] : [{ key: 'overlay', html: standaloneResultHtml(standaloneResult) }]); syncControls(null); wire(); return }
+    if (v === null) { setStageParts(standaloneResult !== null ? [{ key: 'overlay', html: standaloneResultHtml(standaloneResult) }] : standaloneCancellation !== null ? [{ key: 'overlay', html: cancellationHtml(standaloneCancellation, 'standalone') }] : []); syncControls(null); wire(); return }
     const { seats } = computeDominoSeats(v, deps.localProfileId)
     const turn = computeDominoTurnInfo(v, deps.localProfileId)
     const selfStatus = computeDominoSelfStatus(v, deps.localProfileId)
@@ -737,7 +755,21 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
 
   /** Мачът е анулиран (сървърът вече не го познава): входът, ако го е имало, се връща по сметката. Затварянето обновява баланса и води към лобито. */
   function annulledHtml(): string {
-    return `<div class="dmx-modal" data-dm-modal="annulled"><div class="dmx-card"><div class="dmx-trophy">⚠️</div><h2>Мачът е анулиран</h2><p>Мачът не можа да бъде довършен и е прекратен. Ако е имало вход, той се връща по сметката ти.</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-annulled-close>Към лобито</button></div></div></div>`
+    return cancellationHtml(annulledNotice, 'board')
+  }
+
+  /**
+   * Прозорецът „Мачът е анулиран“. С известие от сървъра казва ТОЧНО какво е станало с входа — сумата е реално върнатата по ledger-а (или „безплатен мач“); без известие (само изводът „мачът не е намерен“) — общият текст.
+   * `board` — върху полето на мача („Към лобито“); `standalone` — без отворено поле (повторно влизане): „Затвори“.
+   */
+  function cancellationHtml(notice: CancellationNotice | null, place: 'board' | 'standalone'): string {
+    const money = notice === null
+      ? 'Ако е имало вход, той се връща по сметката ти.'
+      : notice.refunded ? `Входът ти е върнат по сметката: <b data-dm-refund-amount>${esc(amountFormatter.format(notice.amount))}</b>.` : 'Мачът беше безплатен — няма върната сума.'
+    const button = place === 'board'
+      ? '<button type="button" class="dmx-btn dmx-btn--gold" data-dm-annulled-close>Към лобито</button>'
+      : '<button type="button" class="dmx-btn dmx-btn--gold" data-dm-cancel-close>Затвори</button>'
+    return `<div class="dmx-modal" data-dm-modal="annulled"><div class="dmx-card"><div class="dmx-trophy">⚠️</div><h2>Мачът е анулиран</h2><p>Мачът не можа да бъде довършен и е прекратен. ${money}</p><div class="dmx-actions">${button}</div></div></div>`
   }
 
   function overlaysHtml(v: DominoBoardView, turn: ReturnType<typeof computeDominoTurnInfo>, selfStatus: ReturnType<typeof computeDominoSelfStatus>, timer: DominoTimerView): string {
@@ -981,6 +1013,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function closeAnnulled(): void {
     const id = matchId
     if (id !== null) dismissed.add(id)
+    // Известието от сървъра се потвърждава изрично (трайно): без потвърждение сървърът го праща пак при следващо влизане.
+    if (annulledNotice !== null) acknowledgeCancellationOnce(annulledNotice.matchId)
     annulled = false
     destroy()
     deps.onWalletRefresh?.()
@@ -988,10 +1022,39 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     showNextQueuedResult()
   }
 
+  function acknowledgeCancellationOnce(id: string): void {
+    if (acknowledgedCancellations.has(id)) return
+    acknowledgedCancellations.add(id)
+    try { deps.acknowledgeCancellation?.(id) } catch { /* потвърждението е по възможност; сървърът праща известието пак, докато не бъде потвърдено */ }
+  }
+
+  /** Известие за анулиран мач без отворено поле (повторно влизане/друго устройство): затваря се само с изричното „Затвори“ (потвърждава се към сървъра). */
+  function closeStandaloneCancellation(): void {
+    const notice = standaloneCancellation
+    if (notice === null) return
+    acknowledgeCancellationOnce(notice.matchId)
+    dismissed.add(notice.matchId)
+    destroy()
+    deps.onWalletRefresh?.()
+    deps.onClose('closed', notice.matchId)
+    showNextQueuedResult()
+  }
+
+  function showNextQueuedCancellation(): void {
+    if (root !== null) return
+    const next = queuedCancellations.shift()
+    if (next === undefined) return
+    standaloneCancellation = next
+    matchId = null
+    closed = false
+    open()
+    render()
+  }
+
   function showNextQueuedResult(): void {
     if (root !== null) return
     const next = queuedResults.shift()
-    if (next === undefined) return
+    if (next === undefined) { showNextQueuedCancellation(); return }
     standaloneResult = next
     ensureProfiles([next.winnerId])
     matchId = null
@@ -1061,6 +1124,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     })
     onClick(q('[data-dm-close-screen]'), () => finishAndClose('closed'))
     onClick(q('[data-dm-annulled-close]'), () => closeAnnulled())
+    onClick(q('[data-dm-cancel-close]'), () => closeStandaloneCancellation())
     onClick(q('[data-dm-sound-toggle]'), () => { if (deps.audio === undefined) return; deps.audio.setEnabled(!deps.audio.isEnabled()); schedule() })
     onClick(q('[data-dm-finish]'), () => finishAndClose('finished'))
     root.querySelectorAll<HTMLElement>('[data-dm-tile]').forEach((element) => onClick(element, () => onTileTap(Number(element.dataset.dmTile))))
@@ -1139,7 +1203,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     installGuard()
   }
   function onResize(): void {
-    if (closed || root === null || (view === null && standaloneResult === null)) return
+    if (closed || root === null || (view === null && standaloneResult === null && standaloneCancellation === null)) return
     schedule()
   }
   function destroy(): void {
@@ -1163,7 +1227,9 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     voiceSlotObserver = null
     document.documentElement.classList.remove('dmx-open')
     standaloneResult = null
+    standaloneCancellation = null
     annulled = false
+    annulledNotice = null
     goneProbe = null
     root?.remove()
     root = null
@@ -1266,6 +1332,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const status = computeDominoSelfStatus(view, deps.localProfileId)
       if (status === null || status.left || status.eliminated) return
       goneProbe = matchId
+      // Сървърът е авторитетът за анулирането: известието му (със сумата) идва като отговор на тази заявка; изводът от „не е намерен“ остава само резервен път.
+      deps.requestCancellations?.()
       if (deps.requestResults !== undefined) deps.requestResults()
       else concludeAnnulled()
     },
@@ -1321,6 +1389,28 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         shownIds.add(result.matchId)
         queuedResults.push({ matchId: result.matchId, winnerId: result.winnerProfileId, finalScore: result.finalScore, reason: result.reason })
       }
+      showNextQueuedResult()
+    },
+    /**
+     * Етап 9А: известия за анулиран мач (domino_cancellations — при удостоверяване, при заявка и на живо). Задължителният прозорец за връщане отпада; за ОТВОРЕНИЯ мач прозорецът „Мачът е анулиран“ показва реално
+     * върнатата сума от ledger-а на сървъра; без отворено поле известието се показва като кратък прозорец след повторно влизане. Потвърдено известие и вече затворен мач не се показват втори път.
+     */
+    applyCancellations(message: DominoCancellationsMessage): void {
+      for (const raw of message.cancellations) {
+        const notice: CancellationNotice = { matchId: raw.matchId, refunded: raw.refunded === true, amount: Number.isSafeInteger(raw.amount) && raw.amount > 0 ? raw.amount : 0 }
+        if (acknowledgedCancellations.has(notice.matchId)) continue
+        deps.onReturnSettled?.(notice.matchId)
+        if (root !== null && !closed && matchId === notice.matchId && (annulled || (view !== null && view.phase !== 'finished'))) {
+          annulledNotice = notice
+          goneProbe = null
+          if (annulled) render()
+          else concludeAnnulled()
+          continue
+        }
+        if (standaloneCancellation?.matchId === notice.matchId || queuedCancellations.some((entry) => entry.matchId === notice.matchId)) continue
+        queuedCancellations.push(notice)
+      }
+      deps.onWalletRefresh?.()
       showNextQueuedResult()
     },
     /** Отваря наново затворен мач („Върни се“ от задължителния прозорец) — иска ново състояние. Показаният старт резултат отива обратно на опашката (показва се след мача). */

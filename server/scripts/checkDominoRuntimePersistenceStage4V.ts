@@ -1586,7 +1586,7 @@ await check('[15] изолация: runtime ползва store-а само пр�
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-runtime-persistence-stage4v'], 'tsx scripts/checkDominoRuntimePersistenceStage4V.ts')
   eq(packageJson.scripts['bench:domino-runtime-persistence'], 'tsx scripts/benchDominoRuntimePersistence.ts')
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   const doc = readFileSync(resolve(__dirname, '../../docs/domino-architecture.md'), 'utf8')
   for (const phrase of [
     '## 29. Етап 4В', 'check:domino-runtime-persistence-stage4v', 'bench:domino-runtime-persistence', 'server-unavailable', 'infrastructure-pause', 'компенсация', 'неясен COMMIT',

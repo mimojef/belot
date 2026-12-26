@@ -9349,6 +9349,8 @@ dominoRecoveryRef = createDominoReconnect({
   onMatchGone: (info) => { void withDominoMatchScreen((screen) => screen.applyMatchGone(info)) },
   onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
   onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
+  // Етап 9А: трайно известие за анулиран мач (при удостоверяване, при заявка и на живо) — със сумата от финансовия ledger на сървъра.
+  onCancellations: (message) => { void withDominoMatchScreen((screen) => screen.applyCancellations(message)) },
   // Етап 7В: емотикон на играч към масата.
   onEmojiReaction: (message) => { void withDominoMatchScreen((screen) => screen.applyEmojiReaction(message)) },
 })
@@ -9429,6 +9431,9 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       // Етап 7Г: звукове, проверка за приключил/анулиран мач и задължителният прозорец за връщане.
       audio: dominoAudio,
       requestResults: () => { if (client.isConnected()) client.requestDominoResults() },
+      // Етап 9А: известието за анулиран мач се потвърждава изрично (сървърът го пази, докато не бъде потвърдено) и се иска от сървъра при заподозряно липсващ мач.
+      acknowledgeCancellation: (matchId) => { if (client.isConnected()) client.acknowledgeDominoCancellation(matchId) },
+      requestCancellations: () => { if (client.isConnected()) client.requestDominoCancellations() },
       onReturnRequired: (matchId) => dominoMandatoryRef?.note(matchId),
       isReturnPending: (matchId) => dominoMandatoryRef?.isPending(matchId) === true,
       onReturnSettled: (matchId) => dominoMandatoryRef?.clear(matchId ?? undefined),

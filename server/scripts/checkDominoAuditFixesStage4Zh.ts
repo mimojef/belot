@@ -917,7 +917,7 @@ await check('[8] изолация и документация: без нови �
   eq(readdirSync(join(domino, 'store')).sort(), ['dominoMatchStore.ts', 'dominoStoreRecovery.ts', 'dominoStoreSchema.ts', 'dominoStoreTypes.ts', 'index.ts'])
   eq(readdirSync(join(domino, 'recovery')).sort(), ['dominoRecovery.ts', 'dominoRecoveryReconcile.ts', 'dominoRecoveryTypes.ts', 'index.ts'])
   eq(readdirSync(join(domino, 'shutdown')).sort(), ['dominoShutdown.ts', 'dominoShutdownTypes.ts', 'index.ts'])
-  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), [], 'no production migration')
+  eq(readdirSync(resolve(__dirname, '../database/migrations')).filter((name) => /domino/i.test(name)), ['20261226_001_create_domino_store.sql'], 'only the prepared first Domino migration exists (Stage 9A; proven in check:domino-cancel-notice-stage9a [9])')
   const packageJson = JSON.parse(readFileSync(resolve(__dirname, '../package.json'), 'utf8')) as { scripts: Record<string, string> }
   eq(packageJson.scripts['check:domino-audit-fixes-stage4zh'], 'tsx scripts/checkDominoAuditFixesStage4Zh.ts')
   const strip = (source: string): string => source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1')

@@ -9,6 +9,8 @@
 //   - Връщане в играта: `domino_active_match` (задължителното известие за активен мач — визуалният попъп е Етап 7) се праща при удостоверяване на връзката и при заявка; клиентът отговаря със
 //     `request_domino_match_state` (пълно състояние) и, ако мястото е под бот, с команда `resume`.
 //   - Непоказаните резултати са по профил (независимо от устройство и браузър); потвърждението от играча (`acknowledge_domino_result`) е отделно от потвърждението на outbox към финансите.
+//   - Етап 9А: известието за АНУЛИРАН мач е трайно по участник (записано с анулирането). `domino_cancellations` се праща при удостоверяване на връзката, при заявка (`request_domino_cancellations`) и на живо към свързаните
+//     участници; `refunded`/`amount` са от финансовия ledger (реално върнатият вход), не предположение; потвърждава се изрично (`acknowledge_domino_cancellation`) и повече не се праща.
 
 import type { DominoMatchView, DominoMatchEventView } from '../engine/index.js'
 
@@ -23,6 +25,8 @@ export const DOMINO_MATCH_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_domino_results',
   'acknowledge_domino_result',
   'send_domino_emoji_reaction',
+  'request_domino_cancellations',
+  'acknowledge_domino_cancellation',
 ])
 
 /** Каталогът на анимираните емотикони е общ за Белот, Свара и Човече: идентификатори „01“…„24“ (същата проверка като `send_emoji_reaction` / `send_ludo_emoji_reaction`). */
@@ -43,6 +47,10 @@ export type DominoMatchClientMessage =
   | { type: 'request_domino_results'; requestId?: string }
   /** Изрично затваряне на резултата от играча (отделно от потвърждението на outbox). Идемпотентно. */
   | { type: 'acknowledge_domino_result'; requestId?: string; matchId: string }
+  /** Етап 9А: непотвърдените известия за анулиран мач на профила (независимо от устройство и продължителност на прекъсването). */
+  | { type: 'request_domino_cancellations'; requestId?: string }
+  /** Етап 9А: изрично потвърждение на известието за анулиран мач от играча. Идемпотентно. */
+  | { type: 'acknowledge_domino_cancellation'; requestId?: string; matchId: string }
   /** Емотикон към масата (Етап 7В): мимолетно социално събитие — не влиза в състоянието на мача, не се записва и не променя нищо в играта. Подателят е само от сесията. */
   | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
 
@@ -63,6 +71,17 @@ export type DominoWireResult = {
   finishedAt: number
   finalScore: number | null
   resultDue: boolean
+}
+
+/**
+ * Етап 9А: известие за анулиран мач. `refunded`/`amount` са от ФИНАНСОВИЯ леджър (записът за връщане на входа на профила в мача): безплатен мач → `refunded: false, amount: 0`; платен → реално върнатият вход.
+ * Съдържа само данните на самия получател и мача — нищо скрито от играта.
+ */
+export type DominoWireCancellation = {
+  matchId: string
+  cancelledAt: number
+  refunded: boolean
+  amount: number
 }
 
 export type DominoMatchServerMessage =
@@ -91,6 +110,9 @@ export type DominoMatchServerMessage =
   | { type: 'domino_match_none'; requestId?: string }
   | { type: 'domino_results'; requestId?: string; results: readonly DominoWireResult[] }
   | { type: 'domino_result_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
+  /** Етап 9А: непотвърдените известия за анулиран мач (при удостоверяване, при заявка и на живо при анулиране в работещ процес). */
+  | { type: 'domino_cancellations'; requestId?: string; cancellations: readonly DominoWireCancellation[] }
+  | { type: 'domino_cancellation_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
   | { type: 'domino_match_error'; code: DominoMatchErrorCode; message: string; requestId?: string; matchId?: string }
 
 export type DominoMatchErrorCode =
@@ -172,6 +194,10 @@ export function parseDominoMatchMessage(input: Record<string, unknown>): DominoM
       return hasOnlyKeys(input, ['type', 'requestId']) ? { type: 'request_domino_results', ...withId } : null
     case 'acknowledge_domino_result':
       return hasOnlyKeys(input, ['type', 'requestId', 'matchId']) && validId(input.matchId) ? { type: 'acknowledge_domino_result', ...withId, matchId: input.matchId } : null
+    case 'request_domino_cancellations':
+      return hasOnlyKeys(input, ['type', 'requestId']) ? { type: 'request_domino_cancellations', ...withId } : null
+    case 'acknowledge_domino_cancellation':
+      return hasOnlyKeys(input, ['type', 'requestId', 'matchId']) && validId(input.matchId) ? { type: 'acknowledge_domino_cancellation', ...withId, matchId: input.matchId } : null
     case 'send_domino_emoji_reaction':
       // Без requestId: мимолетно събитие без отговор; точен набор от ключове, идентификатор на мач и идентификатор на емотикон от общия каталог.
       return hasOnlyKeys(input, ['type', 'matchId', 'emojiId']) && validId(input.matchId) && typeof input.emojiId === 'string' && DOMINO_EMOJI_ID_PATTERN.test(input.emojiId)

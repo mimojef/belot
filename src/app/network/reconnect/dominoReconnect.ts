@@ -10,7 +10,7 @@
 //     който идва от сървъра със следващо `domino_command_result`;
 //   • `server_unavailable` (сървърът още се възстановява) → ограничени повторения на заявката на състояние (неблокиращи); накрая — „нужен е reload“ (изричен избор на потребителя).
 
-import type { DominoActiveMatchMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoMatchServerMessage, DominoMatchStateMessage, DominoResultsMessage } from '../createGameServerClient'
+import type { DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoMatchServerMessage, DominoMatchStateMessage, DominoResultsMessage } from '../createGameServerClient'
 import type { NetFlagsStore } from '../netFlags'
 import type { AdapterRestoreResult, Handshake, LostInfo, ReconnectAdapter } from './reconnectAdapter'
 
@@ -42,6 +42,11 @@ export type DominoReconnectDeps = {
   /** Игровото поле (Етап 7Б): изходът на команда и непоказаните резултати (по избор; грешка не пречи на възстановяването). */
   onCommandResult?: (message: DominoCommandResultMessage) => void
   onResults?: (message: DominoResultsMessage) => void
+  /**
+   * Етап 9А: известията за анулиран мач (трайни на сървъра; при удостоверяване, при заявка и на живо). Анулираният мач вече не е „активен“: следенето му се затваря (няма какво да се възстановява), а екранът
+   * показва прозореца със сумата от ledger-а. Грешка не пречи на възстановяването.
+   */
+  onCancellations?: (message: DominoCancellationsMessage) => void
   /** Етап 7В: емотикон на играч към масата (мимолетно събитие; не променя нищо в следения мач). */
   onEmojiReaction?: (message: DominoEmojiReactionMessage) => void
   /** Етап 7Г: сървърът не познава мача на профила (`domino_match_none` / `domino_match_error` match_not_found | not_a_participant | domino_not_available) — задължителният прозорец отпада; за отворен мач: проверка за анулиране. Само известие; не променя следенето. */
@@ -172,6 +177,16 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
       case 'domino_results':
         safe(() => deps.onResults?.(message))
         return
+      case 'domino_cancellations': {
+        // Анулиран мач: следенето на ТОЗИ мач приключва (сървърът го е затворил за всички участници) — без повторно възстановяване и без „нужен е reload“.
+        if (session.matchId !== null && message.cancellations.some((notice) => notice.matchId === session.matchId)) {
+          session = { matchId: null, revision: 0, phase: null, botControlled: false }
+          pendingCommands.clear()
+          if (waiter !== null) settle('refused')
+        }
+        safe(() => deps.onCancellations?.(message))
+        return
+      }
       case 'domino_emoji_reaction':
         safe(() => deps.onEmojiReaction?.(message))
         return

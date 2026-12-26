@@ -38,7 +38,7 @@ export type DominoLobbyClientMessage =
   | { type: 'remove_domino_room_player'; requestId?: string; roomId: string; targetProfileId: string }
 
 /** Защо масата вече не е на играча: `left` — сам напусна; `removed` — премахнат от създателя; `released` — освободен от системата без наказание (друга игра/несъответствие); `closed` — създателят напусна; `expired` — изтече срокът; `started` — мачът започна. */
-export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started'
+export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started' | 'disabled'
 
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: readonly DominoRoomListView[]; ownRoomId: string | null }
 /** Решението за говорене преди включване на микрофона (формата на общата гласова услуга: същата подкана като в останалите игри). */

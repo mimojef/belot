@@ -3,8 +3,12 @@
 // Следващите подетапи (5В–5Е) ТРЯБВА да я викат при създаване на маса, присъединяване, игрови действия, повторно свързване и възстановяване — никога inline сравнения на роли.
 // Ролята се чете от авторитетната сесия (authStore.getSession — валидна, неотменена сесия на активен акаунт), никога от клиентски payload.
 //
-// Само затворен режим (раздел 1 и 38.1): флагът DOMINO_TEST_ENABLED + роли admin, subadmin, pika_team, marketing, top_chat_admin. Публичен достъп няма и не се предвижда
-// преди Етапи 11–12 (публично активиране от админ — отделно нареждане); затова тук НЯМА настройка „достъпна за всички“.
+// Два режима (след флага DOMINO_TEST_ENABLED), по образеца на games/svara/svaraAccess.ts:
+//   • затворен (по подразбиране) — само роли admin, subadmin, pika_team, marketing, top_chat_admin (раздел 1 и 38.1);
+//   • публичен — всички регистрирани профили: админ настройката „Домино — Достъпно за всички“ (admin_settings.domino_public_access_enabled; Етап 9А, раздел 53). index.ts я подава през
+//     setDominoPublicAccessProvider (кеш в паметта, обновява се при запис) — важи веднага, без deploy/рестарт. Настройката е ИЗКЛЮЧЕНА по подразбиране; самото включване (публичното активиране) е отделно решение
+//     на собственика (Етапи 11–12) и НЕ активира платени мачове: преградата DOMINO_PAID_MATCHES_AVAILABLE остава затворена, докато не бъде отворена отделно.
+// Флагът е винаги ПЪРВИ: при OFF отказът е еднакъв за всички (включително в публичен режим).
 
 import { isDominoTestFeatureEnabled } from './dominoFeatureFlag.js'
 
@@ -28,6 +32,18 @@ export function isDominoAllowedRole(role: unknown): role is DominoAllowedRole {
   return typeof role === 'string' && (DOMINO_ALLOWED_ROLES as readonly string[]).includes(role)
 }
 
+let publicAccessProvider: () => boolean = () => false
+
+/** Подава текущата стойност на „Домино — Достъпно за всички“ (по подразбиране — изключено). */
+export function setDominoPublicAccessProvider(provider: () => boolean): void {
+  publicAccessProvider = provider
+}
+
+/** Грешка при четене → затворен режим (fail-closed). */
+export function isDominoPublicAccessEnabled(): boolean {
+  try { return publicAccessProvider() === true } catch { return false }
+}
+
 /** Грешка при четене на флага → изключен (fail-closed). */
 function readFeatureFlag(isFeatureEnabled: () => boolean): boolean {
   try {
@@ -40,11 +56,12 @@ function readFeatureFlag(isFeatureEnabled: () => boolean): boolean {
 export function evaluateDominoAccess(
   session: DominoAccessSession,
   isFeatureEnabled: () => boolean = isDominoTestFeatureEnabled,
+  isPublicAccess: () => boolean = isDominoPublicAccessEnabled,
 ): DominoAccessDecision {
   // Флагът е първи: при OFF отказът е еднакъв за всички, без значение от ролята или дали има сесия.
   if (!readFeatureFlag(isFeatureEnabled)) return { allowed: false, reason: 'feature_disabled' }
   if (session === null || session.profile.profileId === null) return { allowed: false, reason: 'unauthenticated' }
-  if (isDominoAllowedRole(session.account.role)) return { allowed: true }
+  if (isDominoAllowedRole(session.account.role) || readFeatureFlag(isPublicAccess)) return { allowed: true }
   return { allowed: false, reason: 'forbidden_role' }
 }
 

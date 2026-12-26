@@ -15,6 +15,8 @@ import {
   type PrivateRoomStakeEligibilityDeps,
   type PrivateRoomStakeEligibilityResult,
 } from '../../../economy/privateRoomStakeEligibility.js'
+import { computePrizeBreakdown } from '../../../economy/prizeFormula.js'
+import { checkCommissionBpsPolicy } from '../../../economy/entryLevelPolicy.js'
 import { DOMINO_GAME_ID, type DominoTableCapacity } from './dominoTableConfig.js'
 import { evaluateDominoPaidMatchGate, type DominoPaidMatchGateDecision } from './dominoPaidMatchGate.js'
 
@@ -40,6 +42,16 @@ export type DominoEntryLevelDescription = Readonly<{
   illustrative: true
   previews: readonly DominoPrizePreview[]
 }>
+
+/**
+ * Етап 9А: наградата на победителя за вход от ОБЩИЯ каталог, по ОБЩАТА формула (раздел 7): `capacity` платени входа, един победител, комисионата на нивото. Нищо ново не се пази — само преглед за админ панела
+ * („Домино продължава да използва общия каталог на залозите и комисионите“; няма отделен каталог). null — невалидна комисиона/вход (fail-closed).
+ */
+export function computeDominoFormulaPrize(entryFee: number, capacity: DominoTableCapacity, siteCommissionBps: number): number | null {
+  if (checkCommissionBpsPolicy(siteCommissionBps).length > 0) return null
+  const result = computePrizeBreakdown({ entryFee, paidEntries: capacity, winners: 1, siteCommissionBps })
+  return result.ok ? result.breakdown.prizePerWinner : null
+}
 
 function capacityOf(format: GamePrizeFormat): DominoTableCapacity {
   return format.paidEntries === 2 ? 2 : 4

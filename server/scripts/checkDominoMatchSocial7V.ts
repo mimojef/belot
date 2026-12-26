@@ -83,7 +83,7 @@ await check('[1] протокол: емотиконът е с точен наб�
   eq(parseClientMessage(JSON.stringify({ type: 'send_domino_emoji_reaction', matchId: 'm1', emojiId: '07' })), { type: 'send_domino_emoji_reaction', matchId: 'm1', emojiId: '07' } as never)
   eq(parseClientMessage(JSON.stringify({ type: 'send_domino_emoji_reaction', matchId: 'm1', emojiId: '77' })), null)
   // Другите съобщения на мача не са променени (нито типът, нито формата).
-  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_result', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'submit_domino_command'])
+  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_cancellation', 'acknowledge_domino_result', 'request_domino_cancellations', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'submit_domino_command'])
 })
 
 // ── [2] ─────────────────────────────────────────────────────────────────────
@@ -267,6 +267,8 @@ await check('[3] глас: приключване → гласът се осво
       getMatchPlayers: () => ['p1'],
       findActiveMatchOf: () => ({ status: 'ok', matchId: 'm1' }),
       findUnseenResults: () => ({ status: 'ok', value: [] }),
+      findUnseenCancellations: () => ({ status: 'ok', value: [] }),
+      markCancellationSeen: () => ({ status: 'done', value: 'marked' }),
       markResultSeen: () => ({ status: 'done', value: 'marked' }),
     } as never,
     communication: { matchVoiceFor: () => { throw new Error('the voice layer exploded') } },

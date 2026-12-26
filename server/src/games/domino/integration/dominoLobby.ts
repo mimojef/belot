@@ -216,7 +216,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
         return
       }
       case 'room_closed': {
-        const reason: DominoRoomLeftReason = event.reason === 'started' ? 'started' : event.reason === 'expired' ? 'expired' : 'closed'
+        const reason: DominoRoomLeftReason = event.reason === 'started' ? 'started' : event.reason === 'expired' ? 'expired' : event.reason === 'disabled' ? 'disabled' : 'closed'
         for (const member of event.room.members) {
           // Създателят, който сам е напуснал, вече е получил своето `domino_room_left`.
           if (event.reason === 'creator_left' && member.profileId === event.room.creatorProfileId) continue

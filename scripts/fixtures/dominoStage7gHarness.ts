@@ -12,6 +12,9 @@ const settled: Array<string | null> = []
 const opened: string[] = []
 let walletRefreshes = 0
 let resultsRequests = 0
+// Етап 9А: известия за анулиран мач — потвържденията към сървъра и заявките за известия (записват се; „сървърът“ е тестът).
+const cancelAcks: string[] = []
+let cancelRequests = 0
 let soundEnabled = true
 let landing = false
 let signedIn = true
@@ -53,6 +56,8 @@ const screen = createDominoMatchScreen({
   onWalletRefresh: () => { walletRefreshes += 1 },
   audio: audioPort,
   requestResults: () => { resultsRequests += 1 },
+  acknowledgeCancellation: (matchId) => { cancelAcks.push(matchId) },
+  requestCancellations: () => { cancelRequests += 1 },
   ...(withMandatory
     ? {
         onReturnRequired: (matchId: string) => mandatory.note(matchId),
@@ -74,6 +79,8 @@ const screen = createDominoMatchScreen({
   opened,
   walletRefreshes: () => walletRefreshes,
   resultsRequests: () => resultsRequests,
+  cancelAcks,
+  cancelRequests: () => cancelRequests,
   setProfiles(entries: Array<[string, { displayName: string; avatarUrl: string | null }]>) { profiles.clear(); for (const [id, info] of entries) profiles.set(id, info) },
   setNow(value: number) { serverNow = value },
   setLanding(value: boolean) { landing = value; mandatory.sync() },
@@ -83,6 +90,7 @@ const screen = createDominoMatchScreen({
   applyActiveMatch: (message: Parameters<typeof screen.applyActiveMatch>[0]) => screen.applyActiveMatch(message),
   applyMatchGone: (info: Parameters<typeof screen.applyMatchGone>[0]) => screen.applyMatchGone(info),
   applyResults: (message: Parameters<typeof screen.applyResults>[0]) => screen.applyResults(message),
+  applyCancellations: (message: Parameters<typeof screen.applyCancellations>[0]) => screen.applyCancellations(message),
   applyCommandResult: (message: Parameters<typeof screen.applyCommandResult>[0]) => screen.applyCommandResult(message),
   reopen: (id: string) => screen.reopen(id),
 }

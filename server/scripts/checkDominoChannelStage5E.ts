@@ -609,7 +609,7 @@ await check('[9] протокол: строг парсер на командит
   ]) eq(parseDominoMatchMessage(bad as Record<string, unknown>), null, `rejected: ${JSON.stringify(bad)}`)
   eq([readDominoMatchRequestId({ requestId: 'ok' }), readDominoMatchRequestId({ requestId: 5 }), readDominoMatchRequestId(null)], ['ok', undefined, undefined])
   // Етап 7В добавя единствено мимолетния емотикон (проверява се в check:domino-match-social-7v); четирите съобщения на 5Е са непроменени.
-  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_result', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'submit_domino_command'])
+  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_cancellation', 'acknowledge_domino_result', 'request_domino_cancellations', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'submit_domino_command'])
 })
 
 
@@ -796,7 +796,8 @@ await check('[11] изолация и документация', () => {
     const code = strip(read(file))
     ok(!/Date\.now\(|setTimeout\(|setInterval\(|Math\.random\(|randomUUID|process\.|console\./.test(code), `${file}: no real clock, timer, randomness or logging`)
     ok(!/from '\.\.\/\.\.\/\.\.\/(voice|economy|db|notifications)\//.test(code), `${file}: no shared services`)
-    ok(!/\b(ledger|debit|credit|refund|payout|wallet)\w*/i.test(code), `${file}: no money`)
+    // Етап 9А: полето `refunded` е само ПРОЧЕТЕНА стойност на известието за анулиран мач (сумата идва готова от леджъра през хранилището); каналът пак не движи, не чете и не пише пари.
+    ok(!/\b(ledger|debit|credit|refund(?!ed\b)|payout|wallet)\w*/i.test(code), `${file}: no money`)
   }
   ok(!strip(read('src/games/domino/integration/dominoMatchChannel.ts')).includes('submitClientCommand'), 'the channel talks to the module port only, never to the runtime directly')
   // Протоколът не носи идентичност.
@@ -833,6 +834,8 @@ await check('[12] канал (юнит, фалшив порт): границит
       getMatchPlayers: () => ['p1', 'p2'],
       findActiveMatchOf: () => (state.unavailable ? { status: 'unavailable' } : { status: 'ok', matchId: 'm1' }),
       findUnseenResults: () => (state.unavailable ? { status: 'unavailable', reason: 'io-error', retryable: true } : { status: 'ok', value: [] }),
+      findUnseenCancellations: () => (state.unavailable ? { status: 'unavailable', reason: 'io-error', retryable: true } : { status: 'ok', value: [] }),
+      markCancellationSeen: () => (state.unavailable ? { status: 'failed', reason: 'io-error', outcome: 'not-written', retryable: true } : { status: 'done', value: 'marked' }),
       markResultSeen: (matchId: string, profileId: string, seenAt: number) => {
         seen.push({ matchId, profileId, seenAt })
         return state.unavailable ? { status: 'failed', reason: 'io-error', outcome: 'not-written', retryable: true } : { status: 'done', value: 'marked' }

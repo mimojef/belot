@@ -124,6 +124,22 @@ export type AdminSettingsSnapshot = {
    */
   svaraBotRulesEnabled: boolean
   /**
+   * „Домино — нови мачове“ (Етап 9А, раздел 53) — SERVER-AUTHORITATIVE авариен превключвател, default true (разрешени). false → нови маси, сядане и старт се отказват и чакащите маси
+   * се затварят безопасно (без удръжка — входът се удържа едва при реалния старт); започналите мачове продължават и се довършват. Само точно '0' го изключва. Важи веднага (кеш в index.ts).
+   */
+  dominoNewMatchesEnabled: boolean
+  /**
+   * „Домино — Достъпно за всички“ (Етап 9А) — SERVER-AUTHORITATIVE, default false (затворен режим: само служебните роли и флагът DOMINO_TEST_ENABLED). Само точно '1' го включва (fail-closed).
+   * Включването НЕ активира платени мачове (преградата DOMINO_PAID_MATCHES_AVAILABLE е отделно решение).
+   */
+  dominoPublicAccessEnabled: boolean
+  /**
+   * „Домино — цел в точки“ (раздел 4; Етап 9А): цели числа от DOMINO_TARGET_SCORE_MIN до DOMINO_TARGET_SCORE_MAX (10..1000), default 50 (2 играчи) и 100 (4 играчи). Четат се САМО при реалния старт на мач
+   * и се фиксират в състоянието му — започналите мачове запазват първоначалните си параметри.
+   */
+  dominoTargetScore2Players: number
+  dominoTargetScore4Players: number
+  /**
    * „VIP ограничения за общуване“ — EФЕКТИВНАТА стойност (виж core/vipCommunicationPolicy.ts), default true
    * (ограниченията действат). false = всички регистрирани без VIP пишат в Лафче/Теми и говорят в гласови маси;
    * създаването на гласова маса, „Гледай“ и останалите VIP привилегии не се променят. Липсващ/невалиден ред → true.
@@ -180,6 +196,12 @@ type SettingRow = {
   setting_value: string
 }
 
+/** „Домино — цел в точки“ (Етап 9А): границите на настройката и стойностите по подразбиране (раздел 4 на docs/domino-architecture.md; съвпадат с DOMINO_DEFAULT_TARGET_SCORE_* на двигателя — пази ги тест). */
+export const DOMINO_TARGET_SCORE_MIN = 10
+export const DOMINO_TARGET_SCORE_MAX = 1000
+export const DOMINO_TARGET_SCORE_2_PLAYERS_DEFAULT = 50
+export const DOMINO_TARGET_SCORE_4_PLAYERS_DEFAULT = 100
+
 const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   signupBonusYellowCoins: 100_000,
   profileNameChangePrice: 50_000,
@@ -233,6 +255,11 @@ const DEFAULT_SETTINGS: AdminSettingsSnapshot = {
   svaraBotStrategy: 'aggressive',
   // Само точно '1' включва новите правила (fail-closed).
   svaraBotRulesEnabled: false,
+  // Домино (Етап 9А): липсващ ред → новите мачове са разрешени (само точно '0' ги изключва); публичният достъп е изключен (само точно '1' го включва); целите — раздел 4.
+  dominoNewMatchesEnabled: true,
+  dominoPublicAccessEnabled: false,
+  dominoTargetScore2Players: DOMINO_TARGET_SCORE_2_PLAYERS_DEFAULT,
+  dominoTargetScore4Players: DOMINO_TARGET_SCORE_4_PLAYERS_DEFAULT,
   // Липсващ ред или невалидна стойност → ограниченията ДЕЙСТВАТ (само точно '0' ги изключва).
   vipCommunicationRestrictionsEnabled: true,
   vipCommunicationRestoreAt: null,
@@ -255,6 +282,10 @@ const SETTING_KEYS = {
   svaraPublicAccessEnabled: 'svara_public_access_enabled',
   svaraBotStrategy: 'svara_bot_strategy',
   svaraBotRulesEnabled: 'svara_bot_rules_enabled',
+  dominoNewMatchesEnabled: 'domino_new_matches_enabled',
+  dominoPublicAccessEnabled: 'domino_public_access_enabled',
+  dominoTargetScore2Players: 'domino_target_score_2_players',
+  dominoTargetScore4Players: 'domino_target_score_4_players',
   vipCommunicationRestrictionsEnabled: VIP_COMMUNICATION_RESTRICTIONS_ENABLED_KEY,
   vipCommunicationRestoreAt: VIP_COMMUNICATION_RESTORE_AT_KEY,
 } as const
@@ -351,6 +382,11 @@ function parseStoredSvaraAnteIntervalMinutes(value: string | undefined): number 
     ?? DEFAULT_SETTINGS.svaraAnteIncreaseIntervalMinutes
 }
 
+function parseStoredDominoTargetScore(value: string | undefined, fallback: number): number {
+  const parsed = value !== undefined && /^\d+$/.test(value) ? Number(value) : Number.NaN
+  return normalizeSettingNumber(parsed, DOMINO_TARGET_SCORE_MIN, DOMINO_TARGET_SCORE_MAX) ?? fallback
+}
+
 function parseStoredResetGeneration(value: string | undefined): number {
   const parsed = value !== undefined && /^\d+$/.test(value) ? Number(value) : Number.NaN
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0
@@ -398,6 +434,10 @@ export async function createAdminSettingsStore(
       'svara_public_access_enabled',
       'svara_bot_strategy',
       'svara_bot_rules_enabled',
+      'domino_new_matches_enabled',
+      'domino_public_access_enabled',
+      'domino_target_score_2_players',
+      'domino_target_score_4_players',
       'vip_communication_restrictions_enabled',
       'vip_communication_restore_at'
     );
@@ -491,6 +531,11 @@ export async function createAdminSettingsStore(
       // Само точните три стойности; всичко друго (повреда, ръчна редакция) → агресивна, не тихо различна стратегия.
       svaraBotStrategy: ((value) => (isSvaraBotStrategySetting(value) ? value : DEFAULT_SETTINGS.svaraBotStrategy))(values.get(SETTING_KEYS.svaraBotStrategy)),
       svaraBotRulesEnabled: values.get(SETTING_KEYS.svaraBotRulesEnabled) === '1',
+      // Домино (Етап 9А): само точно '0' спира новите мачове; само точно '1' отваря публичния достъп; целите — само цели числа в границите, иначе стойността по подразбиране.
+      dominoNewMatchesEnabled: values.get(SETTING_KEYS.dominoNewMatchesEnabled) !== '0',
+      dominoPublicAccessEnabled: values.get(SETTING_KEYS.dominoPublicAccessEnabled) === '1',
+      dominoTargetScore2Players: parseStoredDominoTargetScore(values.get(SETTING_KEYS.dominoTargetScore2Players), DEFAULT_SETTINGS.dominoTargetScore2Players),
+      dominoTargetScore4Players: parseStoredDominoTargetScore(values.get(SETTING_KEYS.dominoTargetScore4Players), DEFAULT_SETTINGS.dominoTargetScore4Players),
       ...((policy) => ({ vipCommunicationRestrictionsEnabled: policy.restrictionsEnabled, vipCommunicationRestoreAt: policy.restoreAt }))(
         resolveVipCommunicationPolicy({
           enabledRaw: values.get(SETTING_KEYS.vipCommunicationRestrictionsEnabled),
@@ -668,6 +713,21 @@ export async function createAdminSettingsStore(
     if (input.svaraBotStrategy !== undefined && !isSvaraBotStrategySetting(input.svaraBotStrategy)) {
       return { ok: false, message: 'Стратегията на ботовете трябва да е „Предпазлива“, „Нормална“ или „Агресивна“.' }
     }
+    // Домино (Етап 9А): булеви превключватели и цели числа в границите — всичко друго се отказва (нищо не се записва).
+    if (input.dominoNewMatchesEnabled !== undefined && typeof input.dominoNewMatchesEnabled !== 'boolean') {
+      return { ok: false, message: '„Домино — нови мачове“ трябва да е включено или изключено.' }
+    }
+    if (input.dominoPublicAccessEnabled !== undefined && typeof input.dominoPublicAccessEnabled !== 'boolean') {
+      return { ok: false, message: '„Домино — Достъпно за всички“ трябва да е включено или изключено.' }
+    }
+    const nextDominoTargetScore2 = input.dominoTargetScore2Players === undefined ? undefined : normalizeSettingNumber(input.dominoTargetScore2Players, DOMINO_TARGET_SCORE_MIN, DOMINO_TARGET_SCORE_MAX)
+    const nextDominoTargetScore4 = input.dominoTargetScore4Players === undefined ? undefined : normalizeSettingNumber(input.dominoTargetScore4Players, DOMINO_TARGET_SCORE_MIN, DOMINO_TARGET_SCORE_MAX)
+    if (input.dominoTargetScore2Players !== undefined && nextDominoTargetScore2 === null) {
+      return { ok: false, message: `Целта в точки за 2 играчи трябва да е цяло число между ${DOMINO_TARGET_SCORE_MIN} и ${DOMINO_TARGET_SCORE_MAX}.` }
+    }
+    if (input.dominoTargetScore4Players !== undefined && nextDominoTargetScore4 === null) {
+      return { ok: false, message: `Целта в точки за 4 играчи трябва да е цяло число между ${DOMINO_TARGET_SCORE_MIN} и ${DOMINO_TARGET_SCORE_MAX}.` }
+    }
     // „VIP ограничения за общуване“: превключвателят и датата са ЕДНА двойка — записват се заедно (една транзакция).
     // Включване (true) винаги изчиства датата; изключване (false) е със или без дата (без дата = до ръчно включване).
     let nextVipCommunicationRestoreAtValue: string | undefined
@@ -788,6 +848,22 @@ export async function createAdminSettingsStore(
 
       if (input.svaraBotRulesEnabled !== undefined) {
         upsertSettingStatement.run(SETTING_KEYS.svaraBotRulesEnabled, input.svaraBotRulesEnabled ? '1' : '0')
+      }
+
+      if (input.dominoNewMatchesEnabled !== undefined) {
+        upsertSettingStatement.run(SETTING_KEYS.dominoNewMatchesEnabled, input.dominoNewMatchesEnabled ? '1' : '0')
+      }
+
+      if (input.dominoPublicAccessEnabled !== undefined) {
+        upsertSettingStatement.run(SETTING_KEYS.dominoPublicAccessEnabled, input.dominoPublicAccessEnabled ? '1' : '0')
+      }
+
+      if (nextDominoTargetScore2 !== undefined && nextDominoTargetScore2 !== null) {
+        upsertSettingStatement.run(SETTING_KEYS.dominoTargetScore2Players, String(nextDominoTargetScore2))
+      }
+
+      if (nextDominoTargetScore4 !== undefined && nextDominoTargetScore4 !== null) {
+        upsertSettingStatement.run(SETTING_KEYS.dominoTargetScore4Players, String(nextDominoTargetScore4))
       }
 
       if (input.vipCommunicationRestrictionsEnabled !== undefined && nextVipCommunicationRestoreAtValue !== undefined) {

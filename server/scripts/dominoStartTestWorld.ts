@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createDominoCommitmentFinder, type DominoCommitmentFinder } from '../src/games/domino/integration/dominoCommitment.js'
 import { createDominoCrossGameFinder } from '../src/games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby, type DominoLobby } from '../src/games/domino/integration/dominoLobby.js'
-import { createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
 import { createDominoFinancePort, type DominoFinanceDiagnostic } from '../src/games/domino/finance/dominoFinanceEffects.js'
 import { reconcileDominoFinance } from '../src/games/domino/finance/dominoFinanceReconcile.js'
 import type { DominoOutboxHandler } from '../src/games/domino/finance/dominoOutboxProcessor.js'
@@ -135,6 +135,8 @@ export type StartWorldOptions = {
   ledger?: boolean
   /** Етап 6: РЕАЛНИТЕ финансови ефекти (портфейли `profile_wallets`, каталог `match_rooms`, ledger на Домино) + потребител на outbox върху изолираната база. */
   finance?: boolean
+  /** Етап 9А: целта в точки по настройката на администратора (както `targetScoreFor` в index.ts); липсва → целта по подразбиране на двигателя. */
+  targetScoreFor?: (capacity: 2 | 4) => number | undefined
   /** Пускане на модула без `start()` (за проверки на готовността). */
   limits?: Partial<DominoMatchModuleDeps['limits'] & object>
 }
@@ -321,9 +323,10 @@ export function createStartWorld(options: StartWorldOptions = {}) {
         finishEffects: financePort.finishEffects,
         recoveryEffectsForCancel: financePort.recoveryEffectsForCancel,
         recoveryEffectsForFinish: financePort.recoveryEffectsForFinish,
-        outbox: { now: () => clock.value, handlers: [extraHandler], onUnsettled: (event, codes) => { proc.unsettled.push({ outboxId: event.outboxId, codes }) } },
+        outbox: { now: () => clock.value, handlers: [extraHandler, createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => channel.onMatchCancelled(ids, matchId) }, onError)], onUnsettled: (event, codes) => { proc.unsettled.push({ outboxId: event.outboxId, codes }) } },
       }),
       ...(options.limits === undefined ? {} : { limits: options.limits }),
+      ...(options.targetScoreFor === undefined ? {} : { targetScoreFor: options.targetScoreFor }),
       createRuntime: (runtimeOptions) => createDominoRuntimeWithDependencies({ clock, scheduler, random: seeded(seed), seedSource: seeded(seed + 1), seatRandom: seeded(seed + 2) }, runtimeOptions),
       createRecovery: (dependencies, recoveryOptions) => createDominoRecoveryWithDependencies({ ...dependencies, scheduler, workClock: () => 0 }, recoveryOptions),
       createShutdown: (dependencies, shutdownOptions) => createDominoShutdownWithDependencies({ ...dependencies, scheduler, now: () => clock.value }, shutdownOptions),
