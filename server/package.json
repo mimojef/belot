@@ -524,6 +524,7 @@
     "check:domino-campaigns-stage9b2": "tsx scripts/checkTableCampaignsStage9B2.ts",
     "check:domino-closed-test-stage10": "tsx scripts/checkTableClosedTestStage10.ts",
     "check:domino-closed-test-unit-stage10": "tsx scripts/checkTableClosedTestUnitStage10.ts",
+    "check:campaign-bot-unified": "tsx scripts/checkCampaignBotParticipationUnified.ts",
     "check:domino-ui-stage7a": "tsx scripts/checkDominoUiStage7A.ts",
     "visual:domino-lobby": "tsx scripts/dominoLobbyVisualTest.ts"
   },

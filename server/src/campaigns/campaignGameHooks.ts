@@ -66,7 +66,9 @@ import { dbDateToUtc } from '../db/dbDate.js'
 import { getRoomStakeLedgerScope } from '../db/matchEconomyStore.js'
 import { isCampaignsFeatureEnabled } from './campaignsFeatureFlag.js'
 import type { CampaignCreditScanHints, CampaignCreditStore } from './campaignCreditStore.js'
-import { isDominoCampaignWin, isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
+import { campaignDidWin, isDominoCampaignWin, isExpectedCampaignCreditSkip, parseSvaraSettledMatchRow, PERMISSIVE_CAMPAIGN_CREDIT_SCAN_HINTS } from './campaignCreditStore.js'
+import { isHumanSeatBotControlledAtMatchEnd } from '../game/belotSeatControlAtEnd.js'
+import { didLudoPlayerWinForStats } from '../game/ludoMatchProgression.js'
 import { msUntilNextSlot } from '../utils/alignedInterval.js'
 import { DOMINO_MATCH_TABLE_KIND, LUDO_MATCH_TABLE_KIND, SVARA_MATCH_TABLE_KIND, resolveBelotRoomTableKind } from './campaignTableKind.js'
 // type-only — campaignPurchaseHooks.ts самата ИМПОРТИРА cursor helper-ите
@@ -176,7 +178,9 @@ export function recordBelotMatchForCampaign(deps: {
     for (const seat of SERVER_SEAT_ORDER) {
       const profileId = getHumanParticipantProfileId(room, seat)
       if (profileId === null) continue
-      const didWin = getTeamBySeat(seat) === winnerTeam
+      // Оценката е ИНДИВИДУАЛНА по място: победа на отбора И мястото не е под заместващ бот при приключването (същото решение като в статистиката). Заместеният остава участник
+      // („Всички участници“), човешкият му партньор получава победата си.
+      const didWin = campaignDidWin(getTeamBySeat(seat) === winnerTeam, isHumanSeatBotControlledAtMatchEnd(room, seat))
 
       const result = campaignCreditStore.creditCampaignUnits({
         profileId,
@@ -229,7 +233,8 @@ export function recordLudoMatchForCampaign(deps: {
     // решението живее в resolveUnitsAmountForEvent, спрямо didWin.
     let allOk = true
     for (const player of snapshot.players) {
-      const didWin = player.color === snapshot.state.winnerColor
+      // Същото решение като профилната статистика (общата функция): победител под управление на заместващ бот в мига на приключването е участник без победа.
+      const didWin = didLudoPlayerWinForStats(snapshot, player.color)
       const result = campaignCreditStore.creditCampaignUnits({
         profileId: player.profileId,
         sourceType: 'ludo_win',
@@ -287,8 +292,8 @@ export function recordSvaraMatchForCampaign(deps: {
       eventAt: match.finishedAt,
       stakeAmount: match.entryFee,
       tableKind: SVARA_MATCH_TABLE_KIND,
-      // R23: победител, управляван от бот, не получава кампании (останалите — както досега).
-      participants: match.participants.filter((profileId) => !(match.winnerControlledByBot && profileId === match.winnerProfileId)).map((profileId) => ({ profileId, didWin: profileId === match.winnerProfileId })),
+      // Победител, управляван от заместващ бот: участник без победа (campaignDidWin) — „Само при победа“ не го начислява, „Всички участници“ — го начислява (еднакво във всички игри).
+      participants: match.participants.map((profileId) => ({ profileId, didWin: campaignDidWin(profileId === match.winnerProfileId, match.winnerControlledByBot) })),
     })
     let allOk = true
     for (const { profileId, result } of results) {
@@ -1536,6 +1541,18 @@ export async function reconcileMissingLudoCampaignCredits(
       finished_at: string
     }
 
+    // Победата на участника е ЕДНА за статистиката и кампаниите: ledger редът на профилната статистика (source 'ludo_match', ключ мач+профил) вече носи did_win, определен от
+    // didLudoPlayerWinForStats (победител под заместващ бот в мига на приключването = без победа). Повторната обработка го чете оттам; мач БЕЗ такъв ред (преди внедряването на статистиката
+    // или още недовършен запис) пази досегашното решение (победителят е печелил) — исторически начисления не се преизчисляват. Липсва таблица → досегашното.
+    let selectLudoStatsOutcomeStatement: ReturnType<SqliteDatabase['prepare']> | null = null
+    try {
+      selectLudoStatsOutcomeStatement = database.prepare(`SELECT did_win FROM profile_completed_game_ledger WHERE scope_id = ? AND profile_id = ? AND source = 'ludo_match'`)
+    } catch { selectLudoStatsOutcomeStatement = null }
+    const ludoDidWin = (matchId: string, profileId: string, winnerProfileId: string): boolean => {
+      const stored = selectLudoStatsOutcomeStatement?.get(matchId, profileId) as { did_win: number } | undefined
+      return stored === undefined ? profileId === winnerProfileId : stored.did_win === 1
+    }
+
     // Етап 2 (A): филтър по прозореца върху finished_at (NULL стойностите
     // отпадат и без него — `NULL >= ?` не е true).
     const ludoWindow = reconciliationEventWindowClause('lrm.finished_at', bounds.eventWindow)
@@ -1592,7 +1609,7 @@ export async function reconcileMissingLudoCampaignCredits(
           sourceId: row.match_id,
           eventAt: new Date(dbDateToUtc(row.finished_at)),
           stakeAmount: row.stake,
-          didWin: row.participant_profile_id === row.winner_profile_id,
+          didWin: ludoDidWin(row.match_id, row.participant_profile_id, row.winner_profile_id),
           tableKind: LUDO_MATCH_TABLE_KIND,
         })
 
@@ -1700,8 +1717,7 @@ export async function reconcileMissingSvaraCampaignCredits(
       CROSS JOIN svara_match_finance f ON f.match_id = s.match_id
       CROSS JOIN json_each(f.participants_json) je
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
-        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
-        AND NOT (f.winner_controlled_by_bot = 1 AND je.value = f.winner_profile_id)`
+        AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL`
     const SVARA_COLUMNS_SQL = `s.match_id AS match_id, je.value AS participant_profile_id, f.participants_json AS participants_json,
              f.winner_profile_id AS winner_profile_id, json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at,
              f.winner_controlled_by_bot AS winner_controlled_by_bot`
@@ -1739,15 +1755,14 @@ export async function reconcileMissingSvaraCampaignCredits(
           console.error(`[campaign-game-hooks] svara reconciliation: invalid settled match row match=${row.match_id} — skipping`)
           return
         }
-        // R23 (втора защита след SQL филтъра): победител, управляван от бот, не получава кампании.
-        if (match.winnerControlledByBot && row.participant_profile_id === match.winnerProfileId) return
+        // Победител, управляван от заместващ бот, е УЧАСТНИК без победа (общото решение campaignDidWin): не се изключва от начисляването.
         const creditResult = campaignCreditStore.creditCampaignUnits({
           profileId: row.participant_profile_id,
           sourceType: 'svara_win',
           sourceId: match.matchId,
           eventAt: match.finishedAt,
           stakeAmount: match.entryFee,
-          didWin: row.participant_profile_id === match.winnerProfileId,
+          didWin: campaignDidWin(row.participant_profile_id === match.winnerProfileId, match.winnerControlledByBot),
           tableKind: SVARA_MATCH_TABLE_KIND,
         })
 

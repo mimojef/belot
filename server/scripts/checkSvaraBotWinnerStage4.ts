@@ -168,7 +168,7 @@ function settledMatch(matchId: string, participants: string[], winner: string, b
 }
 const ledger = (matchId: string) => (raw.prepare(`SELECT profile_id, units_amount FROM campaign_unit_ledger WHERE source_type = 'svara_win' AND source_id = ? ORDER BY profile_id`).all(matchId) as Array<{ profile_id: string; units_amount: number }>).map((r) => `${r.profile_id}:${r.units_amount}`).join(',')
 
-await scenario('3. Кампании: бърз път, повторна обработка и архив филтрират еднакво (R23); победа на човек и загубилите — както досега', async () => {
+await scenario('3. Кампании: бърз път, повторна обработка и архив решават еднакво — победител под бот е УЧАСТНИК без победа (единното правило на всички игри); победа на човек и загубилите — както досега', async () => {
   settledMatch('c-bot-fast', ['cf1', 'cf2'], 'cf1', true)
   settledMatch('c-human-fast', ['cf3', 'cf4'], 'cf3', false)
   const parsed = parseSvaraSettledMatchRow({ match_id: 'x', participants_json: '["a","b"]', winner_profile_id: 'a', entry_fee: svaraStake, finished_at: sqliteSeconds(IN_CAMPAIGN), winner_controlled_by_bot: 1 })
@@ -178,14 +178,14 @@ await scenario('3. Кампании: бърз път, повторна обра�
   const spy = new Proxy(credit, { get(target, key) { if (key === 'creditMatchParticipants') return (input: { participants: Array<{ profileId: string; didWin: boolean }> }) => { calls.push(input.participants); return (target as never as Record<string, (i: unknown) => unknown>)[key](input) } ; const v = (target as never as Record<string | symbol, unknown>)[key]; return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v } }) as typeof credit
   recordSvaraMatchForCampaign({ campaignCreditStore: spy, matchId: 'c-bot-fast' })
   recordSvaraMatchForCampaign({ campaignCreditStore: spy, matchId: 'c-human-fast' })
-  check('бърз път: при победа на бот победителят не е сред участниците за начисляване, загубилият е (did_win=false)', JSON.stringify(calls[0]) === JSON.stringify([{ profileId: 'cf2', didWin: false }]), calls[0])
+  check('бърз път: при победа на бот победителят е сред участниците, но с did_win=false (като загубилия) — не е изключен', JSON.stringify(calls[0]) === JSON.stringify([{ profileId: 'cf1', didWin: false }, { profileId: 'cf2', didWin: false }]), calls[0])
   check('бърз път: при победа на човек и двамата са сред участниците, победителят с did_win=true', JSON.stringify(calls[1]) === JSON.stringify([{ profileId: 'cf3', didWin: true }, { profileId: 'cf4', didWin: false }]), calls[1])
-  check('начисленията: бот-победител — нищо; човек-победител — 1 единица', ledger('c-bot-fast') === '' && ledger('c-human-fast') === 'cf3:1', { bot: ledger('c-bot-fast'), human: ledger('c-human-fast') })
+  check('начисленията при „Само при победа“: бот-победител — нищо (няма победа); човек-победител — 1 единица', ledger('c-bot-fast') === '' && ledger('c-human-fast') === 'cf3:1', { bot: ledger('c-bot-fast'), human: ledger('c-human-fast') })
   // повторна обработка (пропуснат бърз път)
   settledMatch('c-bot-rec', ['cr1', 'cr2'], 'cr1', true)
   settledMatch('c-human-rec', ['cr3', 'cr4'], 'cr3', false)
   const result = await reconcileMissingSvaraCampaignCredits(dbPath, credit, { sinceIso: iso(NOW - DAY) })
-  check('повторна обработка: бот-победителят не се начислява (и не се чете вечно); човек-победителят — веднъж', ledger('c-bot-rec') === '' && ledger('c-human-rec') === 'cr3:1' && result.failed === 0, { bot: ledger('c-bot-rec'), human: ledger('c-human-rec'), result })
+  check('повторна обработка при „Само при победа“: бот-победителят не печели (не е победа); човек-победителят — веднъж', ledger('c-bot-rec') === '' && ledger('c-human-rec') === 'cr3:1' && result.failed === 0, { bot: ledger('c-bot-rec'), human: ledger('c-human-rec'), result })
   const again = await reconcileMissingSvaraCampaignCredits(dbPath, credit, { sinceIso: iso(NOW - DAY) })
   check('повторно пускане: без нови начисления (идемпотентно)', ledger('c-human-rec') === 'cr3:1' && ledger('c-bot-rec') === '' && again.failed === 0)
   // архив: чакащите начисления на приключила (неархивирана) кампания не броят бот-победителя
@@ -196,7 +196,7 @@ await scenario('3. Кампании: бърз път, повторна обра�
   const pendingOf = () => { const r = archive.getArchivalReadiness(pastSaved.value.campaignId); return r.ok ? r.readiness.pendingSvaraWin : -1 }
   check('архив: без мачове в периода — нищо дължимо', pendingOf() === 0, pendingOf())
   pastMatch('c-bot-pend', ['cp1', 'cp2'], 'cp1', true)
-  check('архив/чакащи: победа на бот НЕ е „дължима“ (R23)', pendingOf() === 0, pendingOf())
+  check('архив/чакащи при „Само при победа“: победа на бот НЕ е „дължима“ (няма победа за кампанията)', pendingOf() === 0, pendingOf())
   pastMatch('c-human-pend', ['cp3', 'cp4'], 'cp3', false)
   check('архив/чакащи: победа на човек е дължима — точно 1 (същото като бързия път и повторната обработка)', pendingOf() === 1, pendingOf())
 })

@@ -37,7 +37,7 @@
 import { randomUUID } from 'node:crypto'
 import type { CampaignActionActor, CampaignId } from './campaignsStore.js'
 import type { CampaignCreditStore } from './campaignCreditStore.js'
-import { isDominoCampaignWin, parseSvaraSettledMatchRow } from './campaignCreditStore.js'
+import { campaignDidWin, isDominoCampaignWin, parseSvaraSettledMatchRow } from './campaignCreditStore.js'
 import { dbDateToUtc } from '../db/dbDate.js'
 import {
   campaignRuleSetAt,
@@ -344,7 +344,11 @@ export async function createCampaignArchiveStore(
   // да блокира архива, докато не е начислен. Видът маса — винаги частна.
   const selectPendingLudoWinCandidatesStatement = database.prepare(`
     SELECT lrm.stake AS stake_amount,
-           CASE WHEN json_extract(je.value, '$.profileId') = lrm.winner_profile_id THEN 1 ELSE 0 END AS did_win,
+           COALESCE(
+             (SELECT pcgl.did_win FROM profile_completed_game_ledger pcgl
+              WHERE pcgl.scope_id = lrm.match_id AND pcgl.profile_id = json_extract(je.value, '$.profileId') AND pcgl.source = 'ludo_match'),
+             CASE WHEN json_extract(je.value, '$.profileId') = lrm.winner_profile_id THEN 1 ELSE 0 END
+           ) AS did_win,
            lrm.finished_at AS event_at
     FROM ludo_room_matches lrm, json_each(lrm.players_json) je
     WHERE lrm.status = 'finished' AND lrm.winner_profile_id IS NOT NULL
@@ -371,14 +375,13 @@ export async function createCampaignArchiveStore(
   function pendingSvaraWinCandidatesStatement(): ReturnType<SqliteDatabase['prepare']> {
     selectPendingSvaraWinCandidatesStatement ??= database.prepare(`
       SELECT s.match_id AS match_id, f.participants_json AS participants_json, f.winner_profile_id AS winner_profile_id,
-             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at, je.value AS profile_id
+             json_extract(f.terms_json, '$.entryFee') AS entry_fee, s.finished_at AS finished_at, f.winner_controlled_by_bot AS winner_controlled_by_bot, je.value AS profile_id
       FROM svara_match_snapshots s INDEXED BY idx_svara_match_snapshots_finished_at
       CROSS JOIN svara_match_finance f ON f.match_id = s.match_id
       CROSS JOIN json_each(f.participants_json) je
       WHERE s.match_status = 'finished' AND s.finished_at IS NOT NULL
         AND s.finished_at >= ? AND s.finished_at <= ?
         AND f.status = 'paid' AND f.winner_profile_id IS NOT NULL
-        AND NOT (f.winner_controlled_by_bot = 1 AND je.value = f.winner_profile_id)
         AND (je.value = f.winner_profile_id OR ?)
         AND ?
         AND EXISTS (
@@ -520,11 +523,11 @@ export async function createCampaignArchiveStore(
     if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
       for (const row of pendingSvaraWinCandidatesStatement().all(
         toSqliteSeconds(Math.floor(startMs / 1000) * 1000), toSqliteSeconds(Math.ceil(endMs / 1000) * 1000), losersFlag, privateFlag,
-      ) as Array<{ match_id: string; participants_json: string; winner_profile_id: string | null; entry_fee: unknown; finished_at: string; profile_id: string }>) {
+      ) as Array<{ match_id: string; participants_json: string; winner_profile_id: string | null; entry_fee: unknown; finished_at: string; winner_controlled_by_bot: number; profile_id: string }>) {
         // Същият парсер като начисляването; невалиден ред не се начислява → не е дължим.
         const match = parseSvaraSettledMatchRow(row)
         if (match === null || !match.participants.includes(row.profile_id)) continue
-        if (isDue({ gameKind: 'svara', eventAt: match.finishedAt, stakeAmount: match.entryFee, didWin: row.profile_id === match.winnerProfileId, tableKind: SVARA_MATCH_TABLE_KIND })) pendingSvaraWin += 1
+        if (isDue({ gameKind: 'svara', eventAt: match.finishedAt, stakeAmount: match.entryFee, didWin: campaignDidWin(row.profile_id === match.winnerProfileId, match.winnerControlledByBot), tableKind: SVARA_MATCH_TABLE_KIND })) pendingSvaraWin += 1
       }
     }
 

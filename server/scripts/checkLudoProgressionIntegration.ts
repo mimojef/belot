@@ -712,7 +712,8 @@ await check('[E2] onSnapshot И boot recovery викат recordLudoMatchProgress
   // [^\n]* (не `.*$`) — файлът е CRLF, `.`/`$` без `m` flag не третират \r
   // специално.
   const codeOnly = indexSrc.replace(/\/\/[^\n]*/g, '')
-  const storeCalls = codeOnly.match(/playerProgressStore\.recordCompletedGameForProfile\(/g) ?? []
+  // Етап 9Б: обработчикът на приключил мач на „Домино“ е единственото законно директно извикване в index.ts (източник DOMINO_COMPLETION_SOURCE); за Ludo — само през споделения модул.
+  const storeCalls = (codeOnly.match(/playerProgressStore\.recordCompletedGameForProfile\([^)]*\)/g) ?? []).filter((call) => !call.includes('DOMINO_COMPLETION_SOURCE'))
   assert.equal(storeCalls.length, 0, 'index.ts не вика recordCompletedGameForProfile директно за Ludo — само през споделения модул')
   const moduleStoreCalls = ludoProgressionSrc.replace(/\/\/[^\n]*/g, '').match(/store\.recordCompletedGameForProfile\(/g) ?? []
   assert.equal(moduleStoreCalls.length, 1, 'recordCompletedGameForProfile трябва да се вика само от recordLudoMatchProgression (модула)')

@@ -27,6 +27,7 @@ import { getSofiaDayBoundsUtc } from './sofiaDayBounds.js'
 import { getRoomStakeLedgerScope } from './matchEconomyStore.js'
 import { failStopProcess, rollbackAfterFailure } from './sqliteTransactionGuard.js'
 import { resolveBelotRoomTableKind } from '../campaigns/campaignTableKind.js'
+import { isHumanSeatBotControlledAtMatchEnd } from '../game/belotSeatControlAtEnd.js'
 import { createProfileDeletionVisibilityReader, sqlProfileVisibleForDeletion } from './profileDeletionVisibility.js'
 import { buildProfileGalleryImageApiUrl } from '../uploads/profileGalleryImageAccess.js'
 // Етап 4: същото определяне на дневния период като при останалите мисии (Europe/Sofia).
@@ -2430,8 +2431,6 @@ export async function createPlayerProgressStore(
       participant: RoomParticipant
     }
     const seatOutcomes: SeatOutcome[] = []
-    const finalState = room.game.authoritativeState
-    const finalPlayers = finalState !== null && 'players' in finalState ? finalState.players : null
     for (const seat of SERVER_SEAT_ORDER) {
       const participant = room.seats[seat].participant
       if (participant === null) continue
@@ -2443,8 +2442,8 @@ export async function createPlayerProgressStore(
       if (profileId.startsWith('temp-bot-')) continue
       const team = getTeamBySeat(seat)
       const didWin = team === matchEnded.winnerTeam
-      const substitutedByBot =
-        participant.kind === 'human' && finalPlayers?.[seat]?.controlledByBot === true
+      // Оценката е ИНДИВИДУАЛНА по място (общият помощник — същият като в кампаниите): заместеният не получава победа, човешкият му партньор — получава.
+      const substitutedByBot = isHumanSeatBotControlledAtMatchEnd(room, seat)
       seatOutcomes.push({ profileId, team, didWin, countsAsWin: didWin && !substitutedByBot, participant })
     }
 
@@ -2461,7 +2460,9 @@ export async function createPlayerProgressStore(
             outcome.profileId,
             room.id,
             outcome.team,
-            outcome.didWin ? 1 : 0,
+            // Кампании: ИНДИВИДУАЛНАТА победа на профила (отборът е спечелил И мястото не е под бот при приключването) — същото решение, което ползва незабавното начисляване; повторната обработка
+            // чете оттук. (ELO и профилната статистика са по собствените си колони/пътища и не зависят от тази стойност.) Исторически редове (отборен резултат) не се преизчисляват.
+            outcome.countsAsWin ? 1 : 0,
             belotLedgerStakeAmount,
             endedAtIso,
             room.config.isGuestTrial ? 1 : 0,
