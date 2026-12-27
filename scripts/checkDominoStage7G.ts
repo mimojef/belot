@@ -162,11 +162,11 @@ async function main(): Promise<void> {
     await send(page, 'applyState', variant(seq.finished, { cause: 'update', revision: base1 + 7, events: [] }))
     await send(page, 'applyState', variant(seq.finished, { cause: 'update', revision: base1 + 8, events: [] }))
     const tail = (await audioOf(page)).slice(4)
-    eq(tail, ['round-end', `round-start:domino:${seq.matchId}:2`, `match-end:${seq.winner === 'ann' ? 'win' : 'loss'}`], 'round end, round start, match end — each once')
+    eq(tail, ['round-end', `match-end:${seq.winner === 'ann' ? 'win' : 'loss'}`], 'round end, match end — each once (the deal clicks come from the deal animation, not from the state transition)')
     assert(errors.length === 0, errors.join(' | '))
     await context.close()
   })
-  await check('[1] звуци: възстановено/поискано състояние и повторното му пристигане не звучат; първото раздаване на нов мач звучи', async () => {
+  await check('[1] звуци: възстановено/поискано състояние и повторното му пристигане не звучат; първото раздаване на нов мач няма старите „пакетни“ звуци (щракът е по кадрите на раздаването)', async () => {
     const restore = await openPage({ now: seq.now })
     await send(restore.page, 'applyState', variant(seq.round2, { cause: 'recovered' }))
     await send(restore.page, 'applyState', variant(seq.finished, { cause: 'request', revision: seq.finished.revision + 1 }))
@@ -175,7 +175,10 @@ async function main(): Promise<void> {
     const fresh = await openPage({ now: seq.startNow })
     await send(fresh.page, 'applyState', variant(seq.start, { cause: 'update' }))
     await fresh.page.waitForSelector('[data-domino-match]')
-    eq((await audioOf(fresh.page)).filter((entry) => entry !== 'prime'), [`round-start:domino:${seq.matchId}:1`], 'the first deal of a new match')
+    // Часовникът на харнеса е замразен на startedAt + 1000 ms (интервалът на тестовата маса е неутралните 1000 ms → пристигане в самия край: плочките са по местата си, нищо не се раздава): никога старите три «пакетни»
+    // звука и най-много няколко закъснели щраквания (без изсипване накуп). Пълната времева проверка на звука е в check:domino-deal-animation.
+    const first = (await audioOf(fresh.page)).filter((entry) => entry !== 'prime')
+    assert(first.every((entry) => entry === 'deal-tick') && first.length <= 3, `the first deal of a new match: no old round-start packets, at most a few late deal clicks, got ${JSON.stringify(first)}`)
     await fresh.context.close()
   })
   await check('[1] звуци: „Звуци“ в менюто превключва общата настройка и етикетът го показва; без звуков порт няма бутон', async () => {
@@ -486,7 +489,8 @@ async function main(): Promise<void> {
   await check('[8] инфраструктура: звуците на мача минават през общия `gameAudio` и общата настройка; файловете съществуват; няма нови аудио активи; общият прозорец е един', async () => {
     const main = readFileSync(join(process.cwd(), 'src/main.ts'), 'utf8')
     const block = main.slice(main.indexOf('const dominoAudio: DominoMatchAudioPort = {'), main.indexOf('async function loadDominoMatchScreen('))
-    for (const needle of ['gameAudio.playCardOnTable()', 'gameAudio.playCardMove()', 'gameAudio.scheduleDealPacketSounds(', 'gameAudio.playMatchEnded()', 'gameAudio.primeGameplaySfx()', 'isGameSoundsEnabled()', 'setGameSoundsEnabled(enabled)', "playGameSound('/audio/game-sounds/scoring.mp3'"]) {
+    assert(!block.includes('scheduleDealPacketSounds'), 'the old three-packet deal sounds of Belot are not used by Domino any more')
+    for (const needle of ['gameAudio.playCardOnTable()', 'gameAudio.playCardMove()', 'dealTick: () => gameAudio.playCardMove()', 'gameAudio.playMatchEnded()', 'gameAudio.primeGameplaySfx()', 'isGameSoundsEnabled()', 'setGameSoundsEnabled(enabled)', "playGameSound('/audio/game-sounds/scoring.mp3'"]) {
       assert(block.includes(needle), `main.ts does not use ${needle}`)
     }
     assert(!/new Audio\(/.test(block), 'the Domino audio port must not create its own audio elements')

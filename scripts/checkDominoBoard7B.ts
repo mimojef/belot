@@ -353,7 +353,10 @@ check('[6] изолация: двигателят, протоколът, runtime
     // Етап 9Б (общите системи): новият чист обработчик на приключил мач и неговият порт за входа в модула на мачовете (вече в списъка по-горе).
     'server/src/games/domino/integration/dominoCompletion.ts',
   ])
-  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V and the listed Stage 9A files changed)')
+  // 27.12.2026 — визуални корекции по нареждане на собственика след личното тестване: отделен 30-секунден срок за задължително теглене (dominoMatchTiming.ts, dominoMatchCommands.ts) и интервал за раздаване
+  // 1,6 s / 2,2 s при старта на мача (dominoMatchTiming.ts — стойностите; dominoRuntimeCore.ts — зависимостта `dealMsFor`; dominoRuntime.ts — продуктовият вход я задава). Правилата на играта, финансите и протоколът не се променят — само сроковете (docs/domino-architecture.md, раздели 57 и 58).
+  const timingStage = new Set(['server/src/games/domino/engine/dominoMatchCommands.ts', 'server/src/games/domino/engine/dominoMatchTiming.ts', 'server/src/games/domino/runtime/dominoRuntimeCore.ts', 'server/src/games/domino/runtime/dominoRuntime.ts'])
+  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file) && !timingStage.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V, the listed Stage 9A files and the owner-ordered timing files of 27.12.2026 changed)')
   const boardDir = join(root, 'src', 'app', 'games', 'domino', 'board')
   // Етап 7В: общите услуги на платформата (каталог на анимираните емотикони, индикатор „говори“ на гласовия интерфейс) — единствените допустими външни модули освен мрежовите типове.
   const SHARED_SERVICES = ['animatedEmoji/animatedEmojiAssets', 'voice/ui/voiceSpeakingIndicator']

@@ -46,8 +46,18 @@ export function dominoTurnWindowMs(turnSeconds: number, mustDraw: boolean): numb
 export function mustDominoRoundDraw(round: DominoRoundState): boolean {
   return round.status === 'playing' && round.currentPlayerId !== null && computeDominoTurnOptions(round).kind === 'draw'
 }
-/** Сървърният интервал за раздаване (начална техническа стойност). */
+/** Сървърният интервал за раздаване — НЕУТРАЛНАТА техническа стойност на двигателя (ползва се, когато стартът не е задал интервал: тестове на двигателя и runtime). Продуктовата стойност е `dominoDealMsForPlayers`. */
 export const DOMINO_DEFAULT_DEAL_MS = 1000
+/**
+ * Продуктовият интервал за раздаване (задава се при старта на мача от оркестратора на масите): достатъчен за последователна анимация „плочка по плочка“ — клиентът я води по този интервал, а ходът (и
+ * таймерът му) започва със системната команда `deal-end` в края му. 14 плочки при двама играчи → 1,6 s; 28 при четирима → 2,2 s. Фиксира се в `config.dealMs` при старта (по първоначалния брой участници)
+ * и важи за всеки рунд — и след елиминиране на играч; мач, започнат с друга стойност (напр. 1000 ms преди промяната), пази записаната (клиентът мащабира анимацията към реалния интервал).
+ */
+export const DOMINO_DEAL_MS_2_PLAYERS = 1600
+export const DOMINO_DEAL_MS_4_PLAYERS = 2200
+export function dominoDealMsForPlayers(playerCount: number): number {
+  return playerCount === 4 ? DOMINO_DEAL_MS_4_PLAYERS : DOMINO_DEAL_MS_2_PLAYERS
+}
 export const DOMINO_MAX_DEAL_MS = 30_000
 /** Най-голямото допустимо `now` (≈ 35 000 години от епохата). Сроковете (`now` + до 60 000 ms) остават далеч под Number.MAX_SAFE_INTEGER. */
 export const DOMINO_MAX_TIME_MS = 2 ** 50

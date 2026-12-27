@@ -99,7 +99,7 @@ export function buildFlightKeyframes(plan: FlightPlan, steps = FLIGHT_STEPS): Ar
 }
 
 /** Гърбът, който покрива лицето през първата половина на обръщането (същият вид като гърбовете на противниците и купчината). */
-const FLIP_BACK_HTML = '<span class="dtb dmx-flip-back" aria-hidden="true"><svg class="dtb-crown" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18l-1.4-9.2-4.4 3.7L12 5.5 8.8 12.5 4.4 8.8z" fill="currentColor"/><rect x="3.5" y="19" width="17" height="2" rx="1" fill="currentColor"/></svg></span>'
+export const FLIP_BACK_HTML ='<span class="dtb dmx-flip-back" aria-hidden="true"><svg class="dtb-crown" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18l-1.4-9.2-4.4 3.7L12 5.5 8.8 12.5 4.4 8.8z" fill="currentColor"/><rect x="3.5" y="19" width="17" height="2" rx="1" fill="currentColor"/></svg></span>'
 
 /** Анимациите са спомагателни: не се пускат в скрит таб (композиторът е спрян). НЕ зависят от `prefers-reduced-motion` — виж бележката най-горе. */
 export function canAnimateMoves(): boolean {

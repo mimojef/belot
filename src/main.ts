@@ -9391,12 +9391,13 @@ const dominoAudio: DominoMatchAudioPort = {
   prime: () => gameAudio.primeGameplaySfx(),
   tilePlaced: () => gameAudio.playCardOnTable(),
   tileDrawn: () => gameAudio.playCardMove(),
-  roundStarted: (key) => gameAudio.scheduleDealPacketSounds(key, { packetCount: 3 }),
+  // Раздаването: един щрак на кръг (7 на рунд), даден от екрана по кадрите на анимацията — свързан с кацането на плочките (не планировчикът на „пакетите“ от Белот: те бяха 3 отделни звука без връзка с картината).
+  dealTick: () => gameAudio.playCardMove(),
   roundEnded: () => { if (document.visibilityState === 'visible') playGameSound('/audio/game-sounds/scoring.mp3', { volume: 0.3 }) },
   matchEnded: () => gameAudio.playMatchEnded(),
   isEnabled: () => isGameSoundsEnabled(),
   setEnabled: (enabled) => setGameSoundsEnabled(enabled),
-  stop: () => gameAudio.clearDealPacketSounds(),
+  stop: () => { /* звуците на раздаването са по кадри на екрана — нищо планирано за спиране */ },
 }
 
 async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {

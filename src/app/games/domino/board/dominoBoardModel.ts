@@ -19,6 +19,14 @@ export type DominoSeat = {
   isCurrent: boolean
 }
 
+/**
+ * Рундът е в сървърния интервал за раздаване: плочките още се раздават, никой не е на ход и играчите не действат (сървърът отказва команди с 'deal-in-progress'). Затова по това време няма зелено осветяване
+ * на допустими плочки, няма „на ход“ и няма възможност за поставяне; ходът (и неговият таймер) започва със системната команда deal-end в края на интервала.
+ */
+export function isDominoDealing(view: DominoBoardView): boolean {
+  return view.phase === 'round-active' && view.timing !== null && view.timing.kind === 'deal'
+}
+
 /** Позиции на противниците по броя им (по часовниковата стрелка след мен): 1 → горе; 2 → ляво и дясно; 3 → ляво, горе, дясно. */
 const OPPONENT_SLOTS: Readonly<Record<number, readonly DominoSeatSlot[]>> = { 1: ['top'], 2: ['left', 'right'], 3: ['left', 'top', 'right'] }
 
@@ -27,6 +35,7 @@ const OPPONENT_SLOTS: Readonly<Record<number, readonly DominoSeatSlot[]>> = { 1:
  * празно и противниците са по реда на рунда.
  */
 export function computeDominoSeats(view: DominoBoardView, localId: string): { seats: DominoSeat[]; selfInRound: boolean } {
+  const dealing = isDominoDealing(view)
   const order = view.round.players
   const selfIndex = order.findIndex((entry) => entry.playerId === localId)
   const rotated = selfIndex < 0 ? order : [...order.slice(selfIndex), ...order.slice(0, selfIndex)]
@@ -43,7 +52,8 @@ export function computeDominoSeats(view: DominoBoardView, localId: string): { se
       status: info?.status ?? 'active',
       control: info?.control ?? 'human',
       isSelf: entry.playerId === localId,
-      isCurrent: view.round.currentPlayerId === entry.playerId,
+      // По време на раздаването още никой не е на ход (сървърът започва хода със системната команда deal-end).
+      isCurrent: !dealing && view.round.currentPlayerId === entry.playerId,
     }
   }
   const seats: DominoSeat[] = []
@@ -56,12 +66,13 @@ export type DominoScoreRow = { playerId: string; score: number; status: DominoBo
 
 /** Редовете на скоринг таблото: всички първоначални участници по реда на масата (напусналите и елиминираните — отбелязани). */
 export function computeDominoScoreboard(view: DominoBoardView, localId: string): DominoScoreRow[] {
+  const dealing = isDominoDealing(view)
   return view.players.map((player) => ({
     playerId: player.playerId,
     score: player.score,
     status: player.status,
     control: player.control,
-    isCurrent: view.phase === 'round-active' && view.round.currentPlayerId === player.playerId,
+    isCurrent: !dealing && view.phase === 'round-active' && view.round.currentPlayerId === player.playerId,
     isSelf: player.playerId === localId,
   }))
 }
@@ -80,7 +91,8 @@ export type DominoTurnInfo = {
 export function computeDominoTurnInfo(view: DominoBoardView, localId: string): DominoTurnInfo {
   const own = view.round.own
   const identity = view.round.turn
-  const isMyTurn = view.phase === 'round-active' && view.round.status === 'playing' && view.round.currentPlayerId === localId
+  // Докато тече раздаването няма ход: нито „мой ред“, нито допустими плочки (иначе стартиращият би видял първата плочка осветена и натискането му щеше да бъде отказано с 'deal-in-progress').
+  const isMyTurn = view.phase === 'round-active' && view.round.status === 'playing' && !isDominoDealing(view) && view.round.currentPlayerId === localId
   const moves = isMyTurn && own !== null ? own.moves : []
   const drawSlotIds = isMyTurn && own !== null && own.drawSlotIds !== null && own.drawSlotIds.length > 0 ? own.drawSlotIds : null
   return { isMyTurn, canAct: isMyTurn && identity !== null && (moves.length > 0 || drawSlotIds !== null), moves, drawSlotIds, identity }

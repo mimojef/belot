@@ -29,6 +29,7 @@
     "check:domino-engine-stage3f": "tsx scripts/checkDominoEngineStage3F.ts",
     "check:domino-engine-stage3g": "tsx scripts/checkDominoEngineStage3G.ts",
     "check:domino-draw-timer": "tsx scripts/checkDominoDrawTimer.ts",
+    "check:domino-deal-interval": "tsx scripts/checkDominoDealInterval.ts",
     "check:domino-runtime-hardening": "tsx scripts/checkDominoRuntimeHardening.ts",
     "check:domino-persistence-stage4a": "tsx scripts/checkDominoPersistenceStage4A.ts",
     "check:domino-store-stage4b": "tsx scripts/checkDominoStoreStage4B.ts",

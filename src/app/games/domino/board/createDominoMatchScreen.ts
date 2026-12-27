@@ -18,6 +18,7 @@ import {
   computeDominoTurnInfo,
   dominoEndsForTile,
   formatDominoClock,
+  isDominoDealing,
   visibleBackCount,
   type DominoSeat,
   type DominoTimerView,
@@ -28,6 +29,7 @@ import { ensureVoiceSpeakingStyles, renderVoiceSpeakingSlot } from '../../../voi
 import { DOMINO_BOARD_BACKGROUNDS, ensureDominoBoardStyles } from './dominoBoardStyles'
 import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
 import { DOMINO_DRAW_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_PLACE_OWN_MS, canAnimateMoves, planFlight, rectOfElement, startFlight, type FlightRect } from './dominoMoveAnimations'
+import { DEAL_MIN_REMAINING_MS, DEAL_SOUND_LATE_MS, dealLandedCount, planDealTimeline, startDealFlights, type DealFlightsHandle, type DealSeatNodes, type DealTimeline } from './dominoDealAnimation'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
@@ -59,8 +61,8 @@ export type DominoMatchAudioPort = {
   prime: () => void
   tilePlaced: () => void
   tileDrawn: () => void
-  /** Начало на рунд (ключът е уникален за рунда). */
-  roundStarted: (key: string) => void
+  /** Един щрак на раздаването (по един на кръг от последователното раздаване — 7 на рунд); екранът го вика по кадрите на анимацията, свързан с кацането на плочките. */
+  dealTick: () => void
   roundEnded: () => void
   matchEnded: (won: boolean) => void
   /** Общата настройка „Звуци по време на игра“ (същата като в Белот и „Свара“). */
@@ -229,6 +231,24 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let goneProbe: string | null = null
   /** Етап 7Г: вече звучали събития (рундове/край) — повторно състояние не ги повтаря. */
   const soundedKeys = new Set<string>()
+  /**
+   * Последователното раздаване на текущия рунд. Рундовете, за които раздаването вече е разиграно (или пропуснато), не се повтарят: ново рисуване, повторно/възстановено състояние и reconnect продължават
+   * същата анимация от текущото сървърно време, а след края ѝ (или когато сървърът вече е започнал хода) плочките просто са по местата си.
+   */
+  type DealRun = {
+    key: string
+    startedAt: number
+    timeline: DealTimeline
+    /** Играчите по реда на раздаването (както в timeline.steps[].seat). */
+    playerIds: string[]
+    /** Звуците тръгват само при живо раздаване (възстановено/поискано състояние е безмълвно). */
+    sounds: boolean
+    soundsPlayed: boolean[]
+    bound: { sig: string; nodes: Element[]; handle: DealFlightsHandle } | null
+  }
+  let dealRun: DealRun | null = null
+  let dealRaf = 0
+  const dealtKeys = new Set<string>()
   let audioPrimed = false
   /** Измерена реална ширина за плочките на ръката при даден размер на екрана (виж verifyHandFit). */
   let handAvail: { key: string; value: number } | null = null
@@ -425,6 +445,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     keepChainClearOfControls(chainArgs)
     fitSideSeats(m.k)
     fitTopSeat(m.k)
+    // Раздаването (ако тече) се връзва към окончателно подредените възли — след всички мащабирания и местения по-горе.
+    applyDealAnimation(handKey)
     positionBubbles()
     wire()
     updateTimers()
@@ -895,7 +917,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const m = metrics()
     const chain = v.round.chain
     if (chain.tiles.length === 0) {
-      const text = v.phase === 'round-active' && v.round.status === 'playing' ? (myTurn ? 'Постави първата плочка' : 'Очаква се първата плочка') : v.timing?.kind === 'deal' ? 'Раздаване…' : ''
+      // Докато тече раздаването (сървърният интервал преди първия ход) се показва „Раздаване…“; първата плочка се иска едва след него.
+      const text = isDominoDealing(v) ? 'Раздаване…' : v.phase === 'round-active' && v.round.status === 'playing' ? (myTurn ? 'Постави първата плочка' : 'Очаква се първата плочка') : ''
       area.innerHTML = text === '' ? '' : `<div class="dmx-note">${esc(text)}</div>`
       chainCache.clear()
       chainMeta.clear()
@@ -1158,12 +1181,114 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         if (type === 'tile-placed' && !placed) { placed = true; playOnce(null, () => deps.audio!.tilePlaced()) }
         else if (type === 'tile-drawn' && !drawn) { drawn = true; playOnce(null, () => deps.audio!.tileDrawn()) }
       }
-      if (next.roundNo !== before.roundNo && next.phase === 'round-active') playOnce(`${next.matchId}:${next.roundNo}:start`, () => deps.audio!.roundStarted(`domino:${next.matchId}:${next.roundNo}`))
+      // Звукът на раздаването (по един щрак на кръг) не е тук: той е свързан с кацането на плочките и се дава по кадрите на анимацията на раздаването (виж playDealSounds).
       if (next.phase === 'round-pause' && before.phase !== 'round-pause') playOnce(`${next.matchId}:${next.roundNo}:end`, () => deps.audio!.roundEnded())
       if (next.phase === 'finished' && before.phase !== 'finished') playOnce(`${next.matchId}:end`, () => deps.audio!.matchEnded(next.result?.winnerId === deps.localProfileId))
-    } else if (next.roundNo === 1 && next.timing?.kind === 'deal' && next.phase === 'round-active') {
-      // Първото състояние на току-що започнал мач (идва без заявка): раздаването на първия рунд.
-      playOnce(`${next.matchId}:${next.roundNo}:start`, () => deps.audio!.roundStarted(`domino:${next.matchId}:${next.roundNo}`))
+    }
+  }
+
+  // ── Последователно раздаване: плочките излитат една по една от центъра към всички играчи (виж dominoDealAnimation.ts) ──
+  /** Какво ще бъде нарисувано за раздаването на този изглед: играчите по реда на раздаването и броя плочки на място (собствените — от ръката, на противниците — от сървърния брой, без да се разкрива съдържание). */
+  function dealSeatsOf(v: DominoBoardView): Array<{ playerId: string; count: number; self: boolean }> {
+    return computeDominoSeats(v, deps.localProfileId).seats.map((seat) => ({ playerId: seat.playerId, self: seat.isSelf, count: seat.isSelf ? (v.round.own?.hand.length ?? 0) : seat.handCount }))
+  }
+
+  /**
+   * Започва раздаването за рунда на този изглед — само веднъж за рунд (по ключ), само при видим таб и докато остава смислена част от интервала. `live` — живо състояние (`update`): само то звучи.
+   * Късно пристигане/презареждане по средата на интервала продължава анимацията от точното място (превъртане по сървърното време), а след края ѝ нищо не се повтаря.
+   */
+  function startDealRun(next: DominoBoardView, live: boolean): void {
+    if (root === null || !isDominoDealing(next) || next.timing === null || next.timing.kind !== 'deal') return
+    const key = `${next.matchId}:${next.roundNo}`
+    if (dealtKeys.has(key)) return
+    dealtKeys.add(key)
+    if (!canAnimateMoves()) return
+    const seats = dealSeatsOf(next)
+    const timeline = planDealTimeline({ seats, intervalMs: next.timing.endsAt - next.timing.startedAt })
+    if (timeline === null) return
+    if (deps.getServerNow() - next.timing.startedAt >= timeline.endMs - DEAL_MIN_REMAINING_MS) return
+    endDealRun()
+    dealRun = { key, startedAt: next.timing.startedAt, timeline, playerIds: seats.map((seat) => seat.playerId), sounds: live, soundsPlayed: timeline.soundMs.map(() => false), bound: null }
+    if (dealRaf === 0) dealRaf = requestAnimationFrame(dealFrame)
+  }
+
+  /** След всяко рисуване: (пре)връзва полетите към актуалните възли, превъртени до текущото сървърно време. Непроменените възли не се пипат. */
+  function applyDealAnimation(sizeKey: string): void {
+    const run = dealRun
+    if (run === null) return
+    const v = view
+    if (root === null || v === null || !isDominoDealing(v) || `${v.matchId}:${v.roundNo}` !== run.key || !canAnimateMoves()) { endDealRun(); return }
+    const elapsed = Math.max(0, deps.getServerNow() - run.startedAt)
+    if (elapsed >= run.timeline.endMs) { endDealRun(); return }
+    const seatNodes: DealSeatNodes[] = run.playerIds.map((playerId) => {
+      const self = playerId === deps.localProfileId
+      if (self) return { self: true, tiles: Array.from(root!.querySelectorAll<HTMLElement>('[data-dm-hand] [data-dm-tile]')), badge: null }
+      const seat = Array.from(root!.querySelectorAll<HTMLElement>('[data-dm-seat]')).find((element) => element.dataset.dmPlayer === playerId)
+      return { self: false, tiles: Array.from(seat?.querySelectorAll<HTMLElement>('[data-dm-backs] > .dtb') ?? []), badge: seat?.querySelector<HTMLElement>('[data-dm-hand-count]') ?? null }
+    })
+    const nodes = seatNodes.flatMap((seat) => [...seat.tiles.filter((node): node is HTMLElement => node !== undefined), ...(seat.badge === null ? [] : [seat.badge])])
+    const sig = `${sizeKey}|${nodes.length}`
+    if (run.bound !== null && run.bound.sig === sig && run.bound.nodes.length === nodes.length && run.bound.nodes.every((node, index) => node === nodes[index] && node.isConnected)) { syncDealCounts(run, elapsed); return }
+    run.bound?.handle.cancel()
+    run.bound = null
+    // Една плочка в реда на раздаването ПО място: всички свръхброй (повече плочки от гърбове) остават без възел → значката пулсира.
+    const origin = root.querySelector<HTMLElement>('[data-dm-chain]')
+    if (origin === null) return
+    let handle: DealFlightsHandle | null = null
+    try { handle = startDealFlights({ origin, timeline: run.timeline, seats: seatNodes, elapsedMs: elapsed }) } catch { /* анимацията е само украса — никога не прекъсва играта */ }
+    if (handle !== null) run.bound = { sig, nodes, handle }
+    syncDealCounts(run, elapsed)
+  }
+
+  /** Броят при противниците расте с всяко кацане (значката е скрита, докато няма кацнала плочка); собствените плочки са видими на мястото си. */
+  function syncDealCounts(run: DealRun, elapsed: number): void {
+    if (root === null || view === null) return
+    run.playerIds.forEach((playerId, seatIndex) => {
+      if (playerId === deps.localProfileId) return
+      const badge = Array.from(root!.querySelectorAll<HTMLElement>('[data-dm-hand-count]')).find((element) => element.dataset.dmHandCount === playerId)
+      if (badge === undefined) return
+      const landed = dealLandedCount(run.timeline, seatIndex, elapsed)
+      const text = String(landed)
+      if (badge.textContent !== text) badge.textContent = text
+      badge.style.visibility = landed > 0 ? '' : 'hidden'
+    })
+  }
+
+  /** Един щрак на кръг, по кадрите на анимацията: закъснял повече от DEAL_SOUND_LATE_MS (скрит таб, заседнал кадър) се пропуска. */
+  function playDealSounds(run: DealRun, elapsed: number): void {
+    run.timeline.soundMs.forEach((at, index) => {
+      if (run.soundsPlayed[index] || elapsed < at) return
+      run.soundsPlayed[index] = true
+      if (run.sounds && deps.audio !== undefined && elapsed - at <= DEAL_SOUND_LATE_MS) { try { deps.audio.dealTick() } catch { /* без значение */ } }
+    })
+  }
+
+  function dealFrame(): void {
+    dealRaf = 0
+    const run = dealRun
+    if (run === null || closed || root === null) return
+    const elapsed = deps.getServerNow() - run.startedAt
+    playDealSounds(run, elapsed)
+    syncDealCounts(run, elapsed)
+    if (elapsed >= run.timeline.endMs) { endDealRun(); return }
+    dealRaf = requestAnimationFrame(dealFrame)
+  }
+
+  /** Краят на раздаването (или прекъсване): полетите се махат (плочките са на мястото си), броят при противниците се връща на крайния. */
+  function endDealRun(): void {
+    if (dealRaf !== 0) { cancelAnimationFrame(dealRaf); dealRaf = 0 }
+    const run = dealRun
+    dealRun = null
+    if (run === null) return
+    run.bound?.handle.cancel()
+    run.bound = null
+    if (root === null || view === null) return
+    for (const seat of computeDominoSeats(view, deps.localProfileId).seats) {
+      if (seat.isSelf) continue
+      const badge = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-hand-count]')).find((element) => element.dataset.dmHandCount === seat.playerId)
+      if (badge === undefined) continue
+      badge.textContent = String(seat.handCount)
+      badge.style.visibility = ''
     }
   }
 
@@ -1342,6 +1467,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     resizeObserver?.disconnect()
     resizeObserver = null
     removeGuard()
+    endDealRun()
     clearBubbles()
     if (chatTargetId !== null) { chatTargetId = null; try { deps.chat?.setTarget(null) } catch { /* без значение */ } }
     chatOpen = false
@@ -1436,6 +1562,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       playTransitionSounds(next, message.events, message.cause === 'update')
       // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
       const flights = captureMoveFlights(message, next, previousView, revisionBefore)
+      startDealRun(next, message.cause === 'update')
       render()
       startMoveFlights(flights)
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).

@@ -111,7 +111,7 @@ export function calm(state: DominoMatchState, u: number, thinkMs = 1200): Action
   return { kind: 'human', at: state.updatedAt + Math.min(thinkMs, remaining - 1), decision: pickDecision(state, state.round.currentPlayerId!, u) }
 }
 
-export type TableOptions = { start?: number; matchId?: string; targetScore?: number; turnSeconds?: number; playerIds?: string[] }
+export type TableOptions = { start?: number; matchId?: string; targetScore?: number; turnSeconds?: number; dealMs?: number; playerIds?: string[] }
 
 /** Маса с изкуствен часовник: състоянието на двигателя и броят приети преходи (ревизията = 1 + преходите). */
 export class Table {
