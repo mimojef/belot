@@ -98,6 +98,7 @@ import {
   removeTopicMessageDom,
   insertTopicThreadReplyNodes,
   markLobbyRootHtmlStale,
+  discardAdminSettingsFormEdits,
   GUEST_MOBILE_LOBBY_BOTTOM_NAV_CLEARANCE,
   syncTopicThreadSentinelsDom,
   syncTopicThreadOwnReplyNoticeDom,
@@ -17208,6 +17209,9 @@ export function createLobbyFlowController(
     render()
 
     const result = await options.onAdminSettingsSubmit(settings)
+
+    // Опитът за запис приключи (успех или грешка): формата показва ДЕЙСТВИТЕЛНО записаното от сървъра, а не черновата.
+    discardAdminSettingsFormEdits()
 
     if (!result.ok) {
       state.adminSettingsErrorText = result.message

@@ -1870,6 +1870,70 @@ export function markLobbyRootHtmlStale(): void {
   lastRenderedRootHtml = null
 }
 
+// „Админ → Настройки“: необработена промяна във формата оцелява при фоново прерисуване.
+// След отваряне на админ екрана лобито зарежда още секции и всяко приключило зареждане
+// прерисува root-а; формата се чертае от последно записаните настройки (state.adminSettings)
+// и без това пазене избрано „Не“ (напр. на платените мачове) тихо се връщаше към старата
+// стойност преди „Запази“ — и към сървъра излизаше заявка със старата.
+// Правила: (1) пазим само полета, чиято стойност се различава от изчертаната (defaultValue /
+// defaultSelected); (2) връщаме ги само докато записаните настройки са ТЕЗИ ЖЕ (същият обект)
+// и полето е изчертано със същата стойност — иначе се показва действително записаното;
+// (3) краят на опита за запис (успех ИЛИ грешка) вика discardAdminSettingsFormEdits() и
+// следващото прерисуване показва записаното от сървъра, а не черновата.
+const ADMIN_SETTINGS_FORM_SELECTOR = '[data-lobby-admin-settings-form="1"]'
+type AdminSettingsFormControl = HTMLInputElement | HTMLSelectElement
+type AdminSettingsFormEdits = Map<string, { drawnValue: string; value: string }>
+// Кои записани настройки са чертани в текущата форма (null = формата не е в DOM-а).
+let adminSettingsFormDrawnFor: AdminSettingsSnapshot | null = null
+let adminSettingsFormEditsDiscarded = false
+
+export function discardAdminSettingsFormEdits(): void {
+  adminSettingsFormEditsDiscarded = true
+}
+
+function readAdminSettingsFormControls(form: HTMLFormElement): AdminSettingsFormControl[] {
+  return Array.from(form.elements).filter((control): control is AdminSettingsFormControl =>
+    (control instanceof HTMLInputElement || control instanceof HTMLSelectElement) && control.name !== '')
+}
+
+function getAdminSettingsControlDrawnValue(control: AdminSettingsFormControl): string {
+  if (control instanceof HTMLSelectElement) {
+    return (Array.from(control.options).find((option) => option.defaultSelected) ?? control.options[0])?.value ?? ''
+  }
+  return control.defaultValue
+}
+
+// Вика се само при реален rebuild на root-а, ПРЕДИ замяната на DOM-а.
+function captureAdminSettingsFormEdits(root: HTMLElement, settings: AdminSettingsSnapshot | null): AdminSettingsFormEdits | null {
+  const discarded = adminSettingsFormEditsDiscarded
+  adminSettingsFormEditsDiscarded = false
+  const form = root.querySelector<HTMLFormElement>(ADMIN_SETTINGS_FORM_SELECTOR)
+  if (discarded || form === null || settings === null || settings !== adminSettingsFormDrawnFor) return null
+  const edits: AdminSettingsFormEdits = new Map()
+  for (const control of readAdminSettingsFormControls(form)) {
+    const drawnValue = getAdminSettingsControlDrawnValue(control)
+    if (control.value !== drawnValue) edits.set(control.name, { drawnValue, value: control.value })
+  }
+  return edits.size > 0 ? edits : null
+}
+
+// Вика се веднага след замяната на DOM-а (новата форма още е чертана от записаните стойности).
+function restoreAdminSettingsFormEdits(root: HTMLElement, edits: AdminSettingsFormEdits): void {
+  const form = root.querySelector<HTMLFormElement>(ADMIN_SETTINGS_FORM_SELECTOR)
+  if (form === null) return
+  for (const control of readAdminSettingsFormControls(form)) {
+    const edit = edits.get(control.name)
+    if (edit === undefined || getAdminSettingsControlDrawnValue(control) !== edit.drawnValue) continue
+    control.value = edit.value
+  }
+  // Прегледът „Минути и секунди“ се чертае от записаната стойност — следва върнатата.
+  const waitInput = form.querySelector<HTMLInputElement>('input[name="belotRandomTableWaitSeconds"]')
+  const waitPreview = root.querySelector<HTMLElement>('[data-lobby-admin-random-table-wait-preview="1"]')
+  if (waitInput !== null && waitPreview !== null && edits.has('belotRandomTableWaitSeconds')) {
+    waitPreview.textContent = formatAdminRandomTableWaitPreview(waitInput.value.trim() === '' ? Number.NaN : Number(waitInput.value))
+  }
+}
+
 // Node-ове с data-lobby-live-text="1" имат текст, който се обновява на живо
 // директно в DOM-а (напр. турнирния брояч, startTournamentStartCountdownLoop
 // в контролера) и съответно е различен при всеки render(). Изрязваме го от
@@ -18600,9 +18664,15 @@ export function renderLobbyScreen(
       }
     : null
 
+  // „Админ → Настройки“: необработените промени във формата се пазят през прерисуването (виж captureAdminSettingsFormEdits).
+  const adminSettingsFormEdits = captureAdminSettingsFormEdits(root, state.adminSettings)
+
   lastRenderedRootElement = root
   lastRenderedRootHtml = nextRootHtmlCacheKey
   replaceLobbyRootHtml(root, nextRootHtml)
+
+  adminSettingsFormDrawnFor = root.querySelector(ADMIN_SETTINGS_FORM_SELECTOR) !== null ? state.adminSettings : null
+  if (adminSettingsFormEdits !== null) restoreAdminSettingsFormEdits(root, adminSettingsFormEdits)
 
   if (partnerFriendsListKeyBefore !== null) {
     const partnerFriendsListElAfter = root.querySelector<HTMLElement>('[data-tournament-partner-friends-list="1"]')
