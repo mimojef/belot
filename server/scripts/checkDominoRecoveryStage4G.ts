@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import {
   chooseDominoFallbackBotDecision,
+  computeDominoTurnOptions,
   getDominoPlayerStatus,
   type DominoMatchState,
   type DominoRoundView,
@@ -1064,7 +1065,9 @@ await check('[10] срив между успешен COMMIT и infrastructure-pa
       eq(stateOf(proc, id).roundNo, 1)
       const turn = stateOf(proc, id).timing as Loose
       ok(turn.kind === 'turn')
-      eq(turn.deadlineAt - stored.snapshot.savedAt, 15_000, 'the next player has the FULL remaining time of the new turn: neither lost nor compensated twice')
+      // Пълното време на новия ход: общите 30 s, ако следващият играч трябва да тегли (отделен срок за задължително теглене), иначе — времето за ход на масата (15 s).
+      const fullTime = computeDominoTurnOptions(stateOf(proc, id).round).kind === 'draw' ? 30_000 : 15_000
+      eq(turn.deadlineAt - stored.snapshot.savedAt, fullTime, 'the next player has the FULL remaining time of the new turn: neither lost nor compensated twice')
       eq(canon(stateOf(proc, id).round.chain), canon((durableBoard(proc, id))), 'the move is on the board once')
       proc.close()
     }

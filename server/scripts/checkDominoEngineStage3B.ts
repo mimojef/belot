@@ -5,13 +5,13 @@
  *   [2]  Довереното `now`: невалидни стойности на всеки вход; часовник назад спрямо последния преход; числови граници
  *   [3]  Интервал за раздаване: без игра, без срок за ход, без timeout и без бот; deal-end — преждевременен, точен, закъснял, повторен, чужд
  *   [4]  Срок на човешкия ход за всяко от петте времена: последната милисекунда, точно на срока, след срока; нов ход — нов срок
- *   [5]  Тегленето, смяната на стъпката и невалидните команди не рестартират срока
+ *   [5]  Задължително теглене: общ срок 30 s (всяка плочка не го рестартира); допустима плочка → пълно време за поставяне; невалидните команди не дават време
  *   [6]  Автоматични пасове: незабавни, без timeout; срок само за играча, който действа; връщане на реда — нов ход и нов срок; блокиране → пауза
  *   [7]  turn-timeout: преждевременен, точен, повторен, чужд, по време на раздаване и пауза, за място на бот; записаното изтичане е окончателно
  *   [8]  Пауза: преждевременно стартиране без разбъркване, точно в края, повторено; напускане не рестартира паузата
  *   [9]  Напускане по време на раздаване, при изтекъл срок и в пауза; победа на последния останал без активен срок
  *   [10] Остарели системни команди и команди от друг мач (еднакви мачове)
- *   [11] Следващото системно действие: идентичност, срок, независим оракул; тегленето не го обезсилва
+ *   [11] Следващото системно действие: идентичност, срок, независим оракул; тегленето в срока за теглене не го променя
  *   [12] JSON сериализация и продължаване от възстановено състояние
  *   [13] Повредени времеви състояния: целеви повреди с точния код и матрица от единични промени
  *   [14] Защитени изгледи: публичните срокове; еднакви за всички; клиентските времена не се приемат
@@ -418,9 +418,11 @@ function drawSituation(seed: number): Clocked | null {
   return null
 }
 
-check('[5] тегленето, смяната на стъпката, изборът на край и невалидните команди не рестартират и не удължават срока', () => {
+check('[5] задължително теглене: общ срок 30 s (всяка плочка не го рестартира, срокът за поставяне не тече); допустима плочка → пълно време за поставяне; невалидните команди не дават време', () => {
   let situations = 0
   let multiDraws = 0
+  let reachedPlace = 0
+  let stayedDrawing = 0
   for (let seed = 1; seed <= 60; seed += 1) {
     const game = drawSituation(seed)
     if (game === null) continue
@@ -429,6 +431,8 @@ check('[5] тегленето, смяната на стъпката, избор�
     const timing = state.timing!
     if (timing.kind !== 'turn') throw new Error('turn timing expected')
     const mover = state.round.currentPlayerId!
+    // Ходът започва със задължително теглене: срокът е 30 s (не 10 s — времето за ход на масата в тази проверка).
+    eq(timing.deadlineAt - timing.startedAt, 30_000, 'the draw window is 30 s, not the table turn time')
     // Невалидни и повторени команди не дават време.
     const rng = makeRng(seed)
     const invalid: Obj[] = [
@@ -437,7 +441,7 @@ check('[5] тегленето, смяната на стъпката, избор�
       { type: 'draw', matchId: state.matchId, playerId: mover, roundNo: 1, turnSeq: state.round.turnSeq + 1, step: 0, slotId: state.round.boneyard[0]!.slotId },
     ]
     for (const command of invalid) eq(rejected(client(state, command, timing.startedAt + 1)).status, 'rejected')
-    // Тегления в един и същ ход: срокът остава.
+    // Тегления в един и същ ход: докато още трябва да тегли — същият общ срок; допустима плочка — пълно време за поставяне от момента на тегленето.
     let current = state
     let at = timing.startedAt + 100
     let draws = 0
@@ -446,22 +450,32 @@ check('[5] тегленето, смяната на стъпката, избор�
       const result = accepted(client(current, command, at), 'draw')
       draws += 1
       if (result.state.round.turnSeq === state.round.turnSeq) {
-        eq(result.state.timing, current.timing, 'a draw on the same turn keeps the deadline')
         ok(result.state.round.step > current.round.step, 'the step grew')
+        if (computeDominoTurnOptions(result.state.round).kind === 'draw') {
+          eq(result.state.timing, timing, 'a draw that leaves the player drawing keeps the common draw deadline')
+          stayedDrawing += 1
+        } else {
+          // Допустима плочка: пълното време за поставяне започва в момента на тегленето; същият ход, без срок на бот.
+          eq(result.state.timing, { kind: 'turn', roundNo: 1, turnSeq: timing.turnSeq, startedAt: at, deadlineAt: at + 10_000, botActionAt: null, resumeRequestedAt: null }, 'a playable tile starts the full placement time')
+          reachedPlace += 1
+          // Точно на новия срок — изтекъл; в последната милисекунда — навреме.
+          eq(rejected(client(result.state, gameCommand(result.state, rng), at + 10_000)).reason, 'turn-expired', 'the placement time is exactly turnSeconds')
+          accepted(client(result.state, gameCommand(result.state, rng), at + 10_000 - 1), 'a placement in the last millisecond of the new window')
+        }
       }
       current = result.state
-      at += Math.floor((timing.deadlineAt - timing.startedAt) / 5)
+      at += 2_000
     }
     if (draws >= 2) multiDraws += 1
-    // След тегленията — ако играчът още е на ход в същия ход, срокът е същият: на срока е изтекъл.
-    if (current.phase === 'round-active' && current.round.turnSeq === state.round.turnSeq) {
-      eq(current.timing, timing, 'the same deadline after the draws')
+    // Ако играчът още трябва да тегли в същия ход, срокът е същият общ срок: на срока е изтекъл и нова плочка не го удължава.
+    if (current.phase === 'round-active' && current.round.turnSeq === state.round.turnSeq && computeDominoTurnOptions(current.round).kind === 'draw') {
+      eq(current.timing, timing, 'the same common draw deadline after the draws')
       eq(rejected(client(current, gameCommand(current, rng), timing.deadlineAt)).reason, 'turn-expired', 'no extra time after drawing')
-      // Изборът на край (поставяне) в последната милисекунда е навреме.
-      if (computeDominoTurnOptions(current.round).kind === 'place') accepted(client(current, gameCommand(current, rng), timing.deadlineAt - 1), 'a placement in the last millisecond')
+      // Теглене в последната милисекунда е навреме.
+      accepted(client(current, gameCommand(current, rng), timing.deadlineAt - 1), 'a draw in the last millisecond')
     }
   }
-  ok(situations >= 20 && multiDraws >= 5, `${situations} draw situations, ${multiDraws} with several draws`)
+  ok(situations >= 20 && multiDraws >= 5 && reachedPlace >= 5 && stayedDrawing >= 5, `${situations} draw situations, ${multiDraws} with several draws, ${stayedDrawing} draws that kept the deadline, ${reachedPlace} that reached a placement`)
 })
 
 // ── [6] Автоматични пасове ──────────────────────────────────────────────────
@@ -693,7 +707,13 @@ function oracleDue(state: DominoMatchState): { kind: string; dueAt: number; roun
   const player = state.round.currentPlayerId!
   // Етап 3Г: място под бот (заместен или напуснал) — действие на бота по записания му срок; под човек — човешкият timeout.
   if (state.statuses[player] !== 'active' || state.control[player] !== 'human') return { kind: 'bot-act', dueAt: timing.botActionAt!, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
-  return { kind: 'turn-timeout', dueAt: timing.startedAt + state.config.turnSeconds * 1000, roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
+  return { kind: 'turn-timeout', dueAt: timing.startedAt + oracleWindowMs(state), roundNo: state.round.roundNo, turnSeq: state.round.turnSeq, playerId: player }
+}
+
+/** Независим оракул за дължината на срока на хода: задължително теглене — 30 s общо; иначе времето за ход на масата. */
+const ORACLE_DRAW_MS = 30_000
+function oracleWindowMs(state: DominoMatchState): number {
+  return computeDominoTurnOptions(state.round).kind === 'draw' ? ORACLE_DRAW_MS : state.config.turnSeconds * 1000
 }
 
 check('[11] следващото системно действие: идентичност (мач, рунд, turnSeq, вид, срок), независим оракул; тегленето не обезсилва срока; командата важи точно от срока', () => {
@@ -723,11 +743,18 @@ check('[11] следващото системно действие: иденти
         }
       }
       compared += 1
-      // Ход: тегленето в същия ход не мени следващото действие.
+      // Ход: тегленето в същия ход при още задължително теглене не мени следващото действие; допустима плочка го насрочва от момента на тегленето (пълно време).
       if (state.phase === 'round-active' && state.timing!.kind === 'turn') {
         const before = getDominoNextDueAction(state)
         game.play(5)
-        if (game.state.phase === 'round-active' && game.state.round.turnSeq === state.round.turnSeq) eq(getDominoNextDueAction(game.state), before, 'a draw does not change the deadline')
+        if (game.state.phase === 'round-active' && game.state.round.turnSeq === state.round.turnSeq) {
+          const stillDrawing = computeDominoTurnOptions(game.state.round).kind === 'draw'
+          if (stillDrawing || computeDominoTurnOptions(state.round).kind !== 'draw') eq(getDominoNextDueAction(game.state), before, 'a draw does not change the deadline while the draw continues')
+          else {
+            const after = getDominoNextDueAction(game.state)!
+            eq([after.kind, after.turnSeq, after.playerId, after.dueAt], [before!.kind, before!.turnSeq, before!.playerId, game.state.updatedAt + state.config.turnSeconds * 1000], 'a playable drawn tile starts the full placement time')
+          }
+        }
       } else if (state.phase === 'round-active') game.dealDone()
       else game.nextRound()
     }
@@ -941,9 +968,9 @@ function simulate(n: 2 | 4, seed: number): SimStats {
   let now = state.updatedAt
   const stat: SimStats = { transitions: 0, timeouts: 0, lateRejected: 0, tooEarly: 0, deals: 0, pauses: 0, lastMillisecond: 0, resumes: 0, lateResumes: 0, botActs: 0, maxBytes: bytesOf(state), endedBy: '' }
   // Независим модел на сроковете (Етап 3Г: и срокът на бота — от собствен оракул за закъснението).
-  let model: { kind: string; startedAt: number; turnSeq?: number; botActionAt?: number | null; resumeRequestedAt?: number | null } = { kind: 'deal', startedAt: now }
+  let model: { kind: string; startedAt: number; turnSeq?: number; botActionAt?: number | null; resumeRequestedAt?: number | null; draw?: boolean } = { kind: 'deal', startedAt: now }
   const botAt = (base: number): number => base + oracleBotDelay(state.botSeed, state.round.roundNo, state.round.turnSeq, state.round.currentPlayerId!)
-  const newTurn = (at: number): typeof model => ({ kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, botActionAt: state.control[state.round.currentPlayerId!] === 'bot' ? botAt(at) : null, resumeRequestedAt: null })
+  const newTurn = (at: number): typeof model => ({ kind: 'turn', startedAt: at, turnSeq: state.round.turnSeq, botActionAt: state.control[state.round.currentPlayerId!] === 'bot' ? botAt(at) : null, resumeRequestedAt: null, draw: computeDominoTurnOptions(state.round).kind === 'draw' })
   const fail = (message: string): never => { throw new Error(`n=${n} seed=${seed}: ${message}`) }
   const take = (result: DominoMatchCommandResult, at: number, label: string): void => {
     if (result.status !== 'accepted') fail(`${label} rejected: ${result.reason}`)
@@ -965,11 +992,13 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     else if (label === 'resume') model = { ...model, botActionAt: null }
     else if (label === 'late-resume') model = { ...model, resumeRequestedAt: at }
     else if (label === 'leave') model = previous.control[previous.round.currentPlayerId!] === 'human' ? { ...model, botActionAt: botAt(at) } : { ...model, resumeRequestedAt: null }
+    // Срокът за теглене тече ОБЩО (не се рестартира с плочка); допустима изтеглена плочка → пълно време за поставяне от момента на тегленето (същият ход).
+    if (model.kind === 'turn' && model.draw === true && state.phase === 'round-active' && model.turnSeq === state.round.turnSeq && computeDominoTurnOptions(state.round).kind !== 'draw') model = { ...model, startedAt: at, draw: false }
     const timing = state.timing
     const expected = model.kind === 'none' ? null
       : model.kind === 'deal' ? { kind: 'deal', roundNo: state.round.roundNo, startedAt: model.startedAt, endsAt: model.startedAt + dealMs }
         : model.kind === 'pause' ? { kind: 'pause', roundNo: state.round.roundNo, startedAt: model.startedAt, endsAt: model.startedAt + roundPauseMs }
-          : { kind: 'turn', roundNo: state.round.roundNo, turnSeq: model.turnSeq, startedAt: model.startedAt, deadlineAt: model.startedAt + turnSeconds * 1000, botActionAt: model.botActionAt ?? null, resumeRequestedAt: model.resumeRequestedAt ?? null }
+          : { kind: 'turn', roundNo: state.round.roundNo, turnSeq: model.turnSeq, startedAt: model.startedAt, deadlineAt: model.startedAt + (model.draw === true ? ORACLE_DRAW_MS : turnSeconds * 1000), botActionAt: model.botActionAt ?? null, resumeRequestedAt: model.resumeRequestedAt ?? null }
     if (canon(timing) !== canon(expected)) fail(`timing ${canon(timing)} differs from the model ${canon(expected)} after ${label}`)
     if (canon(getDominoNextDueAction(state) && { kind: getDominoNextDueAction(state)!.kind, dueAt: getDominoNextDueAction(state)!.dueAt }) !== canon(oracleDue(state) && { kind: oracleDue(state)!.kind, dueAt: oracleDue(state)!.dueAt })) fail('due action differs from the oracle')
     stat.maxBytes = Math.max(stat.maxBytes, bytesOf(state))

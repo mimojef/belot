@@ -57,6 +57,9 @@ import {
 import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js'
 import { FALLBACK_STRATEGY, getTestBotTurn, randomViewStrategy } from './dominoTestBot.js' // Етап 3Д: ботът играе само през bot-act / turn-timeout
 
+/** Независим оракул: срокът на хода е общите 30 s, докато играчът трябва да тегли (отделен срок за задължително теглене), иначе — времето за ход на масата. */
+const windowOf = (state: { round: Parameters<typeof computeDominoTurnOptions>[0]; config: { turnSeconds: number } }): number => (computeDominoTurnOptions(state.round).kind === 'draw' ? 30_000 : state.config.turnSeconds * 1000)
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const startedAt = Date.now()
 
@@ -386,7 +389,7 @@ check('[2] първи timeout при всичките 5 времена: преж
         const state = table.state
         const mover = state.round.currentPlayerId!
         const deadline = deadlineOf(state)
-        eq(deadline - startOf(state), turnSeconds * 1000)
+        eq(deadline - startOf(state), windowOf(state), 'the window of the turn: 30 s while a draw is mandatory, otherwise the table time')
         const before = canon(state)
         const counter = countingRandom(seed)
         for (const at of [state.updatedAt, deadline - 1]) eq(rejected(system(state, timeoutOf(state), at, { random: counter.source })).reason, 'too-early', `${turnSeconds} s: before the deadline`)
@@ -409,7 +412,7 @@ check('[2] първи timeout при всичките 5 времена: преж
             // Етап 3Г: ако редът се върне на заместения, новият ход е на бота — с нов срок 1000–2000 ms от началото на хода.
             const nextTiming = after.timing as { botActionAt: number | null }
             const nextBot = after.control[after.round.currentPlayerId!] === 'bot'
-            eq(after.timing, { kind: 'turn', roundNo: after.round.roundNo, turnSeq: after.round.turnSeq, startedAt: deadline + extra, deadlineAt: deadline + extra + turnSeconds * 1000, botActionAt: nextBot ? nextTiming.botActionAt : null, resumeRequestedAt: null }, 'the next turn starts at the takeover with the normal time')
+            eq(after.timing, { kind: 'turn', roundNo: after.round.roundNo, turnSeq: after.round.turnSeq, startedAt: deadline + extra, deadlineAt: deadline + extra + windowOf(after), botActionAt: nextBot ? nextTiming.botActionAt : null, resumeRequestedAt: null }, 'the next turn starts at the takeover with the normal time')
             if (nextBot) ok(nextTiming.botActionAt! - (deadline + extra) >= 1000 && nextTiming.botActionAt! - (deadline + extra) <= 2000, 'a later bot turn is delayed by 1000–2000 ms')
           }
           eq(moverActions(result.events, mover, state.round.turnSeq), oracleFallback(state.round, mover), 'the bot played the fallback move (independent oracle)')
@@ -608,7 +611,7 @@ check('[5] връщане извън собствения ход и в собс�
     eq(table.state.timing, before.timing, 'the current turn of somebody else keeps its deadline')
     eq(canon(table.state.round), canon(before.round), 'the round is untouched')
     if (!table.until((state) => onTurn(state, mover))) throw new Error('mover not on turn')
-    eq(deadlineOf(table.state) - startOf(table.state), turnSeconds * 1000, 'the next own turn has the normal time')
+    eq(deadlineOf(table.state) - startOf(table.state), windowOf(table.state), 'the next own turn has the normal time (30 s when it starts with a mandatory draw)')
     eq(getDominoNextDueAction(table.state)!.playerId, mover, 'a human turn with a timeout')
     eq(getTestBotTurn(table.state), null, 'not played by the bot any more')
     accepted(client(table.state, gameCommand(table.state, makeRng(1)), deadlineOf(table.state) - 1), 'a human move in the last millisecond')
@@ -693,7 +696,7 @@ check('[6] връщане при вече изтекъл срок (закъсн�
     table.state = done.state
     if (table.until((s) => onTurn(s, mover), 2000)) {
       eq(table.state.control[mover], 'human')
-      eq(deadlineOf(table.state) - startOf(table.state), table.state.config.turnSeconds * 1000, 'the normal time on the next turn')
+      eq(deadlineOf(table.state) - startOf(table.state), windowOf(table.state), 'the normal time on the next turn (30 s when it starts with a mandatory draw)')
       eq(getDominoNextDueAction(table.state)!.kind, 'turn-timeout')
       cases += 1
     }

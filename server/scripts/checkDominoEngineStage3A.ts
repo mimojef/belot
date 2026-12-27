@@ -1038,7 +1038,18 @@ check('[11] еднакви защитени проекции и изгледи �
         const [ra, rb] = pair
         if (ra.status !== 'accepted' || rb.status !== 'accepted') throw new Error('both twins must accept the same action')
         eq(canon(projectDominoMatchEvents(rb.events, viewer, rb.state)), canon(projectDominoMatchEvents(ra.events, viewer, ra.state)), `the events for ${String(viewer)} depend on hidden tiles`)
-        eq(canon(createDominoMatchView(rb.state, viewer)), canon(createDominoMatchView(ra.state, viewer)), `the view of ${String(viewer)} after the step`)
+        // ИЗКЛЮЧЕНИЕ (отделен срок за задължително теглене): срокът на новия ход е общите 30 s, когато играчът на ход трябва да тегли (няма допустим ход), иначе — времето за ход на
+        // масата; след теглене допустимата плочка започва пълното време за поставяне. Така времевите моменти на хода зависят от скритата ръка — но само по начин, който се разкрива
+        // публично, преди който и да е наблюдател да може да действа: тегленето (или автоматичният пас) и поставянето на изтеглената плочка (единствената допустима) са публични събития.
+        // Затова се сравняват изгледите без времевите моменти на хода; всичко друго (ръце, купчина, брой плочки, точки, управление, вид на срока и играч на ход) остава еднакво.
+        const afterView = (state: DominoMatchState): unknown => {
+          const view = createDominoMatchView(state, viewer) as unknown as { timing: Record<string, unknown> | null }
+          if (view.timing === null) return view
+          const timing = { ...view.timing }
+          for (const key of ['startedAt', 'deadlineAt', 'resumeBefore']) if (key in timing) timing[key] = 0
+          return { ...view, timing }
+        }
+        eq(canon(afterView(rb.state)), canon(afterView(ra.state)), `the view of ${String(viewer)} after the step`)
         compared += 1
         if (viewer !== null && !viewerActive && state.playerOrder.includes(viewer)) departedCompared += 1
       }

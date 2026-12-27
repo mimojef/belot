@@ -38,6 +38,7 @@ import {
   applyDominoClientCommand,
   applyDominoSystemCommand,
   chooseDominoFallbackBotDecision,
+  computeDominoTurnOptions,
   createDominoMatchSeed,
   createDominoMatchView,
   deriveDominoBotDelayMs,
@@ -58,6 +59,9 @@ import {
 } from '../src/games/domino/engine/index.js'
 import * as engineApi from '../src/games/domino/engine/index.js'
 import { createSeededDominoRandomSourceForTests } from './dominoTestRandom.js'
+
+/** Независим оракул: срокът на хода е общите 30 s, докато играчът трябва да тегли (отделен срок за задължително теглене), иначе — времето за ход на масата. */
+const windowOf = (state: DominoMatchState): number => (computeDominoTurnOptions(state.round).kind === 'draw' ? 30_000 : state.config.turnSeconds * 1000)
 import { FALLBACK_STRATEGY, getTestBotTurn, randomViewStrategy } from './dominoTestBot.js' // Етап 3Д: ботът играе само през bot-act / turn-timeout
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -458,7 +462,7 @@ check('[4] bot-act: преждевременен (без ефект), точно
     eq(moverActions(result.events, mover, state.round.turnSeq), oracleFallback(state.round, mover))
     if (result.state.phase === 'round-active') {
       const next = turnTiming(result.state)
-      eq([next.startedAt, next.deadlineAt], [at + late, at + late + result.state.config.turnSeconds * 1000], 'the next turn starts at the bot action')
+      eq([next.startedAt, next.deadlineAt], [at + late, at + late + windowOf(result.state)], 'the next turn starts at the bot action')
     }
     eq(rejected(system(result.state, due.command, at + late + 1)).reason, phaseReason(result.state), 'a repeated bot action')
     eq(rejected(system(result.state, due.command, at + late)).reason, phaseReason(result.state), 'a repeated bot action in the same millisecond')
@@ -1027,9 +1031,11 @@ function simulate(n: 2 | 4, seed: number): SimStats {
   let pending: string | null = null
   let model: TimingModel = { kind: 'deal', startedAt: now, endsAt: now + dealMs }
   const fail = (message: string): never => { throw new Error(`n=${n} seed=${seed}: ${message}`) }
+  let drawModel = false // срокът на хода е общият срок за теглене (30 s), докато играчът трябва да тегли
   const newTurn = (at: number): TimingModel => {
     const player = state.round.currentPlayerId!
-    return { kind: 'turn', turnSeq: state.round.turnSeq, startedAt: at, deadlineAt: at + turnSeconds * 1000, botActionAt: seats[player]!.control === 'bot' ? at + oracleDelay(state.botSeed, state.round.roundNo, state.round.turnSeq, player) : null, resumeRequestedAt: null }
+    drawModel = computeDominoTurnOptions(state.round).kind === 'draw'
+    return { kind: 'turn', turnSeq: state.round.turnSeq, startedAt: at, deadlineAt: at + (drawModel ? 30_000 : turnSeconds * 1000), botActionAt: seats[player]!.control === 'bot' ? at + oracleDelay(state.botSeed, state.round.roundNo, state.round.turnSeq, player) : null, resumeRequestedAt: null }
   }
   const take = (result: DominoMatchCommandResult, at: number, label: string, actor: string | null): Accepted => {
     if (result.status !== 'accepted') fail(`${label} rejected: ${result.reason}`)
@@ -1073,6 +1079,11 @@ function simulate(n: 2 | 4, seed: number): SimStats {
     else if (model.kind === 'turn' && label === 'resume' && ownTurn) model = pending === actor ? { ...model, resumeRequestedAt: at } : { ...model, botActionAt: null }
     else if (model.kind === 'turn' && label === 'leave' && ownTurn) {
       model = wasHuman ? { ...model, botActionAt: at + oracleDelay(state.botSeed, state.round.roundNo, state.round.turnSeq, actor!) } : { ...model, resumeRequestedAt: null }
+    }
+    // Допустима изтеглена плочка в същия ход → пълно време за поставяне от момента на тегленето.
+    if (model.kind === 'turn' && drawModel && state.phase === 'round-active' && model.turnSeq === state.round.turnSeq && computeDominoTurnOptions(state.round).kind !== 'draw') {
+      model = { ...model, startedAt: at, deadlineAt: at + turnSeconds * 1000 }
+      drawModel = false
     }
     // ── Сравнения.
     for (const id of idsFor(n)) {

@@ -44,7 +44,10 @@
 //   • `turn-timeout` (мач, рунд, turnSeq) — изтичането на човешкия срок; преди `deadlineAt` → 'too-early' (от Етап 3В ботът поема и довършва хода);
 //   • `start-next-round` — само при `now >= pause.endsAt`, иначе 'too-early' без разбъркване.
 // Човешка игрова команда се приема само при `now < deadlineAt` ('turn-expired'); по време на раздаването игрови
-// действия няма ('deal-in-progress'). Нов ход (нов turnSeq) получава нов срок; тегленето и всяка друга стъпка в същия ход — не.
+// действия няма ('deal-in-progress'). Нов ход (нов turnSeq) получава нов срок; всяка друга стъпка в същия ход — не. Изключение е тегленето (отделен срок за
+// задължително теглене): докато играчът трябва да тегли, срокът е ОБЩИТЕ 30 s от началото на хода (всяка изтеглена плочка не го рестартира, срокът за поставяне
+// не тече); щом изтеглената плочка е допустима, започва пълното време за поставяне от момента на тегленето (същият turnSeq). Изтичането на срока за теглене е
+// същото `turn-timeout` — ботът поема и довършва хода. При изчерпана купчина важат досегашните правила (автоматичен пас).
 // `getDominoNextDueAction(state)` дава най-ранното необходимо системно действие (без реални таймери).
 //
 // ВРЕМЕННО ЗАМЕСТВАНЕ И ВРЪЩАНЕ (Етап 3В). Управлението (`control`: 'human' | 'bot') е отделно от статуса; `controlEpoch` е поколението му по място.
@@ -111,8 +114,10 @@ import {
   createDominoDealTiming,
   createDominoPauseTiming,
   createDominoTurnTiming,
+  dominoTurnWindowMs,
   isDominoTime,
   isDominoTurnExpired,
+  mustDominoRoundDraw,
   readDominoNow,
   type DominoTurnTiming,
 } from './dominoMatchTiming.js'
@@ -425,7 +430,10 @@ function applyRoundCommand(state: DominoMatchState, snapshot: Snapshot, actorId:
  */
 function settleTurn(previous: DominoMatchState, next: DominoMatchState, events: DominoMatchEvent[], now: number): void {
   const turnEnded = next.round.status === 'finished' || next.round.turnSeq !== previous.round.turnSeq
-  if (!turnEnded) return
+  if (!turnEnded) {
+    restartPlaceWindowAfterDraw(previous, next, now)
+    return
+  }
   const timing = previous.timing
   const deferred = timing !== null && timing.kind === 'turn' && timing.resumeRequestedAt !== null ? previous.round.currentPlayerId : null
   if (next.round.status === 'finished') concludeRound(next, events, now)
@@ -438,10 +446,25 @@ function settleTurn(previous: DominoMatchState, next: DominoMatchState, events: 
   if (next.round.status !== 'finished') startTurnTiming(next, now)
 }
 
-/** Срокът на новия ход от `now`: човешкият срок винаги; за място под бот — и срокът на бота (началото + детерминирана реакция). */
+/**
+ * Срокът на новия ход от `now`: човешкият срок винаги — при задължително теглене (няма допустим ход, а купчината не е празна) е ОБЩИЯТ срок за теглене (30 s),
+ * иначе времето за ход на масата; за място под бот — и срокът на бота (началото + детерминирана реакция; скоростта на бота не зависи от вида на срока).
+ */
 function startTurnTiming(next: DominoMatchState, now: number): void {
   const playerId = next.round.currentPlayerId!
-  next.timing = createDominoTurnTiming(next.roundNo, next.round.turnSeq, now, next.config.turnSeconds, next.control[playerId] === 'bot' ? botActionAtFrom(next, playerId, now) : null)
+  next.timing = createDominoTurnTiming(next.roundNo, next.round.turnSeq, now, next.config.turnSeconds, next.control[playerId] === 'bot' ? botActionAtFrom(next, playerId, now) : null, mustDominoRoundDraw(next.round))
+}
+
+/**
+ * Стъпка в същия ход (теглене): докато играчът още трябва да тегли, срокът за теглене тече ОБЩО — не се рестартира с всяка изтеглена плочка. Щом изтеглената плочка е
+ * допустима (ходът преминава от теглене към поставяне), започва пълното време за поставяне от момента на тегленето (`startedAt` = `now`; същият `turnSeq`). Нищо друго от срока
+ * не се пипа (срок на бота, отложено връщане). Тегленето е само на място под човек: ботът довършва целия си ход в един преход.
+ */
+function restartPlaceWindowAfterDraw(previous: DominoMatchState, next: DominoMatchState, now: number): void {
+  const timing = next.timing
+  if (timing === null || timing.kind !== 'turn') return
+  if (!mustDominoRoundDraw(previous.round) || mustDominoRoundDraw(next.round)) return
+  next.timing = { ...timing, startedAt: now, deadlineAt: now + dominoTurnWindowMs(next.config.turnSeconds, false) }
 }
 
 /** Абсолютният срок на бота за текущия ход на `playerId`, отброен от `base`. */

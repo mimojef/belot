@@ -35,7 +35,7 @@ import { strict as assert } from 'node:assert'
 import { readFileSync, readdirSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
+import { computeDominoTurnOptions,
   applyDominoClientCommand,
   applyDominoSystemCommand,
   chooseDominoBotDecision,
@@ -305,9 +305,10 @@ check('[2] реално активиране след раздаването: de
 // ── [3] Един таймер на мач ──────────────────────────────────────────────────
 
 check('[3] един таймер на мач; без ненужно пресъздаване (теглене, връщане на друг); отказана команда не пипа срока; без таймер след края', () => {
-  // Теглене в същия ход: срокът и таймерът остават.
+  // Теглене в същия ход: докато играчът още трябва да тегли — срокът за теглене (общ, 30 s) и таймерът остават; допустима плочка → таймерът се прережда на пълното време за поставяне.
   let drawChecked = 0
-  for (let seed = 1; seed <= 80 && drawChecked < 3; seed += 1) {
+  let rearmedChecked = 0
+  for (let seed = 1; seed <= 200 && (drawChecked < 3 || rearmedChecked < 2); seed += 1) {
     const env = setup({ seed })
     start(env)
     endDeal(env)
@@ -324,6 +325,18 @@ check('[3] един таймер на мач; без ненужно пресъз
     eq(humanMove(env).status, 'accepted', 'a draw')
     const after = S(env)
     if (after.round.turnSeq !== before.round.turnSeq) continue
+    if (computeDominoTurnOptions(after.round).kind !== 'draw') {
+      // Допустима изтеглена плочка: започва пълното време за поставяне — дължимото действие е с нов срок, затова таймерът е прережден (един таймер на мач).
+      if (rearmedChecked >= 2) continue
+      rearmedChecked += 1
+      ok(onlyTimer(env) !== timer, 'a playable tile re-arms the timer')
+      eq(env.rt.getStats().timersArmed, stats.timersArmed + 1, 'exactly one new timer')
+      eq((after.timing as Loose).deadlineAt, after.updatedAt + 15_000, 'the full placement time starts at the draw')
+      ok(onlyTimer(env).at === (after.timing as Loose).deadlineAt, 'the timer is at the new deadline')
+      eq(gameTimers(env).length, 1, 'still one timer per match')
+      continue
+    }
+    if (drawChecked >= 3) continue
     drawChecked += 1
     ok(onlyTimer(env) === timer, 'the same timer object after a draw')
     eq(env.rt.getStats().timersArmed, stats.timersArmed, 'no timer was armed')
@@ -338,7 +351,8 @@ check('[3] един таймер на мач; без ненужно пресъз
     eq(info(env).revision, revision, 'a refused command does not increase the revision')
     eq(env.rt.getStats().timersArmed, stats.timersArmed)
   }
-  eq(drawChecked, 3, 'draw scenarios found')
+  eq(drawChecked, 3, 'draw scenarios found (the draw continues)')
+  eq(rearmedChecked, 2, 'draw scenarios found (a playable tile)')
   // Връщане на ДРУГ участник (не е неговият ход): дължимото действие е същото → таймерът остава.
   let resumeChecked = 0
   for (let seed = 1; seed <= 40 && resumeChecked < 3; seed += 1) {

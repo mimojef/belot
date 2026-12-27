@@ -6,9 +6,15 @@
 // Времевото състояние е ЕДИН запис (`timing`) — без история на сроковете:
 //   • 'deal'  — сървърният интервал за раздаване след началото на рунда: игрови действия не се приемат, не тече срок за ход;
 //               край — `endsAt`, след който системната команда `deal-end` започва първия ход;
-//   • 'turn'  — текущият ход: `startedAt` (довереното време на началото) и `deadlineAt` = `startedAt` + `turnSeconds` × 1000, определени
-//               ЕДНОКРАТНО за хода (тегленето, смяната на стъпката, изборът на край и отказаните команди не го рестартират; нов ход —
-//               нов `turnSeq` — нов срок). От Етап 3Г записът на хода носи и:
+//   • 'turn'  — текущият ход: `startedAt` (довереното време на началото) и `deadlineAt`. Два вида срок (отделен срок за задължителното теглене):
+//               – ПОСТАВЯНЕ: `deadlineAt` = `startedAt` + `turnSeconds` × 1000 (времето за ход на масата); определя се еднократно — смяната на
+//                 стъпката, изборът на край и отказаните команди не го рестартират; нов ход — нов `turnSeq` — нов срок;
+//               – ЗАДЪЛЖИТЕЛНО ТЕГЛЕНЕ (играчът няма допустим ход, а купчината не е празна): `deadlineAt` = `startedAt` + 30 s (`DOMINO_DRAW_SECONDS`),
+//                 ОБЩО за цялата процедура по теглене от началото на хода: всяка изтеглена плочка не го рестартира, а срокът за поставяне не тече. Щом
+//                 изтеглената плочка е допустима, започва пълното време за поставяне: `startedAt` = моментът на тегленето, `deadlineAt` = + `turnSeconds` × 1000
+//                 (същият `turnSeq`). При изчерпана купчина важат досегашните правила (автоматичен пас — няма срок за теглене). Видът на срока е
+//                 функция на състоянието на рунда (има ли допустим ход) — не се пази отделно, затова се възстановява сам след рестарт/reconnect.
+//               От Етап 3Г записът на хода носи и:
 //                 – `botActionAt` — абсолютният срок за действие на бота (системната команда `bot-act`), когато мястото на ход е под бот:
 //                   определя се ВЕДНЪЖ — при началото на хода (`startedAt` + реакция 1–2 s) или когато човек напусне в своя ход (`now` + реакция);
 //                   null, когато мястото е под човек. Човешкият `deadlineAt` се пази и при ход на бот (за връщане без нов срок);
@@ -23,13 +29,23 @@
 // Този модул съдържа само константи, типове и чисти помощни функции; преходите са в dominoMatchCommands.ts, а проверката на
 // съгласуваността — в dominoMatch.ts.
 
-import type { DominoRoundState } from './dominoRound.js'
+import { computeDominoTurnOptions, type DominoRoundState } from './dominoRound.js'
 import { DominoEngineError } from './dominoTiles.js'
 
 /** Допустимите времена за ход (секунди); избират се при създаване на масата и се фиксират при старта на мача. */
 export const DOMINO_TURN_SECONDS_OPTIONS: readonly DominoTurnSeconds[] = [5, 10, 15, 20, 30]
 export type DominoTurnSeconds = 5 | 10 | 15 | 20 | 30
 export const DOMINO_DEFAULT_TURN_SECONDS: DominoTurnSeconds = 15
+/** Времето за ЦЯЛАТА процедура по задължително теглене от купчината (секунди): фиксирано, независимо от времето за ход на масата. */
+export const DOMINO_DRAW_SECONDS = 30
+/** Дължината на срока на хода (ms): задължително теглене → `DOMINO_DRAW_SECONDS`, иначе времето за ход на масата. */
+export function dominoTurnWindowMs(turnSeconds: number, mustDraw: boolean): number {
+  return (mustDraw ? DOMINO_DRAW_SECONDS : turnSeconds) * 1000
+}
+/** Играчът на ход трябва да тегли (няма допустим ход, а купчината не е празна) — само за валидно състояние на рунда в игра. */
+export function mustDominoRoundDraw(round: DominoRoundState): boolean {
+  return round.status === 'playing' && round.currentPlayerId !== null && computeDominoTurnOptions(round).kind === 'draw'
+}
 /** Сървърният интервал за раздаване (начална техническа стойност). */
 export const DOMINO_DEFAULT_DEAL_MS = 1000
 export const DOMINO_MAX_DEAL_MS = 30_000
@@ -80,9 +96,12 @@ export function createDominoDealTiming(roundNo: number, now: number, dealMs: num
   return { kind: 'deal', roundNo, startedAt: now, endsAt: now + dealMs }
 }
 
-/** Нов ход от `now`; `botActionAt` — срокът на бота, ако мястото на ход е под бот (иначе null). */
-export function createDominoTurnTiming(roundNo: number, turnSeq: number, now: number, turnSeconds: number, botActionAt: number | null): DominoTurnTiming {
-  return { kind: 'turn', roundNo, turnSeq, startedAt: now, deadlineAt: now + turnSeconds * 1000, botActionAt, resumeRequestedAt: null }
+/**
+ * Нов ход от `now`; `botActionAt` — срокът на бота, ако мястото на ход е под бот (иначе null); `mustDraw` — ходът започва със задължително теглене
+ * (тогава срокът е общият срок за теглене, не времето за поставяне).
+ */
+export function createDominoTurnTiming(roundNo: number, turnSeq: number, now: number, turnSeconds: number, botActionAt: number | null, mustDraw = false): DominoTurnTiming {
+  return { kind: 'turn', roundNo, turnSeq, startedAt: now, deadlineAt: now + dominoTurnWindowMs(turnSeconds, mustDraw), botActionAt, resumeRequestedAt: null }
 }
 
 export function createDominoPauseTiming(roundNo: number, now: number, roundPauseMs: number): DominoPauseTiming {
@@ -140,7 +159,13 @@ export function inspectDominoMatchTiming(timing: unknown, updatedAt: unknown, co
     if (context.roundPauseMs !== null && timing.endsAt !== startedAt + context.roundPauseMs) add('timing.endsAt: must be startedAt + roundPauseMs')
   } else {
     if (round !== null && timing.turnSeq !== round.turnSeq) add('timing.turnSeq: must be the turn of the round')
-    if (context.turnSeconds !== null && timing.deadlineAt !== startedAt + context.turnSeconds * 1000) add('timing.deadlineAt: must be startedAt + turnSeconds × 1000')
+    if (context.turnSeconds !== null && round !== null) {
+      // Срокът на хода е функция на състоянието: при задължително теглене — общият срок за теглене (30 s), иначе — времето за ход на масата. При теглене
+      // се приема и времето за ход на масата (състояние, записано преди отделния срок за теглене: същият формат, старият срок остава валиден).
+      const place = context.turnSeconds * 1000
+      const allowed = mustDominoRoundDraw(round) ? [dominoTurnWindowMs(context.turnSeconds, true), place] : [place]
+      if (typeof timing.deadlineAt !== 'number' || !allowed.includes(timing.deadlineAt - startedAt)) add('timing.deadlineAt: must be startedAt + turnSeconds × 1000 (startedAt + 30 s while a draw is mandatory)')
+    }
     // Съгласуваността на `botActionAt` с управлението, семето и началото на хода се проверява в dominoMatch.ts (там са известни).
     const botActionAt = timing.botActionAt
     if (botActionAt !== null && !isDominoTime(botActionAt)) add('timing.botActionAt: expected a time or null')
