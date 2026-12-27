@@ -27,6 +27,7 @@ import { ANIMATED_EMOJI_COUNT, getAnimatedEmojiPreviewUrl, getAnimatedEmojiUrl, 
 import { ensureVoiceSpeakingStyles, renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
 import { DOMINO_BOARD_BACKGROUNDS, ensureDominoBoardStyles } from './dominoBoardStyles'
 import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
+import { DOMINO_DRAW_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_PLACE_OWN_MS, canAnimateMoves, planFlight, rectOfElement, startFlight, type FlightRect } from './dominoMoveAnimations'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
@@ -156,6 +157,15 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let selectedTile: number | null = null
   let pending: { requestId: string; since: number; kind: 'place' | 'draw' | 'leave' | 'resume'; turnKey: string } | null = null
   let modal: 'leave' | 'menu' | null = null
+  /**
+   * Прозорецът за теглене в рамките на ЕДИН ход: подредбата на позициите от първото отваряне. Изтеглените позиции остават празни, а останалите не се разместват; при следващ ход
+   * (нов `turnSeq`) прозорецът се подрежда наново — само наличните позиции, плътно.
+   */
+  let drawGrid: { key: string; slotIds: string[] } | null = null
+  /** Натиснатата позиция от купчината, докато се чака отговорът на сървъра: плочката излита от нея към ръката. */
+  let pickedDraw: string | null = null
+  /** Как е нарисувана всяка плочка на веригата (ориентация и половини) — за завъртането при полет от ръката до крайната ориентация. */
+  const chainMeta = new Map<number, { orient: 'h' | 'v'; first: number }>()
   let toast: { text: string; kind: 'info' | 'error'; until: number } | null = null
   let ticker: ReturnType<typeof setInterval> | null = null
   let resizeObserver: ResizeObserver | null = null
@@ -322,12 +332,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return `<section class="dmx-score" data-dm-scoreboard="1" aria-label="Резултат"><div class="dmx-score-head">${TROPHY_SVG}<span>До ${v.targetScore}</span></div>${rows}</section>`
   }
 
-  function handHtml(v: DominoBoardView, canAct: boolean, movesByTile: Set<number>, hu: number, cols: number, fresh: Set<number>): string {
+  function handHtml(v: DominoBoardView, canAct: boolean, movesByTile: Set<number>, hu: number, cols: number): string {
     const own = v.round.own
     if (own === null) return ''
     const tiles = own.hand.map((id) => {
       const playable = canAct && movesByTile.has(id)
-      const classes = `${playable ? 'dt--playable' : canAct ? 'dt--idle' : ''}${selectedTile === id ? ' dt--selected' : ''}${fresh.has(id) ? ' dt--new' : ''}`.trim()
+      const classes = `${playable ? 'dt--playable' : canAct ? 'dt--idle' : ''}${selectedTile === id ? ' dt--selected' : ''}`.trim()
       const { low, high } = dominoTileValues(id)
       return renderDominoTileHtml({ first: low, second: high, orient: 'v', tag: 'button', classes, attrs: `data-dm-tile="${id}"${playable ? '' : ' aria-disabled="true"'}` })
     }).join('')
@@ -384,11 +394,6 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const ownCount = v.round.own?.hand.length ?? 0
     const handKey = `${Math.round(m.width)}x${Math.round(m.height)}:${m.landscape ? 'l' : 'p'}`
     const { hu, perRow } = handUnit(ownCount, m.width, m.height, m.k, m.landscape, handAvail !== null && handAvail.key === handKey ? handAvail.value : null)
-    const fresh = new Set<number>()
-    if (previousView !== null && previousView.matchId === v.matchId && previousView.roundNo === v.roundNo && v.round.own !== null) {
-      const before = new Set(previousView.round.own?.hand ?? [])
-      if (before.size > 0) for (const id of v.round.own.hand) if (!before.has(id)) fresh.add(id)
-    }
 
     const topSeat = bySlot('top')
     const myTimer = self === null ? '' : timerChipHtml(self.playerId, timer, true)
@@ -406,7 +411,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       </header>` },
       { key: 'top', html: `<div class="dmx-top" style="--rows:${v.players.length}">${scoreboardHtml(v)}${topSeat ? seatHtml(topSeat, timer) : ''}</div>` },
       { key: 'mid', html: `<div class="dmx-mid" data-dm-mid>${bySlot('left') ? seatHtml(bySlot('left')!, timer) : ''}${bySlot('right') ? seatHtml(bySlot('right')!, timer) : ''}<div class="dmx-chain" data-dm-chain style="--dm-side-l:${sideL};--dm-side-r:${sideR}"></div></div>` },
-      { key: 'bottom', html: `<div class="dmx-bottom" data-dm-bottom>${meRow}${handHtml(v, canAct, moveTiles, hu, perRow, fresh)}<div class="dmx-hand-rail"></div></div>` },
+      // Светещата поставка е ПРЕДИ ръката в дървото: плочките стъпват върху нея (тя е зад тях и не закрива долния им ръб, нито зеленото осветяване).
+      { key: 'bottom', html: `<div class="dmx-bottom" data-dm-bottom style="--hu:${hu}px">${meRow}<div class="dmx-hand-rail"></div>${handHtml(v, canAct, moveTiles, hu, perRow)}</div>` },
       { key: 'overlay', html: overlaysHtml(v, turn, selfStatus, timer).trim() },
       { key: 'toast', html: toast !== null && toast.until > Date.now() ? `<div class="dmx-toast${toast.kind === 'error' ? ' dmx-toast--error' : ''}" role="status" data-dm-toast>${esc(toast.text)}</div>` : '' },
     ])
@@ -735,6 +741,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (boxes.length === 0) return
     let need = 0
     for (const tile of Array.from(area.querySelectorAll<HTMLElement>('[data-dm-chain-tile]'))) {
+      // Плочка в полет е временно извън мястото си — мери се крайната подредба, не междинният кадър.
+      if (tile.classList.contains('dmx-flying')) continue
       const r = tile.getBoundingClientRect()
       for (const box of boxes) if (r.right > box.left - 2 && r.left < box.right + 2 && r.bottom > box.top + 1 && r.top < box.bottom) need = Math.max(need, area.getBoundingClientRect().bottom - box.top + 4)
     }
@@ -827,11 +835,28 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       return `<div class="dmx-modal" data-dm-modal="menu-backdrop" style="background:transparent" data-dm-menu-close><div class="dmx-menu-sheet" data-dm-menu-sheet>${sound}<button type="button" data-dm-open-leave>Напусни мача</button><button type="button" data-dm-menu-close>Затвори менюто</button></div></div>`
     }
     if (v.phase === 'round-pause' && v.lastRound !== null) return roundEndHtml(v, timer)
-    if (turn.drawSlotIds !== null && turn.canAct && pending === null) {
-      const slots = turn.drawSlotIds.map((slotId) => renderDominoBackHtml({ orient: 'v', tag: 'button', attrs: `data-dm-draw="${esc(slotId)}"` })).join('')
+    // Докато чака отговора на сървъра за теглене, прозорецът остава (избраната позиция е вдигната): плочката излита именно от нея към ръката.
+    if (turn.drawSlotIds !== null && turn.canAct && (pending === null || pending.kind === 'draw')) {
+      const picked = pending !== null ? pickedDraw : null
+      const slots = drawGridFor(turn).map((slotId) => turn.drawSlotIds!.includes(slotId)
+        ? renderDominoBackHtml({ orient: 'v', tag: 'button', classes: picked === slotId ? 'dtb--picked' : '', attrs: `data-dm-draw="${esc(slotId)}"${picked !== null ? ' tabindex="-1"' : ''}` })
+        : '<span class="dtb dtb--empty" aria-hidden="true" data-dm-draw-empty></span>').join('')
       return `<div class="dmx-modal" data-dm-modal="draw"><div class="dmx-card"><h2>Теглене</h2><p>Нямаш ход. Избери плочка от купчината.</p><div class="dmx-draw-grid">${slots}</div>${timer.kind === 'turn' ? `<div class="dmx-timer" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" style="--frac:1;margin-top:calc(var(--k)*8px)">${STOPWATCH_SVG}<span data-dm-clock></span></div>` : ''}</div></div>`
     }
     return ''
+  }
+
+  /**
+   * Подредбата на прозореца за теглене за текущия ход: при първо отваряне — само наличните позиции (плътно); докато ходът продължава (още тегления), изтеглените позиции остават празни на мястото си,
+   * а останалите не се местят. Нов ход (нов `turnSeq`) започва подредбата отначало.
+   */
+  function drawGridFor(turn: ReturnType<typeof computeDominoTurnInfo>): string[] {
+    const available = turn.drawSlotIds ?? []
+    const identity = turn.identity
+    const key = identity === null ? '' : `${identity.roundNo}:${identity.turnSeq}`
+    if (drawGrid === null || drawGrid.key !== key || key === '') drawGrid = { key, slotIds: [...available] }
+    else for (const slotId of available) if (!drawGrid.slotIds.includes(slotId)) drawGrid.slotIds.push(slotId)
+    return drawGrid.slotIds
   }
 
   function roundEndHtml(v: DominoBoardView, timer: DominoTimerView): string {
@@ -873,29 +898,29 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const text = v.phase === 'round-active' && v.round.status === 'playing' ? (myTurn ? 'Постави първата плочка' : 'Очаква се първата плочка') : v.timing?.kind === 'deal' ? 'Раздаване…' : ''
       area.innerHTML = text === '' ? '' : `<div class="dmx-note">${esc(text)}</div>`
       chainCache.clear()
+      chainMeta.clear()
       return
     }
     const wantsChoice = myTurn && selectedTile !== null && dominoEndsForTile(moves, selectedTile).length >= 2
     const maxUnit = (m.landscape ? 84 : 68) * m.k * 1.15
     const choice = chooseDominoLayout(chain, { width, height }, { padding: 8 * m.k + 4, maxUnit, minUnit: 8, endMarkers: myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2), previousRowTiles: rowTiles })
     rowTiles = choice.layout.rowTiles
-    const newFrom = previousView !== null && previousView.matchId === v.matchId && previousView.roundNo === v.roundNo ? previousView.round.chain.tiles.length : chain.tiles.length
-    applyChainParts(area, chainParts(choice.layout, choice.fit, newFrom, wantsChoice))
+    applyChainParts(area, chainParts(choice.layout, choice.fit, wantsChoice))
     layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
   }
 
   /** Плочките на веригата от предишното рисуване (по номер): непроменените се преизползват (с мястото и вида им), строи се само новото — не се пресъздава цялата верига при всяко състояние. */
   const chainCache = new Map<number, { html: string; node: HTMLElement }>()
 
-  function applyChainParts(area: HTMLElement, built: { tiles: Array<{ tile: number; html: string; isNew: boolean }>; markers: string }): void {
+  function applyChainParts(area: HTMLElement, built: { tiles: Array<{ tile: number; html: string }>; markers: string }): void {
     const template = document.createElement('template')
     const nodes: HTMLElement[] = []
     const next = new Map<number, { html: string; node: HTMLElement }>()
     for (const part of built.tiles) {
       const cached = chainCache.get(part.tile)
       let node: HTMLElement
-      if (cached !== undefined && cached.html === part.html) { node = cached.node; node.classList.remove('dt--new') } else { template.innerHTML = part.html; node = template.content.firstElementChild as HTMLElement }
-      if (part.isNew) node.classList.add('dt--new')
+      if (cached !== undefined && cached.html === part.html) node = cached.node
+      else { template.innerHTML = part.html; node = template.content.firstElementChild as HTMLElement }
       next.set(part.tile, { html: part.html, node })
       nodes.push(node)
     }
@@ -907,10 +932,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     for (const [tile, entry] of next) chainCache.set(tile, entry)
   }
 
-  function chainParts(layout: DominoChainLayout, fit: DominoFit, newFrom: number, markers: boolean): { tiles: Array<{ tile: number; html: string; isNew: boolean }>; markers: string } {
+  function chainParts(layout: DominoChainLayout, fit: DominoFit, markers: boolean): { tiles: Array<{ tile: number; html: string }>; markers: string } {
     const unit = fit.unit
     const px = (value: number): number => Math.round(value)
+    chainMeta.clear()
     const tiles = layout.tiles.map((placed) => {
+      chainMeta.set(placed.tile, { orient: placed.orient, first: placed.first })
       const left = px(fit.offsetX + (placed.x - 0) * unit)
       const top = px(fit.offsetY + (placed.y - 0) * unit)
       const right = px(fit.offsetX + (placed.x + placed.w) * unit)
@@ -923,7 +950,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         style: `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px;--u:${unit.toFixed(2)}px`,
         attrs: `data-dm-chain-tile="${placed.tile}"`,
       })
-      return { tile: placed.tile, html, isNew: placed.index >= newFrom }
+      return { tile: placed.tile, html }
     })
     const markerParts: string[] = []
     if (markers && layout.ends !== null) {
@@ -959,7 +986,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (Number.isFinite(endsAt)) element.textContent = formatDominoClock(Math.max(0, endsAt - now))
     }
     if (toast !== null && toast.until <= Date.now()) { toast = null; root.querySelector('[data-dm-toast]')?.remove() }
-    if (pending !== null && Date.now() - pending.since > 8000) { pending = null; schedule() }
+    if (pending !== null && Date.now() - pending.since > 8000) { pending = null; pickedDraw = null; schedule() }
   }
 
   // ── Събития ──
@@ -1140,6 +1167,63 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
   }
 
+  // ── Анимации на ходовете: плочка, поставена на масата, и плочка, изтеглена от купчината ──
+  type MoveFlight = { kind: 'place'; tile: number; own: boolean; source: FlightRect } | { kind: 'draw'; tile: number; source: FlightRect }
+
+  /**
+   * Кои плочки да излетят при този преход и откъде. Само за живо `update` на пряко следващата ревизия на СЪЩИЯ мач и рунд (не при отваряне, пълно/възстановено състояние, повторение или пропуснат преход —
+   * тогава плочките просто се появяват) и само за плочка, която наистина е нова във веригата/ръката. Мери се в още непроменения екран.
+   */
+  function captureMoveFlights(message: DominoMatchStateMessage, next: DominoBoardView, before: DominoBoardView | null, revisionBefore: number): MoveFlight[] {
+    if (root === null || before === null || message.cause !== 'update' || message.resync === true) return []
+    if (message.prevRevision !== revisionBefore || before.matchId !== next.matchId || before.roundNo !== next.roundNo || !canAnimateMoves()) return []
+    const chainBefore = new Set(before.round.chain.tiles.map((entry) => entry.tile))
+    const chainNow = new Set(next.round.chain.tiles.map((entry) => entry.tile))
+    const handBefore = new Set(before.round.own?.hand ?? [])
+    const handNow = new Set(next.round.own?.hand ?? [])
+    const flights: MoveFlight[] = []
+    for (const event of message.events) {
+      if (flights.length >= 2) break
+      const type = String((event as { type?: unknown }).type ?? '')
+      const playerId = String((event as { playerId?: unknown }).playerId ?? '')
+      const tile = (event as { tile?: unknown }).tile
+      if (typeof tile !== 'number' || !Number.isInteger(tile)) continue
+      if (type === 'tile-placed' && chainNow.has(tile) && !chainBefore.has(tile)) {
+        const own = playerId === deps.localProfileId
+        // Своя плочка излита от ръката; плочка на противник (и на бот) — от скритите му плочки (последната от редицата).
+        const origin = own
+          ? Array.from(root.querySelectorAll<HTMLElement>('[data-dm-hand] [data-dm-tile]')).find((element) => Number(element.dataset.dmTile) === tile) ?? null
+          : Array.from(root.querySelectorAll<HTMLElement>('[data-dm-seat]')).find((seat) => seat.dataset.dmPlayer === playerId)?.querySelector<HTMLElement>('[data-dm-backs] .dtb:last-of-type') ?? null
+        const source = rectOfElement(origin)
+        if (source !== null) flights.push({ kind: 'place', tile, own, source })
+      } else if (type === 'tile-drawn' && playerId === deps.localProfileId && handNow.has(tile) && !handBefore.has(tile)) {
+        // Изтеглената плочка излита от избраната позиция в прозореца за теглене (идентифицира се по slotId, който получава само теглещият).
+        const slotId = String((event as { slotId?: unknown }).slotId ?? '')
+        const slot = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-draw]')).find((element) => element.dataset.dmDraw === slotId) ?? null
+        const source = rectOfElement(slot)
+        if (source !== null) flights.push({ kind: 'draw', tile, source })
+      }
+    }
+    return flights
+  }
+
+  /** Пуска полетите върху новите възли (веригата / ръката). Липсващ възел или непремерено място → плочката просто е на мястото си. Нищо тук не чака и не променя състоянието. */
+  function startMoveFlights(flights: readonly MoveFlight[]): void {
+    if (root === null) return
+    for (const flight of flights) {
+      const node = flight.kind === 'place'
+        ? root.querySelector<HTMLElement>(`[data-dm-chain-tile="${flight.tile}"]`)
+        : Array.from(root.querySelectorAll<HTMLElement>('[data-dm-hand] [data-dm-tile]')).find((element) => Number(element.dataset.dmTile) === flight.tile) ?? null
+      const target = rectOfElement(node)
+      if (node === null || target === null) continue
+      const own = flight.kind === 'place' && flight.own
+      const meta = flight.kind === 'place' ? chainMeta.get(flight.tile) : undefined
+      const plan = planFlight({ source: flight.source, target, face: own && meta !== undefined ? { first: meta.first, low: dominoTileValues(flight.tile).low } : null, flip: !own })
+      if (plan === null) continue
+      try { startFlight(node, plan, flight.kind === 'draw' ? DOMINO_DRAW_MS : own ? DOMINO_PLACE_OWN_MS : DOMINO_PLACE_OPPONENT_MS) } catch { /* анимацията е само украса — никога не прекъсва играта */ }
+    }
+  }
+
   function wire(): void {
     if (root === null) return
     const q = <T extends HTMLElement = HTMLElement>(selector: string): T | null => root!.querySelector<T>(selector)
@@ -1170,8 +1254,13 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     wireEnds()
     root.querySelectorAll<HTMLElement>('[data-dm-draw]').forEach((element) => onClick(element, () => {
       if (view === null || pending !== null) return
-      const command = buildDominoDrawCommand(computeDominoTurnInfo(view, deps.localProfileId), element.dataset.dmDraw ?? '')
-      if (command !== null) send(command, 'draw')
+      const slotId = element.dataset.dmDraw ?? ''
+      const command = buildDominoDrawCommand(computeDominoTurnInfo(view, deps.localProfileId), slotId)
+      if (command === null) return
+      // Командата тръгва веднага; позицията се помни само за анимацията (плочката излита от нея, когато дойде отговорът).
+      pickedDraw = slotId
+      send(command, 'draw')
+      if (pending === null) pickedDraw = null
     }))
   }
 
@@ -1261,6 +1350,9 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     try { deps.audio?.stop() } catch { /* без значение */ }
     trackViewport(false)
     chainCache.clear()
+    chainMeta.clear()
+    drawGrid = null
+    pickedDraw = null
     partHtml.clear()
     voiceSlotObserver?.disconnect()
     voiceSlotObserver = null
@@ -1288,6 +1380,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (dismissed.has(next.matchId)) return
       const stale = matchId === next.matchId && message.revision < revision && message.cause === 'update'
       if (stale) return
+      // Ревизията, която екранът показваше ПРЕДИ това състояние: само пряк следващ преход (`prevRevision`) носи събития за анимация — пълно/възстановено/повторено състояние не анимира нищо.
+      const revisionBefore = revision
       const me = next.players.find((player) => player.playerId === deps.localProfileId)
       if (me === undefined) return
       // Живият мач има предимство пред стар непоказан резултат: резултатът остава на опашката и се показва след мача.
@@ -1317,6 +1411,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (justOpened) deps.onBoardOpened?.(next.matchId)
       // Заключването на команда пада, когато ходът/фазата е сменена (новият ход е на сървъра); при напускане/връщане — със следващото състояние.
       if (pending !== null && (pending.kind === 'leave' || pending.kind === 'resume' || pending.turnKey !== turnKeyOf(next))) pending = null
+      if (pending === null) pickedDraw = null
       if (leaveRequested && me.status !== 'active') {
         dismissed.add(next.matchId)
         const id = next.matchId
@@ -1339,7 +1434,10 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (next.phase === 'finished' && next.result !== null) requestCampaignCredit(next.matchId)
       // Звуци само за живо `update` (възстановено/поискано състояние е безмълвно). `previousView` е изгледът ПРЕДИ това състояние.
       playTransitionSounds(next, message.events, message.cause === 'update')
+      // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
+      const flights = captureMoveFlights(message, next, previousView, revisionBefore)
       render()
+      startMoveFlights(flights)
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
       if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
     },
@@ -1395,6 +1493,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       if (message.status === 'rejected') {
         const kind = pending.kind
         pending = null
+        pickedDraw = null
         if (kind === 'leave') { leaveRequested = false; modal = null }
         showToast(REJECTION_TEXT[message.reason ?? ''] ?? 'Командата не беше приета.', 'error')
         if (matchId !== null) deps.requestState(matchId)

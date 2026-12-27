@@ -46,7 +46,7 @@ html.dmx-open, html.dmx-open body { overflow:hidden; overscroll-behavior:none; }
 .dmx-top { position:relative; flex:0 0 auto; display:flex; justify-content:center; align-items:flex-start; min-height:calc(var(--k)*var(--dm-d,1)*(76px + var(--rows,4)*45px)); padding:0 ${p(20)}; }
 .dmx-top .dmx-score { position:absolute; left:${p(20)}; top:${p(8)}; z-index:4; }
 .dmx-mid { position:relative; flex:1 1 auto; min-height:0; }
-.dmx-bottom { position:relative; flex:0 0 auto; padding:0 ${p(24)} ${p(44)}; }
+.dmx-bottom { position:relative; flex:0 0 auto; padding:0 ${p(24)} var(--dm-bottom-pad,${p(44)}); }
 
 /* ── Скоринг табло ── */
 .dmx-score { width:${pd(272)}; border-radius:${pd(22)}; border:${pd(4)} solid ${GOLD}; background:linear-gradient(180deg,rgba(18,34,128,.94) 0%,rgba(8,16,84,.94) 100%); box-shadow:0 ${pd(8)} ${pd(18)} rgba(0,0,40,.55), inset 0 ${pd(2)} 0 rgba(255,255,255,.18); overflow:hidden; }
@@ -128,8 +128,8 @@ html.dmx-open, html.dmx-open body { overflow:hidden; overscroll-behavior:none; }
 .dt { transition:transform .12s ease-out; }
 .dt--selected { transform:translateY(calc(var(--u)*-.28)); box-shadow:0 0 0 calc(var(--u)*.07) #fff, 0 0 calc(var(--u)*.42) calc(var(--u)*.12) rgba(61,255,107,.95), 0 calc(var(--u)*.16) calc(var(--u)*.22) rgba(5,10,60,.55); }
 .dt--idle { filter:brightness(.95); }
-.dt--new { animation:dt-in .35s ease-out; }
-@keyframes dt-in { from { opacity:0; transform:scale(.6); } to { opacity:1; transform:none; } }
+/* Плочка в полет (поставяне/теглене): над масата, ръката и прозорците; движи се само с transform (виж dominoMoveAnimations.ts). */
+.dmx-flying { z-index:60; }
 button.dt { cursor:pointer; }
 button.dt:not(.dt--playable) { cursor:default; }
 
@@ -138,11 +138,19 @@ button.dt:not(.dt--playable) { cursor:default; }
 .dtb-crown { width:62%; height:auto; max-height:62%; opacity:.9; }
 button.dtb { cursor:pointer; }
 button.dtb:hover { filter:brightness(1.15); }
+/* Гърбът върху плочка по средата на обръщането (покрива лицето през първата половина на полета). */
+.dmx-flip-back { position:absolute; inset:0; width:auto; height:auto; margin:0; z-index:6; pointer-events:none; border-radius:inherit; border-width:max(1.5px,calc(var(--u,40px)*.05)); }
+/* Изтеглена позиция в прозореца за теглене: остава празна на мястото си, докато продължава същият ход (останалите не се местят). */
+.dtb--empty { background:rgba(8,16,78,.22); border:${p(3)} dashed rgba(137,170,255,.3); box-shadow:none; }
+/* Избраната позиция, докато се чака отговорът на сървъра: леко вдигната (плочката излита от нея). */
+.dtb--picked { translate:0 ${p(-10)}; box-shadow:0 0 ${p(24)} rgba(61,255,107,.7), 0 ${p(4)} ${p(7)} rgba(0,0,40,.55), inset 0 ${p(3)} ${p(4)} rgba(255,255,255,.35); }
 
 /* ── Ръка ── */
 .dmx-hand { display:flex; flex-wrap:wrap; justify-content:center; align-items:flex-end; gap:calc(var(--hu,50px)*.16) calc(var(--hu,50px)*.18); min-height:calc(var(--hu,50px)*2.35); margin:0 auto; max-width:calc(var(--hu,50px)*(1.18*var(--cols,99) - .18) + 1px); }
 .dmx-hand .dt { --u:var(--hu,50px); width:var(--hu,50px); height:calc(var(--hu,50px)*2); }
-.dmx-hand-rail { position:absolute; left:${p(36)}; right:${p(36)}; bottom:${p(28)}; height:${p(10)}; border-radius:99px; background:linear-gradient(90deg,rgba(60,90,230,.2),rgba(110,140,255,.9),rgba(60,90,230,.2)); box-shadow:0 0 ${p(16)} rgba(100,140,255,.6); pointer-events:none; }
+/* Светещата поставка: ПРЕДИ ръката в дървото (зад плочките) и малко по-ниско — плочките стъпват върху нея, а тя не закрива долния им ръб, нито зеленото осветяване. Горният ѝ ръб е точно под долния ръб на плочката (бордът на 3D плочката е ~.09 от дебелината) — 20 % от височината ѝ остава скрита зад борда, така че плочката опира в нея. */
+.dmx-bottom { --dm-bottom-pad:${p(44)}; }
+.dmx-hand-rail { position:absolute; left:${p(36)}; right:${p(36)}; bottom:calc(var(--dm-bottom-pad) - var(--hu,50px)*.09 - ${p(8)}); height:${p(10)}; border-radius:99px; background:linear-gradient(90deg,rgba(60,90,230,.2),rgba(110,140,255,.9),rgba(60,90,230,.2)); box-shadow:0 0 ${p(16)} rgba(100,140,255,.6); pointer-events:none; }
 
 /* ── Диалози ── */
 .dmx-modal { position:absolute; inset:0; z-index:40; display:flex; align-items:center; justify-content:center; padding:calc(${p(40)} + var(--dm-sat)) calc(${p(40)} + var(--dm-sar)) calc(${p(40)} + var(--dm-sab)) calc(${p(40)} + var(--dm-sal)); background:rgba(4,9,50,.62); }
@@ -210,7 +218,7 @@ button.dtb:hover { filter:brightness(1.15); }
 /* ── Хоризонтален (десктоп) изглед: същата структура, по-малка височина на редовете ── */
 /* Десктоп: бутоните са в горната лента, вляво от „Меню“ (долу вдясно ръката и страничните панели заемат мястото на широк и на малък екран) */
 .dmx[data-dm-layout="landscape"] .dmx-ctl-col { flex-direction:row; right:calc(var(--k)*136px + var(--dm-sar)); bottom:auto; top:calc(${p(20)} + var(--dm-sat)); gap:${p(16)}; }
-.dmx[data-dm-layout="landscape"] .dmx-bottom { padding-bottom:${p(34)}; }
+.dmx[data-dm-layout="landscape"] .dmx-bottom { --dm-bottom-pad:${p(34)}; }
 .dmx[data-dm-layout="landscape"] .dmx-chain { bottom:calc(max(${p(72)},40px) + var(--dm-chain-extra,0px)); }
 .dmx[data-dm-layout="landscape"] .dmx-seat--left .dtb, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dtb { margin-bottom:${p(-22)}; }
 .dmx[data-dm-layout="landscape"] .dmx-seat--left .dmx-backs, .dmx[data-dm-layout="landscape"] .dmx-seat--right .dmx-backs { padding-bottom:${p(26)}; margin-top:${p(12)}; }

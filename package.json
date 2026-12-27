@@ -12,6 +12,7 @@
     "check:domino-lobby-client-7a": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoLobbyClient7A.ts",
     "check:domino-board-7b": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoBoard7B.ts",
     "check:domino-board-browser-7b": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoBoardBrowser7B.ts",
+    "check:domino-move-animations": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoMoveAnimations.ts",
     "check:svara-tables-subscription-client": "npx tsx scripts/checkSvaraTablesSubscriptionClient.ts",
     "check:svara-tables-subscription-real": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraTablesSubscriptionReal.ts",
     "check:svara-table-layout": "npx tsx scripts/checkSvaraTableLayout.ts",
