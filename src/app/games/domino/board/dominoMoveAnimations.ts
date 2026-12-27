@@ -4,8 +4,11 @@
 // анимира от мястото, откъдето излита (плочка от ръката, скрита плочка на противник, позиция от купчината), до собственото си крайно място — така няма дубликат и няма размяна на възли накрая.
 // Движат се САМО transform (преместване, завъртане, мащаб, обръщане) и opacity (гърбът, който се скрива по средата на обръщането) — без layout, без нови изчисления на екрана.
 //
-// Траекторията е предварително „опесъчена“ на малко ключови кадри (лека кубична крива) вместо отделни свойства `translate`/`rotate`/`scale`: един `transform` работи във всеки браузър и се изпълнява от
-// композитора. Ходът във времето е около 250–350 ms.
+// Траекторията е предварително „опесъчена“ на ключови кадри (мека S-крива с лек дъгов подем и увеличение по средата) вместо отделни свойства `translate`/`rotate`/`scale`: един `transform` работи във всеки
+// браузър и се изпълнява от композитора. Ходът във времето е около 480 ms — ясно видим и плавен.
+//
+// ВАЖНО: анимациите НЕ зависят от `prefers-reduced-motion`. Това е основната обратна връзка на играта (къде е отишла плочката), а настройката „Show animations in Windows“ е изключена на много компютри
+// (и във виртуални/отдалечени сесии) — Chrome тогава докладва `reduce` и полетите изобщо не се виждаха. Движението е кратко (< 0,5 s) и без мигане; останалото поле също не го зачита.
 
 /** Правоъгълник във viewport координати: център и размери (px). */
 export type FlightRect = { cx: number; cy: number; w: number; h: number }
@@ -24,20 +27,26 @@ export type FlightPlan = {
   squeeze: 'x' | 'y'
 }
 
-/** Продължителности (ms): собствена плочка от ръката; противник (с обръщане); теглене (с обръщане). Всички са в рамките 250–350 ms. */
-export const DOMINO_PLACE_OWN_MS = 280
-export const DOMINO_PLACE_OPPONENT_MS = 340
-export const DOMINO_DRAW_MS = 340
+/** Продължителности (ms): собствена плочка от ръката; противник или бот (с обръщане); теглене (с обръщане). Всички са около 480 ms (в рамките 450–500). */
+export const DOMINO_PLACE_OWN_MS = 480
+export const DOMINO_PLACE_OPPONENT_MS = 480
+export const DOMINO_DRAW_MS = 480
 
-const FLIGHT_STEPS = 14
+const FLIGHT_STEPS = 24
+/** Най-голям дъгов подем (px) и относителен подем спрямо разстоянието; най-голямо увеличение по средата на полета. */
+const MAX_LIFT_PX = 44
+const LIFT_FRACTION = 0.16
+const MID_SCALE_BUMP = 0.14
 const MIN_SCALE = 0.25
 const MAX_SCALE = 4
 
+/** Число за CSS без „-0.00“ (отрицателната нула при закръгляне). */
+const fmt = (value: number, digits = 2): string => (Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value).toFixed(digits)
 const orientOf = (rect: FlightRect): 'h' | 'v' => (rect.w > rect.h ? 'h' : 'v')
 const finite = (value: number): boolean => Number.isFinite(value)
 
-/** Кубично забавяне в края (бързо тръгване, меко кацане). */
-export const easeOutCubic = (t: number): number => 1 - (1 - t) ** 3
+/** Мека S-крива: плавно тръгване, равномерно движение, меко кацане (по-равномерна от кубичното забавяне — движението се вижда през цялото време). */
+export const easeInOutSine = (t: number): number => (1 - Math.cos(Math.PI * t)) / 2
 
 /**
  * Планът на полета от `source` до `target`. `face` — лицето на плочка от ръката (вертикална, по-малката стойност горе): `first` е стойността на първата (лява/горна) половина на плочката така, както е
@@ -63,13 +72,23 @@ export function planFlight(input: { source: FlightRect; target: FlightRect; face
   return { dx, dy, scale, rotateDeg, flip, squeeze: targetOrient === 'v' ? 'x' : 'y' }
 }
 
-/** Ключовите кадри на полета (чиста функция): отместване/завъртане/мащаб по забавяща крива, обръщането (ако има) е равномерно във времето — 1 → ~0 в средата → 1. */
+/**
+ * Ключовите кадри на полета (чиста функция): отместване/завъртане/мащаб по мека S-крива; по пътя плочката леко се вдига (дъга нагоре, до 16 % от разстоянието и най-много 44 px) и се уголемява с до 14 % по
+ * средата — „излита“ и „каца“, така че движението се чете ясно и върху натоварена маса. Обръщането (ако има) е равномерно във времето — 1 → ~0 в средата → 1. В началото и в края подемът и уголемяването са 0.
+ */
 export function buildFlightKeyframes(plan: FlightPlan, steps = FLIGHT_STEPS): Array<{ transform: string; offset: number }> {
   const frames: Array<{ transform: string; offset: number }> = []
+  const distance = Math.hypot(plan.dx, plan.dy)
+  const lift = Math.min(MAX_LIFT_PX, distance * LIFT_FRACTION)
   for (let index = 0; index <= steps; index += 1) {
     const t = index / steps
-    const remaining = 1 - easeOutCubic(t)
-    let transform = `translate(${(plan.dx * remaining).toFixed(2)}px, ${(plan.dy * remaining).toFixed(2)}px) rotate(${(plan.rotateDeg * remaining).toFixed(2)}deg) scale(${(1 + (plan.scale - 1) * remaining).toFixed(4)})`
+    const progress = easeInOutSine(t)
+    const remaining = 1 - progress
+    const arc = Math.sin(Math.PI * progress)
+    const x = plan.dx * remaining
+    const y = plan.dy * remaining - lift * arc
+    const scale = 1 + (plan.scale - 1) * remaining + MID_SCALE_BUMP * arc
+    let transform = `translate(${fmt(x)}px, ${fmt(y)}px) rotate(${fmt(plan.rotateDeg * remaining)}deg) scale(${fmt(scale, 4)})`
     if (plan.flip) {
       const squeeze = Math.max(0.02, Math.abs(Math.cos(Math.PI * t)))
       transform += plan.squeeze === 'x' ? ` scaleX(${squeeze.toFixed(4)})` : ` scaleY(${squeeze.toFixed(4)})`
@@ -82,11 +101,9 @@ export function buildFlightKeyframes(plan: FlightPlan, steps = FLIGHT_STEPS): Ar
 /** Гърбът, който покрива лицето през първата половина на обръщането (същият вид като гърбовете на противниците и купчината). */
 const FLIP_BACK_HTML = '<span class="dtb dmx-flip-back" aria-hidden="true"><svg class="dtb-crown" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18h18l-1.4-9.2-4.4 3.7L12 5.5 8.8 12.5 4.4 8.8z" fill="currentColor"/><rect x="3.5" y="19" width="17" height="2" rx="1" fill="currentColor"/></svg></span>'
 
-/** Анимациите са спомагателни: не се пускат в скрит таб (rAF/композиторът са спрени) и при „намалено движение“. */
+/** Анимациите са спомагателни: не се пускат в скрит таб (композиторът е спрян). НЕ зависят от `prefers-reduced-motion` — виж бележката най-горе. */
 export function canAnimateMoves(): boolean {
-  if (typeof document === 'undefined' || document.hidden) return false
-  try { if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return false } catch { /* без значение */ }
-  return true
+  return typeof document !== 'undefined' && !document.hidden
 }
 
 export function rectOfElement(element: Element | null | undefined): FlightRect | null {

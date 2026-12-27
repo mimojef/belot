@@ -108,8 +108,9 @@ let vite: ViteDevServer | null = null
 let browser: Browser | null = null
 let base = ''
 
-async function open(viewport: ViewportName, first: ScenarioMessage, options: { reducedMotion?: boolean } = {}): Promise<{ page: Page; close: () => Promise<void>; errors: string[] }> {
-  const context = await browser!.newContext({ baseURL: base, ...VIEWPORTS[viewport], ...(options.reducedMotion === true ? { reducedMotion: 'reduce' as const } : {}) })
+/** `motion` — какво докладва браузърът за prefers-reduced-motion. Подразбиране 'reduce': такава е реалната настройка на много компютри (Windows „Show animations in Windows“ изключено); Playwright иначе подава 'no-preference' и скрива проблема. */
+async function open(viewport: ViewportName, first: ScenarioMessage, options: { motion?: 'reduce' | 'no-preference' } = {}): Promise<{ page: Page; close: () => Promise<void>; errors: string[] }> {
+  const context = await browser!.newContext({ baseURL: base, ...VIEWPORTS[viewport], reducedMotion: options.motion ?? 'reduce' })
   await context.addInitScript({ content: 'window.__name = (f) => f' })
   const page = await context.newPage()
   const errors: string[] = []
@@ -208,7 +209,15 @@ async function applyAndProbe(page: Page, m: ScenarioMessage): Promise<Probe> {
       const mid = centerOf(node)
       const total = Math.hypot(natural.cx - source.cx, natural.cy - source.cy)
       const done = Math.hypot(mid.cx - source.cx, mid.cy - source.cy)
-      if (total > 24 && !(done > total * 0.4 && done < total * 0.999)) problems.push(`${event.type} ${tile}: not in motion at 50% (${done.toFixed(1)} of ${total.toFixed(1)}px)`)
+      if (total > 24 && !(done > total * 0.2 && done < total * 0.999)) problems.push(`${event.type} ${tile}: not in motion at 50% (${done.toFixed(1)} of ${total.toFixed(1)}px)`)
+      // Видимост: плочката е в движение през почти цялото време — тръгва от източника, приближава се равномерно и кацва меко (дълго пътуване: ≥ 60 px).
+      if (total > 60) {
+        const profile = [0.1, 0.25, 0.5, 0.75, 0.9].map((fraction) => { animation.currentTime = durationMs * fraction; const c = centerOf(node); return Math.hypot(c.cx - natural.cx, c.cy - natural.cy) })
+        if (profile[0]! < total * 0.8) problems.push(`${event.type} ${tile}: at 10% it is already ${(profile[0]! / total * 100).toFixed(0)}% of the way (expected near the source)`)
+        if (profile[2]! < total * 0.3) problems.push(`${event.type} ${tile}: at 50% it is almost at the end (${profile[2]!.toFixed(0)} of ${total.toFixed(0)} px)`)
+        if (profile[4]! < 1) problems.push(`${event.type} ${tile}: at 90% it is already at rest (${profile[4]!.toFixed(2)} px)`)
+        for (let i = 1; i < profile.length; i += 1) if (profile[i]! > profile[i - 1]! + 14) problems.push(`${event.type} ${tile}: not a steady approach (${profile.map((v) => v.toFixed(0)).join(' → ')})`)
+      }
       // Обръщането (противник и теглене): гърбът покрива лицето в първата половина и се скрива във втората.
       const back = node.querySelector<HTMLElement>(':scope > .dmx-flip-back')
       const shouldFlip = !(own && placed)
@@ -266,8 +275,8 @@ async function main(): Promise<void> {
   console.log(`\nDomino move animations check (screenshots: ${SHOTS})\n`)
 
   // ── [1] Математика на полета ──
-  await check('[1] продължителностите са в рамките 250–350 ms', () => {
-    for (const ms of [DOMINO_PLACE_OWN_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_DRAW_MS]) assert(ms >= 250 && ms <= 350, `duration ${ms}`)
+  await check('[1] продължителностите са около 480 ms (в рамките 450–500) за всички играчи, ботове и теглене', () => {
+    for (const ms of [DOMINO_PLACE_OWN_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_DRAW_MS]) assert(ms >= 450 && ms <= 500, `duration ${ms}`)
   })
   await check('[1] завъртането е според крайната ориентация (ръка → верига, гръб → верига)', () => {
     const hand = { cx: 200, cy: 700, w: 40, h: 80 }
@@ -311,13 +320,19 @@ async function main(): Promise<void> {
         assert(rest.length === 0, `${step.label}: ${rest.join('; ')}`)
       }
       for (const kind of ['place-own', 'place-opponent', 'draw-own']) assert((kinds.get(kind) ?? 0) > 0, `no ${kind} flight was exercised (${JSON.stringify([...kinds])})`)
-      assert([...durations].every((ms) => ms >= 250 && ms <= 350), `durations ${[...durations].join(',')}`)
+      assert([...durations].every((ms) => ms >= 450 && ms <= 500), `durations ${[...durations].join(',')}`)
       assert(maxApply < 120, `applyState took ${maxApply.toFixed(1)} ms`)
       assert(errors.length === 0, errors.join('; '))
       console.log(`        полети: ${JSON.stringify([...kinds])}; най-бавно прилагане на състояние ${maxApply.toFixed(1)} ms`)
       await close()
     })
   }
+
+  await check('[2] същото и при „no-preference“ (мобилен): цял мач без грешки в полетите', async () => {
+    const { page, close } = await open('mobile', replay.first, { motion: 'no-preference' })
+    for (const step of replay.steps) { const probe = await applyAndProbe(page, step.message); assert(probe.problems.length === 0, `${step.label}: ${probe.problems.join(' | ')}`) }
+    await close()
+  })
 
   await check('[2] ботът е същото като противник: поставяне от място под бот излита от скритите му плочки', async () => {
     let table: Table | null = null
@@ -367,7 +382,7 @@ async function main(): Promise<void> {
         return { ms: performance.now() - t0, count: running.length }
       }, replay.steps[index]!.message)
       assert(timing.count >= 1, 'a flight started')
-      assert(timing.ms >= 240 && timing.ms <= 560, `the flight took ${timing.ms.toFixed(0)} ms`)
+      assert(timing.ms >= 440 && timing.ms <= 800, `the flight took ${timing.ms.toFixed(0)} ms`)
       const rest = await leftovers(page)
       assert(rest.length === 0, rest.join('; '))
       await close()
@@ -397,8 +412,9 @@ async function main(): Promise<void> {
     await close()
   })
   await check('[2] цена: прилагането на състояние с анимации не е по-бавно от без (медиана, p95)', async () => {
-    const run = async (reduced: boolean): Promise<number[]> => {
-      const { page, close } = await open('desktop', replay.first, { reducedMotion: reduced })
+    const run = async (animate: boolean): Promise<number[]> => {
+      const { page, close } = await open('desktop', replay.first)
+      if (!animate) await page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }) }) // скрит таб: без полети (база за сравнение)
       const times: number[] = []
       for (const step of replay.steps) {
         times.push(await page.evaluate((m) => { const t0 = performance.now(); (window as unknown as { __dm: Dm }).__dm.applyState(m); return performance.now() - t0 }, step.message))
@@ -408,9 +424,9 @@ async function main(): Promise<void> {
       return times.sort((p, q) => p - q)
     }
     const quantile = (list: number[], q: number): number => list[Math.min(list.length - 1, Math.floor(list.length * q))]!
-    await run(false) // загрявка
-    const withAnimation = await run(false)
-    const without = await run(true)
+    await run(true) // загрявка
+    const withAnimation = await run(true)
+    const without = await run(false)
     const medianDiff = quantile(withAnimation, 0.5) - quantile(without, 0.5)
     const p95Diff = quantile(withAnimation, 0.95) - quantile(without, 0.95)
     console.log(`        applyState: с анимации медиана ${quantile(withAnimation, 0.5).toFixed(1)} ms / p95 ${quantile(withAnimation, 0.95).toFixed(1)} ms; без: ${quantile(without, 0.5).toFixed(1)} / ${quantile(without, 0.95).toFixed(1)} ms`)
@@ -550,14 +566,16 @@ async function main(): Promise<void> {
     assert(startup === 0, `${startup} animation(s) on opening`)
     await opened.close()
   })
-  await check('[4] скрит таб и „намалено движение“: без анимации', async () => {
+  await check('[4] скрит таб — без анимации; „намалено движение“ от системата (Windows „Show animations“ изключено) — полетите СЕ изпълняват', async () => {
     const own = replay.steps.findIndex((step) => (step.message.events as Array<{ type: string; playerId: string }>).some((e) => e.type === 'tile-placed' && e.playerId === VIEWER))
     const stepMsg = replay.steps[own]!.message
     const prior = own === 0 ? replay.first : replay.steps[own - 1]!.message
-    const reduced = await open('mobile', prior, { reducedMotion: true })
+    const reduced = await open('mobile', prior, { motion: 'reduce' })
+    const reportedReduce = await reduced.page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches)
+    assert(reportedReduce, 'the page reports prefers-reduced-motion: reduce (the real setting of this machine)')
     await reduced.page.evaluate((x) => (window as unknown as { __dm: Dm }).__dm.applyState(x), stepMsg)
-    const running = await reduced.page.evaluate(() => document.getAnimations().length)
-    assert(running === 0, `reduced motion: ${running} animation(s)`)
+    const running = await reduced.page.evaluate(() => document.querySelectorAll('.dmx-flying').length)
+    assert(running >= 1, `with the system asking for reduced motion the flight must still run (${running} flying tile(s))`)
     await reduced.close()
     const hidden = await open('mobile', prior)
     await hidden.page.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }) })
