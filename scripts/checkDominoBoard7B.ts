@@ -214,7 +214,7 @@ const readScenario = (name: string): { view: DominoBoardView; viewer: string; no
   return { view: readDominoBoardView(scenario.message.view)!, viewer: scenario.viewer, now: scenario.now }
 }
 
-check('[4] места: 2 → горе; 3 → ляво и дясно; 4 → ляво, горе, дясно; собственото място е винаги долу', () => {
+check('[4] места: 2 → горе; 3 → дясно и ляво; 4 → дясно, горе, ляво (обратно на часовниковата стрелка след мен); собственото място е винаги долу', () => {
   const expectations: Array<[string, string[]]> = [['two-players-choice', ['bottom', 'top']], ['three-players', ['bottom', 'left', 'right']], ['four-players', ['bottom', 'left', 'right', 'top']]]
   for (const [name, expected] of expectations) {
     const { view, viewer } = readScenario(name)
@@ -222,10 +222,10 @@ check('[4] места: 2 → горе; 3 → ляво и дясно; 4 → ля�
     assert.equal(selfInRound, true)
     assert.deepEqual(seats.map((seat) => seat.slot).sort(), [...expected].sort(), name)
     assert.equal(seats.find((seat) => seat.slot === 'bottom')!.playerId, viewer)
-    // по часовниковата стрелка след мен: първият противник е отляво
+    // обратно на часовниковата стрелка след мен (както в Белот и Свара): първият противник е отдясно
     const order = view.round.players.map((entry) => entry.playerId)
     const after = order[(order.indexOf(viewer) + 1) % order.length]!
-    assert.equal(seats.find((seat) => seat.playerId === after)!.slot, order.length === 2 ? 'top' : 'left')
+    assert.equal(seats.find((seat) => seat.playerId === after)!.slot, order.length === 2 ? 'top' : 'right')
     for (const seat of seats) assert.equal(seat.handCount, view.round.players.find((entry) => entry.playerId === seat.playerId)!.handCount)
   }
   // играч, който не е в рунда: няма долно място, противниците са по реда на рунда

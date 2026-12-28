@@ -30,7 +30,7 @@ export type DominoBoardRound = {
   roundNo: number
   status: DominoBoardRoundStatus
   viewerPlayerId: string | null
-  /** Играчите на рунда по часовниковата стрелка с броя плочки. */
+  /** Играчите на рунда по реда на масата (редът на ходовете и на раздаването) с броя плочки. Визуално екранът ги подрежда обратно на часовниковата стрелка (dominoBoardModel.ts). */
   players: Array<{ playerId: string; handCount: number }>
   currentPlayerId: string | null
   turn: { roundNo: number; turnSeq: number; step: number } | null

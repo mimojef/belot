@@ -2,8 +2,8 @@
  * checkDominoNoticesSoundOrder — три корекции на Домино след личното тестване на мач за четирима (реален браузър: Vite + Playwright; РЕАЛНИЯТ екран върху изгледи и събития от РЕАЛНИЯ двигател;
  * без сървър и без мрежа). Само целеви проверки.
  *
- *  [1] Ред на ходовете (Node): за мачове на 2 и 4 играча (и след напускане) всяка смяна на играча на ход е напредване по часовниковата стрелка спрямо визуалните места от клиентския модел
- *      (долу → ляво → горе → дясно → долу) — от гледната точка на ВСЕКИ участник; прескачат се само играчите, които пасуват
+ *  [1] Ред на ходовете (Node): за мачове на 2 и 4 играча (и след напускане) всяка смяна на играча на ход е напредване ОБРАТНО на часовниковата стрелка спрямо визуалните места от клиентския модел
+ *      (долу → дясно → горе → ляво → долу, както в Белот и Свара) — от гледната точка на ВСЕКИ участник; прескачат се само играчите, които пасуват
  *  [2] Известия: върху полето няма „Име пасува“, „напусна мача“, „Времето изтече“, „Ботът играе“, „Постави/Очаква се първата плочка“; „Бот“, зеленото осветяване и таймерите си остават;
  *      „Раздаване…“ се вижда само при раздаване; съобщението за отказ на собствена команда (необходима обратна връзка) остава
  *  [3] Звук при поставяне: точно един `place` на поставена плочка (своя, на противник, на бот) — в кацането (края на анимацията), не при получаване на събитието; без полет — веднага;
@@ -32,7 +32,7 @@ const freePort = (): Promise<number> => new Promise((resolve, reject) => {
 })
 
 // ═══ [1] Ред на ходовете ═══
-const CLOCKWISE = ['bottom', 'left', 'top', 'right'] as const
+const COUNTER_CLOCKWISE = ['bottom', 'right', 'top', 'left'] as const
 const viewOf = (table: Table, viewer: string) => readDominoBoardView(JSON.parse(JSON.stringify(createDominoMatchView(table.state, viewer))))!
 
 /** Играе мач и проверява всяка смяна на играча на ход от гледната точка на всеки участник. Връща броя проверени смени и нарушенията. */
@@ -55,7 +55,7 @@ function orderViolations(n: 2 | 4, seed: number, leavers: readonly string[]): { 
         const map = new Map(computeDominoSeats(viewOf(table, viewer), viewer).seats.map((seat) => [seat.playerId, seat.slot]))
         const a = map.get(prev.mover); const b = map.get(mover)
         if (a === undefined || b === undefined) continue
-        const occupied = CLOCKWISE.filter((slot) => [...map.values()].includes(slot))
+        const occupied = COUNTER_CLOCKWISE.filter((slot) => [...map.values()].includes(slot))
         const step = (occupied.indexOf(b) - occupied.indexOf(a) + occupied.length) % occupied.length
         // Пас на самия играч на ход (след като е изтеглил последната плочка) не прескача никого; прескачат се само ДРУГИТЕ, които пасуват.
         const skipped = passers.filter((p) => map.has(p) && p !== prev!.mover).length
@@ -151,7 +151,7 @@ async function main(): Promise<void> {
   console.log('\nDomino notices / placement sound / turn order check\n')
 
   // ── [1] ──
-  await check('[1] ред на ходовете: всяка смяна е напредване по часовниковата стрелка спрямо визуалните места (долу → ляво → горе → дясно) от гледната точка на всеки участник — 4 играча, след напускане на един и на двама, 2 играча', () => {
+  await check('[1] ред на ходовете: всяка смяна е напредване обратно на часовниковата стрелка спрямо визуалните места (долу → дясно → горе → ляво) от гледната точка на всеки участник — 4 играча, след напускане на един и на двама, 2 играча', () => {
     let total = 0
     let skipped = 0
     for (const [n, leavers, seeds] of [[4, [], 8], [4, ['dan'], 6], [4, ['cid', 'dan'], 6], [2, [], 6]] as const) {
