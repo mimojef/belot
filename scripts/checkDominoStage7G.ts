@@ -155,12 +155,17 @@ async function main(): Promise<void> {
     await send(page, 'applyState', variant(seq.round1, { cause: 'update', revision: base1 + 1, events: [{ type: 'tile-placed', playerId: 'bob' }] }))
     await send(page, 'applyState', variant(seq.round1, { cause: 'update', revision: base1 + 2, events: [{ type: 'tile-drawn', playerId: 'bob' }, { type: 'tile-drawn', playerId: 'bob' }, { type: 'tile-placed', playerId: 'bob' }] }))
     eq((await audioOf(page)).slice(1), ['place', 'draw', 'place'], 'placed, then drawn+placed (one of each per message)')
+    // Краят на рунда/мача минава през последователността „кацане → надпис 2 s → таблото“: звукът му звучи В МИГА на таблото (≈ 2,7 s след състоянието), не при получаването му — затова се изчаква (раздел 62).
+    const SEQUENCE_WAIT_MS = 3200
     await send(page, 'applyState', variant(seq.pause, { cause: 'update', revision: base1 + 3, events: [] }))
     await send(page, 'applyState', variant(seq.pause, { cause: 'update', revision: base1 + 4, events: [] }))
+    eq((await audioOf(page)).slice(4), [], 'the round-end sound is not played when the state arrives (it comes with the results)')
+    await page.waitForTimeout(SEQUENCE_WAIT_MS)
     await send(page, 'applyState', variant(seq.round2, { cause: 'update', revision: base1 + 5, events: [] }))
     await send(page, 'applyState', variant(seq.round2, { cause: 'update', revision: base1 + 6, events: [] }))
     await send(page, 'applyState', variant(seq.finished, { cause: 'update', revision: base1 + 7, events: [] }))
     await send(page, 'applyState', variant(seq.finished, { cause: 'update', revision: base1 + 8, events: [] }))
+    await page.waitForTimeout(SEQUENCE_WAIT_MS)
     const tail = (await audioOf(page)).slice(4)
     eq(tail, ['round-end', `match-end:${seq.winner === 'ann' ? 'win' : 'loss'}`], 'round end, match end — each once (the deal clicks come from the deal animation, not from the state transition)')
     assert(errors.length === 0, errors.join(' | '))

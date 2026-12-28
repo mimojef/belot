@@ -1407,7 +1407,7 @@ check('[26] реални таймери на Node.js (продукционния
   // Раздаването приключва по реален таймер (~1 s).
   await waitFor(() => rt.getMatchInfo('r1')!.revision >= 2 && rt.getMatchInfo('r2')!.revision >= 2, 3000, 'deal-end')
   ok(Date.now() - t0 >= 950, 'not before the deal interval')
-  // r1: хората играят бързо до паузата; следващият рунд започва по реален таймер (продуктовата пауза 8 s + раздаване 1,6 s).
+  // r1: хората играят бързо до паузата; следващият рунд започва по реален таймер (продуктовата пауза 7,64 s + раздаване 1,6 s).
   while (st('r1').phase === 'round-active') {
     const result = move('r1')
     eq(result.status, 'accepted')
