@@ -245,6 +245,8 @@ export type DominoMatchStore = {
   listActiveCommitments(): DominoStoreRead<ReadonlyMap<string, string>>
   /** Непотвърдените крайни резултати на профила (независимо от браузър, устройство и продължителност на прекъсването). */
   findUnseenResults(profileId: string): DominoStoreRead<readonly DominoUnseenResult[]>
+  /** Реално изплатената награда на профила за мача (реда `domino_winner_payout` от финансовия леджър, след комисионата) или `null` (не е победител/безплатен мач/няма финансови редове). Само четене. */
+  findPrizeAmount(matchId: string, profileId: string): DominoStoreRead<number | null>
   /** Изрично затваряне на резултата от играча (НЕ зависи от outbox). Идемпотентно. */
   markResultSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkResultSeen>
   /**
@@ -1270,6 +1272,18 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
          JOIN domino_match_snapshots s ON s.match_id = p.match_id AND s.match_status = 'cancelled'
         WHERE p.profile_id = ? AND p.cancel_due = 1 AND p.cancel_seen_at_ms IS NULL ORDER BY s.cancelled_at_ms, p.match_id`
 
+  /** Непоказаните резултати с реално изплатената награда на профила (от финансовия леджър; без финансови таблици/без ред → NULL). */
+  const UNSEEN_RESULTS_SQL = ledgerPresent
+    ? `SELECT p.match_id, p.profile_id, p.seat, p.status, p.commitment, p.final_score, p.result_due, p.result_seen_at_ms,
+              r.winner_profile_id, r.reason, r.winner_controlled_by_bot, r.initial_player_count, r.final_revision, r.finished_at_ms, l.amount AS payout_amount
+         FROM domino_match_players p JOIN domino_match_results r ON r.match_id = p.match_id
+         LEFT JOIN domino_match_economy_ledger l ON l.match_id = p.match_id AND l.profile_id = p.profile_id AND l.entry_type = 'domino_winner_payout'
+        WHERE p.profile_id = ? AND p.result_due = 1 AND p.result_seen_at_ms IS NULL ORDER BY r.finished_at_ms, p.match_id`
+    : `SELECT p.match_id, p.profile_id, p.seat, p.status, p.commitment, p.final_score, p.result_due, p.result_seen_at_ms,
+              r.winner_profile_id, r.reason, r.winner_controlled_by_bot, r.initial_player_count, r.final_revision, r.finished_at_ms, NULL AS payout_amount
+         FROM domino_match_players p JOIN domino_match_results r ON r.match_id = p.match_id
+        WHERE p.profile_id = ? AND p.result_due = 1 AND p.result_seen_at_ms IS NULL ORDER BY r.finished_at_ms, p.match_id`
+
   function markCancellationSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkCancellationSeen> {
     assertOpen()
     if (!validId(matchId) || !validId(profileId) || typeof seenAt !== 'number' || !Number.isSafeInteger(seenAt) || seenAt < 0) throw new DominoStoreError('invalid-argument')
@@ -1370,13 +1384,13 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     listParticipants: (matchId) => read(() => rows<Record<string, unknown>>(`SELECT ${PLAYER_COLUMNS} FROM domino_match_players WHERE match_id = ? ORDER BY seat`, matchId).map(participantOf)),
     findActiveMatchForProfile: (profileId) => read(() => row<{ match_id: string }>('SELECT match_id FROM domino_match_players WHERE profile_id = ? AND commitment = 1', profileId)?.match_id ?? null),
     listActiveCommitments: () => read(() => new Map(rows<{ profile_id: string; match_id: string }>('SELECT profile_id, match_id FROM domino_match_players WHERE commitment = 1').map((item) => [item.profile_id, item.match_id]))),
-    findUnseenResults: (profileId) => read(() => rows<Record<string, unknown>>(
-      `SELECT p.match_id, p.profile_id, p.seat, p.status, p.commitment, p.final_score, p.result_due, p.result_seen_at_ms,
-              r.winner_profile_id, r.reason, r.winner_controlled_by_bot, r.initial_player_count, r.final_revision, r.finished_at_ms
-         FROM domino_match_players p JOIN domino_match_results r ON r.match_id = p.match_id
-        WHERE p.profile_id = ? AND p.result_due = 1 AND p.result_seen_at_ms IS NULL ORDER BY r.finished_at_ms, p.match_id`,
-      profileId,
-    ).map((item) => ({ matchId: String(item.match_id), result: resultOf(item), participant: participantOf(item) }))),
+    findUnseenResults: (profileId) => read(() => rows<Record<string, unknown>>(UNSEEN_RESULTS_SQL, profileId)
+      .map((item) => ({ matchId: String(item.match_id), result: resultOf(item), participant: participantOf(item), prizeAmount: item.payout_amount === null || item.payout_amount === undefined ? null : Number(item.payout_amount) }))),
+    findPrizeAmount: (matchId, profileId) => read(() => {
+      if (!ledgerPresent) return null
+      const item = row<{ amount: number }>("SELECT amount FROM domino_match_economy_ledger WHERE match_id = ? AND profile_id = ? AND entry_type = 'domino_winner_payout'", matchId, profileId)
+      return item === undefined ? null : Number(item.amount)
+    }),
     markResultSeen,
     findUnseenCancellations: (profileId) => read(() => rows<{ match_id: string; cancelled_at_ms: number; refund_amount: number | null }>(UNSEEN_CANCELLATIONS_SQL, profileId).map((item): DominoUnseenCancellation => ({
       matchId: String(item.match_id),

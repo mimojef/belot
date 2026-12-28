@@ -35,6 +35,7 @@ const audioPort: DominoMatchAudioPort = {
   dealTick: () => { audio.push('deal-tick') },
   roundEnded: () => { audio.push('round-end') },
   matchEnded: (won) => { audio.push(`match-end:${won ? 'win' : 'loss'}`) },
+  pass: (gender) => { audio.push(`pass:${gender ?? 'unknown'}`) },
   isEnabled: () => soundEnabled,
   setEnabled: (enabled) => { soundEnabled = enabled; audio.push(`enabled:${enabled}`) },
   stop: () => { audio.push('stop') },

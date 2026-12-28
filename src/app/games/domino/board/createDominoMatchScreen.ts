@@ -6,7 +6,7 @@
 // локално състояние преди отговора на сървъра (никакъв оптимистичен ход). Неясен изход (`pending`) не се повтаря автоматично — чака се окончателният резултат/новото състояние.
 
 import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoWireCommand } from '../../../network/createGameServerClient'
-import type { CampaignMatchCreditSnapshot } from '../../../network/createGameServerClient'
+import type { CampaignMatchCreditSnapshot, PlayerGender } from '../../../network/createGameServerClient'
 import { readDominoBoardView, type DominoBoardMove, type DominoBoardView } from './dominoBoardTypes'
 import {
   buildDominoDrawCommand,
@@ -30,12 +30,13 @@ import { DOMINO_BOARD_BACKGROUNDS, ensureDominoBoardStyles } from './dominoBoard
 import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
 import { DOMINO_DRAW_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_PLACE_OWN_MS, canAnimateMoves, planFlight, rectOfElement, startFlight, type FlightRect } from './dominoMoveAnimations'
 import { DOMINO_ROUND_END_BANNER_MS, DOMINO_ROUND_END_SOUND_TAIL_MS, roundEndBannerDelayMs } from './dominoRoundEndTimeline'
+import { DOMINO_PASS_BUBBLE_MS, passEventsOf, planPassPresentations, type DominoPassEvent } from './dominoPassPresentation'
 import { DEAL_MIN_REMAINING_MS, DEAL_SOUND_LATE_MS, dealLandedCount, planDealTimeline, startDealFlights, type DealFlightsHandle, type DealSeatNodes, type DealTimeline } from './dominoDealAnimation'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
 export type DominoMatchCloseReason = 'closed' | 'left' | 'finished'
 /** Непоказан резултат на приключил мач (след прекъсване) — кратък прозорец с победителя, докато няма отворено поле. */
-type StandaloneResult = { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining' }
+type StandaloneResult = { matchId: string; winnerId: string; finalScore: number | null; reason: 'target' | 'last-remaining'; /** Реално изплатената награда на играча от сървъра (след комисионата); null — няма. */ prizeAmount: number | null }
 
 /**
  * Етап 9А: известие за анулиран мач от СЪРВЪРА (трайно по участник). `refunded`/`amount` са от финансовия ledger на сървъра (реално върнатият вход) — клиентът нищо не пресмята; безплатен мач → `refunded: false`.
@@ -66,6 +67,11 @@ export type DominoMatchAudioPort = {
   dealTick: () => void
   roundEnded: () => void
   matchEnded: (won: boolean) => void
+  /**
+   * Гласът „Пас“ при всеки пас (общият контролер на игровите звуци — същите мъжки/женски записи като в Белот). `gender` е полът на ПРОФИЛА на играча, чийто е пасът (и когато мястото е заместено от бот); непознат → мъжки.
+   * Контролерът пуска речта на опашка — последователните пасове не се застъпват.
+   */
+  pass: (gender: PlayerGender | null) => void
   /** Общата настройка „Звуци по време на игра“ (същата като в Белот и „Свара“). */
   isEnabled: () => boolean
   setEnabled: (enabled: boolean) => void
@@ -78,6 +84,10 @@ export type DominoMatchScreenDeps = {
   getServerNow: () => number
   /** Име и аватар на участник (по профил); null — непознат. Резултатите се кешират. */
   loadProfile: (profileId: string) => Promise<DominoProfileInfo | null>
+  /**
+   * Полът на профила (за мъжкия/женския глас „Пас“). Хвърля/връща null при неуспех → мъжки глас. Липсва → винаги мъжки глас. Сървърът на Домино не праща пол — той е публична част от профила, както за гласовете в Белот и „Свара“.
+   */
+  loadGender?: (profileId: string) => Promise<PlayerGender | null>
   /** Вече известни имена/аватари (напр. от чакалнята) — без заявка. */
   knownProfiles?: () => ReadonlyMap<string, DominoProfileInfo>
   /** Изпраща команда; false — сокетът не е отворен. */
@@ -131,7 +141,9 @@ const SMILE_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" c
 /** Колко време се вижда емотиконът до аватара (като в Белот и „Човече“) и минимален интервал между две изпращания от този екран (сървърът има същото ограничение). */
 const EMOJI_BUBBLE_MS = 4000
 const EMOJI_SEND_COOLDOWN_MS = 800
-const LAUREL_SVG = '<svg class="dmx-laurel" viewBox="0 0 24 40" aria-hidden="true"><path d="M20 38C8 32 3 20 5 4 M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="currentColor"/></svg>'
+/** Общата иконка за жълтици (същата като в лобито и в „Свара“). */
+const COIN_ICON_HTML = '<img class="dmx-coin" src="/assets/lobby/icon-coin.png" alt="" aria-hidden="true">'
+const LAUREL_SVG ='<svg class="dmx-laurel" viewBox="0 0 24 40" aria-hidden="true"><path d="M20 38C8 32 3 20 5 4 M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="currentColor"/></svg>'
 
 /** На десктоп заглавието, аватарите, скоринг таблото и таймерът са с 20 % по-малки от макета. */
 const DESKTOP_HEADER_SCALE = 0.8
@@ -187,6 +199,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   const dismissed = new Set<string>()
   let leaveRequested = false
   let standaloneResult: StandaloneResult | null = null
+  /** Реално изплатената награда на победителя за отворения мач (идва със защитеното финално състояние; null — няма/не е победител). */
+  let finishPrize: { matchId: string; amount: number } | null = null
   /** Още непоказани резултати (след прекъсване): показват се един по един, след потвърждаването на предишния. */
   let queuedResults: StandaloneResult[] = []
   /** Етап 7Г: сървърът не познава вече този мач (анулиран): прозорец „Мачът е анулиран“. */
@@ -272,6 +286,15 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let emojiBusyUntil = 0
   let avatarPx = 100
   const bubbles = new Map<string, { element: HTMLElement; timer: ReturnType<typeof setTimeout>; playerId: string }>()
+  // Пас (28.12.2026): балонче „ПАС“ до аватара (1,5 s) + глас „Пас“. Всеки пас се обозначава най-много веднъж (ключ мач/рунд/ход); последователните пасове се нареждат с интервал, без застъпване.
+  const passBubbles = new Map<string, { element: HTMLElement; timer: ReturnType<typeof setTimeout>; playerId: string }>()
+  const passKeys = new Set<string>()
+  const passTimers = new Set<ReturnType<typeof setTimeout>>()
+  let passFreeAt = 0
+  /** Пол на профилите за гласа „Пас“ (мъжки/женски): зарежда се веднъж на профил (до 3 опита), невидим е — не води до прерисуване. */
+  const genders = new Map<string, PlayerGender | null>()
+  const genderLoading = new Set<string>()
+  const genderAttempts = new Map<string, number>()
 
   // ── Профили (имена и аватари) ──
   function profileOf(playerId: string): DominoProfileInfo {
@@ -290,6 +313,18 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         else profiles.set(id, { displayName: 'Играч', avatarUrl: null })
         if (!closed) schedule()
       }).catch(() => { loading.delete(id); profiles.set(id, { displayName: 'Играч', avatarUrl: null }) })
+    }
+  }
+
+  function ensureGenders(ids: readonly string[]): void {
+    if (deps.loadGender === undefined) return
+    for (const id of ids) {
+      if (genders.has(id) || genderLoading.has(id) || (genderAttempts.get(id) ?? 0) >= 3) continue
+      genderLoading.add(id)
+      genderAttempts.set(id, (genderAttempts.get(id) ?? 0) + 1)
+      let request: Promise<PlayerGender | null>
+      try { request = deps.loadGender(id) } catch { genderLoading.delete(id); continue }
+      void request.then((gender) => { genderLoading.delete(id); genders.set(id, gender === 'female' || gender === 'male' ? gender : null) }).catch(() => { genderLoading.delete(id) })
     }
   }
 
@@ -416,6 +451,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const canAct = turn.canAct && !replaced && pending === null
     const moveTiles = new Set(turn.moves.map((move) => move.tile))
     ensureProfiles(v.players.map((player) => player.playerId))
+    ensureGenders(v.players.map((player) => player.playerId))
     // Избраната плочка е валидна само докато е в ръката и има избор на край.
     if (selectedTile !== null && (!turn.canAct || dominoEndsForTile(turn.moves, selectedTile).length < 2)) selectedTile = null
 
@@ -459,6 +495,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     keepChainClearOfControls(chainArgs)
     // Раздаването (ако тече) се връзва към окончателно подредените възли — след всички мащабирания и местения по-горе.
     applyDealAnimation(handKey)
+    fitRoundEndBanner()
     positionBubbles()
     wire()
     updateTimers()
@@ -674,8 +711,87 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     bubbles.set(playerId, { element, timer, playerId })
     positionBubbles()
   }
+  // ── Пас: балонче „ПАС“ до аватара (1,5 s) + глас „Пас“ ──
+  /** Балончето „ПАС“ на играч (нов пас на същия играч заменя стария). Стои до аватара му, обърнато към масата; позицията се опреснява след всяко рисуване. */
+  function showPassBubble(playerId: string): void {
+    if (root === null || layer === null) return
+    const holder = layer.querySelector<HTMLElement>('[data-dm-bubbles]')
+    if (holder === null) return
+    const previous = passBubbles.get(playerId)
+    if (previous !== undefined) { clearTimeout(previous.timer); previous.element.remove() }
+    const element = document.createElement('div')
+    element.className = 'dmx-pass'
+    element.setAttribute('data-dm-pass-bubble', playerId)
+    element.setAttribute('role', 'status')
+    element.textContent = 'ПАС'
+    holder.appendChild(element)
+    const timer = setTimeout(() => { element.remove(); if (passBubbles.get(playerId)?.element === element) passBubbles.delete(playerId) }, DOMINO_PASS_BUBBLE_MS)
+    passBubbles.set(playerId, { element, timer, playerId })
+    positionPassBubbles()
+  }
+  /** Балончето е до аватара: за долното място — над него, за горното — под него, за страничните — към масата (вдясно от левия, вляво от десния); опашката сочи аватара. Размерът на текста следва размера на аватара. */
+  function positionPassBubbles(): void {
+    if (root === null || passBubbles.size === 0) return
+    const rootRect = root.getBoundingClientRect()
+    const avatars = Array.from(root.querySelectorAll<HTMLElement>('[data-dm-avatar]'))
+    for (const entry of passBubbles.values()) {
+      const avatar = avatars.find((element) => element.dataset.dmAvatar === entry.playerId)
+      if (avatar === undefined) { entry.element.style.display = 'none'; continue }
+      entry.element.style.display = ''
+      const rect = avatar.getBoundingClientRect()
+      const slot = avatar.closest<HTMLElement>('[data-dm-seat]')?.dataset.dmSeat ?? 'bottom'
+      const side = slot === 'left' ? 'right' : slot === 'right' ? 'left' : slot === 'top' ? 'below' : 'above'
+      entry.element.dataset.side = side
+      entry.element.style.fontSize = `${Math.max(12, Math.min(26, Math.round(rect.width * 0.3)))}px`
+      const width = entry.element.offsetWidth
+      const height = entry.element.offsetHeight
+      const gap = Math.max(6, Math.round(height * 0.4))
+      let left: number
+      let top: number
+      if (side === 'right') { left = rect.right + gap; top = rect.top + (rect.height - height) / 2 }
+      else if (side === 'left') { left = rect.left - gap - width; top = rect.top + (rect.height - height) / 2 }
+      else if (side === 'below') { left = rect.left + (rect.width - width) / 2; top = rect.bottom + gap }
+      else { left = rect.left + (rect.width - width) / 2; top = rect.top - gap - height }
+      left = Math.max(4, Math.min(left - rootRect.left, rootRect.width - width - 4))
+      top = Math.max(4, Math.min(top - rootRect.top, rootRect.height - height - 4))
+      Object.assign(entry.element.style, { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` })
+    }
+  }
+  /** Един пас: балончето и гласът в един и същи миг (гласът по пола на профила на играча; под бот — пак на профила, чието е мястото). Повторно събитие за същия пас не прави нищо. */
+  function presentPass(pass: DominoPassEvent): void {
+    if (closed || root === null || passKeys.has(pass.key)) return
+    passKeys.add(pass.key)
+    showPassBubble(pass.playerId)
+    playOnce(null, () => deps.audio!.pass(genders.get(pass.playerId) ?? null))
+  }
+  /**
+   * Нарежда обозначенията на пасовете от един ЖИВ преход (нищо не се показва при reconnect/пълно състояние — тук се вика само за пряк следващ `update`). Първият пас — веднага (след кацането на плочката
+   * от същия преход, ако има такава), следващите — един след друг с интервал, така че гласовете да не се застъпват. Играта не чака: сървърното състояние вече е прието и нарисувано.
+   */
+  function presentPasses(passes: readonly DominoPassEvent[], leadMs: number): void {
+    const fresh = passes.filter((pass) => !passKeys.has(pass.key))
+    if (fresh.length === 0) return
+    const now = performance.now()
+    const plan = planPassPresentations(fresh, now, leadMs, passFreeAt)
+    passFreeAt = plan.freeAtMs
+    for (const item of plan.items) {
+      const delay = item.atMs - now
+      if (delay <= 1) { presentPass(item.pass); continue }
+      const timer = setTimeout(() => { passTimers.delete(timer); presentPass(item.pass) }, delay)
+      passTimers.add(timer)
+    }
+  }
+  function clearPasses(): void {
+    for (const timer of passTimers) clearTimeout(timer)
+    passTimers.clear()
+    for (const entry of passBubbles.values()) { clearTimeout(entry.timer); entry.element.remove() }
+    passBubbles.clear()
+    passFreeAt = 0
+  }
+
   /** Балончето стои до аватара на подателя (по мястото му); местата се прерисуват със състоянието — позицията се опреснява след всяко рисуване. */
   function positionBubbles(): void {
+    positionPassBubbles()
     if (root === null || bubbles.size === 0) return
     const rootRect = root.getBoundingClientRect()
     for (const entry of bubbles.values()) {
@@ -700,6 +816,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   function clearBubbles(): void {
     for (const entry of bubbles.values()) { clearTimeout(entry.timer); entry.element.remove() }
     bubbles.clear()
+    clearPasses()
   }
 
   /** Чатът на мача има маса (matchId) само докато участникът е активен в неприключил мач и играе сам (при поет от бот ход контролите са скрити; с „Върни се“ абонаментът се възстановява — сървърът решава същото). */
@@ -906,18 +1023,33 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return `<div class="dmx-modal" data-dm-modal="round"><div class="dmx-card"><h2>${headline}</h2><p>${detail} ${points}</p><table class="dmx-table">${rows}</table>${countdown}</div></div>`
   }
 
+  /**
+   * Наградата на победителя — САМО реално изплатената от сървъра (от финансовия леджър, след комисионата на сайта; клиентът нищо не пресмята). Златист ред „Спечелихте [иконка] X жълтици“ с общата иконка за жълтици;
+   * без сума от сървъра (безплатен мач, неуспешно четене, по-стар сървър) реда го няма — не се показва нищо изфабрикувано.
+   */
+  function prizeLineHtml(amount: number | null): string {
+    if (amount === null) return ''
+    return `<div class="dmx-prize" data-dm-prize="${amount}"><span class="dmx-prize-label">Спечелихте</span> <span class="dmx-prize-amount">${COIN_ICON_HTML}<b>${esc(amountFormatter.format(amount))}</b> <span>${amount === 1 ? 'жълтица' : 'жълтици'}</span></span></div>`
+  }
+  /** Сумата от сървъра е допустима само като положително цяло число; всичко друго → няма награда. */
+  function validPrize(value: unknown): number | null {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null
+  }
+
   function finishHtml(v: DominoBoardView): string {
     const result = v.result!
     const won = result.winnerId === deps.localProfileId
     const winnerName = esc(profileOf(result.winnerId).displayName)
     const table = computeDominoScoreboard(v, deps.localProfileId).sort((a, b) => b.score - a.score).map((row) => `<tr class="${row.playerId === result.winnerId ? 'is-win' : ''}"><td>${esc(profileOf(row.playerId).displayName)}</td><td>${row.score}</td></tr>`).join('')
     const reason = result.reason === 'last-remaining' ? 'Останалите играчи напуснаха.' : `Достигнати са ${v.targetScore} точки.`
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${won ? `${reason} Наградата е отразена по сметката ти.` : `Победител: ${winnerName}. ${reason}`}</p>${campaignLineHtml(v.matchId)}<table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
+    const prize = won && finishPrize !== null && finishPrize.matchId === v.matchId ? finishPrize.amount : null
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${won ? 'Вие победихте в играта!' : `Победител: ${winnerName}. ${reason}`}</p>${won ? prizeLineHtml(prize) : ''}${campaignLineHtml(v.matchId)}<table class="dmx-table">${table}</table><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Към лобито</button></div></div></div>`
   }
 
   function standaloneResultHtml(result: StandaloneResult): string {
     const won = result.winnerId === deps.localProfileId
-    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>Мачът е приключил.${won ? '' : ` Победител: ${esc(profileOf(result.winnerId).displayName)}.`}${result.reason === 'last-remaining' ? ' Останалите играчи напуснаха.' : result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}</p>${campaignLineHtml(result.matchId)}<div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
+    const text = won ? 'Вие победихте в играта!' : `Мачът е приключил. Победител: ${esc(profileOf(result.winnerId).displayName)}.${result.reason === 'last-remaining' ? ' Останалите играчи напуснаха.' : result.finalScore !== null ? ` Краен резултат: ${result.finalScore}.` : ''}`
+    return `<div class="dmx-modal" data-dm-modal="finish"><div class="dmx-card"><div class="dmx-trophy">${won ? '🏆' : '🎲'}</div><h2>${won ? 'Победа!' : 'Загуба'}</h2><p>${text}</p>${won ? prizeLineHtml(result.prizeAmount) : ''}${campaignLineHtml(result.matchId)}<div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-finish>Затвори</button></div></div></div>`
   }
 
   // ── Верига ──
@@ -1413,7 +1545,24 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return roundEndReveal !== null && roundEndReveal.matchId === v.matchId && roundEndReveal.stage !== 'results'
   }
   function roundEndStageHtml(): string {
-    return roundEndReveal !== null && roundEndReveal.stage === 'banner' ? `<div class="dmx-round-banner" data-dm-round-banner role="status">${esc(roundEndReveal.text)}</div>` : ''
+    return roundEndReveal !== null && roundEndReveal.stage === 'banner' ? `<div class="dmx-round-banner" data-dm-round-banner role="status"><span class="dmx-round-banner-text" data-dm-round-banner-text>${esc(roundEndReveal.text)}</span></div>` : ''
+  }
+  /**
+   * Адаптивен шрифт на надписа: текстът винаги е на ЕДИН ред вътре в рамката, с нормалните ѝ вътрешни отстояния; рамката не се уголемява (максимумът ѝ е 92 % от екрана). Започва се от размера на макета
+   * и само при нужда шрифтът се смалява пропорционално до мястото вътре в рамката (измерва се реалната ширина на текста — зависи от шрифта на устройството). Вика се след всяко рисуване.
+   */
+  function fitRoundEndBanner(): void {
+    const banner = root?.querySelector<HTMLElement>('[data-dm-round-banner]') ?? null
+    const text = banner?.querySelector<HTMLElement>('[data-dm-round-banner-text]') ?? null
+    if (banner === null || text === null) return
+    banner.style.removeProperty('font-size')
+    const style = getComputedStyle(banner)
+    // Дробната ширина на рамката (clientWidth е закръглена) минус рамките и вътрешните отстояния; под половин пиксел разлика не се смалява (невидимо).
+    const available = banner.getBoundingClientRect().width - (parseFloat(style.borderLeftWidth) || 0) - (parseFloat(style.borderRightWidth) || 0) - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0)
+    const needed = text.getBoundingClientRect().width
+    const size = parseFloat(style.fontSize)
+    if (!(available > 0) || !(needed > available + 0.5) || !(size > 0)) return
+    banner.style.fontSize = `${Math.max(8, Math.floor((size * available) / needed * 100) / 100 - 0.01)}px`
   }
   function cancelRoundEndReveal(): void {
     if (roundEndReveal?.timer != null) clearTimeout(roundEndReveal.timer)
@@ -1636,6 +1785,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     voiceSlotObserver = null
     document.documentElement.classList.remove('dmx-open')
     standaloneResult = null
+    finishPrize = null
     standaloneCancellation = null
     annulled = false
     annulledNotice = null
@@ -1686,6 +1836,10 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       previousView = view
       view = next
       standaloneResult = null
+      // Реално изплатената награда на победителя (само във финалното състояние; от финансовия леджър на сървъра, след комисионата). Състояние без сума не изтрива вече получената за същия мач.
+      const prize = next.phase === 'finished' ? validPrize(message.prizeAmount) : null
+      if (prize !== null) finishPrize = { matchId: next.matchId, amount: prize }
+      else if (finishPrize !== null && finishPrize.matchId !== next.matchId) finishPrize = null
       if (justOpened) deps.onBoardOpened?.(next.matchId)
       // Заключването на команда пада, когато ходът/фазата е сменена (новият ход е на сървъра); при напускане/връщане — със следващото състояние.
       if (pending !== null && (pending.kind === 'leave' || pending.kind === 'resume' || pending.turnKey !== turnKeyOf(next))) pending = null
@@ -1700,7 +1854,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         return
       }
       if (previousView !== null && previousView.matchId !== next.matchId) { previousView = null; selectedTile = null; rowTiles = null; placementKey = null }
-      if (previousView !== null && previousView.roundNo !== next.roundNo) { selectedTile = null; rowTiles = null; placementKey = null }
+      if (previousView !== null && previousView.roundNo !== next.roundNo) { selectedTile = null; rowTiles = null; placementKey = null; clearPasses() }
       // Текущите известия върху полето („Име пасува“, „напусна мача“, „Времето изтече“) са премахнати: пасът се вижда по осветяването, а изтичането/поемането от бот — от диалога „Ботът поде играта“.
       if (next.phase === 'finished') deps.onWalletRefresh?.()
       if (next.phase === 'finished' && next.result !== null) requestCampaignCredit(next.matchId)
@@ -1711,6 +1865,10 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const reveal = roundEndRevealOf(message, next, previousView)
       if (reveal !== null) { cancelRoundEndReveal(); roundEndReveal = { key: reveal.key, matchId: next.matchId, kind: reveal.kind, startedAt: performance.now(), stage: 'hold', text: reveal.text, timer: null } }
       playTransitionSounds(next, message.events, message.cause === 'update', reveal !== null)
+      // Пасовете на този преход — само за ЖИВ пряк следващ `update` на същия мач (reconnect, поискано/пълно или повторено състояние не обозначава нищо). Мери се преди рисуването (`previousView` е още старият изглед).
+      const passes = previousView !== null && previousView.matchId === next.matchId && message.cause === 'update' && message.resync !== true && message.prevRevision === revisionBefore
+        ? passEventsOf(message.events, next.matchId, next.roundNo)
+        : []
       const placedEvents = placedEventsOf(message, next, previousView)
       // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
       const flights = captureMoveFlights(message, next, previousView, revisionBefore)
@@ -1726,6 +1884,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       })
       awaitingLanding = landing.size
       playPlacementSounds(placedEvents, landing)
+      // Пасът следва поставената плочка от същия преход (кацането ѝ), ако има такава; иначе — веднага. Не променя и не бави нищо от играта.
+      if (passes.length > 0) presentPasses(passes, landing.size > 0 ? Math.max(DOMINO_PLACE_OWN_MS, DOMINO_PLACE_OPPONENT_MS) : 0)
       // Без полет: със звук (плочка без анимация) — след края на звука; без плочка (блокиране с пас) — веднага.
       if (reveal !== null && landing.size === 0) scheduleRoundEndBanner(reveal.key, placedEvents.length > 0 ? DOMINO_ROUND_END_SOUND_TAIL_MS : 0)
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
@@ -1816,7 +1976,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         if (root !== null && matchId === probed && view !== null && view.phase !== 'finished') {
           if (found === undefined) { concludeAnnulled(); return }
           // Мачът е приключил, докато връзката беше прекъсната: полето се сменя с кратък резултат; потвърждаването минава през обичайния път.
-          queuedResults.unshift({ matchId: found.matchId, winnerId: found.winnerProfileId, finalScore: found.finalScore, reason: found.reason })
+          queuedResults.unshift({ matchId: found.matchId, winnerId: found.winnerProfileId, finalScore: found.finalScore, reason: found.reason, prizeAmount: validPrize(found.prizeAmount) })
           dismissed.delete(probed)
           destroy()
           showNextQueuedResult()
@@ -1829,7 +1989,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       for (const result of message.results) {
         if (!result.resultDue || shownIds.has(result.matchId) || acknowledged.has(result.matchId) || dismissed.has(result.matchId)) continue
         shownIds.add(result.matchId)
-        queuedResults.push({ matchId: result.matchId, winnerId: result.winnerProfileId, finalScore: result.finalScore, reason: result.reason })
+        queuedResults.push({ matchId: result.matchId, winnerId: result.winnerProfileId, finalScore: result.finalScore, reason: result.reason, prizeAmount: validPrize(result.prizeAmount) })
       }
       showNextQueuedResult()
     },

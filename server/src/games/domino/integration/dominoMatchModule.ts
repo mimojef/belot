@@ -422,6 +422,11 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
       if (store === null) return { status: 'unavailable', reason: 'io-error', retryable: true }
       try { return store.findUnseenResults(profileId) } catch (cause) { report(cause); return { status: 'unavailable', reason: 'io-error', retryable: true } }
     },
+    /** Реално изплатената награда на профила за мача (от финансовия леджър) или null; само четене, никога не хвърля. */
+    findPrizeAmount: (matchId: string, profileId: string): ReturnType<DominoMatchStore['findPrizeAmount']> => {
+      if (store === null) return { status: 'unavailable', reason: 'io-error', retryable: true }
+      try { return store.findPrizeAmount(matchId, profileId) } catch (cause) { report(cause); return { status: 'unavailable', reason: 'io-error', retryable: true } }
+    },
     markResultSeen: (matchId: string, profileId: string, seenAt: number): ReturnType<DominoMatchStore['markResultSeen']> => {
       const unavailable = { status: 'failed' as const, reason: 'io-error' as const, outcome: 'not-written' as const, retryable: true }
       if (store === null) return unavailable

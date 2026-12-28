@@ -7,6 +7,7 @@ const profiles = new Map<string, { displayName: string; avatarUrl: string | null
 const commands: Array<{ matchId: string; command: Record<string, unknown>; requestId: string }> = []
 const requests: string[] = []
 const audio: Array<{ name: string; at: number }> = []
+const genders = new Map<string, 'male' | 'female'>()
 let clockOffset = 0
 
 const params = new URLSearchParams(window.location.search)
@@ -19,6 +20,8 @@ const audioPort: DominoMatchAudioPort = {
   dealTick: () => { audio.push({ name: 'deal-tick', at: performance.now() }) },
   roundEnded: () => { audio.push({ name: 'round-end', at: performance.now() }) },
   matchEnded: () => { audio.push({ name: 'match-end', at: performance.now() }) },
+  // Пас (28.12.2026): записва се гласът с пола на профила (`pass:male|female|unknown`) и мигът му.
+  pass: (gender) => { audio.push({ name: `pass:${gender ?? 'unknown'}`, at: performance.now() }) },
   isEnabled: () => true,
   setEnabled: () => { /* без значение */ },
   stop: () => { audio.push({ name: 'stop', at: performance.now() }) },
@@ -28,6 +31,8 @@ const screen = createDominoMatchScreen({
   localProfileId,
   getServerNow: () => Date.now() + clockOffset,
   loadProfile: async (id) => profiles.get(id) ?? null,
+  // Пол на профилите за гласа „Пас“ (`window.__dm.setGenders`); липсващ → null (мъжки глас).
+  loadGender: async (id) => genders.get(id) ?? null,
   knownProfiles: () => profiles,
   sendCommand: (matchId, command, requestId) => { commands.push({ matchId, command: command as unknown as Record<string, unknown>, requestId }); return true },
   requestState: (matchId) => { requests.push(matchId) },
@@ -42,6 +47,7 @@ const screen = createDominoMatchScreen({
   requests,
   audio,
   setProfiles(entries: Array<[string, { displayName: string; avatarUrl: string | null }]>) { profiles.clear(); for (const [id, info] of entries) profiles.set(id, info) },
+  setGenders(entries: Array<[string, 'male' | 'female']>) { genders.clear(); for (const [id, gender] of entries) genders.set(id, gender) },
   /** Подравнява сървърния часовник: В ТОЗИ МИГ сървърното време е `serverTime`; оттам нататък върви в реално време. */
   alignClock(serverTime: number) { clockOffset = serverTime - Date.now() },
   serverNow: () => Date.now() + clockOffset,

@@ -2787,13 +2787,13 @@ export type DominoMatchViewSnapshot = {
 export type DominoMatchStateCause = 'request' | 'update' | 'recovered'
 export type DominoCommandResultMessage = { type: 'domino_command_result'; matchId: string; requestId?: string; status: 'accepted' | 'pending' | 'rejected'; revision?: number; reason?: string; resolved?: true }
 /** Етап 7В: `voiceTableId`/`voiceSpeak` — гласът на мача (същата гласова маса като в чакалнята), САМО към активен участник на мач с глас; липсват при напуснал/отпаднал/без глас. */
-export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>>; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null }
+export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>>; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null; /** Реално изплатената награда на победителя (от финансовия леджър на сървъра, след комисионата) — само към победителя във финалното състояние на платен мач; иначе липсва. */ prizeAmount?: number }
 /** Етап 7В: емотикон на играч към масата (`playerId` е от сесията на подателя; идва и към самия подател). */
 export type DominoEmojiReactionMessage = { type: 'domino_emoji_reaction'; matchId: string; playerId: string; emojiId: string }
 /** Задължителното известие за активен мач (по профил): `botControlled` — мястото е под бот и е нужна команда `resume`. */
 export type DominoActiveMatchMessage = { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
 export type DominoMatchNoneMessage = { type: 'domino_match_none'; requestId?: string }
-export type DominoWireResult = { matchId: string; winnerProfileId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean; finishedAt: number; finalScore: number | null; resultDue: boolean }
+export type DominoWireResult = { matchId: string; winnerProfileId: string; reason: 'target' | 'last-remaining'; winnerControlledByBot: boolean; finishedAt: number; finalScore: number | null; resultDue: boolean; /** Реално изплатената награда на получателя (леджър, след комисионата); null — не е победител/безплатен мач/без изплащане. Липсва при по-стар сървър. */ prizeAmount?: number | null }
 export type DominoResultsMessage = { type: 'domino_results'; requestId?: string; results: DominoWireResult[] }
 export type DominoResultAcknowledgedMessage = { type: 'domino_result_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
 /** Етап 9А: известие за анулиран мач. `refunded`/`amount` са от финансовия ledger на сървъра (реално върнатият вход); безплатен мач → `refunded: false, amount: 0`. */

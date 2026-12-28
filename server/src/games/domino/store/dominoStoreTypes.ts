@@ -240,6 +240,11 @@ export type DominoUnseenResult = {
   matchId: string
   result: DominoStoredResult
   participant: DominoStoredParticipant
+  /**
+   * Реално изплатената награда на профила за този мач — сумата от ФИНАНСОВИЯ леджър (`domino_winner_payout` на профила в мача, след комисионата на сайта), записана в същата транзакция с резултата.
+   * Само победителят има такъв ред; загубил, безплатен мач (без финансови редове) и стара база без финансови таблици → `null`. Само четене — не променя финансите.
+   */
+  prizeAmount: number | null
 }
 
 /**

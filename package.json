@@ -171,7 +171,9 @@
     "check:tournament-partner-invite-notifications": "npx tsx server/scripts/checkTournamentPartnerInviteNotifications.ts",
     "check:admin-tournament-frontend": "node server/node_modules/tsx/dist/cli.mjs server/scripts/checkAdminTournamentsFrontend.ts --project-root=.",
     "check:profile-popup-gift-coins-privilege": "npx tsx scripts/checkProfilePopupGiftCoinsPrivilege.ts",
-    "deploy:frontend": "VERIFY_BASE_URL=https://www.pika.bg bash scripts/deployFrontendAtomic.sh"
+    "deploy:frontend": "VERIFY_BASE_URL=https://www.pika.bg bash scripts/deployFrontendAtomic.sh",
+    "check:domino-pass-bubble": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoPassBubble.ts",
+    "check:domino-winner-window": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoWinnerWindow.ts"
   },
   "devDependencies": {
     "playwright": "^1.61.1",

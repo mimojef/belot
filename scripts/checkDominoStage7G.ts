@@ -352,7 +352,7 @@ async function main(): Promise<void> {
     await send(page, 'applyResults', { type: 'domino_results', results: [{ ...dueResult('rL', 'ann', 0), reason: 'last-remaining' as const }] })
     await page.waitForSelector('[data-dm-modal="finish"]')
     body = await text(page, '[data-dm-modal="finish"]')
-    assert(body.includes('Победа!') && body.includes('Останалите играчи напуснаха') && !body.includes('Краен резултат'), body)
+    assert(body.includes('Победа!') && body.includes('Вие победихте в играта!') && !body.includes('Краен резултат') && !body.includes('Мачът е приключил') && !body.includes('Спечелихте'), body)
     await page.click('[data-dm-finish]')
     await context.close()
   })

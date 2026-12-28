@@ -531,7 +531,8 @@
     "check:admin-settings-form-draft": "tsx scripts/checkAdminSettingsFormDraft.ts",
     "check:campaign-bot-unified": "tsx scripts/checkCampaignBotParticipationUnified.ts",
     "check:domino-ui-stage7a": "tsx scripts/checkDominoUiStage7A.ts",
-    "visual:domino-lobby": "tsx scripts/dominoLobbyVisualTest.ts"
+    "visual:domino-lobby": "tsx scripts/dominoLobbyVisualTest.ts",
+    "check:domino-winner-prize": "tsx scripts/checkDominoWinnerPrize.ts"
   },
   "dependencies": {
     "dotenv": "^17.4.2",

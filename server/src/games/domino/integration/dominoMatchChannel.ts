@@ -33,6 +33,8 @@ export type DominoChannelModulePort = {
   /** Активният мач по профил от трайното хранилище; `unavailable` ≠ „няма“. */
   findActiveMatchOf: (profileId: string) => { status: 'ok'; matchId: string | null } | { status: 'unavailable' }
   findUnseenResults: (profileId: string) => DominoStoreRead<readonly DominoUnseenResult[]>
+  /** Реално изплатената награда на профила за мача (от финансовия леджър, след комисионата) или null. Липсва/недостъпно → съобщението е без сума (клиентът не показва награда). */
+  findPrizeAmount?: (matchId: string, profileId: string) => DominoStoreRead<number | null>
   markResultSeen: (matchId: string, profileId: string, seenAt: number) => DominoStoreActionResult<DominoMarkResultSeen>
   /** Етап 9А: непотвърдените известия за анулиран мач (трайни; сумата е от леджъра на финансите) и потвърждението им от играча. */
   findUnseenCancellations: (profileId: string) => DominoStoreRead<readonly DominoUnseenCancellation[]>
@@ -155,6 +157,21 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     }
   }
 
+  /**
+   * Победителят на приключил мач получава реално изплатената награда (от финансовия леджър, след комисионата) — само за него, само във финалното състояние. Липсваща/недостъпна/нулева → без поле
+   * (безплатен мач, загубил или неуспешно четене: клиентът не показва награда). Само четене; нищо във финансите не се променя.
+   */
+  function prizeFieldFor(delivery: DominoRuntimeDelivery, profileId: string): { prizeAmount?: number } {
+    try {
+      if (deps.module.findPrizeAmount === undefined || delivery.view.phase !== 'finished' || delivery.view.result === null || delivery.view.result.winnerId !== profileId) return {}
+      const found = deps.module.findPrizeAmount(delivery.matchId, profileId)
+      return found.status === 'ok' && found.value !== null && Number.isSafeInteger(found.value) && found.value > 0 ? { prizeAmount: found.value } : {}
+    } catch (cause) {
+      report(cause)
+      return {}
+    }
+  }
+
   function stateMessage(delivery: DominoRuntimeDelivery, cause: DominoMatchStateCause, requestId: string | undefined, full: boolean, profileId: string): DominoMatchServerMessage {
     const resync = full || delivery.resync === true
     return {
@@ -168,6 +185,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       view: delivery.view,
       events: resync ? [] : (delivery.events as readonly DominoMatchEventView[]),
       ...voiceFieldsFor(delivery.matchId, profileId, delivery.view.phase),
+      ...prizeFieldFor(delivery, profileId),
     }
   }
 
@@ -249,6 +267,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       finishedAt: item.result.finishedAt,
       finalScore: item.participant.finalScore,
       resultDue: item.participant.resultDue,
+      prizeAmount: item.prizeAmount !== null && item.prizeAmount !== undefined && Number.isSafeInteger(item.prizeAmount) && item.prizeAmount > 0 ? item.prizeAmount : null,
     }))
   }
 

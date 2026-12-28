@@ -162,14 +162,21 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-trophy { font-size:${p(120)}; line-height:1; margin-bottom:${p(8)}; }
 .dmx-campaign { display:flex; align-items:center; justify-content:center; gap:${p(14)}; margin:0 0 ${p(18)}; font-size:${p(40)}; font-weight:800; color:${GOLD}; }
 .dmx-campaign img { width:${p(56)}; height:${p(56)}; object-fit:contain; }
+/* Прозорец „Победа!“: реално изплатената награда (от сървъра, след комисионата) — златист ред с общата иконка за жълтици. */
+.dmx-prize { display:flex; flex-direction:column; align-items:center; gap:${p(6)}; margin:${p(8)} 0 ${p(18)}; padding:${p(14)} ${p(30)}; border-radius:${p(28)}; border:${p(3)} solid rgba(244,201,91,.7); background:rgba(244,201,91,.13); font-weight:800; line-height:1.15; }
+.dmx-prize-label { font-size:max(${p(38)},13px); color:#ffe8a3; }
+.dmx-prize-amount { display:inline-flex; align-items:center; justify-content:center; gap:${p(12)}; font-size:max(${p(54)},18px); color:${GOLD}; text-shadow:0 ${p(2)} ${p(10)} rgba(244,201,91,.4); }
+.dmx-prize-amount b { font-weight:900; font-variant-numeric:tabular-nums; }
+.dmx-coin { width:max(${p(62)},20px); height:max(${p(62)},20px); object-fit:contain; flex:0 0 auto; display:block; }
 .dmx-table { width:100%; border-collapse:collapse; margin:${p(14)} 0 ${p(6)}; font-size:${p(34)}; }
 .dmx-table td { padding:${p(7)} ${p(10)}; border-top:${p(2)} solid rgba(137,170,255,.3); text-align:left; }
 .dmx-table td:last-child { text-align:right; font-weight:800; font-variant-numeric:tabular-nums; }
 .dmx-table tr.is-win td { color:${GOLD}; }
 .dmx-draw-grid { display:flex; flex-wrap:wrap; justify-content:center; gap:${p(18)}; margin:${p(22)} 0 ${p(10)}; }
 .dmx-draw-grid .dtb { width:${p(100)}; height:${p(156)}; }
-/* Край на рунда: „Няма повече ходове“ / „Край на раздаването“ за 1 s — след кацането на последната плочка, преди резултатите. */
-.dmx-round-banner { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); z-index:45; max-width:92%; padding:${p(28)} ${p(72)}; border-radius:${p(36)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,rgba(26,46,150,.97) 0%,rgba(10,20,96,.97) 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); font-size:${p(66)}; font-weight:800; line-height:1.15; text-align:center; white-space:nowrap; pointer-events:none; }
+/* Край на рунда: „Няма повече ходове“ / „Край на раздаването“ за 2 s — след кацането на последната плочка, преди резултатите. Текстът е на един ред; шрифтът се смалява адаптивно (createDominoMatchScreen.fitRoundEndBanner), така че да се побира вътре в рамката, без да я уголемява (максимум 92 % от екрана). */
+.dmx-round-banner { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); z-index:45; width:max-content; max-width:92%; padding:${p(28)} ${p(72)}; border-radius:${p(36)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,rgba(26,46,150,.97) 0%,rgba(10,20,96,.97) 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); font-size:${p(66)}; font-weight:800; line-height:1.15; text-align:center; white-space:nowrap; pointer-events:none; }
+.dmx-round-banner-text { display:inline-block; white-space:nowrap; }
 .dmx-toast { position:absolute; left:50%; bottom:calc(${p(380)} + var(--dm-sab)); transform:translateX(-50%); z-index:50; max-width:86%; padding:${p(16)} ${p(34)}; border-radius:${p(22)}; background:rgba(8,16,82,.96); border:${p(4)} solid #7fa0ff; box-shadow:0 ${p(8)} ${p(20)} rgba(0,0,40,.6); font-size:${p(34)}; font-weight:700; text-align:center; pointer-events:none; }
 .dmx-toast--error { border-color:#ff8f8f; }
 .dmx-menu-sheet { position:absolute; right:calc(${p(24)} + var(--dm-sar)); top:calc(${p(124)} + var(--dm-sat)); z-index:45; min-width:${p(420)}; border-radius:${p(24)}; border:${p(4)} solid #7fa0ff; background:rgba(10,20,96,.98); box-shadow:0 ${p(12)} ${p(30)} rgba(0,0,40,.7); padding:${p(12)}; }
@@ -210,6 +217,14 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-bubble { position:absolute; z-index:3; border-radius:50%; background:rgba(255,255,255,.96); box-shadow:0 4px 16px rgba(0,0,0,.28); display:flex; align-items:center; justify-content:center; pointer-events:none; animation:dmx-emoji-fade 4000ms linear both; }
 .dmx-bubble img { width:94%; height:94%; object-fit:contain; }
 @keyframes dmx-emoji-fade { 0% { opacity:0; transform:scale(.7); } 6% { opacity:1; transform:scale(1); } 90% { opacity:1; } 100% { opacity:0; } }
+/* Пас: малко диалогово балонче „ПАС“ до аватара на играча за 1,5 s (размерът на шрифта се задава от скрипта по размера на аватара; опашката сочи аватара). Появата е с \`scale\` (не \`transform\`). */
+.dmx-pass { position:absolute; z-index:4; display:flex; align-items:center; justify-content:center; padding:.28em .72em; border-radius:.75em; background:#fff; color:#1b2a9a; font-weight:900; letter-spacing:.05em; line-height:1; white-space:nowrap; box-shadow:0 4px 14px rgba(0,0,0,.32); pointer-events:none; animation:dmx-pass-pop 1500ms ease-out both; }
+.dmx-pass::after { content:''; position:absolute; width:.6em; height:.6em; background:#fff; transform:rotate(45deg); border-radius:.1em; }
+.dmx-pass[data-side="above"]::after { left:50%; bottom:-.3em; margin-left:-.3em; }
+.dmx-pass[data-side="below"]::after { left:50%; top:-.3em; margin-left:-.3em; }
+.dmx-pass[data-side="right"]::after { left:-.3em; top:50%; margin-top:-.3em; }
+.dmx-pass[data-side="left"]::after { right:-.3em; top:50%; margin-top:-.3em; }
+@keyframes dmx-pass-pop { 0% { opacity:0; scale:.6; } 12% { opacity:1; scale:1.08; } 22% { scale:1; } 86% { opacity:1; } 100% { opacity:0; } }
 
 /* Нисък хоризонтален екран (телефон в пейзаж): по-широка карта, за да не се скролира в нея (напр. 14 плочки за теглене) */
 @media (orientation:landscape) and (max-height:520px) { .dmx-card { width:min(100%,560px); } .dmx-card h2 { font-size:max(${p(56)},20px); } .dmx-card p { font-size:max(${p(36)},14px); } .dmx-trophy { font-size:max(${p(120)},40px); } .dmx-draw-grid .dtb { width:max(${p(100)},34px); height:max(${p(156)},52px); } }

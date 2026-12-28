@@ -118,6 +118,7 @@ import {
   type BelotSpectateEndedMessage,
   type BelotSpectateDeniedMessage,
   type PlayerCampaignProfileSummary,
+  type PlayerGender,
 } from './app/network/createGameServerClient'
 import {
   buildOfflineReloadUrl,
@@ -9363,6 +9364,8 @@ function isDominoRecoveryContext(): boolean {
 // ── Домино: игрово поле (Етап 7Б) ──
 /** Известните имена/аватари на участниците (от чакалнята и от профилите) — за таблото и местата. */
 const dominoKnownProfiles = new Map<string, { displayName: string; avatarUrl: string | null }>()
+/** Полът на профилите (за гласа „Пас“ — мъжки/женски): публична част от профила; сървърът на Домино не го праща. Зарежда се веднъж на профил. */
+const dominoProfileGenders = new Map<string, PlayerGender | null>()
 let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let dominoMatchScreenLoading: Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> | null = null
 let dominoMatchScreenQueue: Promise<void> = Promise.resolve()
@@ -9395,6 +9398,8 @@ const dominoAudio: DominoMatchAudioPort = {
   dealTick: () => gameAudio.playCardMove(),
   roundEnded: () => { if (document.visibilityState === 'visible') playGameSound('/audio/game-sounds/scoring.mp3', { volume: 0.3 }) },
   matchEnded: () => gameAudio.playMatchEnded(),
+  // Пас (28.12.2026): същите мъжки/женски гласове „Пас“ като в Белот, през общия контролер (реч на опашка — последователните пасове не се застъпват; настройката „Звуци по време на игра“ важи).
+  pass: (gender) => gameAudio.playBidBubble('Пас', gender),
   isEnabled: () => isGameSoundsEnabled(),
   setEnabled: (enabled) => setGameSoundsEnabled(enabled),
   stop: () => { /* звуците на раздаването са по кадри на екрана — нищо планирано за спиране */ },
@@ -9417,9 +9422,19 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
         if (result.ok) {
           // Етап 7В: името/аватарът стават известни и за гласовия панел.
           dominoKnownProfiles.set(profileId, { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null })
+          dominoProfileGenders.set(profileId, result.profile.gender ?? null)
           if (dominoVoice?.phase === 'match') scheduleVoiceUiRefresh()
         }
         return result.ok ? { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null } : null
+      },
+      // Пас (28.12.2026): полът на профила избира мъжкия/женския глас; неуспешна заявка → хвърля (екранът опитва пак до 3 пъти), непознат пол → null → мъжки глас.
+      loadGender: async (profileId) => {
+        if (dominoProfileGenders.has(profileId)) return dominoProfileGenders.get(profileId) ?? null
+        const result = await loadProfileById(profileId)
+        if (!result.ok) throw new Error('profile-unavailable')
+        const gender = result.profile.gender ?? null
+        dominoProfileGenders.set(profileId, gender)
+        return gender
       },
       sendCommand: (matchId, command, requestId) => {
         if (!client.isConnected()) return false
