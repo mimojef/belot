@@ -23,7 +23,7 @@ import {
   type DominoSeat,
   type DominoTimerView,
 } from './dominoBoardModel'
-import { chooseDominoLayout, dominoTileValues, type DominoChainLayout, type DominoFit } from './dominoChainLayout'
+import { chooseDominoLayout, chooseDominoPlacement, dominoTileValues, type DominoChainLayout, type DominoFit, type DominoPlacement, type DominoPxRect } from './dominoChainLayout'
 import { ANIMATED_EMOJI_COUNT, getAnimatedEmojiPreviewUrl, getAnimatedEmojiUrl, isValidAnimatedEmojiId } from '../../../animatedEmoji/animatedEmojiAssets'
 import { ensureVoiceSpeakingStyles, renderVoiceSpeakingSlot } from '../../../voice/ui/voiceSpeakingIndicator'
 import { DOMINO_BOARD_BACKGROUNDS, ensureDominoBoardStyles } from './dominoBoardStyles'
@@ -172,6 +172,10 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let ticker: ReturnType<typeof setInterval> | null = null
   let resizeObserver: ResizeObserver | null = null
   let rowTiles: number | null = null
+  /** Портрет: ключът на последното разположение на веригата по свободното място (хистерезис — без скокове при всяка нова плочка). */
+  let placementKey: string | null = null
+  /** Последното разположение: докато веригата, масата и препятствията са същите (следващо състояние без нова плочка, избор на плочка, таймери), то не се изчислява наново. */
+  let placementMemo: { sig: string; usedKey: string | null; value: DominoPlacement | null } | null = null
   let layoutKey = ''
   let closed = false
   let requestCounter = 0
@@ -445,12 +449,13 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     // Мащабът на плочките в ръката е в px; веригата се подрежда след като мястото е измерено.
     const chainArea = root.querySelector<HTMLElement>('[data-dm-chain]')
     if (chainArea !== null && chainArea.style.getPropertyValue('--dm-chain-extra') !== '') chainArea.style.removeProperty('--dm-chain-extra')
+    // Веригата се подрежда ПОСЛЕ окончателните места и бутони (в портрет те са препятствия за нея).
     const chainArgs = chainArgsOf(v)
-    renderChain(...chainArgs)
     syncControls(m)
-    keepChainClearOfControls(chainArgs)
     fitSideSeats(m.k)
     fitTopSeat(m.k)
+    renderChain(...chainArgs)
+    keepChainClearOfControls(chainArgs)
     // Раздаването (ако тече) се връзва към окончателно подредените възли — след всички мащабирания и местения по-горе.
     applyDealAnimation(handKey)
     positionBubbles()
@@ -933,10 +938,59 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
     const wantsChoice = myTurn && selectedTile !== null && dominoEndsForTile(moves, selectedTile).length >= 2
     const maxUnit = (m.landscape ? 84 : 68) * m.k * 1.15
-    const choice = chooseDominoLayout(chain, { width, height }, { padding: 8 * m.k + 4, maxUnit, minUnit: 8, endMarkers: myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2), previousRowTiles: rowTiles })
+    const endMarkers = myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2)
+    // Телефон в портрет: цялата маса без реалните препятствия. Десктопът (хоризонтален изглед) остава с досегашната подредба по правоъгълника на мястото.
+    const free = m.landscape ? null : chainFreeSpace(area, m.k)
+    let placement: DominoPlacement | null = null
+    if (free !== null) {
+      const input = { ...free, maxUnit, minUnit: 8, endMarkers }
+      const sig = placementSignature(chain, input)
+      const memo = placementMemo
+      // Резултатът е неподвижна точка: ако е получен при предишен ключ, равен на днешния или на самия резултат, повторното изчисляване дава същото.
+      if (memo !== null && memo.sig === sig && (memo.usedKey === placementKey || memo.value?.key === placementKey)) placement = memo.value
+      else { placement = chooseDominoPlacement(chain, { ...input, previousKey: placementKey }); placementMemo = { sig, usedKey: placementKey, value: placement } }
+    }
+    if (placement !== null) {
+      placementKey = placement.key
+      applyChainParts(area, chainParts(placement.layout, placement.fit, wantsChoice))
+      layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
+      return
+    }
+    placementKey = null
+    const choice = chooseDominoLayout(chain, { width, height }, { padding: 8 * m.k + 4, maxUnit, minUnit: 8, endMarkers, previousRowTiles: rowTiles })
     rowTiles = choice.layout.rowTiles
     applyChainParts(area, chainParts(choice.layout, choice.fit, wantsChoice))
     layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
+  }
+
+  /** Отпечатък на входа на разположението (верига, маса, препятствия, размери) — за да не се изчислява наново при същи вход. */
+  function placementSignature(chain: DominoBoardView['round']['chain'], input: { region: DominoPxRect; obstacles: readonly DominoPxRect[]; gap: number; maxUnit: number; endMarkers: boolean }): string {
+    const q = (value: number): number => Math.round(value * 10)
+    const tiles = chain.tiles.map((entry) => `${entry.tile}${entry.side[0]}${entry.flipped ? 1 : 0}`).join(',')
+    const zones = input.obstacles.map((zone) => `${q(zone.left)},${q(zone.top)},${q(zone.right)},${q(zone.bottom)}`).join(';')
+    return `${tiles}|${q(input.region.left)},${q(input.region.top)},${q(input.region.right)},${q(input.region.bottom)}|${zones}|${q(input.gap)}|${q(input.maxUnit)}|${input.endMarkers ? 1 : 0}`
+  }
+
+  /**
+   * Портрет: свободното място за веригата е цялата маса без реалните препятствия — местата на играчите (след мащабирането им), скоринг таблото и бутоните (когато се виждат) — а не правоъгълникът между
+   * страничните панели. Координатите са спрямо мястото на веригата (плочките са абсолютно позиционирани в него и могат да излизат извън него). `null` — масата още не е измерена.
+   */
+  function chainFreeSpace(area: HTMLElement, k: number): { region: DominoPxRect; obstacles: DominoPxRect[]; gap: number } | null {
+    if (root === null) return null
+    const mid = root.querySelector<HTMLElement>('[data-dm-mid]')
+    if (mid === null) return null
+    const midBox = mid.getBoundingClientRect()
+    if (midBox.width < 100 || midBox.height < 60) return null
+    const areaBox = area.getBoundingClientRect()
+    const local = (box: DOMRect): DominoPxRect => ({ left: box.left - areaBox.left, top: box.top - areaBox.top, right: box.right - areaBox.left, bottom: box.bottom - areaBox.top })
+    const table = local(midBox)
+    const edge = Math.max(8, 12 * k)
+    const region = { left: table.left + edge, top: table.top + edge, right: table.right - edge, bottom: table.bottom - Math.max(8, 24 * k) }
+    const obstacles: DominoPxRect[] = []
+    const add = (element: Element): void => { const box = element.getBoundingClientRect(); if (box.width >= 1 && box.height >= 1) obstacles.push(local(box)) }
+    root.querySelectorAll('.dmx-seat, [data-dm-scoreboard]').forEach(add)
+    if (layer !== null && layer.getAttribute('data-dm-layer-hidden') !== '1') root.querySelectorAll('[data-dm-controls], [data-dm-controls] .dmx-ctl').forEach(add)
+    return { region, obstacles, gap: Math.max(6, 14 * k) }
   }
 
   /** Плочките на веригата от предишното рисуване (по номер): непроменените се преизползват (с мястото и вида им), строи се само новото — не се пресъздава цялата верига при всяко състояние. */
@@ -1630,8 +1684,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
         showNextQueuedResult()
         return
       }
-      if (previousView !== null && previousView.matchId !== next.matchId) { previousView = null; selectedTile = null; rowTiles = null }
-      if (previousView !== null && previousView.roundNo !== next.roundNo) { selectedTile = null; rowTiles = null }
+      if (previousView !== null && previousView.matchId !== next.matchId) { previousView = null; selectedTile = null; rowTiles = null; placementKey = null }
+      if (previousView !== null && previousView.roundNo !== next.roundNo) { selectedTile = null; rowTiles = null; placementKey = null }
       // Текущите известия върху полето („Име пасува“, „напусна мача“, „Времето изтече“) са премахнати: пасът се вижда по осветяването, а изтичането/поемането от бот — от диалога „Ботът поде играта“.
       if (next.phase === 'finished') deps.onWalletRefresh?.()
       if (next.phase === 'finished' && next.result !== null) requestCampaignCredit(next.matchId)

@@ -104,19 +104,22 @@ async function commandsOf(page: Page): Promise<Array<{ command: Record<string, u
   return page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.commands.map((entry) => ({ command: entry.command, requestId: entry.requestId })))
 }
 
-async function geometry(page: Page): Promise<{ area: { left: number; top: number; right: number; bottom: number }; tiles: Array<{ tile: number; left: number; top: number; right: number; bottom: number }>; hand: { top: number }; vw: number; vh: number }> {
+async function geometry(page: Page): Promise<{ area: { left: number; top: number; right: number; bottom: number }; table: { left: number; top: number; right: number; bottom: number }; layout: string; tiles: Array<{ tile: number; left: number; top: number; right: number; bottom: number }>; hand: { top: number }; vw: number; vh: number }> {
   return page.evaluate(() => {
     const area = document.querySelector('[data-dm-chain]')!.getBoundingClientRect()
+    const table = document.querySelector('[data-dm-mid]')!.getBoundingClientRect()
     const tiles = Array.from(document.querySelectorAll<HTMLElement>('[data-dm-chain-tile]')).map((element) => { const r = element.getBoundingClientRect(); return { tile: Number(element.dataset.dmChainTile), left: r.left, top: r.top, right: r.right, bottom: r.bottom } })
     const hand = document.querySelector('[data-dm-hand]')?.getBoundingClientRect()
-    return { area: { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, tiles, hand: { top: hand?.top ?? Number.POSITIVE_INFINITY }, vw: window.innerWidth, vh: window.innerHeight }
+    return { area: { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, table: { left: table.left, top: table.top, right: table.right, bottom: table.bottom }, layout: (document.querySelector('.dmx') as HTMLElement).dataset.dmLayout ?? '', tiles, hand: { top: hand?.top ?? Number.POSITIVE_INFINITY }, vw: window.innerWidth, vh: window.innerHeight }
   })
 }
 
 function assertChainFits(g: Awaited<ReturnType<typeof geometry>>, expected: number, centerTolerance = 14): void {
   assert(g.tiles.length === expected, `chain tiles ${g.tiles.length} ≠ ${expected}`)
   for (const t of g.tiles) {
-    assert(t.left >= g.area.left - 1.5 && t.right <= g.area.right + 1.5 && t.top >= g.area.top - 1.5 && t.bottom <= g.area.bottom + 1.5, `tile ${t.tile} is outside the chain area`)
+    // Портрет (телефон): веригата ползва цялата маса без реалните препятствия (раздел 61) — плочките са в масата, не непременно в правоъгълника на мястото; хоризонтално (десктоп) — както преди, в мястото.
+    const room = g.layout === 'portrait' ? g.table : g.area
+    assert(t.left >= room.left - 1.5 && t.right <= room.right + 1.5 && t.top >= room.top - 1.5 && t.bottom <= room.bottom + 1.5, `tile ${t.tile} is outside the ${g.layout === 'portrait' ? 'table' : 'chain area'}`)
     assert(t.left >= -1 && t.right <= g.vw + 1 && t.top >= -1 && t.bottom <= g.vh + 1, `tile ${t.tile} is outside the screen`)
   }
   for (let i = 0; i < g.tiles.length; i += 1) for (let j = i + 1; j < g.tiles.length; j += 1) {
@@ -129,8 +132,14 @@ function assertChainFits(g: Awaited<ReturnType<typeof geometry>>, expected: numb
     const minL = Math.min(...g.tiles.map((t) => t.left)); const maxR = Math.max(...g.tiles.map((t) => t.right))
     const minT = Math.min(...g.tiles.map((t) => t.top)); const maxB = Math.max(...g.tiles.map((t) => t.bottom))
     const cx = (minL + maxR) / 2; const cy = (minT + maxB) / 2
-    assert(Math.abs(cx - (g.area.left + g.area.right) / 2) <= centerTolerance, `the chain is not centered horizontally (${cx.toFixed(0)})`)
-    assert(Math.abs(cy - (g.area.top + g.area.bottom) / 2) <= centerTolerance, `the chain is not centered vertically (${cy.toFixed(0)})`)
+    if (g.layout === 'portrait') {
+      // Разположена е в свободното място между препятствията (места на играчите, бутони): центърът ѝ е близо до центъра на масата, но може да е изместен надолу/встрани, когато там е свободно.
+      assert(Math.abs(cx - (g.table.left + g.table.right) / 2) <= (g.table.right - g.table.left) * 0.3, `the chain is far from the table center horizontally (${cx.toFixed(0)})`)
+      assert(Math.abs(cy - (g.table.top + g.table.bottom) / 2) <= (g.table.bottom - g.table.top) * 0.35, `the chain is far from the table center vertically (${cy.toFixed(0)})`)
+    } else {
+      assert(Math.abs(cx - (g.area.left + g.area.right) / 2) <= centerTolerance, `the chain is not centered horizontally (${cx.toFixed(0)})`)
+      assert(Math.abs(cy - (g.area.top + g.area.bottom) / 2) <= centerTolerance, `the chain is not centered vertically (${cy.toFixed(0)})`)
+    }
   }
 }
 

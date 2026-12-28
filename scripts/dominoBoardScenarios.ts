@@ -65,4 +65,32 @@ export function buildScenarios(): Scenario[] {
   return out
 }
 
+/**
+ * Сценарии за подредбата на веригата върху малък екран: 2, 3 и 4 играчи, мой ход, ДЪЛГА верига (колкото се достига от реалния двигател — най-голямата от `lengths`), плюс средна верига.
+ * Играчите (3) се получават от мач за четирима, в който един е напуснал.
+ */
+export function buildChainFitScenarios(lengths: readonly number[] = [26, 24, 22, 20, 18]): Scenario[] {
+  const out: Scenario[] = []
+  const add = (name: string, players: number, table: Table): void => {
+    out.push({ name, viewer: 'ann', players, table, message: messageFor(table, 'ann'), now: nowFor(table.state) })
+  }
+  const longest = (count: 2 | 4, leave: boolean): Table => {
+    for (const length of lengths) {
+      try {
+        return find(count, (t) => {
+          if (leave) t.apply({ kind: 'leave', playerId: 'dan', at: t.state.updatedAt + 5 })
+          return t.until((s) => myTurn('ann')(s) && chainLength(s) >= length && (!leave || s.round.playerOrder.length === 3))
+        })
+      } catch { /* по-къса верига */ }
+    }
+    throw new Error('no seed reaches a long chain')
+  }
+  add('two-long', 2, longest(2, false))
+  add('three-long', 3, longest(4, true))
+  add('four-long', 4, longest(4, false))
+  add('two-medium', 2, find(2, (t) => t.until((s) => myTurn('ann')(s) && chainLength(s) >= 12)))
+  add('four-medium', 4, find(4, (t) => t.until((s) => myTurn('ann')(s) && chainLength(s) >= 12)))
+  return out
+}
+
 export { idsFor }

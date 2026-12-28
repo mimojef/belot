@@ -155,9 +155,10 @@ function candidatesFor(arm: Arm, near: number, far: number, double: boolean, lim
 }
 
 /** Подрежда плочките на веригата. Чиста функция; не хвърля за валидна верига. `rowTiles` — желан брой плочки на хоризонтален ред (≥ 3). */
-export function layoutDominoChain(chain: DominoLayoutInput, options: { rowTiles?: number } = {}): DominoChainLayout {
+export function layoutDominoChain(chain: DominoLayoutInput, options: { rowTiles?: number; firstTiles?: number; flip?: boolean } = {}): DominoChainLayout {
   const rowTiles = Math.max(3, Math.min(13, Math.trunc(options.rowTiles ?? 7)))
-  const limits = { first: Math.max(1, Math.floor((rowTiles - 1) / 2)), other: rowTiles }
+  const firstTiles = options.firstTiles === undefined ? Math.floor((rowTiles - 1) / 2) : Math.trunc(options.firstTiles)
+  const limits = { first: Math.max(1, Math.min(rowTiles, firstTiles)), other: rowTiles }
   const placed: DominoLayoutTile[] = []
   let overlapCount = 0
   let right: Arm | null = null
@@ -172,8 +173,8 @@ export function layoutDominoChain(chain: DominoLayoutInput, options: { rowTiles?
       const rect: Rect = double ? { x: -0.5, y: -1, w: 1, h: 2 } : { x: -1, y: -0.5, w: 2, h: 1 }
       placed.push({ index, tile: entry.tile, side: 'root', ...rect, orient: double ? 'v' : 'h', first: lineLeft, second: lineRight, double })
       // Двойният корен е напряко: ръкавите тръгват от по-близките му ръбове; той не блокира завой (завоят е най-рано след първите плочки на ръкава).
-      right = { q: { x: double ? 0 : 0.5, y: 0 }, d: { x: 1, y: 0 }, segTiles: 0, segIndex: 0, lastDouble: false, vert: 1, hDir: { x: 1, y: 0 }, value: lineRight }
-      left = { q: { x: double ? 0 : -0.5, y: 0 }, d: { x: -1, y: 0 }, segTiles: 0, segIndex: 0, lastDouble: false, vert: -1, hDir: { x: -1, y: 0 }, value: lineLeft }
+      right = { q: { x: double ? 0 : 0.5, y: 0 }, d: { x: 1, y: 0 }, segTiles: 0, segIndex: 0, lastDouble: false, vert: options.flip === true ? -1 : 1, hDir: { x: 1, y: 0 }, value: lineRight }
+      left = { q: { x: double ? 0 : -0.5, y: 0 }, d: { x: -1, y: 0 }, segTiles: 0, segIndex: 0, lastDouble: false, vert: options.flip === true ? 1 : -1, hDir: { x: -1, y: 0 }, value: lineLeft }
       continue
     }
     const arm = entry.side === 'right' ? right : left
@@ -270,4 +271,203 @@ export function chooseDominoLayout(chain: DominoLayoutInput, container: { width:
   }
   if (previous !== null && best !== null && previous.fit.unit >= best.fit.unit * 0.88) return previous
   return best!
+}
+
+// ── Разположение по реалното свободно място (телефон в портрет) ──
+//
+// Правоъгълникът „между страничните панели“ хвърля на вятъра място: панелите заемат само част от височината, а под тях и над тях мястото е свободно. Тук веригата се разполага в цялата маса,
+// като се избягват САМО реалните препятствия (места на играчите, скоринг табло, бутони). Подредбата е същата змия с 90° завои и напряко поставени двойни; избира се най-голямата плочка, при която
+// нито една плочка (и никой маркер за избор на край) не пада върху препятствие или извън масата. Редът на плочките не зависи от размера на мястото — старите плочки не се местят, докато изборът
+// на подредба (`key`) остава същият (хистерезис).
+
+export type DominoPxRect = { left: number; top: number; right: number; bottom: number }
+
+export type DominoPlacementOptions = {
+  /** Областта (px), в която трябва да е цялата верига, вкл. маркерите за избор на край; подава се с вече направен вътрешен отстъп. */
+  region: DominoPxRect
+  /** Зони, в които не бива да пада плочка или маркер (места на играчите, скоринг табло, бутони). */
+  obstacles: readonly DominoPxRect[]
+  /** Най-малко разстояние (px) между плочка/маркер и зона. */
+  gap: number
+  /** Най-голяма дебелина на плочка (px на единица). */
+  maxUnit: number
+  /** Най-малка дебелина (px); ако веригата не се побира дори с нея, резултатът е `null`. */
+  minUnit: number
+  /** Запазва място за маркерите на краищата (избор на край). */
+  endMarkers: boolean
+  /** Ключът на предишното разположение — пази се, докато не е с над ~6 % по-лошо от най-доброто. */
+  previousKey: string | null
+}
+
+export type DominoPlacement = DominoLayoutChoice & { key: string }
+
+/** Разширена със `gap` зона: [left, top, right, bottom]. */
+type PlacementZone = readonly [number, number, number, number]
+
+/** Само зоните, които реално могат да пречат: пресичащите областта; вложените в друга зона (напр. бутон в колоната с бутони) се изхвърлят — проверката е пропорционална на броя им. */
+function activePlacementZones(options: DominoPlacementOptions): PlacementZone[] {
+  const { region, gap } = options
+  const inflated = options.obstacles
+    .map((zone): PlacementZone => [zone.left - gap, zone.top - gap, zone.right + gap, zone.bottom + gap])
+    .filter((zone) => zone[2] > region.left + EPS && zone[0] < region.right - EPS && zone[3] > region.top + EPS && zone[1] < region.bottom - EPS)
+  const area = (zone: PlacementZone): number => (zone[2] - zone[0]) * (zone[3] - zone[1])
+  return inflated.filter((zone, index) => !inflated.some((other, otherIndex) => otherIndex !== index
+    && other[0] <= zone[0] + EPS && other[1] <= zone[1] + EPS && other[2] >= zone[2] - EPS && other[3] >= zone[3] - EPS
+    && (area(other) > area(zone) + EPS || otherIndex < index)))
+}
+
+type PlacementShape = {
+  keys: string[]
+  layout: DominoChainLayout
+  /** Плочките и центровете на маркерите (единици, в координатите на подредбата). */
+  tiles: ReadonlyArray<Rect>
+  markers: ReadonlyArray<Vec>
+}
+
+const PLACEMENT_HYSTERESIS = 0.94
+const PLACEMENT_AXIS_CAP = 30
+
+function placementShapes(chain: DominoLayoutInput): PlacementShape[] {
+  const bySignature = new Map<string, PlacementShape>()
+  const shapes: PlacementShape[] = []
+  for (let rowTiles = 3; rowTiles <= 11; rowTiles += 1) {
+    for (let firstTiles = 1; firstTiles <= Math.min(rowTiles, 6); firstTiles += 1) for (const flip of [false, true]) {
+      const layout = layoutDominoChain(chain, { rowTiles, firstTiles, flip })
+      if (layout.overlaps > 0) continue
+      const signature = `${layout.tiles.map((tile) => `${tile.x},${tile.y},${tile.w},${tile.h}`).join(';')}|${layout.ends === null ? '' : `${layout.ends.left.x},${layout.ends.left.y},${layout.ends.right.x},${layout.ends.right.y}`}`
+      const key = `${rowTiles}:${firstTiles}${flip ? ":f" : ""}`
+      const known = bySignature.get(signature)
+      if (known !== undefined) { known.keys.push(key); continue }
+      const markers: Vec[] = []
+      if (layout.ends !== null) for (const end of [layout.ends.left, layout.ends.right]) markers.push({ x: end.x + end.dx, y: end.y + end.dy })
+      const shape: PlacementShape = { keys: [key], layout, tiles: layout.tiles.map((tile) => ({ x: tile.x, y: tile.y, w: tile.w, h: tile.h })), markers }
+      bySignature.set(signature, shape)
+      shapes.push(shape)
+    }
+  }
+  return shapes
+}
+
+/** Позиции по оста X: краищата и до `PLACEMENT_AXIS_CAP` равни стъпки (≥ 3 px); `extra` (идеалната позиция) се добавя точно. */
+function axisPositions(min: number, max: number, extra: number | null): number[] {
+  if (max - min < 1e-6) return [min]
+  const steps = Math.min(PLACEMENT_AXIS_CAP, Math.max(1, Math.ceil((max - min) / 3)))
+  const out: number[] = []
+  for (let i = 0; i <= steps; i += 1) out.push(min + ((max - min) * i) / steps)
+  if (extra !== null && extra > min && extra < max) out.push(extra)
+  return out
+}
+
+/**
+ * Отместване (px) на подредбата, при което цялата верига е вътре в областта и извън препятствията, или `null`. По X се пробват позиции на равни стъпки; по Y е ТОЧНО: за всяка позиция по X плочките
+ * и препятствията, с които се застъпват по ширина, определят забранени интервали на отместването по Y — свободните места са между тях. При `centered` — най-близкото до центъра на областта.
+ */
+function findPlacementOffset(shape: PlacementShape, unit: number, options: DominoPlacementOptions, zones: readonly PlacementZone[], centered: boolean): { offsetX: number; offsetY: number } | null {
+  const { region } = options
+  const markerSize = Math.max(Math.round(unit * 1.1), 40)
+  const half = markerSize / 2
+  // Правоъгълници (px) при отместване 0: плочки, после маркери.
+  const rects: number[] = []
+  for (const tile of shape.tiles) rects.push(tile.x * unit, tile.y * unit, (tile.x + tile.w) * unit, (tile.y + tile.h) * unit)
+  if (options.endMarkers) for (const marker of shape.markers) rects.push(marker.x * unit - half, marker.y * unit - half, marker.x * unit + half, marker.y * unit + half)
+  const count = rects.length / 4
+  let minX = Infinity
+  let minY = Infinity
+  let maxX = -Infinity
+  let maxY = -Infinity
+  for (let i = 0; i < count; i += 1) {
+    minX = Math.min(minX, rects[i * 4]!)
+    minY = Math.min(minY, rects[i * 4 + 1]!)
+    maxX = Math.max(maxX, rects[i * 4 + 2]!)
+    maxY = Math.max(maxY, rects[i * 4 + 3]!)
+  }
+  const xMin = region.left - minX
+  const xMax = region.right - maxX
+  const yMin = region.top - minY
+  const yMax = region.bottom - maxY
+  if (xMin > xMax + 1e-6 || yMin > yMax + 1e-6) return null
+  const idealX = (region.left + region.right) / 2 - (minX + maxX) / 2
+  const idealY = (region.top + region.bottom) / 2 - (minY + maxY) / 2
+  const xs = axisPositions(xMin, Math.max(xMin, xMax), centered ? Math.min(Math.max(idealX, xMin), xMax) : null)
+  let best: { offsetX: number; offsetY: number } | null = null
+  let bestDistance = Infinity
+  const forbidden: Array<[number, number]> = []
+  for (const offsetX of xs) {
+    forbidden.length = 0
+    for (let i = 0; i < count; i += 1) {
+      const left = rects[i * 4]! + offsetX
+      const right = rects[i * 4 + 2]! + offsetX
+      for (const zone of zones) if (left < zone[2] - EPS && right > zone[0] + EPS) forbidden.push([zone[1] - rects[i * 4 + 3]!, zone[3] - rects[i * 4 + 1]!])
+    }
+    forbidden.sort((a, b) => a[0] - b[0])
+    // Свободните отмествания по Y: [yMin, yMax] без отворените интервали (lo, hi).
+    let cursor = yMin
+    let bestY: number | null = null
+    const consider = (lo: number, hi: number): void => {
+      const y = centered ? Math.min(Math.max(idealY, lo), hi) : lo
+      if (bestY === null || Math.abs(y - idealY) < Math.abs(bestY - idealY)) bestY = y
+    }
+    for (const [lo, hi] of forbidden) {
+      if (cursor > yMax + EPS) break
+      if (lo >= cursor - EPS) { consider(cursor, Math.min(lo, yMax)); cursor = Math.max(cursor, hi) }
+      else if (hi > cursor) cursor = hi
+      if (!centered && bestY !== null) break
+    }
+    if (cursor <= yMax + EPS && (centered || bestY === null)) consider(cursor, yMax)
+    if (bestY === null) continue
+    if (!centered) return { offsetX, offsetY: bestY }
+    const distance = (offsetX - idealX) ** 2 + (bestY - idealY) ** 2
+    if (distance < bestDistance) { bestDistance = distance; best = { offsetX, offsetY: bestY } }
+  }
+  return best
+}
+
+/** Горна граница на дебелината по размера на областта (без препятствията и маркерите). */
+function placementUpperBound(shape: PlacementShape, options: DominoPlacementOptions): number {
+  const { region } = options
+  const b = shape.layout.bounds
+  return Math.min((region.right - region.left) / Math.max(1e-6, b.maxX - b.minX), (region.bottom - region.top) / Math.max(1e-6, b.maxY - b.minY))
+}
+
+/** Най-голямата (неограничена отгоре) дебелина на плочка, при която подредбата се побира; не по-малка от `floor`, иначе `null` (не може да надмине `floor`). */
+function largestPlacementUnit(shape: PlacementShape, options: DominoPlacementOptions, zones: readonly PlacementZone[], floor: number, upper: number): number | null {
+  let lo = Math.max(options.minUnit, floor)
+  if (upper < lo - 1e-9) return null
+  if (findPlacementOffset(shape, upper, options, zones, false) !== null) return upper
+  if (findPlacementOffset(shape, lo, options, zones, false) === null) return null
+  let hi = upper
+  for (let i = 0; i < 10; i += 1) {
+    const mid = (lo + hi) / 2
+    if (findPlacementOffset(shape, mid, options, zones, false) !== null) lo = mid
+    else hi = mid
+  }
+  return lo
+}
+
+/**
+ * Избира подредба (брой плочки на първия и на следващите редове), мащаб и място така, че плочките да са най-големи при условие, че нищо не излиза извън областта и не пада върху препятствие.
+ * Връща `null`, ако веригата не се побира дори с `minUnit` (викащият ползва стария правоъгълен начин).
+ */
+export function chooseDominoPlacement(chain: DominoLayoutInput, options: DominoPlacementOptions): DominoPlacement | null {
+  // Първо подредбите с най-голяма горна граница: щом най-добрата вече е над границата на останалите, те се пропускат без проверка (освен предишната — тя се оценява винаги).
+  const zones = activePlacementZones(options)
+  const ranked = placementShapes(chain).map((shape) => ({ shape, upper: placementUpperBound(shape, options) })).sort((a, b) => b.upper - a.upper)
+  let best: { shape: PlacementShape; free: number } | null = null
+  let previous: { shape: PlacementShape; free: number } | null = null
+  for (const { shape, upper } of ranked) {
+    const isPrevious = options.previousKey !== null && shape.keys.includes(options.previousKey)
+    if (!isPrevious && best !== null && upper <= best.free + 1e-9) continue
+    const free = largestPlacementUnit(shape, options, zones, isPrevious ? options.minUnit : Math.max(options.minUnit, best === null ? 0 : best.free), upper)
+    if (free === null) continue
+    if (isPrevious) previous = { shape, free }
+    if (best === null || free > best.free + 1e-9) best = { shape, free }
+  }
+  if (best === null) return null
+  // Предишната подредба се пази, докато реалната дебелина не е осезаемо по-лоша (без скокове на веригата при всяка нова плочка).
+  const effective = (free: number): number => Math.min(options.maxUnit, free)
+  const chosen = previous !== null && effective(previous.free) >= effective(best.free) * PLACEMENT_HYSTERESIS ? previous : best
+  const unit = Math.max(options.minUnit, effective(chosen.free))
+  const offset = findPlacementOffset(chosen.shape, unit, options, zones, true) ?? findPlacementOffset(chosen.shape, unit, options, zones, false)
+  if (offset === null) return null
+  return { layout: chosen.shape.layout, fit: { unit, offsetX: offset.offsetX, offsetY: offset.offsetY }, key: chosen.shape.keys.includes(options.previousKey ?? '') ? options.previousKey! : chosen.shape.keys[0]! }
 }

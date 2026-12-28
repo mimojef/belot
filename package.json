@@ -16,6 +16,7 @@
     "check:domino-deal-animation": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoDealAnimation.ts",
     "check:domino-notices-sound-order": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoNoticesSoundOrder.ts",
     "check:domino-round-end-sequence": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoRoundEndSequence.ts",
+    "check:domino-chain-mobile-fit": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoChainMobileFit.ts",
     "check:svara-tables-subscription-client": "npx tsx scripts/checkSvaraTablesSubscriptionClient.ts",
     "check:svara-tables-subscription-real": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraTablesSubscriptionReal.ts",
     "check:svara-table-layout": "npx tsx scripts/checkSvaraTableLayout.ts",
