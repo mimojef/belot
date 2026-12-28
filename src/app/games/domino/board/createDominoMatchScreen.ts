@@ -326,7 +326,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const cls = `dmx-timer${mine ? '' : ' dmx-timer--other'}${low ? ' dmx-timer--low' : ''}`
       return `<div class="${cls}" data-dm-timer="turn" data-started="${timer.startedAt}" data-deadline="${timer.deadlineAt}" data-owner="${esc(playerId)}" style="--frac:1">${STOPWATCH_SVG}<span data-dm-clock></span></div>`
     }
-    if (timer.kind === 'bot' && timer.playerId === playerId) return `<div class="dmx-timer dmx-timer--other dmx-timer--bot dmx-timer--text" data-dm-timer="bot">Ботът играе</div>`
+    // Ход на бот: без надпис „Ботът играе“ — мястото се отличава със знака „Бот“ и зеленото осветяване на аватара.
     return ''
   }
 
@@ -917,8 +917,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     const m = metrics()
     const chain = v.round.chain
     if (chain.tiles.length === 0) {
-      // Докато тече раздаването (сървърният интервал преди първия ход) се показва „Раздаване…“; първата плочка се иска едва след него.
-      const text = isDominoDealing(v) ? 'Раздаване…' : v.phase === 'round-active' && v.round.status === 'playing' ? (myTurn ? 'Постави първата плочка' : 'Очаква се първата плочка') : ''
+      // Върху полето няма текущи известия (кой пасува, чий е редът, „постави първата плочка“): единственият надпис е „Раздаване…“ докато тече раздаването (веригата още е празна).
+      const text = isDominoDealing(v) ? 'Раздаване…' : ''
       area.innerHTML = text === '' ? '' : `<div class="dmx-note">${esc(text)}</div>`
       chainCache.clear()
       chainMeta.clear()
@@ -1174,12 +1174,11 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (deps.audio === undefined || !live) return
     const before = previousView
     if (before !== null && before.matchId === next.matchId) {
-      let placed = false
+      // Звукът на ПОСТАВЯНЕТО не е тук: той е свързан с кацането на плочката (края на анимацията), не с получаването на събитието — виж playPlacementSounds.
       let drawn = false
       for (const event of events) {
         const type = String((event as { type?: unknown }).type ?? '')
-        if (type === 'tile-placed' && !placed) { placed = true; playOnce(null, () => deps.audio!.tilePlaced()) }
-        else if (type === 'tile-drawn' && !drawn) { drawn = true; playOnce(null, () => deps.audio!.tileDrawn()) }
+        if (type === 'tile-drawn' && !drawn) { drawn = true; playOnce(null, () => deps.audio!.tileDrawn()) }
       }
       // Звукът на раздаването (по един щрак на кръг) не е тук: той е свързан с кацането на плочките и се дава по кадрите на анимацията на раздаването (виж playDealSounds).
       if (next.phase === 'round-pause' && before.phase !== 'round-pause') playOnce(`${next.matchId}:${next.roundNo}:end`, () => deps.audio!.roundEnded())
@@ -1332,9 +1331,36 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return flights
   }
 
-  /** Пуска полетите върху новите възли (веригата / ръката). Липсващ възел или непремерено място → плочката просто е на мястото си. Нищо тук не чака и не променя състоянието. */
-  function startMoveFlights(flights: readonly MoveFlight[]): void {
-    if (root === null) return
+  /**
+   * Поставените плочки на ЖИВ преход (само `update` на същия мач; възстановеното/поискано състояние е безмълвно). Всяка плочка = точно един звук — на ВСЕКИ играч и бот. `tile: null` — събитие без номер на плочка.
+   * Мери се преди рисуването (`before` е изгледът ПРЕДИ това състояние).
+   */
+  function placedEventsOf(message: DominoMatchStateMessage, next: DominoBoardView, before: DominoBoardView | null): Array<{ tile: number | null }> {
+    if (deps.audio === undefined || message.cause !== 'update' || before === null || before.matchId !== next.matchId) return []
+    const placed: Array<{ tile: number | null }> = []
+    for (const event of message.events) {
+      if (String((event as { type?: unknown }).type ?? '') !== 'tile-placed') continue
+      const tile = (event as { tile?: unknown }).tile
+      placed.push({ tile: typeof tile === 'number' && Number.isInteger(tile) ? tile : null })
+    }
+    return placed
+  }
+
+  /**
+   * Звукът на поставянето: плочка с полет звучи в КРАЯ на полета (кацането), а не при получаване на събитието; плочка без полет (няма какво да се анимира — напр. непремерено място) — веднага.
+   * Точно един звук на поставена плочка; общата настройка „Звуци по време на игра“ (и видимостта на таба) се решават от звуковия порт.
+   */
+  function playPlacementSounds(placed: ReadonlyArray<{ tile: number | null }>, landing: ReadonlySet<number>): void {
+    for (const event of placed) if (event.tile === null || !landing.has(event.tile)) playOnce(null, () => deps.audio!.tilePlaced())
+  }
+
+  /**
+   * Пуска полетите върху новите възли (веригата / ръката). Липсващ възел или непремерено място → плочката просто е на мястото си. Нищо тук не чака и не променя състоянието.
+   * Връща плочките, чийто звук е вързан към кацането на полета (`onPlaceLanded` се вика точно веднъж в края на полета).
+   */
+  function startMoveFlights(flights: readonly MoveFlight[], onPlaceLanded: (tile: number) => void): Set<number> {
+    const landing = new Set<number>()
+    if (root === null) return landing
     for (const flight of flights) {
       const node = flight.kind === 'place'
         ? root.querySelector<HTMLElement>(`[data-dm-chain-tile="${flight.tile}"]`)
@@ -1345,8 +1371,15 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const meta = flight.kind === 'place' ? chainMeta.get(flight.tile) : undefined
       const plan = planFlight({ source: flight.source, target, face: own && meta !== undefined ? { first: meta.first, low: dominoTileValues(flight.tile).low } : null, flip: !own })
       if (plan === null) continue
-      try { startFlight(node, plan, flight.kind === 'draw' ? DOMINO_DRAW_MS : own ? DOMINO_PLACE_OWN_MS : DOMINO_PLACE_OPPONENT_MS) } catch { /* анимацията е само украса — никога не прекъсва играта */ }
+      try {
+        const ms = flight.kind === 'draw' ? DOMINO_DRAW_MS : own ? DOMINO_PLACE_OWN_MS : DOMINO_PLACE_OPPONENT_MS
+        if (flight.kind === 'place') {
+          const tile = flight.tile
+          if (startFlight(node, plan, ms, () => onPlaceLanded(tile))) landing.add(tile)
+        } else startFlight(node, plan, ms)
+      } catch { /* анимацията е само украса — никога не прекъсва играта */ }
     }
+    return landing
   }
 
   function wire(): void {
@@ -1549,22 +1582,19 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       }
       if (previousView !== null && previousView.matchId !== next.matchId) { previousView = null; selectedTile = null; rowTiles = null }
       if (previousView !== null && previousView.roundNo !== next.roundNo) { selectedTile = null; rowTiles = null }
-      for (const event of message.events) {
-        const type = String((event as { type?: unknown }).type ?? '')
-        const playerId = String((event as { playerId?: unknown }).playerId ?? '')
-        if (type === 'turn-passed' && playerId !== '') showToast(`${profileOf(playerId).displayName} пасува`)
-        else if (type === 'turn-expired' && playerId === deps.localProfileId) showToast('Времето за хода изтече', 'error')
-        else if (type === 'player-left' && playerId !== '' && playerId !== deps.localProfileId) showToast(`${profileOf(playerId).displayName} напусна мача`)
-      }
+      // Текущите известия върху полето („Име пасува“, „напусна мача“, „Времето изтече“) са премахнати: пасът се вижда по осветяването, а изтичането/поемането от бот — от диалога „Ботът поде играта“.
       if (next.phase === 'finished') deps.onWalletRefresh?.()
       if (next.phase === 'finished' && next.result !== null) requestCampaignCredit(next.matchId)
       // Звуци само за живо `update` (възстановено/поискано състояние е безмълвно). `previousView` е изгледът ПРЕДИ това състояние.
       playTransitionSounds(next, message.events, message.cause === 'update')
+      const placedEvents = placedEventsOf(message, next, previousView)
       // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
       const flights = captureMoveFlights(message, next, previousView, revisionBefore)
       startDealRun(next, message.cause === 'update')
       render()
-      startMoveFlights(flights)
+      // Звукът на поставянето — в кацането на плочката (края на полета); без полет — веднага.
+      const landing = startMoveFlights(flights, () => { if (!closed) playOnce(null, () => deps.audio!.tilePlaced()) })
+      playPlacementSounds(placedEvents, landing)
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
       if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
     },

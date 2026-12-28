@@ -114,10 +114,15 @@ export function rectOfElement(element: Element | null | undefined): FlightRect |
 
 /**
  * Пуска полета върху РЕАЛНИЯ възел (на крайното му място). По време на полета възелът е над всичко (клас `dmx-flying`); накрая (или при прекъсване — напр. нова подредба/затваряне) класът и гърбът
- * се махат, а възелът си остава на мястото. Връща false, ако браузърът не поддържа Web Animations — плочката просто се появява на мястото си.
+ * се махат, а възелът си остава на мястото. Връща false, ако браузърът не поддържа Web Animations — плочката просто се появява на мястото си. `onLanded` се вика точно веднъж в КРАЯ на полета
+ * (кацането) — по него се синхронизира звукът на поставянето.
  */
-export function startFlight(node: HTMLElement, plan: FlightPlan, ms: number): boolean {
+export function startFlight(node: HTMLElement, plan: FlightPlan, ms: number, onLanded?: () => void): boolean {
   if (typeof node.animate !== 'function') return false
+  // Кацането: точно веднъж — когато анимацията свърши (или бъде прекъсната: плочката вече е на мястото си); застраховка по таймер, ако събитие не дойде (напр. възелът е изваден от дървото).
+  let landed = false
+  const land = (): void => { if (landed) return; landed = true; try { onLanded?.() } catch { /* звукът никога не спира играта */ } }
+  if (onLanded !== undefined) setTimeout(land, ms + 250)
   let back: HTMLElement | null = null
   if (plan.flip) {
     const holder = document.createElement('template')
@@ -128,7 +133,7 @@ export function startFlight(node: HTMLElement, plan: FlightPlan, ms: number): bo
   }
   node.classList.add('dmx-flying')
   const animation = node.animate(buildFlightKeyframes(plan), { duration: ms, easing: 'linear', fill: 'backwards' })
-  const cleanup = (): void => { node.classList.remove('dmx-flying'); back?.remove(); back = null }
+  const cleanup = (): void => { node.classList.remove('dmx-flying'); back?.remove(); back = null; land() }
   animation.addEventListener('finish', cleanup)
   animation.addEventListener('cancel', cleanup)
   return true

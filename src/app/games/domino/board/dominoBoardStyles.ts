@@ -98,9 +98,6 @@ html.dmx-open, html.dmx-open body { overflow:hidden; overscroll-behavior:none; }
 .dmx-timer--other { border-color:rgba(137,170,255,.75); box-shadow:none; height:${pd(60)}; padding:0 ${pd(26)}; font-size:${pd(38)}; }
 .dmx-timer--other svg { width:${pd(34)}; height:${pd(34)}; }
 .dmx-timer--other::after { background:#8fb0ff; box-shadow:none; height:${pd(5)}; left:${pd(16)}; width:calc((100% - ${pd(32)})*var(--frac,1)); }
-.dmx-timer--bot { border-color:rgba(255,200,90,.8); box-shadow:none; }
-.dmx-timer--bot::after { display:none; }
-.dmx-timer--text::after { display:none; }
 .dmx-me-row { display:flex; align-items:center; justify-content:flex-start; gap:${p(26)}; margin-bottom:${p(22)}; min-height:${pd(130)}; }
 .dmx-me-id { display:flex; align-items:center; gap:${p(16)}; min-width:0; }
 .dmx-me-text { display:flex; flex-direction:column; align-items:flex-start; gap:${p(6)}; min-width:0; }
