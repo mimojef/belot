@@ -247,6 +247,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     bound: { sig: string; nodes: Element[]; handle: DealFlightsHandle } | null
   }
   let dealRun: DealRun | null = null
+  /**
+   * Край на рунда: резултатите НЕ се показват веднага. Редът е: последната плочка каца (края на полета и на звука) → за 1 s „Няма повече ходове“ (блокиране) или „Край на раздаването“ (изчерпана ръка) → резултатите.
+   * Само при ЖИВ преход (update) от активен рунд към пауза/край на мача; възстановено/поискано състояние (reconnect, презареждане) показва резултатите веднага.
+   */
+  type RoundEndReveal = { key: string; matchId: string; stage: 'hold' | 'banner' | 'results'; text: string; timer: ReturnType<typeof setTimeout> | null }
+  let roundEndReveal: RoundEndReveal | null = null
   let dealRaf = 0
   const dealtKeys = new Set<string>()
   let audioPrimed = false
@@ -842,7 +848,8 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
 
   function overlaysHtml(v: DominoBoardView, turn: ReturnType<typeof computeDominoTurnInfo>, selfStatus: ReturnType<typeof computeDominoSelfStatus>, timer: DominoTimerView): string {
     if (annulled) return annulledHtml()
-    if (v.phase === 'finished' && v.result !== null) return finishHtml(v)
+    // Докато трае последователността в края на рунда (кацане → надпис), резултатите са задържани: виждат се само надписът (1 s) или нищо.
+    if (v.phase === 'finished' && v.result !== null) return holdsRoundEndResults(v) ? roundEndStageHtml() : finishHtml(v)
     if (selfStatus?.replaced === true && v.phase !== 'finished') {
       return `<div class="dmx-modal" data-dm-modal="bot"><div class="dmx-card"><h2>Ботът поде играта</h2><p>Поради изтичане на времето играта беше поета от робот.</p><div class="dmx-actions"><button type="button" class="dmx-btn dmx-btn--gold" data-dm-resume ${selfStatus.canResume && pending === null ? '' : 'disabled'}>${selfStatus.resumePending ? 'Връщането е заявено…' : 'Върни се'}</button><button type="button" class="dmx-btn" data-dm-open-leave>Напусни мача</button></div></div></div>`
     }
@@ -856,7 +863,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const sound = deps.audio === undefined ? '' : `<button type="button" data-dm-sound-toggle aria-pressed="${deps.audio.isEnabled() ? 'true' : 'false'}">Звуци: ${deps.audio.isEnabled() ? 'включени' : 'изключени'}</button>`
       return `<div class="dmx-modal" data-dm-modal="menu-backdrop" style="background:transparent" data-dm-menu-close><div class="dmx-menu-sheet" data-dm-menu-sheet>${sound}<button type="button" data-dm-open-leave>Напусни мача</button><button type="button" data-dm-menu-close>Затвори менюто</button></div></div>`
     }
-    if (v.phase === 'round-pause' && v.lastRound !== null) return roundEndHtml(v, timer)
+    if (v.phase === 'round-pause' && v.lastRound !== null) return holdsRoundEndResults(v) ? roundEndStageHtml() : roundEndHtml(v, timer)
     // Докато чака отговора на сървъра за теглене, прозорецът остава (избраната позиция е вдигната): плочката излита именно от нея към ръката.
     if (turn.drawSlotIds !== null && turn.canAct && (pending === null || pending.kind === 'draw')) {
       const picked = pending !== null ? pickedDraw : null
@@ -1331,6 +1338,48 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     return flights
   }
 
+  // ── Край на рунда: кацане → надпис (1 s) → резултати ──
+  /** Колко да се изчака след кацането на последната плочка, за да свърши и звукът ѝ (звукът на поставянето е ≈ 144 ms; екранът не познава файловете — само времето). */
+  const ROUND_END_SOUND_TAIL_MS = 160
+  /** Колко се показва „Няма повече ходове“ / „Край на раздаването“. */
+  const ROUND_END_BANNER_MS = 1000
+
+  /** Този преход ли е краят на рунда (живо `update` от активен рунд към пауза/край на мача)? Тогава резултатите се показват последователно; иначе — веднага. */
+  function roundEndRevealOf(message: DominoMatchStateMessage, next: DominoBoardView, before: DominoBoardView | null): { key: string; text: string } | null {
+    if (message.cause !== 'update' || before === null || before.matchId !== next.matchId || before.phase !== 'round-active') return null
+    if (next.phase !== 'round-pause' && next.phase !== 'finished') return null
+    const last = next.lastRound
+    // Мачът може да свърши и без край на рунд (напускане): тогава `lastRound` е от предишен рунд — няма какво да се чака.
+    if (last === null || last.roundNo !== before.roundNo) return null
+    return { key: `${next.matchId}:${last.roundNo}`, text: last.endReason === 'blocked' ? 'Няма повече ходове' : 'Край на раздаването' }
+  }
+  function holdsRoundEndResults(v: DominoBoardView): boolean {
+    return roundEndReveal !== null && roundEndReveal.matchId === v.matchId && roundEndReveal.stage !== 'results'
+  }
+  function roundEndStageHtml(): string {
+    return roundEndReveal !== null && roundEndReveal.stage === 'banner' ? `<div class="dmx-round-banner" data-dm-round-banner role="status">${esc(roundEndReveal.text)}</div>` : ''
+  }
+  function cancelRoundEndReveal(): void {
+    if (roundEndReveal?.timer != null) clearTimeout(roundEndReveal.timer)
+    roundEndReveal = null
+  }
+  /** След кацането (и края на звука): показва надписа за 1 s, после резултатите. Повторно извикване или остаряла последователност (друг рунд/мач) не прави нищо. */
+  function scheduleRoundEndBanner(key: string, delayMs: number = ROUND_END_SOUND_TAIL_MS): void {
+    const reveal = roundEndReveal
+    if (reveal === null || reveal.key !== key || reveal.stage !== 'hold' || reveal.timer !== null) return
+    reveal.timer = setTimeout(() => {
+      if (closed || roundEndReveal !== reveal) return
+      reveal.stage = 'banner'
+      reveal.timer = setTimeout(() => {
+        if (closed || roundEndReveal !== reveal) return
+        reveal.stage = 'results'
+        reveal.timer = null
+        render()
+      }, ROUND_END_BANNER_MS)
+      render()
+    }, delayMs)
+  }
+
   /**
    * Поставените плочки на ЖИВ преход (само `update` на същия мач; възстановеното/поискано състояние е безмълвно). Всяка плочка = точно един звук — на ВСЕКИ играч и бот. `tile: null` — събитие без номер на плочка.
    * Мери се преди рисуването (`before` е изгледът ПРЕДИ това състояние).
@@ -1501,6 +1550,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     resizeObserver = null
     removeGuard()
     endDealRun()
+    cancelRoundEndReveal()
     clearBubbles()
     if (chatTargetId !== null) { chatTargetId = null; try { deps.chat?.setTarget(null) } catch { /* без значение */ } }
     chatOpen = false
@@ -1588,13 +1638,26 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       // Звуци само за живо `update` (възстановено/поискано състояние е безмълвно). `previousView` е изгледът ПРЕДИ това състояние.
       playTransitionSounds(next, message.events, message.cause === 'update')
       const placedEvents = placedEventsOf(message, next, previousView)
+      // Край на рунда: резултатите се задържат до кацането на последната плочка и до края на надписа (1 s); нов рунд/друг мач прекъсва остаряла последователност.
+      if (roundEndReveal !== null && (next.phase === 'round-active' || roundEndReveal.matchId !== next.matchId)) cancelRoundEndReveal()
+      const reveal = roundEndRevealOf(message, next, previousView)
+      if (reveal !== null) { cancelRoundEndReveal(); roundEndReveal = { key: reveal.key, matchId: next.matchId, stage: 'hold', text: reveal.text, timer: null } }
       // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
       const flights = captureMoveFlights(message, next, previousView, revisionBefore)
       startDealRun(next, message.cause === 'update')
       render()
-      // Звукът на поставянето — в кацането на плочката (края на полета); без полет — веднага.
-      const landing = startMoveFlights(flights, () => { if (!closed) playOnce(null, () => deps.audio!.tilePlaced()) })
+      // Звукът на поставянето — в кацането на плочката (края на полета); без полет — веднага. При край на рунда надписът следва кацането на последната плочка (и края на звука ѝ).
+      let awaitingLanding = Number.POSITIVE_INFINITY
+      const landing = startMoveFlights(flights, () => {
+        if (closed) return
+        playOnce(null, () => deps.audio!.tilePlaced())
+        awaitingLanding -= 1
+        if (awaitingLanding <= 0 && reveal !== null) scheduleRoundEndBanner(reveal.key)
+      })
+      awaitingLanding = landing.size
       playPlacementSounds(placedEvents, landing)
+      // Без полет: със звук (плочка без анимация) — след края на звука; без плочка (блокиране с пас) — веднага.
+      if (reveal !== null && landing.size === 0) scheduleRoundEndBanner(reveal.key, placedEvents.length > 0 ? ROUND_END_SOUND_TAIL_MS : 0)
       // Нова/възстановена връзка или пълно състояние: историята на чата се зарежда наново (мястото в мача вече е известно на сървъра).
       if (message.cause !== 'update' && chatTargetId !== null) { try { deps.chat?.resync() } catch { /* без значение */ } }
     },

@@ -7,7 +7,7 @@
 // Етап 4В: по избор се подава `persistence` (SQLite store на Етап 4Б) — тогава всеки преход е трайно записан ПРЕДИ да стане активен. Без него runtime е
 // само в паметта. Runtime НЕ е регистриран в основния сървър: няма WebSocket, маси, финанси, възстановяване при старт и администрация.
 
-import { dominoDealMsForPlayers } from '../engine/index.js'
+import { DOMINO_PRODUCT_ROUND_PAUSE_MS, dominoDealMsForPlayers } from '../engine/index.js'
 import { DominoRuntimeError, createDominoRuntimeWithDependencies, type DominoRuntime, type DominoRuntimeOptions } from './dominoRuntimeCore.js'
 import { createDominoMonotonicClock, createNodeDominoScheduler } from './dominoRuntimeTime.js'
 
@@ -24,5 +24,5 @@ export function createDominoRuntime(options: DominoRuntimeOptions): DominoRuntim
   }
   if (typeof options.onNotification !== 'function') throw new DominoRuntimeError('invalid-config', 'options.onNotification: the product runtime requires a listener')
   // Продуктовата политика за интервала на раздаването (последователно раздаване): 1,6 s при двама, 2,2 s при четирима — фиксира се в конфигурацията на всеки мач при старта.
-  return createDominoRuntimeWithDependencies({ clock: createDominoMonotonicClock(), scheduler: createNodeDominoScheduler(), dealMsFor: dominoDealMsForPlayers }, options)
+  return createDominoRuntimeWithDependencies({ clock: createDominoMonotonicClock(), scheduler: createNodeDominoScheduler(), dealMsFor: dominoDealMsForPlayers, roundPauseMs: DOMINO_PRODUCT_ROUND_PAUSE_MS }, options)
 }

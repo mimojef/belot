@@ -1407,14 +1407,14 @@ check('[26] реални таймери на Node.js (продукционния
   // Раздаването приключва по реален таймер (~1 s).
   await waitFor(() => rt.getMatchInfo('r1')!.revision >= 2 && rt.getMatchInfo('r2')!.revision >= 2, 3000, 'deal-end')
   ok(Date.now() - t0 >= 950, 'not before the deal interval')
-  // r1: хората играят бързо до паузата; следващият рунд започва по реален таймер (~5 s).
+  // r1: хората играят бързо до паузата; следващият рунд започва по реален таймер (продуктовата пауза 8 s + раздаване 1,6 s).
   while (st('r1').phase === 'round-active') {
     const result = move('r1')
     eq(result.status, 'accepted')
     await sleep(0)
   }
   eq(st('r1').phase, 'round-pause')
-  await waitFor(() => st('r1').roundNo === 2 && st('r1').timing!.kind === 'turn', 8000, 'start-next-round and deal-end')
+  await waitFor(() => st('r1').roundNo === 2 && st('r1').timing!.kind === 'turn', 13_000, 'start-next-round and deal-end')
   // Реален timeout (5 s): ботът поема и довършва хода.
   const sleeper = st('r1').round.currentPlayerId!
   await waitFor(() => st('r1').control[sleeper] === 'bot', 7000, 'turn-timeout')

@@ -168,6 +168,8 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-table tr.is-win td { color:${GOLD}; }
 .dmx-draw-grid { display:flex; flex-wrap:wrap; justify-content:center; gap:${p(18)}; margin:${p(22)} 0 ${p(10)}; }
 .dmx-draw-grid .dtb { width:${p(100)}; height:${p(156)}; }
+/* Край на рунда: „Няма повече ходове“ / „Край на раздаването“ за 1 s — след кацането на последната плочка, преди резултатите. */
+.dmx-round-banner { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); z-index:45; max-width:92%; padding:${p(28)} ${p(72)}; border-radius:${p(36)}; border:${p(5)} solid ${GOLD}; background:linear-gradient(180deg,rgba(26,46,150,.97) 0%,rgba(10,20,96,.97) 100%); box-shadow:0 ${p(14)} ${p(40)} rgba(0,0,40,.7); font-size:${p(66)}; font-weight:800; line-height:1.15; text-align:center; white-space:nowrap; pointer-events:none; }
 .dmx-toast { position:absolute; left:50%; bottom:calc(${p(380)} + var(--dm-sab)); transform:translateX(-50%); z-index:50; max-width:86%; padding:${p(16)} ${p(34)}; border-radius:${p(22)}; background:rgba(8,16,82,.96); border:${p(4)} solid #7fa0ff; box-shadow:0 ${p(8)} ${p(20)} rgba(0,0,40,.6); font-size:${p(34)}; font-weight:700; text-align:center; pointer-events:none; }
 .dmx-toast--error { border-color:#ff8f8f; }
 .dmx-menu-sheet { position:absolute; right:calc(${p(24)} + var(--dm-sar)); top:calc(${p(124)} + var(--dm-sat)); z-index:45; min-width:${p(420)}; border-radius:${p(24)}; border:${p(4)} solid #7fa0ff; background:rgba(10,20,96,.98); box-shadow:0 ${p(12)} ${p(30)} rgba(0,0,40,.7); padding:${p(12)}; }

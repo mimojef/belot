@@ -59,6 +59,11 @@ export function dominoDealMsForPlayers(playerCount: number): number {
   return playerCount === 4 ? DOMINO_DEAL_MS_4_PLAYERS : DOMINO_DEAL_MS_2_PLAYERS
 }
 export const DOMINO_MAX_DEAL_MS = 30_000
+/**
+ * Продуктовата пауза между рундовете: екранът дочаква кацането на последната плочка, показва „Няма повече ходове“ / „Край на раздаването“ за 1 s и чак тогава резултатите — с 8 s остават ≈ 6 s за прочитането им
+ * (неутралната стойност на двигателя е 5 s). Задава я продуктовият вход на runtime-а; правилата и точкуването не зависят от нея.
+ */
+export const DOMINO_PRODUCT_ROUND_PAUSE_MS = 8000
 /** Най-голямото допустимо `now` (≈ 35 000 години от епохата). Сроковете (`now` + до 60 000 ms) остават далеч под Number.MAX_SAFE_INTEGER. */
 export const DOMINO_MAX_TIME_MS = 2 ** 50
 

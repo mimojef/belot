@@ -160,6 +160,11 @@ export type DominoRuntimeDependencies = {
    * Продуктовият вход `createDominoRuntime` го задава; без него (тестови светове с изкуствен часовник) важи неутралната стойност на двигателя. Не е част от заявката за старт — тя пази само turnSeconds/targetScore.
    */
   dealMsFor?: (playerCount: number) => number
+  /**
+   * Паузата между рундовете (ms; 1…60 000) — политиката на продукта: екранът на мача първо дочаква кацането на последната плочка, показва „Няма повече ходове“ / „Край на раздаването“ за 1 s и едва тогава
+   * резултатите, така че са нужни повече от неутралните 5 s, за да остане време за прочитането им. Фиксира се в конфигурацията на мача при старта. Продуктовият вход createDominoRuntime я задава; без нея — неутралната стойност на двигателя.
+   */
+  roundPauseMs?: number
   /** САМО ЗА ТЕСТОВЕ: инжектирана стратегия на бота (двигателят пада към резервния ход при грешка). Без нея — продуктовата стратегия. */
   botStrategy?: DominoBotStrategy
   /** Часовникът за ИЗМЕРВАНЕ на реалната продължителност на синхронните трайни записи (ms; по подразбиране performance.now). Не е игрово време. */
@@ -693,7 +698,7 @@ const BUSY_STOP: DominoRuntimeStopBegin = Object.freeze({ status: 'busy' as cons
 const PUBLIC_AUDIENCE = 'public'
 const START_KEYS: readonly string[] = ['matchId', 'playerIds', 'turnSeconds', 'targetScore', 'table', 'effects']
 const OPTION_KEYS: readonly string[] = ['limits', 'onNotification', 'persistence', 'admission']
-const DEPENDENCY_KEYS: readonly string[] = ['clock', 'scheduler', 'random', 'seedSource', 'seatRandom', 'botStrategy', 'workClock', 'dealMsFor']
+const DEPENDENCY_KEYS: readonly string[] = ['clock', 'scheduler', 'random', 'seedSource', 'seatRandom', 'botStrategy', 'workClock', 'dealMsFor', 'roundPauseMs']
 const SCHEDULER_FAILURE = 'scheduler-failure'
 
 class RuntimeInconsistency extends Error {
@@ -860,6 +865,7 @@ class DominoMatchRuntime implements DominoRuntime {
   readonly #seedSource: DominoRandomSource
   readonly #seatRandom: DominoRandomSource
   readonly #dealMsFor: ((playerCount: number) => number) | null
+  readonly #roundPauseMs: number | null
   readonly #botStrategy: DominoBotStrategy | undefined
   readonly #limits: DominoRuntimeLimits
   readonly #listener: DominoRuntimeListener | undefined
@@ -934,6 +940,7 @@ class DominoMatchRuntime implements DominoRuntime {
     if (dependencies.botStrategy !== undefined && typeof dependencies.botStrategy !== 'function') throw new DominoRuntimeError('invalid-config', 'dependencies.botStrategy: expected a function')
     if (dependencies.workClock !== undefined && typeof dependencies.workClock !== 'function') throw new DominoRuntimeError('invalid-config', 'dependencies.workClock: expected a function')
     if (dependencies.dealMsFor !== undefined && typeof dependencies.dealMsFor !== 'function') throw new DominoRuntimeError('invalid-config', 'dependencies.dealMsFor: expected a function')
+    if (dependencies.roundPauseMs !== undefined && !(Number.isSafeInteger(dependencies.roundPauseMs) && dependencies.roundPauseMs >= 1 && dependencies.roundPauseMs <= 60_000)) throw new DominoRuntimeError('invalid-config', 'dependencies.roundPauseMs: expected an integer in [1, 60000]')
     if (typeof options !== 'object' || options === null || Object.keys(options).some((key) => !OPTION_KEYS.includes(key))) throw new DominoRuntimeError('invalid-config', 'options: only limits, onNotification, persistence and admission are accepted')
     const persistence = options.persistence
     if (persistence !== undefined) {
@@ -949,6 +956,7 @@ class DominoMatchRuntime implements DominoRuntime {
     this.#seedSource = dependencies.seedSource ?? createCryptoDominoRandomSource()
     this.#seatRandom = dependencies.seatRandom ?? createCryptoDominoRandomSource()
     this.#dealMsFor = dependencies.dealMsFor ?? null
+    this.#roundPauseMs = dependencies.roundPauseMs ?? null
     this.#botStrategy = dependencies.botStrategy
     this.#limits = readLimits(options.limits)
     this.#listener = options.onNotification
@@ -1099,6 +1107,7 @@ class DominoMatchRuntime implements DominoRuntime {
           ...(parsed.turnSeconds === undefined ? {} : { turnSeconds: parsed.turnSeconds as number }),
           ...(parsed.targetScore === undefined ? {} : { targetScore: parsed.targetScore as number }),
           ...(this.#dealMsFor === null ? {} : { dealMs: this.#dealMsFor(seats.length) }),
+          ...(this.#roundPauseMs === null ? {} : { roundPauseMs: this.#roundPauseMs }),
         })
       } catch (error) {
         if (error instanceof DominoEngineError && error.code === 'invalid-input') return rejected('invalid-request')

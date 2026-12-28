@@ -15,6 +15,8 @@ import {
   DOMINO_DEAL_MS_2_PLAYERS,
   DOMINO_DEAL_MS_4_PLAYERS,
   DOMINO_DEFAULT_DEAL_MS,
+  DOMINO_DEFAULT_ROUND_PAUSE_MS,
+  DOMINO_PRODUCT_ROUND_PAUSE_MS,
   DOMINO_MAX_DEAL_MS,
   dominoDealMsForPlayers,
   findDominoMatchViolations,
@@ -130,6 +132,36 @@ check('[5] старите мачове (преди промяната) пазя�
   const timing = table.state.timing as Loose
   eq(timing.endsAt - timing.startedAt, 1000, 'the old interval is kept')
   ok(findDominoMatchViolations(table.state).length === 0, 'still a valid state')
+})
+
+check('[6] пауза между рундовете: продуктовият вход 8 s (резултатите се показват след кацането и „Край на раздаването“, остава време за четене); без политика — неутралните 5 s; фиксирана в мача; важи за всяка пауза', () => {
+  eq([DOMINO_DEFAULT_ROUND_PAUSE_MS, DOMINO_PRODUCT_ROUND_PAUSE_MS], [5000, 8000], 'the constants')
+  const product = createDominoRuntime({ onNotification: () => { /* без значение */ } })
+  eq((product.startMatch({ matchId: 'pp', playerIds: ['ann', 'bob'] }) as Loose).status, 'started')
+  eq(product.getMatchStateCopy('pp')!.config.roundPauseMs, 8000, 'product: the round pause')
+  const plain = setup(21)
+  eq((plain.rt.startMatch({ matchId: 'm1', playerIds: ['ann', 'bob'] }) as Loose).status, 'started')
+  eq(stateOf(plain.rt).config.roundPauseMs, 5000, 'no policy: the neutral pause')
+  // зависимостта се валидира
+  for (const bad of [0, -1, 1.5, 60_001, Number.NaN, '8000']) {
+    let threw = false
+    try { createDominoRuntimeWithDependencies({ clock: new FakeClock(START), scheduler: new FakeScheduler(new FakeClock(START)), roundPauseMs: bad as unknown as number }, {}) } catch { threw = true }
+    ok(threw, `roundPauseMs ${String(bad)} is refused`)
+  }
+  // Пауза от 8 s в реален мач: всяка пауза е точно 8 s и следващият рунд започва в края ѝ; точкуването/правилата са същите (паузата не влиза в тях).
+  for (const n of [2, 4] as const) {
+    const table = new Table(n, 31 + n, { matchId: `pause-${n}`, turnSeconds: 10, targetScore: 400, roundPauseMs: 8000 })
+    let pauses = 0
+    for (let guard = 0; guard < 50 && pauses < 2 && table.state.phase !== 'finished'; guard += 1) {
+      table.until((s) => s.phase === 'round-pause' && s.timing !== null && s.timing.kind === 'pause', 6000)
+      const timing = table.state.timing as Loose
+      eq(timing.endsAt - timing.startedAt, 8000, `${n} players: the round pause`)
+      eq(table.state.config.roundPauseMs, 8000)
+      pauses += 1
+      table.until((s) => s.phase === 'round-active' && s.roundNo > (timing.roundNo as number), 6000)
+    }
+    ok(pauses >= 2, `${n} players: two pauses`)
+  }
 })
 
 console.log(`\nDomino deal interval: ${passed} passed, ${failed} failed (${assertions} assertions)`)
