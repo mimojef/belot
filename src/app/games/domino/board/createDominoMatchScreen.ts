@@ -104,6 +104,8 @@ export type DominoMatchScreenDeps = {
   isVoiceTable?: () => boolean
   /** Етап 7В: постоянният слой с контролите е създаден — гласовият бутон се вгражда в него (общият гласов интерфейс). */
   onControlsReady?: () => void
+  /** Полето се отвори или затвори (всеки път, независимо от причината) — общото известие „създаде маса“ преминава между обикновения попъп и компактната лента по време на игра (както в Белот, „Свара“ и „Човече“). */
+  onViewChanged?: () => void
   /** Етап 7Г: звуковите ефекти (по избор). */
   audio?: DominoMatchAudioPort
   /** Етап 7Г: заявка за непоказаните резултати (проверка „приключил ли е мачът, докато връзката беше прекъсната“, преди да се обяви анулиране). */
@@ -1754,6 +1756,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     window.addEventListener('resize', onResize)
     if (typeof ResizeObserver !== 'undefined') { resizeObserver = new ResizeObserver(() => onResize()); resizeObserver.observe(root) }
     installGuard()
+    try { deps.onViewChanged?.() } catch { /* известието никога не спира играта */ }
   }
   function onResize(): void {
     if (closed || root === null || (view === null && standaloneResult === null && standaloneCancellation === null)) return
@@ -1797,6 +1800,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     layer = null
     view = null
     previousView = null
+    try { deps.onViewChanged?.() } catch { /* известието никога не спира играта */ }
   }
 
   return {

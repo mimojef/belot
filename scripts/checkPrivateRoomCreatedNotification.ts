@@ -531,13 +531,14 @@ await check('[35] Sound toggle-ът не пипа in-game notifications preferen
 
 // ─── E) Унифицирана "по време на игра" проверка (Belot + Ludo) ─────────────
 
-await check('[36] main.ts: getActiveGame() — Belot (activeRoom.hasActiveRoom()), Ludo (lobby?.hasActiveLudoMatch()) и „Свара“ (lobby?.hasActiveSvaraGameView())', () => {
+await check('[36] main.ts: getActiveGame() — Belot (activeRoom.hasActiveRoom()), Ludo (lobby?.hasActiveLudoMatch()), „Свара“ (lobby?.hasActiveSvaraGameView()) и „Домино“ (отвореното поле)', () => {
   const wiring = extractBlock(mainSrc, 'const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({', 'privateRoomCreatedNotification wiring', '\n})')
   assert(
     wiring.includes("if (activeRoom.hasActiveRoom()) return 'belot'")
       && wiring.includes("if (lobby?.hasActiveLudoMatch()) return 'ludo'")
-      && wiring.includes("if (lobby?.hasActiveSvaraGameView()) return 'svara'"),
-    'getActiveGame трябва да покрива трите игри',
+      && wiring.includes("if (lobby?.hasActiveSvaraGameView()) return 'svara'")
+      && wiring.includes("if (dominoMatchScreenRef?.isOpen() === true) return 'domino'"),
+    'getActiveGame трябва да покрива четирите игри',
   )
 })
 
@@ -578,6 +579,193 @@ await check('[38] Поведенчески: 5-те изисквани сцена
     const recipientInActiveGame = isInActiveGame(s.hasActiveRoom, s.hasActiveLudoMatch)
     const shown = willShowPopup(recipientInActiveGame, s.enabled)
     assertEqual(shown, s.expectShown, s.label)
+  }
+})
+
+// ─── F) „Домино“: същото поведение по време на игра като Белот, „Свара“ и „Човече“ ───
+
+await check('[39] Домино: типът и getActiveGame() познават отвореното поле; полето е обявено достатъчно рано; екранът известява отваряне/затваряне', () => {
+  assert(/export type PrivateTableNoticeActiveGame = [^\n]*'domino'/.test(notifSrc), "PrivateTableNoticeActiveGame трябва да съдържа 'domino'")
+  const wiring = extractBlock(mainSrc, 'const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({', 'privateRoomCreatedNotification wiring', '\n})')
+  assert(wiring.includes("if (dominoMatchScreenRef?.isOpen() === true) return 'domino'"), "getActiveGame трябва да връща 'domino' при отворено поле на мача")
+  // Чакалнята на Домино е лоби страница, не поле: известието там остава обикновеният попъп с „Виж“ (както чакащите маси на останалите игри).
+  assert(!wiring.includes('hasActiveDominoLobby') && !/domino-lobby/.test(wiring), 'чакалнята на Домино не трябва да се брои за игра')
+  // getActiveGame() първо чете activeRoom (const, обявен по-късно в модула): полето на Домино трябва да е обявено поне толкова рано — иначе би било достъпно, докато още е необявено.
+  const refDeclIdx = mainSrc.indexOf('let dominoMatchScreenRef:')
+  const activeRoomIdx = mainSrc.indexOf('const activeRoom = createActiveRoomFlowController(')
+  assert(refDeclIdx !== -1 && activeRoomIdx !== -1 && refDeclIdx < activeRoomIdx, 'let dominoMatchScreenRef трябва да е обявен преди activeRoom (първата зависимост на getActiveGame)')
+  assertEqual((mainSrc.match(/let dominoMatchScreenRef:/g) ?? []).length, 1, 'броят декларации на dominoMatchScreenRef')
+  assert(/onViewChanged: \(\) => \{ try \{ privateRoomCreatedNotification\.syncGameState\(\) \}/.test(mainSrc), 'екранът на мача трябва да вика privateRoomCreatedNotification.syncGameState()')
+})
+
+await check('[40] Домино: екранът на мача вика onViewChanged при ВСЯКО отваряне (open) и затваряне (destroy), след като състоянието вече е променено', async () => {
+  const screenSrc = normalizeLineEndings(await readFile(join(REPO_ROOT, 'src', 'app', 'games', 'domino', 'board', 'createDominoMatchScreen.ts'), 'utf8'))
+  assert(/onViewChanged\?: \(\) => void/.test(screenSrc), 'DominoMatchScreenDeps.onViewChanged липсва')
+  const openFn = extractBlock(screenSrc, '  function open(): void {', 'open()', '\n  function onResize')
+  assert(openFn.includes('installGuard()\n    try { deps.onViewChanged?.() }'), 'open() трябва да вика onViewChanged в края (root вече е създаден → isOpen() = true)')
+  const destroyFn = extractBlock(screenSrc, '  function destroy(): void {', 'destroy()', '\n  return {')
+  assert(destroyFn.includes('root = null') && destroyFn.indexOf('root = null') < destroyFn.indexOf('deps.onViewChanged'), 'destroy() трябва да вика onViewChanged СЛЕД root = null (isOpen() = false)')
+  assertEqual((screenSrc.match(/deps\.onViewChanged\?\.\(\)/g) ?? []).length, 2, 'onViewChanged се вика точно от open() и destroy()')
+})
+
+await check('[41] Домино: РЕАЛНИЯТ модул на известието — компактна лента без „Виж“ и с „Изключи в игра“; идентично с Човече/Свара/Белот', async () => {
+  type Listener = () => void
+  type Rect = { left: number; right: number; width: number }
+  const board: { back: Rect | null; menu: Rect | null } = { back: null, menu: null }
+  const g = globalThis as unknown as Record<string, unknown>
+  const saved = { window: g.window, document: g.document, Audio: g.Audio }
+  g.window = { innerWidth: 1280, innerHeight: 720, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false }) }
+  g.Audio = class { volume = 1; play() { return Promise.resolve() } }
+  const fakeRect = (rect: Rect | null) => rect === null ? null : { getBoundingClientRect: () => ({ ...rect, top: 0, bottom: 40, height: 40 }) }
+  g.document = {
+    querySelector: (selector: string) => selector.includes('[data-dm-back]') ? fakeRect(board.back) : selector.includes('[data-dm-menu]') ? fakeRect(board.menu) : null,
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    body: { querySelector: () => null },
+  }
+  try {
+    const { createPrivateRoomCreatedNotification } = await import('../src/ui/notifications/privateRoomCreatedNotification.ts')
+    function build(initial: { game: 'belot' | 'svara' | 'ludo' | 'domino' | null; enabled: boolean }) {
+      const state = { ...initial, disabled: 0, opened: 0 }
+      const handlers = new Map<string, Listener>()
+      const container = {
+        html: '',
+        set innerHTML(value: string) { this.html = value; handlers.clear() },
+        get innerHTML() { return this.html },
+        querySelector(selector: string) {
+          if (!this.html.includes(`id="${selector.slice(1)}"`)) return null
+          return { addEventListener: (_type: string, listener: Listener) => { handlers.set(selector, listener) } }
+        },
+      }
+      const controller = createPrivateRoomCreatedNotification({
+        container: container as unknown as HTMLElement,
+        getActiveGame: () => state.game,
+        areInGameNotificationsEnabled: () => state.enabled,
+        isSoundEnabled: () => false,
+        onDisableInGameNotifications: () => { state.disabled++ },
+        onOpenTables: () => { state.opened++ },
+      })
+      return { state, container, controller, click: (selector: string) => handlers.get(selector)?.() }
+    }
+    const notice = (gameId: 'belot' | 'svara' | 'ludo' | 'domino', id: string) => ({
+      notificationId: id,
+      game: { id: gameId, name: gameId, color: '#fb923c', lightColor: '#C2410C' },
+      creatorDisplayName: 'Мария', creatorAvatarUrl: null, recipientInActiveGame: false,
+    })
+    const controlsOf = (html: string) => ({
+      compact: /data-private-room-created-in-game="[a-z]+"/.test(html),
+      enter: html.includes('id="private-room-created-enter-btn"'),
+      disable: html.includes('id="private-room-created-disable-in-game-btn"') && html.includes('Изключи в игра'),
+      close: html.includes('id="private-room-created-close-btn"'),
+      seeLabel: />Виж</.test(html),
+    })
+
+    // 1) Активен мач на Домино: известие за нова маса на ВСЯКА игра → компактната лента, като при Човече.
+    for (const gameId of ['domino', 'belot', 'svara', 'ludo'] as const) {
+      const dominoCase = build({ game: 'domino', enabled: true })
+      dominoCase.controller.handleIncoming(notice(gameId, `d-${gameId}`))
+      const reference = build({ game: 'ludo', enabled: true })
+      reference.controller.handleIncoming(notice(gameId, `l-${gameId}`))
+      const got = controlsOf(dominoCase.container.innerHTML)
+      assertEqual(JSON.stringify(got), JSON.stringify({ compact: true, enter: false, disable: true, close: true, seeLabel: false }), `Домино/${gameId}: контролите на лентата`)
+      assertEqual(JSON.stringify(got), JSON.stringify(controlsOf(reference.container.innerHTML)), `Домино/${gameId}: същите контроли като при Човече`)
+      assert(dominoCase.container.innerHTML.includes('data-private-room-created-in-game="domino"'), `Домино/${gameId}: лентата е за игра „domino“`)
+      dominoCase.controller.destroy(); reference.controller.destroy()
+    }
+
+    // 2) „Изключи в игра“ — същата общата настройка и затваряне; затварянето с ✕ не променя настройката.
+    {
+      const c = build({ game: 'domino', enabled: true })
+      c.controller.handleIncoming(notice('belot', 'x1'))
+      c.click('#private-room-created-disable-in-game-btn')
+      assertEqual(c.state.disabled, 1, 'onDisableInGameNotifications е викан веднъж')
+      assertEqual(c.container.innerHTML, '', 'лентата е затворена')
+      c.controller.handleIncoming(notice('belot', 'x2'))
+      c.click('#private-room-created-close-btn')
+      assertEqual(c.state.disabled, 1, '✕ не променя настройката')
+      c.controller.destroy()
+    }
+
+    // 3) Изключена настройка „по време на игра“ → нищо не се показва върху Домино (както другаде).
+    {
+      const c = build({ game: 'domino', enabled: false })
+      c.controller.handleIncoming(notice('svara', 'off-1'))
+      assertEqual(c.container.innerHTML, '', 'без известие при изключена настройка')
+      c.controller.destroy()
+    }
+
+    // 4) Извън игра — обикновеният попъп с „Виж“; влизане/излизане от мач на Домино сменя представянето на същото известие.
+    {
+      const c = build({ game: null, enabled: true })
+      c.controller.handleIncoming(notice('ludo', 'sw-1'))
+      assertEqual(JSON.stringify(controlsOf(c.container.innerHTML)), JSON.stringify({ compact: false, enter: true, disable: false, close: true, seeLabel: true }), 'извън игра: попъп с „Виж“')
+      c.state.game = 'domino'; c.controller.syncGameState()
+      assertEqual(JSON.stringify(controlsOf(c.container.innerHTML)), JSON.stringify({ compact: true, enter: false, disable: true, close: true, seeLabel: false }), 'влизане в мач на Домино: компактна лента')
+      c.state.game = null; c.controller.syncGameState()
+      assertEqual(JSON.stringify(controlsOf(c.container.innerHTML)), JSON.stringify({ compact: false, enter: true, disable: false, close: true, seeLabel: true }), 'край на мача: пак попъп с „Виж“')
+      c.click('#private-room-created-enter-btn')
+      assertEqual(c.state.opened, 1, '„Виж“ извън игра отваря масите')
+      c.controller.destroy()
+    }
+
+    // 5) Влизане в мач със скриване по време на игра → известието изчезва веднага.
+    {
+      const c = build({ game: null, enabled: false })
+      c.controller.handleIncoming(notice('belot', 'hide-1'))
+      assert(c.container.innerHTML !== '', 'извън игра известието е видимо и при изключена настройка')
+      c.state.game = 'domino'; c.controller.syncGameState()
+      assertEqual(c.container.innerHTML, '', 'при влизане в мач на Домино известието се скрива')
+      c.controller.destroy()
+    }
+
+    // 6) Позиция: между бутоните „Назад“ и „Меню“; без поле — като „Свара“; следва полето след подреждането му.
+    {
+      const c = build({ game: 'domino', enabled: true })
+      board.back = { left: 20, right: 70, width: 50 }
+      board.menu = { left: 320, right: 370, width: 50 }
+      c.controller.handleIncoming(notice('belot', 'pos-1'))
+      const html = c.container.innerHTML
+      assert(html.includes('left:195px;transform:translateX(-50%)'), `център между бутоните (78…312 → 195px): ${html.match(/left:[^;]*;transform:[^;]*/)?.[0]}`)
+      assert(html.includes('max-width:min(380px, 234px)'), 'ширината е ограничена до свободния отрязък между бутоните')
+      assert(!html.includes('left:50%'), 'не е централно спрямо екрана, когато бутоните са измерими')
+      c.controller.destroy()
+
+      // Полето още не е подредено при показване (бутоните липсват) → начално положение като „Свара“, после автоматично по бутоните.
+      board.back = null; board.menu = null
+      const late = build({ game: 'domino', enabled: true })
+      late.controller.handleIncoming(notice('belot', 'pos-2'))
+      assert(late.container.innerHTML.includes('left:50%;transform:translateX(-50%)'), 'без измерими бутони — като „Свара“ (център на екрана)')
+      assert(late.container.innerHTML.includes('max-width:min(380px, calc(100vw - 16px))'), 'без измерими бутони — обичайната максимална ширина')
+      board.back = { left: 20, right: 70, width: 50 }; board.menu = { left: 320, right: 370, width: 50 }
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      assert(late.container.innerHTML.includes('left:195px'), 'след подреждането на полето лентата се премества между бутоните')
+      late.controller.destroy()
+
+      // Твърде тесен отрязък (<150px) → не се свива до нечетимост, а остава като „Свара“.
+      board.back = { left: 20, right: 150, width: 130 }; board.menu = { left: 230, right: 360, width: 130 }
+      const narrow = build({ game: 'domino', enabled: true })
+      narrow.controller.handleIncoming(notice('belot', 'pos-3'))
+      assert(narrow.container.innerHTML.includes('left:50%'), 'твърде тесен отрязък → като „Свара“')
+      narrow.controller.destroy()
+
+      // Другите игри не се променят (Свара/Човече: център; Белот: десен ъгъл).
+      board.back = { left: 20, right: 70, width: 50 }; board.menu = { left: 320, right: 370, width: 50 }
+      for (const game of ['svara', 'ludo'] as const) {
+        const other = build({ game, enabled: true })
+        other.controller.handleIncoming(notice('domino', `o-${game}`))
+        assert(other.container.innerHTML.includes('left:50%;transform:translateX(-50%)') && other.container.innerHTML.includes('max-width:min(380px, calc(100vw - 16px))'), `${game}: позицията и ширината са непроменени`)
+        other.controller.destroy()
+      }
+      const belot = build({ game: 'belot', enabled: true })
+      belot.controller.handleIncoming(notice('domino', 'o-belot'))
+      assert(belot.container.innerHTML.includes('right:16px;left:auto'), 'Белот (десктоп): десният ъгъл е непроменен')
+      belot.controller.destroy()
+    }
+  } finally {
+    g.window = saved.window; g.document = saved.document; g.Audio = saved.Audio
+    if (saved.window === undefined) delete g.window
+    if (saved.document === undefined) delete g.document
+    if (saved.Audio === undefined) delete g.Audio
   }
 })
 

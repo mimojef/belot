@@ -437,11 +437,13 @@ const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({
   // + активен мач на „Свара“: „Виж“ (навигация) не се предлага по време на игра.
   // Еднакво за трите игри: започнал мач ИЛИ наблюдение на започнал мач
   // (Белот — activeRoom, вкл. зрител; „Човече“ — играта/наблюдението;
-  // „Свара“ — собствен мач или наблюдение). Чакащите маси не се броят.
+  // „Свара“ — собствен мач или наблюдение; „Домино“ — отвореното игрово поле на мача, вкл. прозореца с резултата).
+  // Чакащите маси (и чакалнята на Домино) не се броят.
   getActiveGame: () => {
     if (activeRoom.hasActiveRoom()) return 'belot'
     if (lobby?.hasActiveLudoMatch()) return 'ludo'
     if (lobby?.hasActiveSvaraGameView()) return 'svara'
+    if (dominoMatchScreenRef?.isOpen() === true) return 'domino'
     return null
   },
   areInGameNotificationsEnabled: () => privateRoomInGameNotificationsEnabled,
@@ -567,6 +569,8 @@ let isZombieBidReconnectInFlight = false
 let dominoRecoveryRef: DominoReconnect | null = null
 /** Етап 7Г: задължителният прозорец „Върни се в играта“ за активен мач на Домино (създава се след екрана на мача — виж по-долу). */
 let dominoMandatoryRef: DominoMandatoryReturn | null = null
+/** Игровото поле на Домино (създава се лениво — виж `loadDominoMatchScreen`). Обявено тук, а не при екрана, защото общото известие „създаде маса“ го чете през `getActiveGame` (който чете и `activeRoom`, обявен по-късно). */
+let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let ludoRecoveryRef: LudoReconnect | null = null
 /** S1В-2: Lobby ReconnectAdapter (цикъл само при ефективен lobbyReconcile/lobbySoftRetry). */
 let lobbyRecoveryRef: LobbyReconnect | null = null
@@ -9366,7 +9370,6 @@ function isDominoRecoveryContext(): boolean {
 const dominoKnownProfiles = new Map<string, { displayName: string; avatarUrl: string | null }>()
 /** Полът на профилите (за гласа „Пас“ — мъжки/женски): публична част от профила; сървърът на Домино не го праща. Зарежда се веднъж на профил. */
 const dominoProfileGenders = new Map<string, PlayerGender | null>()
-let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let dominoMatchScreenLoading: Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> | null = null
 let dominoMatchScreenQueue: Promise<void> = Promise.resolve()
 
@@ -9473,6 +9476,8 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       sendEmojiReaction: (matchId, emojiId) => { if (client.isConnected()) client.sendDominoEmojiReaction(matchId, emojiId) },
       isVoiceTable: () => dominoVoice?.phase === 'match',
       onControlsReady: () => scheduleVoiceUiRefresh(),
+      // Общото известие „създаде маса“: при отваряне на полето минава към компактната лента (без „Виж“), при затваряне — към обикновения попъп (както при Белот, „Свара“ и „Човече“).
+      onViewChanged: () => { try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ } },
       onClose: (reason) => {
         refreshDominoBalanceStaged()
         // Етап 7В: екранът на мача е затворен (напуснах/край/затворен): гласът на мача не остава в контекста (напусналият не получава последно състояние; сървърът вече го е махнал от гласовата маса).

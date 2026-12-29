@@ -6,7 +6,7 @@ import { MOBILE_LIGHT_FONT_FAMILY, getMobileLightUiContext } from '../layout/mob
 import { VIOLET_3D_BUTTON_CLASS } from '../layout/violet3dButton'
 
 /** Играта, в която получателят е в момента (започнал мач или наблюдение); null — извън игра. */
-export type PrivateTableNoticeActiveGame = 'belot' | 'svara' | 'ludo'
+export type PrivateTableNoticeActiveGame = 'belot' | 'svara' | 'ludo' | 'domino'
 
 type NotificationController = {
   handleIncoming: (notice: PrivateRoomCreatedNotice) => void
@@ -50,7 +50,15 @@ const LIGHT_FRAME_TOP = 'calc(68px + env(safe-area-inset-top, 0px))'
 //    играч — в средата, десният — чак под средата на екрана);
 //  • Белот, телефон: под горния ред (резултат, горен играч, подарък) — по
 //    реалния им долен ръб; над страничните играчи и взятката.
+//  • Домино: най-горе по средата, в лентата със заглавието (то е само украса) —
+//    между бутоните „Назад“ и „Меню“ по реалното им място; без измерване (няма
+//    поле) — като „Свара“.
 const IN_GAME_EDGE_MARGIN_PX = 8
+const IN_GAME_DEFAULT_MAX_WIDTH = 'min(380px, calc(100vw - 16px))'
+/** Най-малката ширина, под която лентата не се свива, за да остане четима (иначе — като „Свара“). */
+const DOMINO_MIN_BAR_WIDTH_PX = 150
+/** Колко след отваряне/преоразмеряване на полето на Домино лентата се подрежда наново по реалните места на бутоните. */
+const DOMINO_RELAYOUT_DELAY_MS = 200
 const IN_GAME_FALLBACK_AVATAR_HTML = `<div style="width:34px;height:34px;border-radius:8px;background:rgba(212,175,55,0.12);border:1px solid rgba(212,175,55,0.3);display:flex;align-items:center;justify-content:center;font-size:16px;box-sizing:border-box;">👤</div>`
 const BELOT_PHONE_FALLBACK_TOP_PX = 112
 
@@ -74,6 +82,28 @@ function belotPhoneTopRowBottom(): number {
   return bottom > 0 ? Math.round(bottom) : BELOT_PHONE_FALLBACK_TOP_PX - IN_GAME_EDGE_MARGIN_PX
 }
 
+/**
+ * Домино: свободният хоризонтален отрязък на горната лента между бутоните „Назад“ и „Меню“
+ * (реалните им места — размерите на полето зависят от прозореца). null — полето не е измеримо.
+ */
+function dominoTopBarSpan(): { center: number; width: number } | null {
+  try {
+    const back = document.querySelector<HTMLElement>('[data-domino-match] [data-dm-back]')
+    const menu = document.querySelector<HTMLElement>('[data-domino-match] [data-dm-menu]')
+    if (back === null || menu === null) return null
+    const backRect = back.getBoundingClientRect()
+    const menuRect = menu.getBoundingClientRect()
+    if (backRect.width === 0 || menuRect.width === 0) return null
+    const left = backRect.right + IN_GAME_EDGE_MARGIN_PX
+    const right = menuRect.left - IN_GAME_EDGE_MARGIN_PX
+    const width = Math.floor(right - left)
+    if (!Number.isFinite(width) || width < DOMINO_MIN_BAR_WIDTH_PX) return null
+    return { center: Math.round((left + right) / 2), width }
+  } catch {
+    return null
+  }
+}
+
 function inGamePlacementCss(game: PrivateTableNoticeActiveGame): string {
   const safeTop = (px: number) => `calc(${px}px + env(safe-area-inset-top, 0px))`
   if (game === 'belot' && !isPhoneViewport()) {
@@ -82,7 +112,20 @@ function inGamePlacementCss(game: PrivateTableNoticeActiveGame): string {
   if (game === 'belot') {
     return `top:${belotPhoneTopRowBottom() + IN_GAME_EDGE_MARGIN_PX}px;left:50%;transform:translateX(-50%);`
   }
+  if (game === 'domino') {
+    const span = dominoTopBarSpan()
+    if (span !== null) return `top:${safeTop(IN_GAME_EDGE_MARGIN_PX)};left:${span.center}px;transform:translateX(-50%);`
+  }
   return `top:${safeTop(IN_GAME_EDGE_MARGIN_PX)};left:50%;transform:translateX(-50%);`
+}
+
+/** Най-голямата ширина на лентата: за Домино — свободният отрязък между бутоните (по-дългите имена се съкращават с „…“). */
+function inGameMaxWidthCss(game: PrivateTableNoticeActiveGame): string {
+  if (game === 'domino') {
+    const span = dominoTopBarSpan()
+    if (span !== null) return `min(380px, ${span.width}px)`
+  }
+  return IN_GAME_DEFAULT_MAX_WIDTH
 }
 
 export function createPrivateRoomCreatedNotification(options: {
@@ -102,7 +145,21 @@ export function createPrivateRoomCreatedNotification(options: {
   let shownAt = 0
   let dismissTimer: ReturnType<typeof setTimeout> | null = null
   // Белот на телефон: позицията следва горния ред — при смяна на размера/ориентацията.
-  const onResize = (): void => { if (current !== null && currentGame === 'belot') render() }
+  // Домино: бутоните „Назад“/„Меню“ се появяват и сменят мястото си чак след като полето се нареди (при отваряне и при преоразмеряване) —
+  // затова лентата се подрежда наново с кратко закъснение (веднъж; нов опит замества предишния).
+  let dominoRelayoutTimer: ReturnType<typeof setTimeout> | null = null
+  function scheduleDominoRelayout(): void {
+    if (dominoRelayoutTimer !== null) clearTimeout(dominoRelayoutTimer)
+    dominoRelayoutTimer = setTimeout(() => {
+      dominoRelayoutTimer = null
+      if (current !== null && currentGame === 'domino') render()
+    }, DOMINO_RELAYOUT_DELAY_MS)
+  }
+  const onResize = (): void => {
+    if (current === null) return
+    if (currentGame === 'belot') render()
+    else if (currentGame === 'domino') scheduleDominoRelayout()
+  }
   window.addEventListener('resize', onResize)
 
   function clearDismissTimer(): void {
@@ -144,6 +201,7 @@ export function createPrivateRoomCreatedNotification(options: {
     shownAt = Date.now()
     clearDismissTimer()
     render()
+    if (game === 'domino') scheduleDominoRelayout()
     if (options.isSoundEnabled()) {
       playSound()
     }
@@ -303,7 +361,7 @@ export function createPrivateRoomCreatedNotification(options: {
       <div class="private-room-created-card" data-private-room-created-in-game="${escapeHtml(game)}" title="${escapeHtml(fullText)}" style="
         position:fixed;${inGamePlacementCss(game)}
         z-index:99999;box-sizing:border-box;
-        width:max-content;max-width:min(380px, calc(100vw - 16px));
+        width:max-content;max-width:${inGameMaxWidthCss(game)};
         background:linear-gradient(135deg,rgba(18,14,6,0.97),rgba(10,8,3,0.97));
         border:1px solid rgba(212,175,55,0.45);border-radius:12px;
         box-shadow:0 4px 18px rgba(0,0,0,0.6);
@@ -384,6 +442,7 @@ export function createPrivateRoomCreatedNotification(options: {
     currentGame = game
     current = { ...current, recipientInActiveGame: game !== null }
     render()
+    if (game === 'domino') scheduleDominoRelayout()
   }
 
   function syncPreferences(): void {
@@ -392,6 +451,10 @@ export function createPrivateRoomCreatedNotification(options: {
 
   function destroy(): void {
     clearDismissTimer()
+    if (dominoRelayoutTimer !== null) {
+      clearTimeout(dominoRelayoutTimer)
+      dominoRelayoutTimer = null
+    }
     window.removeEventListener('resize', onResize)
     options.container.innerHTML = ''
   }
