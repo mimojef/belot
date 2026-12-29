@@ -570,6 +570,11 @@ let isZombieBidReconnectInFlight = false
 let dominoRecoveryRef: DominoReconnect | null = null
 /** Етап 7Г: задължителният прозорец „Върни се в играта“ за активен мач на Домино (създава се след екрана на мача — виж по-долу). */
 let dominoMandatoryRef: DominoMandatoryReturn | null = null
+/**
+ * `domino_active_match` е пристигнало (синхронно, ПРЕДИ flush-а на кампанийните известия), но полето още не го е обработило (lazy зареждане) — мачът вече е „активна игра“ за кампанийния попъп. Падa, когато екранът го е обработил
+ * (тогава го държат задължителният прозорец „Върни се“ / отвореното поле) — никога не остава „залепнал“.
+ */
+let dominoActiveMatchUnsettled = false
 /** Игровото поле на Домино (създава се лениво — виж `loadDominoMatchScreen`). Обявено тук, а не при екрана, защото общото известие „създаде маса“ го чете през `getActiveGame` (който чете и `activeRoom`, обявен по-късно). */
 let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let ludoRecoveryRef: LudoReconnect | null = null
@@ -8151,6 +8156,8 @@ lobby = createLobbyFlowController({
   getAuthSession: () => currentAuthSession,
   isAuthSessionConfirmed: () => isAuthSessionServerConfirmed,
   getIsInGame: () => activeRoom.hasActiveRoom(),
+  // „Домино“: отвореното поле ИЛИ мач, към който играчът още не се е върнал (задължителният прозорец) — кампанийният попъп чака в опашката, докато има активна игра (виж isAnyGameViewActive в лобито).
+  getIsInDominoMatch: () => dominoMatchScreenRef?.isOpen() === true || (dominoMandatoryRef?.getMatchId() ?? null) !== null || dominoActiveMatchUnsettled,
   getIsCoinRewardOverlayActive: () => isStripeCoinRewardOverlayActive,
   onShowInGameProfileAccessBlockPopup: (profileId, code) => activeRoom.showProfileAccessBlockPopup(profileId, code),
   onShowModerationForcedExitPopup: (input) => {
@@ -9350,9 +9357,12 @@ dominoRecoveryRef = createDominoReconnect({
   },
   // Игровото поле (Етап 7Б): защитеното състояние, известието за активен мач, изходът на команда и непоказаните резултати. Екранът се зарежда динамично (само при мач) и получава съобщенията по ред.
   onState: (message) => { void withDominoMatchScreen((screen) => screen.applyState(message)) },
-  onActiveMatch: (message) => { void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)) },
+  onActiveMatch: (message) => {
+    if (message.phase !== 'finished') dominoActiveMatchUnsettled = true
+    void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)).then(() => { dominoActiveMatchUnsettled = false; lobby.syncCampaignRewardCongratulationsWithGameState() })
+  },
   // Етап 7Г: сървърът не познава мача на профила — задължителният прозорец отпада; за отворен мач — проверка за анулиране.
-  onMatchGone: (info) => { void withDominoMatchScreen((screen) => screen.applyMatchGone(info)) },
+  onMatchGone: (info) => { void withDominoMatchScreen((screen) => screen.applyMatchGone(info)).then(() => lobby.syncCampaignRewardCongratulationsWithGameState()) },
   onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
   onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
   // Етап 9А: трайно известие за анулиран мач (при удостоверяване, при заявка и на живо) — със сумата от финансовия ledger на сървъра.
@@ -9465,7 +9475,7 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       requestCancellations: () => { if (client.isConnected()) client.requestDominoCancellations() },
       onReturnRequired: (matchId) => dominoMandatoryRef?.note(matchId),
       isReturnPending: (matchId) => dominoMandatoryRef?.isPending(matchId) === true,
-      onReturnSettled: (matchId) => dominoMandatoryRef?.clear(matchId ?? undefined),
+      onReturnSettled: (matchId) => { dominoMandatoryRef?.clear(matchId ?? undefined); queueMicrotask(() => { try { lobby.syncCampaignRewardCongratulationsWithGameState() } catch { /* попъпът никога не спира играта */ } }) },
       onBoardOpened: () => dominoMandatoryRef?.sync(),
       // Етап 7В: общуване в мача — общият панел на масите (чат), общият каталог на емотиконите и общата гласова услуга (бутонът и индикаторите „говори“).
       chat: {
@@ -9485,7 +9495,11 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
       isVoiceTable: () => dominoVoice?.phase === 'match',
       onControlsReady: () => scheduleVoiceUiRefresh(),
       // Общото известие „създаде маса“: при отваряне на полето минава към компактната лента (без „Виж“), при затваряне — към обикновения попъп (както при Белот, „Свара“ и „Човече“).
-      onViewChanged: () => { try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ } },
+      onViewChanged: () => {
+        try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ }
+        // Полето на Домино се отвори/затвори: отворен кампанийен попъп се връща в опашката, а при край на мача опашката се опитва да се покаже (потвърденият резултат е затворен преди това).
+        try { lobby.syncCampaignRewardCongratulationsWithGameState() } catch { /* попъпът никога не спира играта */ }
+      },
       onClose: (reason) => {
         refreshDominoBalanceStaged()
         // Етап 7В: екранът на мача е затворен (напуснах/край/затворен): гласът на мача не остава в контекста (напусналият не получава последно състояние; сървърът вече го е махнал от гласовата маса).

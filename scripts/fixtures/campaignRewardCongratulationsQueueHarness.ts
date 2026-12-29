@@ -13,6 +13,11 @@ document.body.appendChild(root)
 
 let isCoinRewardOverlayActive = false
 let isInGame = false
+let isInDominoMatch = false
+// ?maxwait=<ms> — горната граница на изчакването на отговора на пробата за „Човече“ при свързване (по подразбиране в контролера — 10 000 ms); проверките я съкращават.
+const maxWaitParam = new URLSearchParams(location.search).get('maxwait')
+let ludoProbeEnabled = true
+const ludoProbes: number[] = []
 const ackedNotificationIds: string[] = []
 
 const controller = createLobbyFlowController({
@@ -25,6 +30,11 @@ const controller = createLobbyFlowController({
     profile: { profileId: 'me', displayName: 'Me' } as any,
   }),
   getIsInGame: () => isInGame,
+  getIsInDominoMatch: () => isInDominoMatch,
+  ...(maxWaitParam === null ? {} : { campaignRewardRestoreMaxWaitMs: Number(maxWaitParam) }),
+  // Пробата при свързване (main.ts: client.requestLudoGameState()); shouldProbeLudoGameStateOnConnect = не докато се играе Белот.
+  shouldProbeLudoGameStateOnConnect: () => ludoProbeEnabled,
+  onLudoGameStateOpen: () => { ludoProbes.push(Date.now()) },
   getIsCoinRewardOverlayActive: () => isCoinRewardOverlayActive,
   onCampaignRewardNotificationAck: async (notificationId: string) => {
     ackedNotificationIds.push(notificationId)
@@ -87,6 +97,42 @@ function clickClose(): void {
   },
   closeVipPurchaseSuccessPopupViaRealButton: async (): Promise<void> => {
     root.querySelector<HTMLButtonElement>('[data-vip-purchase-success-popup-ok="1"]')?.click()
+    await flush()
+  },
+  // Домино: състоянието на полето (отворено/затворено) — както го подава main.ts; viewChanged = onViewChanged на полето.
+  setDominoMatch: async (active: boolean, notifyViewChanged = true): Promise<void> => {
+    isInDominoMatch = active
+    if (notifyViewChanged) controller.syncCampaignRewardCongratulationsWithGameState()
+    await flush()
+  },
+  // Свара: същите съобщения, които сървърът праща (svara_table_updated → svaraActiveGame; svara_table_left → край).
+  svaraGameStarted: async (): Promise<void> => {
+    controller.handleServerMessage({ type: 'svara_table_updated', table: { matchId: 'sv-1', phase: 'in-progress', players: [] } } as any)
+    await flush()
+  },
+  svaraGameLeft: async (): Promise<void> => {
+    controller.handleServerMessage({ type: 'svara_table_left', matchId: 'sv-1' } as any)
+    await flush()
+  },
+  // Ново свързване: съобщението `connected` на сървъра (лобито праща пробата за „Човече“ и започва да чака отговора ѝ).
+  serverConnected: async (): Promise<void> => {
+    controller.handleServerMessage({ type: 'connected', clientId: 'harness-client' } as any)
+    await flush()
+  },
+  // Отговорите на пробата: няма игра (ludo_match_not_found).
+  ludoMatchNotFound: async (): Promise<void> => {
+    controller.handleServerMessage({ type: 'error', code: 'ludo_match_not_found', message: 'Ludo играта не беше намерена.' } as any)
+    await flush()
+  },
+  setLudoProbeEnabled: (enabled: boolean): void => { ludoProbeEnabled = enabled },
+  getLudoProbeCount: (): number => ludoProbes.length,
+  // Свързване (презареждане/reconnect): lobby.setConnected(true) от main.ts.
+  setConnected: async (connected: boolean): Promise<void> => {
+    controller.setConnected(connected)
+    await flush()
+  },
+  syncGameState: async (): Promise<void> => {
+    controller.syncCampaignRewardCongratulationsWithGameState()
     await flush()
   },
   isPopupOpen,

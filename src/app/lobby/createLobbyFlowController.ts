@@ -551,6 +551,15 @@ export type CreateLobbyFlowControllerOptions = {
   getApiBaseUrl?: () => string
   getIsInGame?: () => boolean
   /**
+   * „Домино“: има активен мач — отвореното игрово поле ИЛИ мач, към който играчът още не се е върнал (задължителният прозорец „Върни се“). Полето на Домино живее в main.ts (извън лобито), затова състоянието му
+   * се подава explicit. Ползва се от isAnyGameViewActive: кампанийният попъп „Поздравления“ чака в опашката, докато има активна игра (Белот, Свара, Домино, Човече) — виж isSafeToShowCampaignRewardCongratulations.
+   */
+  getIsInDominoMatch?: () => boolean
+  /**
+   * Горна граница (ms) на изчакването на отговора на пробата за „Човече“ при свързване (виж isAnyGameViewActive / beginLudoRestoreProbeWait): ако отговорът не дойде, известията не се блокират. Подава се САМО от проверките; по подразбиране — 10 000.
+   */
+  campaignRewardRestoreMaxWaitMs?: number
+  /**
    * Гласов чат (Етап 3): вика се в началото на всеки render() — единственият
    * сигнал за смяна на екрана в лобито ("Изчакай в лоби", магазин), която не
    * минава през WS съобщение. Не променя render-а.
@@ -1773,6 +1782,11 @@ export type LobbyFlowController = {
   resetToLobby: () => void
   /** Фаза 9 — опит за показване на следващата опашена кампанийна поздравление, ако е безопасен момент (виж isSafeToShowCampaignRewardCongratulations); no-op ако опашката е празна или моментът не е безопасен. Извиква се от main.ts's showLobby() (Белот End Game "затвори" -> лоби). */
   maybeShowCampaignRewardCongratulations: () => void
+  /**
+   * Игровият екран (Човече/Свара/Домино) се отвори или затвори: отворен кампанийен попъп се връща в опашката (никога не стои под играта), а при край на играта опашката се опитва да се покаже. Белот минава през
+   * resetToLobby + maybeShowCampaignRewardCongratulations (main.ts); Човече и Свара — вътрешно; Домино се вика от main.ts (onViewChanged).
+   */
+  syncCampaignRewardCongratulationsWithGameState: () => void
   /** „Празнични оферти“ (Етап 4): показва следващия банер, ако е безопасен момент (лоби, не в игра, без друг popup). Троттлиран; no-op без сесия/оферти. */
   maybeShowShopBannerOffers: () => void
   /** Връзката със сървъра е прекъсната: известните банер оферти може да са остарели — не се показват от списъка до синхронизацията при свързване. */
@@ -4436,6 +4450,7 @@ export function createLobbyFlowController(
     _svaraMandatoryMatchId = null
     _svaraMandatoryTable = null
     removeSvaraMandatoryReturn()
+    queueMicrotask(syncCampaignRewardCongratulationsWithGameState)
   }
   function autoOpenStartedSvaraMatch(matchId: string, phase: string, status: string | undefined, table: SvaraPublicTable | null): void {
     if (phase === 'in-progress' && (status === 'active' || status === 'absent')) {
@@ -4622,6 +4637,8 @@ export function createLobbyFlowController(
     writeSvaraActiveGameHint(active)
     ensureSvaraBackGuard()
     syncSvaraTablesSubscription()
+    // Игра на „Свара“ започна/свърши: отворен кампанийен попъп се връща в опашката, а при край опашката се опитва да се покаже (микрозадача — след синхронното довършване на връщането в лобито).
+    queueMicrotask(syncCampaignRewardCongratulationsWithGameState)
     // Игровата рамка (само масата, без хедър/навигация/футър) е на всички
     // устройства — смяната ѝ минава през обичайния remount на Свара, който
     // пренася масата и гледането (виж guard-а в render()).
@@ -5192,6 +5209,8 @@ export function createLobbyFlowController(
     // системно „Назад“ винаги popstate в документа (потвърждение вместо тихо напускане).
     _ludoBackGuard.ensure()
     options.onActiveGameViewChanged?.()
+    // Играта на „Човече“ се монтира: попъпът, отворен преди това (известие, показано преди възстановяването), се връща в опашката — никога не стои „отворен“ под играта.
+    syncCampaignRewardCongratulationsWithGameState()
     pruneRecentLudoPhraseReactions()
     for (const entry of _recentLudoPhraseReactions) {
       _ludoController.applyPhraseReaction(entry.matchId, entry.color, entry.phraseId, entry.receivedAt)
@@ -5203,6 +5222,8 @@ export function createLobbyFlowController(
     _ludoController?.destroy()
     _ludoController = null
     options.onActiveGameViewChanged?.()
+    // Играта на „Човече“ свърши/е напусната (OK, „Изход“, ludo_match_left, край на наблюдението): опашката се опитва да се покаже. Микрозадача — след синхронното връщане в лобито (при OK то вика и изричния опит).
+    queueMicrotask(syncCampaignRewardCongratulationsWithGameState)
     document.querySelector('[data-ludo-overlay-root="1"]')?.remove()
     // Виж _ludoGameplayActionResponsesPending doc коментара — "ludo_match_
     // not_turn lifecycle UX bug": _ludoLobbyController остава mounted (само
@@ -5341,6 +5362,7 @@ export function createLobbyFlowController(
       },
     })
     options.onActiveGameViewChanged?.()
+    syncCampaignRewardCongratulationsWithGameState()
   }
 
   function shouldSuppressLobbyRender(): boolean {
@@ -19338,9 +19360,63 @@ export function createLobbyFlowController(
   // Ludo onGameEndAcknowledged, VIP/bundle purchase success close) — виж
   // call sites-ите. Никакъв polling — чисто event-driven.
 
+  // „Игра“ за кампанийния попъп = ВСЯКА от четирите игри (до 29.12.2026 се броеше само Белот — `getIsInGame` — и попъпът се отваряше под екрана на „Човече“, невидим, но „отворен“):
+  //   • Белот — активна стая (вкл. зрител);  • Човече — играта/наблюдението (_ludoController);  • Свара — мач (svaraActiveGame, пази се и през презареждане) или наблюдение;
+  //   • Домино — отвореното поле или мач, към който играчът още не се е върнал (main.ts).
+  function isAnyGameViewActive(): boolean {
+    if (options.getIsInGame?.() ?? false) return true
+    if (_ludoController !== null || _pendingLudoGameOverlayOpen !== null) return true
+    // Възстановяване на „Човече“: пробата при свързване още не е отговорена (мачът може да съществува) — вж. beginLudoRestoreProbeWait.
+    if (_ludoRestoreProbePending) return true
+    if (state.svaraActiveGame || _svaraMandatoryMatchId !== null) return true
+    if (state.currentScreen === 'svara' && ((_svaraLobbyController?.isInActiveMatch() ?? false) || (_svaraLobbyController?.isSpectating() ?? false))) return true
+    return options.getIsInDominoMatch?.() ?? false
+  }
+
+  // Презареждане/reconnect: чакащите кампанийни известия (flush) пристигат ПРЕДИ играта да е възстановена — иначе попъпът би проблеснал в лобито. Вместо фиксирано изчакване се ползват СЪБИТИЯТА на възстановяването:
+  //   • Белот/Свара/Домино — сървърът праща известието за активна игра (session_in_game / снапшот на Свара / domino_active_match) в същия обработчик на връзката, ПРЕДИ flush-а; клиентът ги обработва по ред и
+  //     състоянието им (_svaraMandatoryMatchId, сесията на Домино през getIsInDominoMatch) държи „игра“ активна, докато мачът не бъде възстановен/приключи — колкото и да трае;
+  //   • Човече — сървърът не праща известие; клиентът пита (проба при свързване) и отговорът е ЕДИНСТВЕНИЯТ сигнал: ludo_game_state (играта се монтира) или ludo_match_not_found (няма игра → известията тръгват веднага).
+  // Горната граница (campaignRewardRestoreMaxWaitMs) пази известията от блокиране, ако отговор няма.
+  const CAMPAIGN_RESTORE_PROBE_MAX_WAIT_MS = options.campaignRewardRestoreMaxWaitMs ?? 10_000
+  let _ludoRestoreProbePending = false
+  let _ludoRestoreProbeTimerId: number | null = null
+  function beginLudoRestoreProbeWait(): void {
+    _ludoRestoreProbePending = true
+    if (_ludoRestoreProbeTimerId !== null) window.clearTimeout(_ludoRestoreProbeTimerId)
+    _ludoRestoreProbeTimerId = window.setTimeout(() => endLudoRestoreProbeWait(), CAMPAIGN_RESTORE_PROBE_MAX_WAIT_MS)
+  }
+  function endLudoRestoreProbeWait(): void {
+    if (_ludoRestoreProbeTimerId !== null) { window.clearTimeout(_ludoRestoreProbeTimerId); _ludoRestoreProbeTimerId = null }
+    if (!_ludoRestoreProbePending) return
+    _ludoRestoreProbePending = false
+    syncCampaignRewardCongratulationsWithGameState()
+  }
+
+  /** Вече показаните и затворени известия в тази сесия: повторна доставка със същия notificationId (reconnect, преди ack-ът да е стигнал сървъра) не отваря попъпа втори път. */
+  const _closedCampaignRewardNotificationIds = new Set<string>()
+
+  /**
+   * Игра се отвори, докато кампанийният попъп е отворен (напр. известие, показано преди играта да се възстанови): връща се ВЪВ ВРЪХА на опашката, без потвърждение към сървъра (известието остава чакащо) — попъпът
+   * никога не стои „отворен“ под игровия екран.
+   */
+  function deferOpenCampaignRewardCongratulationsForGame(): void {
+    const open = state.campaignRewardCongratulationsModal
+    if (open === null || !isAnyGameViewActive()) return
+    state.campaignRewardCongratulationsModal = null
+    state.campaignRewardCongratulationsQueue.unshift(open)
+    render()
+  }
+
+  function syncCampaignRewardCongratulationsWithGameState(): void {
+    if (state.campaignRewardCongratulationsModal === null && state.campaignRewardCongratulationsQueue.length === 0) return
+    if (isAnyGameViewActive()) deferOpenCampaignRewardCongratulationsForGame()
+    else maybeShowNextCampaignRewardCongratulations()
+  }
+
   function isSafeToShowCampaignRewardCongratulations(): boolean {
     if (state.campaignRewardCongratulationsModal !== null) return false
-    if (options.getIsInGame?.() ?? false) return false
+    if (isAnyGameViewActive()) return false
     // Не прекъсвай друг критичен/блокиращ popup — консервативен избор на
     // проверки, mirror на showNextGiftItemNotification-ия "чакай" подход.
     if (state.giftItemReceivedModal !== null) return false
@@ -19384,9 +19460,11 @@ export function createLobbyFlowController(
       // ack-ът да е стигнал сървъра. Без тая проверка rewards/notificationIds
       // биха се удвоили в сляната група -> дублирани суми и двоен ack опит
       // при затваряне. Проверява И опашката, И ВЕЧЕ показания modal.
+      // + вече показано и затворено в тази сесия (повторна доставка преди ack-ът да е стигнал сървъра): не се отваря втори път; ако ack-ът е неуспешен, известието остава чакащо на сървъра и се показва при следващата сесия.
       const alreadySeen =
         state.campaignRewardCongratulationsQueue.some((group) => group.notificationIds.includes(item.notificationId))
         || (state.campaignRewardCongratulationsModal?.notificationIds.includes(item.notificationId) ?? false)
+        || _closedCampaignRewardNotificationIds.has(item.notificationId)
       if (alreadySeen) continue
 
       const existing = state.campaignRewardCongratulationsQueue.find((group) => group.campaignId === item.campaignId)
@@ -19433,6 +19511,7 @@ export function createLobbyFlowController(
     state.campaignRewardCongratulationsModal = null
     if (current) {
       for (const notificationId of current.notificationIds) {
+        _closedCampaignRewardNotificationIds.add(notificationId)
         void options.onCampaignRewardNotificationAck?.(notificationId)
       }
     }
@@ -22717,6 +22796,8 @@ export function createLobbyFlowController(
     if (shopBannerPendingDisplay) claimPendingShopBannerOffer()
     syncDraftSession()
     options.onBeforeRender?.()
+    // Предпазна мрежа: опашка, която вече може да се покаже (край на наблюдение на „Свара“, друг изход без собствен сигнал), се показва при следващото рисуване на лобито. Микрозадача — без вложен render().
+    if (state.campaignRewardCongratulationsModal === null && state.campaignRewardCongratulationsQueue.length > 0) queueMicrotask(maybeShowNextCampaignRewardCongratulations)
     // Етап 6Б6Б: стар сървър — както досега само в лобито; нов — при всеки
     // рендер (напускането на страницата на Свара минава оттук).
     if (state.currentScreen === 'lobby' || _svaraWaitingCountSupported) syncSvaraTablesSubscription()
@@ -24103,7 +24184,11 @@ export function createLobbyFlowController(
       // тук нарочно (остава false освен по време на explicit restore).
       // Етап 1: не и докато профилът играе Белот (виж main.ts) — там Ludo
       // мач е невъзможен, а отговорът „не е намерена“ е чужд за масата.
-      if (options.shouldProbeLudoGameStateOnConnect?.() ?? true) options.onLudoGameStateOpen?.()
+      if ((options.shouldProbeLudoGameStateOnConnect?.() ?? true) && options.onLudoGameStateOpen) {
+        // Отговорът (ludo_game_state / ludo_match_not_found) е сигналът за приключило възстановяване на „Човече“ — до него кампанийният попъп чака (isAnyGameViewActive).
+        beginLudoRestoreProbeWait()
+        options.onLudoGameStateOpen()
+      }
       // D14а: изпуснатите `end_ack` — по новата връзка; записът се маха едва при отговора `ludo_match_left` (идемпотентно на сървъра).
       for (const undeliveredMatchId of _undeliveredLudoEndAckMatchIds) options.onLudoMatchLeave?.(undeliveredMatchId, 'end_ack')
       // Spectator reconnect (Ludo Spectator Mode Phase 2, виж task-а т.7) —
@@ -24499,6 +24584,9 @@ export function createLobbyFlowController(
 
     if (message.type === 'ludo_game_state') {
       _isExpectingLudoMatchRestore = false
+      // Отговор на пробата при свързване: ако мачът се монтира, _pendingLudoGameOverlayOpen/_ludoController държат „игра“ активна; иначе (напр. вече потвърден мач) известията тръгват.
+      const probeWasPending = _ludoRestoreProbePending
+      if (probeWasPending) queueMicrotask(endLudoRestoreProbeWait)
       _ludoVoiceTableActive = typeof message.voiceTableId === 'string' && message.voiceTableId !== ''
       if (_ludoGameplayActionResponsesPending > 0) _ludoGameplayActionResponsesPending -= 1
       if (_acknowledgedLudoMatchIds.has(message.snapshot.matchId)) return true
@@ -25121,6 +25209,8 @@ export function createLobbyFlowController(
         return true
       }
       if (message.code === 'ludo_match_not_found') {
+        // Отговорът „няма такъв мач“ на пробата при свързване: няма игра за възстановяване — известията тръгват веднага.
+        endLudoRestoreProbeWait()
         // Spectator watch attempt (Ludo Spectator Mode Phase 2) — relevant
         // lifecycle case: изпратихме watch_ludo_match и все още чакаме
         // initial snapshot (_ludoController все още null за този intent) —
@@ -27403,6 +27493,8 @@ export function createLobbyFlowController(
     getShopActiveTab: () => state.shopActiveTab,
     setConnected: (value) => {
       state.isConnected = value
+      // Връзката падна: пробата за възстановяване на „Човече“ няма да получи отговор по нея (нова проба тръгва при следващото свързване) — известията не се блокират.
+      if (!value) endLudoRestoreProbeWait()
       if (!value) _svaraConnectionClientId = null
       if (value) {
         _initConnected = true
@@ -27538,6 +27630,7 @@ export function createLobbyFlowController(
     },
     resetToLobby,
     maybeShowCampaignRewardCongratulations: maybeShowNextCampaignRewardCongratulations,
+    syncCampaignRewardCongratulationsWithGameState,
     maybeShowShopBannerOffers: () => { void maybeShowShopBannerOffers() },
     markShopBannerOffersStale: () => { shopBannerStateStale = true },
     flushBufferedShopBannerPush: () => { flushBufferedShopBannerPush() },
