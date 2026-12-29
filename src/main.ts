@@ -155,6 +155,7 @@ import type { DominoMatchAudioPort } from './app/games/domino/board/createDomino
 import { isGameSoundsEnabled, playGameSound, setGameSoundsEnabled } from './app/audio/gameSoundSettings'
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
 import { sharedServerClock } from './app/network/serverClock'
+import { createServerClockSync } from './app/network/serverClockSync'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
 import { createLobbyConnectionBar } from './app/network/reconnect/lobbyConnectionBar'
@@ -9408,6 +9409,12 @@ const dominoAudio: DominoMatchAudioPort = {
   stop: () => { /* звуците на раздаването са по кадри на екрана — нищо планирано за спиране */ },
 }
 
+/**
+ * Домино: съобщенията на мача не носят сървърно време, а срокът на хода е абсолютно СЪРВЪРНО време → докато полето е отворено, общият сървърен часовник се калибрира с `ping` → `pong` (виж
+ * network/serverClockSync.ts). Без това броячът се сравнява с неточния часовник на устройството (часовник, изостанал с 2,7 s, показваше ход от 5 s като 7–8 s).
+ */
+const dominoClockSync = createServerClockSync({ sendPing: () => { if (client.isConnected()) client.ping() } })
+
 async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {
   if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
   dominoMatchScreenLoading ??= import('./app/games/domino/board/createDominoMatchScreen').then(({ createDominoMatchScreen }) => {
@@ -9415,6 +9422,7 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
     const screen = createDominoMatchScreen({
       localProfileId,
       getServerNow: () => sharedServerClock.getServerNow(),
+      startClockSync: () => { dominoClockSync.start(); return () => dominoClockSync.stop() },
       knownProfiles: () => {
         const self = currentAuthSession
         if (self?.profile.profileId) dominoKnownProfiles.set(self.profile.profileId, { displayName: self.profile.displayName, avatarUrl: self.profile.avatarUrl ?? null })

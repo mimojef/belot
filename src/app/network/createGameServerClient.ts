@@ -4598,6 +4598,11 @@ export function createGameServerClient(
       if (message.type === 'svara_match_timing') {
         sharedServerClock.recordServerNowSample(message.serverNow, receivedAt)
       }
+      // `pong.timestamp` е сървърното Date.now() при отговора на `ping` — проба със същата семантика като останалите (сървърно време − получаване = отместване − еднопосочна латентност).
+      // „Домино“ няма съобщение със сървърно време и калибрира часовника с пингове (serverClockSync.ts); иначе броячът на хода би се сравнявал с неточния часовник на устройството.
+      if (message.type === 'pong') {
+        sharedServerClock.recordServerNowSample(message.timestamp, receivedAt)
+      }
 
       console.log('[game-server] message', message.type, message)
       options.onMessage?.(message)

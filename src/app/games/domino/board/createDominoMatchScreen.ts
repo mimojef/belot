@@ -31,6 +31,7 @@ import { renderDominoBackHtml, renderDominoTileHtml } from './renderDominoTile'
 import { DOMINO_DRAW_MS, DOMINO_PLACE_OPPONENT_MS, DOMINO_PLACE_OWN_MS, canAnimateMoves, planFlight, rectOfElement, startFlight, type FlightRect } from './dominoMoveAnimations'
 import { DOMINO_ROUND_END_BANNER_MS, DOMINO_ROUND_END_SOUND_TAIL_MS, roundEndBannerDelayMs } from './dominoRoundEndTimeline'
 import { DOMINO_PASS_BUBBLE_MS, passEventsOf, planPassPresentations, type DominoPassEvent } from './dominoPassPresentation'
+import { DOMINO_DRAW_GATE_LANDING_GUARD_MS, DOMINO_DRAW_MODAL_DELAY_MS, dominoDrawTurnKey, planDominoDrawGate } from './dominoDrawGate'
 import { DEAL_MIN_REMAINING_MS, DEAL_SOUND_LATE_MS, dealLandedCount, planDealTimeline, startDealFlights, type DealFlightsHandle, type DealSeatNodes, type DealTimeline } from './dominoDealAnimation'
 
 export type DominoProfileInfo = { displayName: string; avatarUrl: string | null }
@@ -82,6 +83,11 @@ export type DominoMatchAudioPort = {
 export type DominoMatchScreenDeps = {
   localProfileId: string
   getServerNow: () => number
+  /**
+   * Калибрира сървърния часовник, докато полето е отворено: стартира се при отварянето, върнатата функция спира калибрирането при затваряне. Съобщенията на мача не носят сървърно време, а срокът на хода е
+   * абсолютно СЪРВЪРНО време — без калибриране броячът се сравнява с неточния часовник на устройството (виж network/serverClockSync.ts). Липсва → `getServerNow` е както е.
+   */
+  startClockSync?: () => () => void
   /** Име и аватар на участник (по профил); null — непознат. Резултатите се кешират. */
   loadProfile: (profileId: string) => Promise<DominoProfileInfo | null>
   /**
@@ -179,12 +185,20 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
    * (нов `turnSeq`) прозорецът се подрежда наново — само наличните позиции, плътно.
    */
   let drawGrid: { key: string; slotIds: string[] } | null = null
+  /**
+   * Последователността преди прозореца за задължително теглене след ход на противник (виж dominoDrawGate.ts): докато плочката му не е кацнала ('landing') прозорецът и червените знаци „−“ са задържани;
+   * след кацането ('markers') се виждат червените знаци, а прозорецът се отваря DOMINO_DRAW_MODAL_DELAY_MS по-късно. Само визуално — срокът и командите не се променят.
+   */
+  type DrawGate = { key: string; tile: number; stage: 'landing' | 'markers'; timer: ReturnType<typeof setTimeout> | null }
+  let drawGate: DrawGate | null = null
   /** Натиснатата позиция от купчината, докато се чака отговорът на сървъра: плочката излита от нея към ръката. */
   let pickedDraw: string | null = null
   /** Как е нарисувана всяка плочка на веригата (ориентация и половини) — за завъртането при полет от ръката до крайната ориентация. */
   const chainMeta = new Map<number, { orient: 'h' | 'v'; first: number }>()
   let toast: { text: string; kind: 'info' | 'error'; until: number } | null = null
   let ticker: ReturnType<typeof setInterval> | null = null
+  /** Спира калибрирането на сървърния часовник (deps.startClockSync), докато полето е отворено. */
+  let stopClockSync: (() => void) | null = null
   let resizeObserver: ResizeObserver | null = null
   let rowTiles: number | null = null
   /** Портрет: ключът на последното разположение на веригата по свободното място (хистерезис — без скокове при всяка нова плочка). */
@@ -990,7 +1004,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
     if (v.phase === 'round-pause' && v.lastRound !== null) return holdsRoundEndResults(v) ? roundEndStageHtml() : roundEndHtml(v, timer)
     // Докато чака отговора на сървъра за теглене, прозорецът остава (избраната позиция е вдигната): плочката излита именно от нея към ръката.
-    if (turn.drawSlotIds !== null && turn.canAct && (pending === null || pending.kind === 'draw')) {
+    if (turn.drawSlotIds !== null && turn.canAct && (pending === null || pending.kind === 'draw') && !drawModalHeld(v)) {
       const picked = pending !== null ? pickedDraw : null
       const slots = drawGridFor(turn).map((slotId) => turn.drawSlotIds!.includes(slotId)
         ? renderDominoBackHtml({ orient: 'v', tag: 'button', classes: picked === slotId ? 'dtb--picked' : '', attrs: `data-dm-draw="${esc(slotId)}"${picked !== null ? ' tabindex="-1"' : ''}` })
@@ -1004,6 +1018,38 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
    * Подредбата на прозореца за теглене за текущия ход: при първо отваряне — само наличните позиции (плътно); докато ходът продължава (още тегления), изтеглените позиции остават празни на мястото си,
    * а останалите не се местят. Нов ход (нов `turnSeq`) започва подредбата отначало.
    */
+  /** Прозорецът за теглене е задържан (чака кацането на плочката на противника и червените знаци) за ТЕКУЩИЯ ми ход за теглене. */
+  function drawModalHeld(v: DominoBoardView): boolean {
+    return drawGate !== null && drawGate.key === dominoDrawTurnKey(v, deps.localProfileId)
+  }
+  function clearDrawGate(): void {
+    if (drawGate !== null && drawGate.timer !== null) clearTimeout(drawGate.timer)
+    drawGate = null
+  }
+  /** Последователността изпреварва остарял ход: ако ходът за теглене вече не е същият (изтекъл срок, нов ход, нов рунд), задържането пада. */
+  function reconcileDrawGate(next: DominoBoardView): void {
+    if (drawGate !== null && dominoDrawTurnKey(next, deps.localProfileId) !== drawGate.key) clearDrawGate()
+  }
+  function startDrawGate(plan: { key: string; tile: number }): void {
+    clearDrawGate()
+    const gate: DrawGate = { key: plan.key, tile: plan.tile, stage: 'landing', timer: null }
+    gate.timer = setTimeout(() => enterDrawMarkers(gate), DOMINO_DRAW_GATE_LANDING_GUARD_MS)
+    drawGate = gate
+  }
+  /** Плочката е кацнала (или няма какво да се чака): червените знаци се появяват, а прозорецът се отваря след DOMINO_DRAW_MODAL_DELAY_MS. */
+  function enterDrawMarkers(gate: DrawGate): void {
+    if (closed || drawGate !== gate || gate.stage !== 'landing') return
+    if (gate.timer !== null) clearTimeout(gate.timer)
+    gate.stage = 'markers'
+    gate.timer = setTimeout(() => openDrawModal(gate), DOMINO_DRAW_MODAL_DELAY_MS)
+    render()
+  }
+  function openDrawModal(gate: DrawGate): void {
+    if (closed || drawGate !== gate) return
+    drawGate = null
+    render()
+  }
+
   function drawGridFor(turn: ReturnType<typeof computeDominoTurnInfo>): string[] {
     const available = turn.drawSlotIds ?? []
     const identity = turn.identity
@@ -1073,7 +1119,12 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
     const wantsChoice = myTurn && selectedTile !== null && dominoEndsForTile(moves, selectedTile).length >= 2
     const maxUnit = (m.landscape ? 84 : 68) * m.k * 1.15
-    const endMarkers = myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2)
+    // Ход със задължително теглене: в краищата — червени неинтерактивни знаци „−“ (няма къде да се постави). Мястото им е резервирано от самото начало на хода (подредбата не „скача“ при появата им);
+    // самите знаци се виждат след кацането на плочката на противника (докато последователността е в 'landing', са скрити).
+    const drawTurn = myTurn && dominoDrawTurnKey(v, deps.localProfileId) !== null
+    const showStop = drawTurn && (drawGate === null || drawGate.stage === 'markers')
+    const markerKind: 'choice' | 'stop' | null = wantsChoice ? 'choice' : showStop ? 'stop' : null
+    const endMarkers = (myTurn && moves.some((move) => dominoEndsForTile(moves, move.tile).length >= 2)) || drawTurn
     // Телефон в портрет: цялата маса без реалните препятствия. Десктопът (хоризонтален изглед) остава с досегашната подредба по правоъгълника на мястото.
     const free = m.landscape ? null : chainFreeSpace(area, m.k)
     let placement: DominoPlacement | null = null
@@ -1087,14 +1138,14 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     }
     if (placement !== null) {
       placementKey = placement.key
-      applyChainParts(area, chainParts(placement.layout, placement.fit, wantsChoice))
+      applyChainParts(area, chainParts(placement.layout, placement.fit, markerKind))
       layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
       return
     }
     placementKey = null
     const choice = chooseDominoLayout(chain, { width, height }, { padding: 8 * m.k + 4, maxUnit, minUnit: 8, endMarkers, previousRowTiles: rowTiles })
     rowTiles = choice.layout.rowTiles
-    applyChainParts(area, chainParts(choice.layout, choice.fit, wantsChoice))
+    applyChainParts(area, chainParts(choice.layout, choice.fit, markerKind))
     layoutKey = `${v.matchId}:${v.roundNo}:${chain.tiles.length}:${Math.round(width)}x${Math.round(height)}`
   }
 
@@ -1143,15 +1194,25 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       next.set(part.tile, { html: part.html, node })
       nodes.push(node)
     }
-    const keep = new Set<Element>(nodes)
+    // Знаците в краищата (зелени „+“, червени „−“): непроменените (същата маркировка и място) се преизползват, както плочките — иначе всяко рисуване (напр. дублирано състояние на същия ход) би
+    // пресъздало възела и пулсацията му би започнала отначало, а натиснат бутон би загубил фокуса си.
+    const markerNodes: HTMLElement[] = []
+    if (built.markers !== '') {
+      const existing = Array.from(area.children) as HTMLElement[]
+      template.innerHTML = built.markers
+      for (const fresh of Array.from(template.content.children) as HTMLElement[]) {
+        markerNodes.push(existing.find((child) => child.classList.contains('dmx-end') && !markerNodes.includes(child) && child.outerHTML === fresh.outerHTML) ?? fresh)
+      }
+    }
+    const keep = new Set<Element>([...nodes, ...markerNodes])
     for (const child of Array.from(area.children)) if (!keep.has(child)) child.remove()
     for (const node of nodes) if (node.parentNode !== area) area.appendChild(node)
-    if (built.markers !== '') area.insertAdjacentHTML('beforeend', built.markers)
+    for (const node of markerNodes) if (node.parentNode !== area) area.appendChild(node)
     chainCache.clear()
     for (const [tile, entry] of next) chainCache.set(tile, entry)
   }
 
-  function chainParts(layout: DominoChainLayout, fit: DominoFit, markers: boolean): { tiles: Array<{ tile: number; html: string }>; markers: string } {
+  function chainParts(layout: DominoChainLayout, fit: DominoFit, markers: 'choice' | 'stop' | null): { tiles: Array<{ tile: number; html: string }>; markers: string } {
     const unit = fit.unit
     const px = (value: number): number => Math.round(value)
     chainMeta.clear()
@@ -1172,13 +1233,16 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       return { tile: placed.tile, html }
     })
     const markerParts: string[] = []
-    if (markers && layout.ends !== null) {
+    if (markers !== null && layout.ends !== null) {
       const size = Math.max(Math.round(unit * 1.1), 40)
       for (const side of ['left', 'right'] as const) {
         const end = layout.ends[side]
         const cx = fit.offsetX + (end.x + end.dx * 1) * unit
         const cy = fit.offsetY + (end.y + end.dy * 1) * unit
-        markerParts.push(`<button type="button" class="dmx-end" data-dm-end="${side}" aria-label="${side === 'left' ? 'Ляв' : 'Десен'} край (${end.value})" style="left:${Math.round(cx - size / 2)}px;top:${Math.round(cy - size / 2)}px;width:${size}px;height:${size}px;--u:${(size / 1.1).toFixed(2)}px"><span>+</span></button>`)
+        const placeStyle = `left:${Math.round(cx - size / 2)}px;top:${Math.round(cy - size / 2)}px;width:${size}px;height:${size}px;--u:${(size / 1.1).toFixed(2)}px`
+        // „+“ — зелен избор на край (натиска се). „−“ — червен знак при ход със задължително теглене: същият вид и анимация, само цветът и знакът; изключен бутон без `data-dm-end` — не е интерактивен.
+        if (markers === 'choice') markerParts.push(`<button type="button" class="dmx-end" data-dm-end="${side}" aria-label="${side === 'left' ? 'Ляв' : 'Десен'} край (${end.value})" style="${placeStyle}"><span>+</span></button>`)
+        else markerParts.push(`<button type="button" class="dmx-end dmx-end--stop" data-dm-end-stop="${side}" disabled tabindex="-1" aria-hidden="true" style="${placeStyle}"><span>−</span></button>`)
       }
     }
     return { tiles, markers: markerParts.join('') }
@@ -1753,6 +1817,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     })
     try { deps.onControlsReady?.() } catch { /* гласът никога не прекъсва играта */ }
     ticker = setInterval(updateTimers, 250)
+    try { stopClockSync = deps.startClockSync?.() ?? null } catch { stopClockSync = null /* калибрирането е помощно — никога не спира играта */ }
     window.addEventListener('resize', onResize)
     if (typeof ResizeObserver !== 'undefined') { resizeObserver = new ResizeObserver(() => onResize()); resizeObserver.observe(root) }
     installGuard()
@@ -1766,6 +1831,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (closed && root === null) return
     closed = true
     if (ticker !== null) { clearInterval(ticker); ticker = null }
+    if (stopClockSync !== null) { try { stopClockSync() } catch { /* без значение */ } stopClockSync = null }
     window.removeEventListener('resize', onResize)
     resizeObserver?.disconnect()
     resizeObserver = null
@@ -1782,6 +1848,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     chainCache.clear()
     chainMeta.clear()
     drawGrid = null
+    clearDrawGate()
     pickedDraw = null
     partHtml.clear()
     voiceSlotObserver?.disconnect()
@@ -1876,18 +1943,27 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
       const placedEvents = placedEventsOf(message, next, previousView)
       // Откъде излитат плочките на този преход — измерва се в СТАРОТО рисуване (преди то да бъде заменено); анимацията тръгва върху вече готовите нови възли, без да забавя състоянието.
       const flights = captureMoveFlights(message, next, previousView, revisionBefore)
+      // Ход със задължително теглене след плочка на противник: прозорецът (и червените знаци) чакат кацането ѝ (виж dominoDrawGate.ts). Решава се ПРЕДИ рисуването — иначе прозорецът би се появил под летящата плочка.
+      reconcileDrawGate(next)
+      const drawGatePlan = planDominoDrawGate(previousView, next, deps.localProfileId, flights.flatMap((flight) => (flight.kind === 'place' && !flight.own ? [flight.tile] : [])))
+      if (drawGatePlan !== null) startDrawGate(drawGatePlan)
       startDealRun(next, message.cause === 'update')
       render()
       // Звукът на поставянето — в кацането на плочката (края на полета); без полет — веднага. При край на рунда надписът следва кацането на последната плочка (и края на звука ѝ).
       let awaitingLanding = Number.POSITIVE_INFINITY
-      const landing = startMoveFlights(flights, () => {
+      const landing = startMoveFlights(flights, (landedTile) => {
         if (closed) return
         playOnce(null, () => deps.audio!.tilePlaced())
         awaitingLanding -= 1
         if (awaitingLanding <= 0 && reveal !== null) scheduleRoundEndBanner(reveal.key)
+        // Плочката на противника е кацнала (със звука си): червените знаци се появяват, а прозорецът за теглене се отваря след DOMINO_DRAW_MODAL_DELAY_MS.
+        if (drawGate !== null && drawGate.tile === landedTile) enterDrawMarkers(drawGate)
       })
       awaitingLanding = landing.size
       playPlacementSounds(placedEvents, landing)
+      // Плочка без полет (непремерено място, анимацията не се поддържа): няма какво да се чака — звукът е вече пуснат, последователността продължава веднага. САМО за състоянието, което я е започнало
+      // (`drawGatePlan`): дублирано състояние на същия ход, получено по време на полета, няма собствени полети и не бива да я ускорява (червените знаци и прозорецът чакат кацането на ОРИГИНАЛНАТА плочка).
+      if (drawGatePlan !== null && drawGate !== null && drawGate.stage === 'landing' && !landing.has(drawGatePlan.tile)) enterDrawMarkers(drawGate)
       // Пасът следва поставената плочка от същия преход (кацането ѝ), ако има такава; иначе — веднага. Не променя и не бави нищо от играта.
       if (passes.length > 0) presentPasses(passes, landing.size > 0 ? Math.max(DOMINO_PLACE_OWN_MS, DOMINO_PLACE_OPPONENT_MS) : 0)
       // Без полет: със звук (плочка без анимация) — след края на звука; без плочка (блокиране с пас) — веднага.

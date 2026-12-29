@@ -11,6 +11,7 @@ const pd = (n: number): string => `calc(var(--k)*var(--dm-d,1)*${n}px)`
 
 const GOLD = '#f4c95b'
 const GREEN = '#3dff6b'
+const RED = '#ff3d3d'
 
 const css = `
 /* Safe areas (изрез, островче, лента за жестове): вътрешни полета на корена — фонът остава на цял екран, съдържанието е в безопасната зона. Стойностите са 0, когато страницата не е с viewport-fit=cover; --dm-test-* е куката за проверките. */
@@ -109,6 +110,9 @@ html.dmx-open, html.dmx-open body { overflow:hidden; overscroll-behavior:none; }
 .dmx-note { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); padding:${p(10)} ${p(28)}; border-radius:999px; background:rgba(8,16,78,.72); border:${p(3)} solid rgba(137,170,255,.35); font-size:${p(34)}; font-weight:700; color:#d6e3ff; white-space:nowrap; pointer-events:none; }
 .dmx-end { position:absolute; z-index:6; display:flex; align-items:center; justify-content:center; border-radius:50%; border:3px solid ${GREEN}; background:rgba(61,255,107,.2); box-shadow:0 0 18px ${GREEN}, inset 0 0 12px rgba(61,255,107,.55); color:#fff; font-weight:900; padding:0; animation:dmx-pulse 1s ease-in-out infinite; }
 .dmx-end span { font-size:calc(var(--u)*.62); line-height:1; text-shadow:0 0 6px ${GREEN}; }
+/* Червен знак „−“ при ход със задължително теглене: същият вид и анимация като зеления „+“, само цветът и знакът; не е интерактивен. */
+.dmx-end--stop { border-color:${RED}; background:rgba(255,61,61,.2); box-shadow:0 0 18px ${RED}, inset 0 0 12px rgba(255,61,61,.55); pointer-events:none; cursor:default; }
+.dmx-end--stop span { text-shadow:0 0 6px ${RED}; }
 @keyframes dmx-pulse { 0%,100% { transform:scale(1); } 50% { transform:scale(1.12); } }
 
 /* ── Плочки: гланцови бели 3D ── */

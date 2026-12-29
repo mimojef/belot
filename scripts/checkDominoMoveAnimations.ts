@@ -133,6 +133,9 @@ async function open(viewport: ViewportName, first: ScenarioMessage, options: { m
  * всички анимации и връща какво е видял. Нищо не се проверява вътре в страницата — проблемите се връщат като текст.
  */
 async function applyAndProbe(page: Page, m: ScenarioMessage): Promise<Probe> {
+  // Прозорецът за теглене след ход на противник се отваря след кацането на плочката му и червените знаци (≈ 1,1 s; dominoDrawGate.ts). Реалният играч тегли само от отворения прозорец — затова преди съобщение, в
+  // което аз тегля, се изчаква прозорецът (иначе няма откъде да излети изтеглената плочка).
+  if ((m.events as Array<{ type?: string; playerId?: string }>).some((event) => event.type === 'tile-drawn' && event.playerId === VIEWER)) await page.waitForSelector('[data-dm-draw]', { timeout: 4000 }).catch(() => undefined)
   return page.evaluate(({ msg, me }) => {
     const dm = (window as unknown as { __dm: Dm }).__dm
     const problems: string[] = []
@@ -232,8 +235,8 @@ async function applyAndProbe(page: Page, m: ScenarioMessage): Promise<Probe> {
       expectedAnimations += 1
       flights.push({ kind: placed ? (own ? 'place-own' : 'place-opponent') : 'draw-own', tile, durationMs, angle: a, scale, sourceDist })
     }
-    // Няма чужди анимации и няма дубликати.
-    const all = document.getAnimations()
+    // Няма чужди анимации и няма дубликати. Безкрайната пулсация на знаците в краищата на веригата (.dmx-end: зелен „+“ и червен „−“ при задължително теглене) е украса, не анимация на ход.
+    const all = document.getAnimations().filter((animation) => !((animation.effect as KeyframeEffect | null)?.target as Element | null | undefined)?.classList?.contains('dmx-end'))
     for (const animation of all) {
       const target = (animation.effect as KeyframeEffect | null)?.target as Element | null | undefined
       if (target !== null && target !== undefined && !expectedNodes.has(target) && !(target.classList.contains('dmx-flip-back') && expectedNodes.has(target.parentElement as Element))) {
@@ -258,7 +261,8 @@ async function leftovers(page: Page): Promise<string[]> {
   await page.waitForTimeout(60)
   return page.evaluate(() => {
     const out: string[] = []
-    if (document.getAnimations().length > 0) out.push(`${document.getAnimations().length} animations remain`)
+    const moveAnimations = document.getAnimations().filter((animation) => !((animation.effect as KeyframeEffect | null)?.target as Element | null | undefined)?.classList?.contains('dmx-end')) // пулсацията на знаците .dmx-end е украса
+    if (moveAnimations.length > 0) out.push(`${moveAnimations.length} animations remain`)
     if (document.querySelector('.dmx-flying') !== null) out.push('dmx-flying remains')
     if (document.querySelector('.dmx-flip-back') !== null) out.push('flip back remains')
     for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-dm-chain-tile], [data-dm-hand] [data-dm-tile]'))) if (el.style.transform !== '' || el.style.translate !== '') out.push(`inline transform on ${el.dataset.dmChainTile ?? el.dataset.dmTile}`)

@@ -104,13 +104,15 @@ async function commandsOf(page: Page): Promise<Array<{ command: Record<string, u
   return page.evaluate(() => (window as unknown as { __dm: Dm }).__dm.commands.map((entry) => ({ command: entry.command, requestId: entry.requestId })))
 }
 
-async function geometry(page: Page): Promise<{ area: { left: number; top: number; right: number; bottom: number }; table: { left: number; top: number; right: number; bottom: number }; layout: string; tiles: Array<{ tile: number; left: number; top: number; right: number; bottom: number }>; hand: { top: number }; vw: number; vh: number }> {
+async function geometry(page: Page): Promise<{ area: { left: number; top: number; right: number; bottom: number }; table: { left: number; top: number; right: number; bottom: number }; layout: string; tiles: Array<{ tile: number; left: number; top: number; right: number; bottom: number }>; hand: { top: number }; vw: number; vh: number; markers: Array<{ left: number; top: number; right: number; bottom: number }> }> {
   return page.evaluate(() => {
     const area = document.querySelector('[data-dm-chain]')!.getBoundingClientRect()
     const table = document.querySelector('[data-dm-mid]')!.getBoundingClientRect()
     const tiles = Array.from(document.querySelectorAll<HTMLElement>('[data-dm-chain-tile]')).map((element) => { const r = element.getBoundingClientRect(); return { tile: Number(element.dataset.dmChainTile), left: r.left, top: r.top, right: r.right, bottom: r.bottom } })
     const hand = document.querySelector('[data-dm-hand]')?.getBoundingClientRect()
-    return { area: { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, table: { left: table.left, top: table.top, right: table.right, bottom: table.bottom }, layout: (document.querySelector('.dmx') as HTMLElement).dataset.dmLayout ?? '', tiles, hand: { top: hand?.top ?? Number.POSITIVE_INFINITY }, vw: window.innerWidth, vh: window.innerHeight }
+    // Знаците в краищата на веригата (зелен „+“ за избор, червен „−“ при теглене): мястото им е резервирано от разположението — веригата е центрирана ВМЕСТЕ с тях.
+    const markers = Array.from(document.querySelectorAll<HTMLElement>('.dmx-end')).map((element) => { const r = element.getBoundingClientRect(); return { left: r.left, top: r.top, right: r.right, bottom: r.bottom } })
+    return { area: { left: area.left, top: area.top, right: area.right, bottom: area.bottom }, table: { left: table.left, top: table.top, right: table.right, bottom: table.bottom }, layout: (document.querySelector('.dmx') as HTMLElement).dataset.dmLayout ?? '', tiles, hand: { top: hand?.top ?? Number.POSITIVE_INFINITY }, vw: window.innerWidth, vh: window.innerHeight, markers }
   })
 }
 
@@ -129,8 +131,9 @@ function assertChainFits(g: Awaited<ReturnType<typeof geometry>>, expected: numb
     assert(!(overlapX > 2 && overlapY > 2), `tiles ${a.tile} and ${b.tile} overlap`)
   }
   if (g.tiles.length > 0) {
-    const minL = Math.min(...g.tiles.map((t) => t.left)); const maxR = Math.max(...g.tiles.map((t) => t.right))
-    const minT = Math.min(...g.tiles.map((t) => t.top)); const maxB = Math.max(...g.tiles.map((t) => t.bottom))
+    const boxes = [...g.tiles, ...g.markers] // плочки + знаци в краищата (ако са показани)
+    const minL = Math.min(...boxes.map((t) => t.left)); const maxR = Math.max(...boxes.map((t) => t.right))
+    const minT = Math.min(...boxes.map((t) => t.top)); const maxB = Math.max(...boxes.map((t) => t.bottom))
     const cx = (minL + maxR) / 2; const cy = (minT + maxB) / 2
     if (g.layout === 'portrait') {
       // Разположена е в свободното място между препятствията (места на играчите, бутони): центърът ѝ е близо до центъра на масата, но може да е изместен надолу/встрани, когато там е свободно.
