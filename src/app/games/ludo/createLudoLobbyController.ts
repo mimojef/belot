@@ -161,6 +161,9 @@ const SLOT_CSS = `
 // (проверява се при всеки render — и след повторно монтиране). Правилата са
 // само под data-ludo-light="1"; desktop/таблет получават тъмния вариант.
 const LIGHT_TITLE_ICON_URL = '/assets/lobby-mobile/icons/icon-private-tables-ludo.webp'
+// Иконата при празен списък — предоставена от собственика (PNG → WebP 256×256 с прозрачен фон; артуъркът е центриран и заема ~94 % от височината).
+// Размер и място като при „Свара“ и „Домино“: 80×80 тъмен/десктоп изглед, 64×64 светъл мобилен изглед.
+const EMPTY_LIST_ICON_URL = '/assets/lobby-mobile/icons/icon-private-tables-ludo-empty.webp'
 const LIGHT_PANEL_STYLE = 'box-sizing:border-box;min-width:0;background:#FFFFFF;border:1px solid #E4E7EC;border-radius:12px;padding:12px;box-shadow:0 1px 2px rgba(16,24,40,0.05);'
 // Основните бутони са .lobby-violet-btn (фонът идва от класа).
 const LIGHT_PRIMARY_BUTTON_STYLE = 'border:0;border-radius:10px;color:#FFFFFF;font-family:inherit;font-weight:800;cursor:pointer;white-space:nowrap;'
@@ -418,25 +421,15 @@ export function createLudoLobbyController(options: Options) {
   }
 
   function renderEmptyState(text: string): string {
-    const dieFill = light ? '#F4F0FF' : '#141414'
-    const dieStroke = light ? '#7950E8' : '#f4c95b'
     const containerStyle = light
       ? `${LIGHT_PANEL_STYLE}padding:28px 16px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px;`
       : 'background:linear-gradient(180deg,#0d0d0d 0%,#080808 100%);border:1px solid rgba(212,165,32,.4);border-radius:16px;padding:clamp(28px,5vw,44px) 20px;box-shadow:0 1px 0 rgba(255,255,255,.03) inset,0 14px 34px rgba(0,0,0,.35);display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;'
+    // Размер и място — както при „Свара“ и „Домино“: 64×64 в светлия мобилен изглед, 80×80 в тъмния/десктоп изглед.
+    const iconHtml = light
+      ? `<img src="${EMPTY_LIST_ICON_URL}" alt="" width="64" height="64" decoding="async" style="width:64px;height:64px;display:block;object-fit:contain;opacity:.9;">`
+      : `<img src="${EMPTY_LIST_ICON_URL}" alt="" width="80" height="80" decoding="async" style="width:80px;height:80px;display:block;object-fit:contain;">`
     return `<div style="${containerStyle}">
-      <svg width="112" height="80" viewBox="0 0 112 80" fill="none" aria-hidden="true" focusable="false">
-        <circle cx="24" cy="52" r="13" fill="none" stroke="#e0473e" stroke-width="2.2" opacity=".85"/>
-        <circle cx="52" cy="60" r="13" fill="none" stroke="#3b82f6" stroke-width="2.2" opacity=".85"/>
-        <circle cx="80" cy="52" r="13" fill="none" stroke="#22a559" stroke-width="2.2" opacity=".85"/>
-        <g transform="translate(40,10)">
-          <rect x="0" y="0" width="32" height="32" rx="8" fill="${dieFill}" stroke="${dieStroke}" stroke-width="1.6"/>
-          <circle cx="9" cy="9" r="2.4" fill="${dieStroke}"/>
-          <circle cx="23" cy="9" r="2.4" fill="${dieStroke}"/>
-          <circle cx="9" cy="23" r="2.4" fill="${dieStroke}"/>
-          <circle cx="23" cy="23" r="2.4" fill="${dieStroke}"/>
-          <circle cx="16" cy="16" r="2.4" fill="${dieStroke}"/>
-        </g>
-      </svg>
+      ${iconHtml}
       <div>
         <div style="${light ? 'font-size:15px;font-weight:700;color:#667085;line-height:1.45;' : 'font-size:17px;font-weight:800;color:#fff;'}">${esc(text)}</div>
       </div>
