@@ -15,7 +15,7 @@ import { bindMobileEntryPicker, mobileEntryPickerCardAttributes, type MobileEntr
 import { bindTableWaitingCountdown, ensureTableWaitingRoomStyles, renderTableWaitingRoom, type TableWaitingSeat } from '../../tables/tableWaitingRoom'
 import { sharedServerClock } from '../../network/serverClock'
 import { createDefaultTableCreateDraft, formatTableWaitUntil, readTableCreateDraft, readTableCreateForm, renderTableCreateForm, type TableCreateDraft, type TableCreateEntry, type TableCreateFormConfig } from '../../tables/tableCreateForm'
-import { DOMINO_ICON_URL, renderDominoLobbyBanner } from './dominoBanners'
+import { DOMINO_EMPTY_ICON_SRC, DOMINO_ICON_URL, renderDominoLobbyBanner } from './dominoBanners'
 import type { DominoCreationOptions, DominoTurnSecondsOption } from './dominoAccess'
 
 /** Имената на полетата в общата форма (същите като в заявката към сървъра). */
@@ -214,8 +214,12 @@ export function createDominoLobbyController(options: Options) {
     const containerStyle = light
       ? `${LIGHT_PANEL_STYLE}padding:28px 16px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:12px;`
       : 'background:linear-gradient(180deg,#0d0d0d 0%,#080808 100%);border:1px solid rgba(212,165,32,.4);border-radius:16px;padding:clamp(28px,5vw,44px) 20px;display:flex;flex-direction:column;align-items:center;text-align:center;gap:14px;'
+    // Размер и място — както при „Свара“: 64×64 в светлия мобилен изглед, 80×80 в тъмния/десктоп изглед.
+    const iconHtml = light
+      ? `<img src="${DOMINO_EMPTY_ICON_SRC}" alt="" width="64" height="64" decoding="async" style="width:64px;height:64px;display:block;object-fit:contain;opacity:.9;">`
+      : `<img src="${DOMINO_EMPTY_ICON_SRC}" alt="" width="80" height="80" decoding="async" style="width:80px;height:80px;display:block;object-fit:contain;">`
     return `<div data-domino-empty="1" style="${containerStyle}">
-      <img src="${DOMINO_ICON_URL}" alt="" width="56" height="56" style="width:56px;height:56px;opacity:.9;">
+      ${iconHtml}
       <div style="${light ? 'font-size:15px;font-weight:700;color:#667085;line-height:1.45;' : 'font-size:17px;font-weight:800;color:#fff;'}">${esc(text)}</div>
     </div>`
   }

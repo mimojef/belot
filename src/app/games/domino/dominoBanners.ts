@@ -8,6 +8,12 @@
 export const DOMINO_CARD_BANNER_SRC: string | null = '/images/games/domino-banner.webp'
 export const DOMINO_LOBBY_BANNER_SRC: string | null = '/images/games/domino-lobby-banner.webp'
 
+/**
+ * Иконата при празен списък с маси — предоставена от собственика (PNG → WebP 256×256 с прозрачен фон; артуъркът е центриран и заема ~94 % от ширината, като `icon-private-tables-svara.webp`).
+ * Показва се със същия размер и място като при „Свара“ (80×80 тъмен/десктоп изглед, 64×64 светъл мобилен изглед).
+ */
+export const DOMINO_EMPTY_ICON_SRC = '/assets/lobby-mobile/icons/icon-private-tables-domino.webp'
+
 /** Иконата на играта в заглавията (общата чакалня и списъкът) — вграден SVG (плочка домино), докато няма предоставена икона. */
 export const DOMINO_ICON_URL = `data:image/svg+xml;utf8,${encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="14" y="4" width="36" height="56" rx="7" fill="#F8F5EE" stroke="#1B1B2F" stroke-width="3"/>'
