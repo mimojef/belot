@@ -22,7 +22,9 @@ DB=/ПЪТ/ДО/belot-v2.sqlite
 ls -l --time-style=full-iso "$DB" "$DB-wal" "$DB-shm" 2>/dev/null
 
 # 2) Кои процеси държат базата отворена (външни писатели = източник на BUSY за Домино; очакван е само процесът на сървъра)
-sudo lsof "$DB" "$DB-wal" 2>/dev/null | awk 'NR==1 || !seen[$2]++'
+# lsof не е инсталиран на VPS → кой държи базата, през /proc (в root обвивка)
+who_has_db() { local r p f; r=$(readlink -f "$DB"); for p in /proc/[0-9]*; do for f in "$p"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in "$r"|"$r-wal"|"$r-shm") echo "${p#/proc/} $(tr '\0' ' ' < "$p/cmdline" | cut -c1-110)"; break;; esac; done; done 2>/dev/null; }
+who_has_db
 
 # 3) PM2: kill_timeout (срещу maxStopMs 1200), брой инстанции, режим (две инстанции/припокриване = външен писател)
 pm2 jlist | node -e 'const l=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const p of l)console.log(p.name,JSON.stringify({kill_timeout:p.pm2_env.kill_timeout??null,instances:p.pm2_env.instances,exec_mode:p.pm2_env.exec_mode,status:p.pm2_env.status,restarts:p.pm2_env.restart_time}))'
@@ -37,12 +39,14 @@ df -h "$(dirname "$DB")"; lsblk -d -o NAME,ROTA,TYPE,SIZE
 uptime; nproc; free -m; node -v
 cat /proc/pressure/io 2>/dev/null
 
-# 6) Какво казва самият сървър през последните 24 ч (медленият цикъл и Домино; замени <услуга> с името на единицата)
-journalctl -u <услуга> --since "24 hours ago" --no-pager | grep -E "\[slow-loop\]|\[domino-match\]|\[domino-channel\]" | tail -n 40
-journalctl -u <услуга> --since "24 hours ago" --no-pager | grep -cE "SQLITE_BUSY|database is locked"
+# 6) Какво казва самият сървър през последните 24 ч (медленият цикъл и Домино; логовете на приложението са PM2 файловете, не journalctl)
+read OUT ERR < <(pm2 jlist 2>/dev/null | node -pe 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")).find(x=>x.name==="belot-v2-server").pm2_env;p.pm_out_log_path+" "+p.pm_err_log_path')
+L() { tail -n 400000 "$OUT"; tail -n 400000 "$ERR"; }
+L | grep -E "\[slow-loop\]|\[domino-match\]|\[domino-channel\]" | tail -n 40
+L | grep -cE "SQLITE_BUSY|database is locked"
 ```
 
-Какво да се търси: (а) **повече от един процес** в `lsof` (особено втори `node` при `pm2 reload`/deploy) → има външен писател, който Домино ще усети като BUSY; (б) `kill_timeout` < 1600 ms → `maxStopMs` 1200 няма запас; (в) `IOWriteBandwidthMax` на резервното копие + `PSI some avg10` над ~10 → fsync може да се забави по време на копието; (г) растящ `-wal`.
+Какво да се търси: (а) **повече от един процес** в изхода на `who_has_db` (сверени по `ppid` с PID-а на PM2 — процес на самия сървър или негова обвивка не е външен писател) (особено втори `node` при `pm2 reload`/deploy) → има външен писател, който Домино ще усети като BUSY; (б) `kill_timeout` < 1600 ms → `maxStopMs` 1200 няма запас; (в) `IOWriteBandwidthMax` на резервното копие + `PSI some avg10` над ~10 → fsync може да се забави по време на копието; (г) растящ `-wal`.
 
 ## Б. Подготовка (след разрешение; не натоварва)
 
@@ -50,7 +54,7 @@ journalctl -u <услуга> --since "24 hours ago" --no-pager | grep -cE "SQLIT
 sudo install -d -m 0755 -o "$USER" /var/tmp/domino-5j          # собствена папка, НЕ в папката на production базата
 cd /var/tmp/domino-5j
 git clone --branch feature/domino --single-branch <адрес-на-репото> repo
-cd repo && git checkout <ДОКУМЕНТИРАНИЯ-SHA> && git rev-parse HEAD
+cd repo && git checkout <ДОКУМЕНТИРАНИЯ-SHA> && git rev-parse HEAD     # към 29.12.2026: 65cd78d5d295d2a368adf7be230fe51af8468766; точните команди (плитък fetch по SHA) — docs/domino-stage10-runbook.md, Част Б
 cd server && npm ci                                             # СОБСТВЕН node_modules; production release-ът не се пипа
 ```
 
@@ -100,4 +104,4 @@ pgrep -af "dominoCrashWorker|benchDomino" || echo "няма останали п�
 ls -d /var/tmp/domino-measure/run-* 2>/dev/null && rm -rf /var/tmp/domino-measure/run-*     # само ако скриптът е бил убит принудително
 ```
 
-Контрол след края: `ls -l --time-style=full-iso "$DB" "$DB-wal"` (част А, т. 1) — размерът/`mtime` се променят само от нормалната работа на сървъра, не от измерването; `lsof "$DB"` не показва процеси на измерването.
+Контрол след края: `ls -l --time-style=full-iso "$DB" "$DB-wal"` (част А, т. 1) — размерът/`mtime` се променят само от нормалната работа на сървъра, не от измерването; `who_has_db` не показва процеси на измерването.

@@ -1,6 +1,6 @@
 # Домино — Етап 10: процедура за затворено тестване на платени мачове
 
-> **Статус:** подготвено на 26.12.2026 (feature/domino). **Нищо от този документ не е изпълнявано върху VPS или production.** Няма merge и няма deploy. Всяка стъпка по-долу се пуска **само след изрично нареждане на собственика**, по една, в реда на фазите.
+> **Статус:** подготвено на 26.12.2026 (feature/domino); **актуализирано на 29.12.2026** спрямо `65cd78d5` и резултатите от първоначалната проверка на VPS (само четене, раздел 1.1). **Върху VPS (изпълнено от собственика на 29.12.2026) са направени:** проверка за четене (1.1), `analysis` и `scale-quick` (2.3) и **репетиция на четирите миграции върху изолирано копие на последното резервно копие** (4.1 и 4.1а; `docs/domino-stage10-migration-rehearsal.md`, раздел 5). **Production базата не е отваряна; реален deploy и реални миграции не са правени.** Собственикът **одобри предпусковите проверки** (29.12.2026). Няма merge във `v2-clean-architecture`/`main` и няма deploy. Всяка стъпка по-долу се пуска **само след изрично нареждане на собственика**, по една, в реда на фазите.
 > Свързани: `docs/domino-architecture.md` — раздел 55 (какво е подготвено и защо), `docs/domino-vps-measurements.md` (безопасни измервания), `deploy/PRODUCTION_DEPLOY_PLAN.md` и `scripts/deploy-production.sh` (Smart Deploy), `ops/pikabg-backup/README.md` (резервни копия).
 
 ## 0. Целевото състояние (затворено тестване)
@@ -15,29 +15,44 @@
 | Видимост | само карта „Домино“ в секция „Игри“ | сървърният сигнал `session.dominoTestAccess` | менюто „Статистика по игра“ и подсказката за кампании не споменават Домино без достъп |
 | Кампании за Домино | нова кампания **НЕ** включва „Домино“ по подразбиране (решение 27.12.2026); избира се изрично; старите — не | Админ → Кампании (чекбокс „Домино“ в общото правило или индивидуално правило) | връща се на „включено“ при публичното пускане (Етап 12) |
 
-## 1. Git състояние (проверено на 26.12.2026)
+## 1. Git състояние (обновено на 29.12.2026)
 
 | | |
 |---|---|
-| `origin/v2-clean-architecture` | `64cb6dce` (24.12.2026) — **не е мърдал** от точката на разклонение |
-| `feature/domino` (локален = `origin`) | 55 комита **пред** `v2-clean-architecture`, **0 зад него** |
+| `origin/v2-clean-architecture` | `64cb6dce` (24.12.2026) — **не е мърдал** (проверено 29.12.2026); **production на VPS е точно на него** (HEAD, маркер на frontend и на backend = `64cb6dce`, виж 1.1) |
+| `feature/domino` (локален = `origin`) | `65cd78d5` — 70 комита **пред** `v2-clean-architecture`, **0 зад него** |
 | Сливане | би било **fast-forward** (без конфликти по построение); **не е извършено** |
 | `origin/main` | `19e52e5b` (28.03.2026) — остарял (1302 комита зад); не е част от процеса |
-| Промени в зависимостите | **няма** (`package-lock.json` и `server/package-lock.json` не са пипани) → на VPS **не е нужен** `npm ci` за deploy |
+| Промени в зависимостите | **няма** (`package-lock.json` и `server/package-lock.json` не са пипани; в `package.json` има само нови `check:*`/`bench:*` скриптове — проверено на 29.12.2026) → на VPS **не е нужен** `npm ci` за deploy |
 | `.redesign-wip` в дървото | няма (защитата на Smart Deploy не спира) |
-| Класификация на пътищата (реалната `classify_path`) | backend 89 · frontend 39 · миграции 4 · non-runtime 119 · **unclassified 0** (след поправката в стъпка 4.0) |
+| Класификация на пътищата (реалната `classify_path`) | backend 90 · frontend 43 · миграции 4 · non-runtime 148 · **unclassified 0** (преизчислено на 29.12.2026 за `64cb6dce`→`65cd78d5` с реалната `classify_path`; = очакваният PLAN, защото production = v2) |
 
 **Решение на собственика (27.12.2026): приет е вариант А — fast-forward.** Самото сливане **не е извършено** и става само по отделно нареждане, непосредствено преди deploy.
 - **А (приет):** `git merge --ff-only feature/domino` в `v2-clean-architecture`, push; на VPS — `git pull --ff-only` и Smart Deploy. Production остава на основния клон.
 - **Б (не е избран):** директно `git checkout feature/domino` на VPS. По-малко чисто (production на feature клон); Smart Deploy го допуска (маркерите трябва да са предшественици на целта).
 
+### 1.1 Базова линия на VPS (първоначална проверка, 29.12.2026 — само четене; изпълнена от собственика)
+
+| Област | Резултат | Какво означава за Етап 10 |
+|---|---|---|
+| Git на production | HEAD = маркер на frontend = маркер на backend = `64cb6dce`; дървото е чисто; основният клон е синхронизиран | **production = v2** → делтата към Домино е точно `64cb6dce`→`65cd78d5` (90 backend / 43 frontend / 4 миграции / 148 non-runtime); вариант А е fast-forward. Опасението за по-стар маркер (`a61fc03d`, 19 миграции) **отпада** |
+| Целеви commit | Домино = `65cd78d5` | измерванията и репетицията на миграциите са на този SHA |
+| CPU | 4 ядра; 96–99 % свободен | опаковащият скрипт отказва при 1-минутно натоварване > 2,0 (50 % от 4 ядра) |
+| RAM | 7941 MB общо, 6583 MB налични (≈ 83 %); без swap обмен | достатъчно за измерванията (пробите вървят по един процес) |
+| Диск | 28 GB свободни; `/var/tmp` и базата са на **една** ext4 файлова система | `fsync` на измерванията е реалният за production; не е нужен друг `--work-parent` |
+| База | 2,4 GB; WAL 23 MB | WAL е далеч под прага ~100 MiB; всеки snapshot/копие на базата е ≈ 2,4 GB (бюджет — раздел 3) |
+| Процеси върху базата | един PID (**1263577**); PM2 отчита PID **1263547** | **ПОТВЪРДЕНО от собственика на 29.12.2026:** `ppid` веригата е 1263577 → 1263576 → 1263547 (PM2): процесът върху базата е потомък на PM2 през още един междинен процес (вероятно обвивка `npm`/`sh`; самият 1263576 не е описан). Няма външен процес върху базата; стоп-условието от 2.2 не е изпълнено |
+| PM2 | `belot-v2-server`, 1 инстанция, `kill_timeout` **1600 ms** | 1600 ms > `maxStopMs` 1200 ms (запас 400 ms, ≈ 1,33×; равно на подразбираното в PM2) — **приемливо**, но запасът е малък; следи го при `scale-quick` |
+| Резервно копие | последното е успешно; основното е на `:41` (ежечасно); финансовият ledger се архивира на всеки 5 минути | измерванията — извън `:38–:46`; задачата на ledger-а (на 5 мин) може да се появи като кратък втори процес — провери командата му преди да го сметнеш за външен писател |
+| Инструменти | `lsof` **не е** инсталиран | не пречи: измервателният скрипт не го ползва (2.1); за ръчната проверка „кой държи базата“ — `who_has_db` (Част А) |
+
 ## 2. Фаза 1 — Измервания на VPS (преди deploy; без промяна на production)
 
 Пълната процедура и предпазните правила са в `docs/domino-vps-measurements.md` (production базата **не се отваря**; чист checkout със собствен `npm ci`; изчистена среда; `nice`/`ionice`; **не** в минути 38–46 — резервното копие е на `:41`). Тук е редът и какво се записва:
 
-1. **Само четене (без натоварване)** — части А от документа: размер на базата/WAL, процеси върху базата, PM2 `kill_timeout`/инстанции, ограниченията на `pikabg-db-backup`, диск/IO налягане, `journalctl` за `[slow-loop]`/BUSY. Запиши като **базова линия преди Домино**.
-2. **Подготовка (след разрешение):** чист checkout на `feature/domino` на документирания SHA в `/var/tmp/domino-5j/repo` + `cd server && npm ci`.
-3. **Стъпки през опаковащия скрипт, ПО ЕДНА, от най-леката:** `--step=env` → `--step=analysis` (≥ 3 пъти в различно време на деня) → `--step=contention-quick` → `--step=scale-quick`. По-тежките (`contention`, `scale`) — **само** с отделно разрешение.
+1. **Само четене (без натоварване) — ИЗПЪЛНЕНО на 29.12.2026 (резултатите са в 1.1)** — части А от документа: размер на базата/WAL, процеси върху базата, PM2 `kill_timeout`/инстанции, ограниченията на `pikabg-db-backup`, диск/IO налягане, `journalctl` за `[slow-loop]`/BUSY. Запиши като **базова линия преди Домино**.
+2. **Подготовка (след разрешение):** чист checkout на `feature/domino` на SHA `65cd78d5d295d2a368adf7be230fe51af8468766` в `/var/tmp/domino-5j/repo` + `cd server && npm ci`.
+3. **Стъпки през опаковащия скрипт, ПО ЕДНА, от най-леката:** `--step=env` → `--step=analysis` (≥ 3 пъти в различно време на деня) → `--step=contention-quick` → `--step=scale-quick` (**първо пускане: само `env` и `analysis`; `contention-quick` и `scale-quick` — след преглед на резултатите и отделно „старт“**). По-тежките (`contention`, `scale`) — **само** с отделно разрешение.
 4. **Какво решава собственикът по резултатите** (праговете не са зададени предварително): p99 на `fsync` на диска; закъснение на сроковете при 100 мача и повторения при BUSY; побира ли се спирането в `maxStopMs` 1200 ms при реалния брой мачове; време до `ready` след рестарт. **Не продължавай към фаза 4, ако `contention-quick` показва компенсирани записи с външен писател при нормално натоварване.**
 
 > Скриптът `ops/domino-measure/run-domino-measure.sh` вече е класифициран като `non-runtime` в Smart Deploy (поправка от тази подготовка) — иначе deploy-ът щеше да спре (`unclassified`).
@@ -48,38 +63,68 @@
 
 **Предпоставки:** тих момент на сървъра, **извън минути 38–46** (резервното копие е на `:41`); чиста обвивка (не `NODE_ENV=production` — скриптът отказва); `DB` е **само низ** за проверка на пътищата — нито една команда по-долу не отваря production базата; нищо не се пуска от папката на production release-а.
 
-**Част А — само четене (без натоварване):**
+> **Проверка (29.12.2026): измервателният скрипт НЕ изисква `lsof`.** `ops/domino-measure/run-domino-measure.sh`, `server/scripts/benchDomino{Reliability,Contention,Scale}.ts` и помощните им модули не съдържат `lsof` (`git grep lsof` извън `docs/` и `legacy/` → 0 резултата); споменава се само в документите като **ръчна** диагностика „кой държи базата“. Скриптът изисква: `bash`, `node` с `node:sqlite` (Node ≥ 22.5) и `tsx` от собствения `npm ci`, `git`, а от coreutils — `mktemp`, `timeout`, `env`, `tee`, `awk`, `date`, `cut`, `df`; по избор (ако ги има): `nproc`, `findmnt`, `lsblk`, `free`, `nice`, `ionice`. Проверката на всички тях е в Част Б, т. 0. За „кой държи базата“ вместо `lsof` се ползва `who_has_db` (чете `/proc`; нужен е root).
+
+**Част А — само четене (без натоварване; изпълнена на 29.12.2026, повторяема):**
 
 ```bash
-DB=/var/www/belot-v2/server/database/data/belot-v2.sqlite
-UNIT=<име-на-услугата>      # намери я: systemctl list-units --type=service --no-pager | grep -iE 'belot|pika'
+DB=/var/www/belot-v2/server/database/data/belot-v2.sqlite     # само низ — базата НЕ се отваря
+APP=belot-v2-server
+
+# кой държи базата отворена — през /proc (lsof не е инсталиран; пускай в root обвивка)
+who_has_db() { local r p f; r=$(readlink -f "$DB"); for p in /proc/[0-9]*; do for f in "$p"/fd/*; do case "$(readlink "$f" 2>/dev/null)" in "$r"|"$r-wal"|"$r-shm") echo "${p#/proc/} $(tr '\0' ' ' < "$p/cmdline" | cut -c1-110)"; break;; esac; done; done 2>/dev/null; }
+# логовете на приложението са PM2 файловете (не journalctl)
+read OUT ERR < <(pm2 jlist 2>/dev/null | node -pe 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")).find(x=>x.name==="belot-v2-server").pm2_env;p.pm_out_log_path+" "+p.pm_err_log_path')
+L() { tail -n 400000 "$OUT"; tail -n 400000 "$ERR"; }
 
 ls -l --time-style=full-iso "$DB" "$DB-wal" "$DB-shm" 2>/dev/null
 stat -c '%n %s %Y' "$DB" "$DB-wal"                                   # КОНТРОЛ „преди“ — запиши изхода
-sudo lsof "$DB" "$DB-wal" 2>/dev/null | awk 'NR==1 || !seen[$2]++'   # очакван е само процесът на сървъра
-pm2 jlist | node -e 'const l=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const p of l)console.log(p.name,JSON.stringify({kill_timeout:p.pm2_env.kill_timeout??null,instances:p.pm2_env.instances,exec_mode:p.pm2_env.exec_mode,status:p.pm2_env.status,restarts:p.pm2_env.restart_time}))'
+PM2PID=$(pm2 pid "$APP"); echo "PM2 PID=$PM2PID"; ps -o pid,ppid,etime,args -p "$PM2PID"
+who_has_db | while read -r pid rest; do echo "държи базата: pid=$pid ppid=$(ps -o ppid= -p "$pid" | tr -d ' ') $rest"; done   # ppid трябва да е PM2PID или обвивка под него
+pm2 jlist | node -e 'const l=JSON.parse(require("fs").readFileSync(0,"utf8"));for(const p of l)console.log(p.name,JSON.stringify({pid:p.pid,kill_timeout:p.pm2_env.kill_timeout??null,instances:p.pm2_env.instances,exec_mode:p.pm2_env.exec_mode,status:p.pm2_env.status,restarts:p.pm2_env.restart_time}))'
 systemctl show pikabg-db-backup.service -p IOWriteBandwidthMax -p IOReadBandwidthMax -p CPUQuotaPerSecUSec -p Nice
 systemctl list-timers 'pikabg-*' --no-pager
 findmnt -T "$(dirname "$DB")" -o TARGET,SOURCE,FSTYPE,OPTIONS
 df -h "$(dirname "$DB")"; lsblk -d -o NAME,ROTA,TYPE,SIZE
 uptime; nproc; free -m; node -v
 cat /proc/pressure/io
-journalctl -u "$UNIT" --since "24 hours ago" --no-pager | grep -E "\[slow-loop\]|\[domino-match\]|\[domino-channel\]" | tail -n 40
-journalctl -u "$UNIT" --since "24 hours ago" --no-pager | grep -cE "SQLITE_BUSY|database is locked"
+L | grep -E "\[slow-loop\]|\[domino-match\]|\[domino-channel\]" | tail -n 40
+L | grep -cE "SQLITE_BUSY|database is locked"
 ```
 
-**Част Б — подготовка (собствена папка и собствен `npm ci`; production release-ът не се пипа):**
+**Част Б — подготовка: изолиран checkout на `65cd78d5` (всичко е в `/var/tmp/domino-5j`; production репото и release-ът не се пипат):**
 
 ```bash
-sudo install -d -m 0755 -o "$USER" /var/tmp/domino-5j
-cd /var/tmp/domino-5j
-git clone --branch feature/domino --single-branch "$(git -C /var/www/belot-v2 remote get-url origin)" repo   # адресът се чете от production репото (само четене)
-cd repo && git checkout d097fa8a0f8933edd1bed810a30595bf1cf8cc92 && git rev-parse HEAD                       # трябва да е същият SHA
-cd server && npm ci
-findmnt -T /var/tmp -o TARGET; findmnt -T "$(dirname "$DB")" -o TARGET      # трябва да е ЕДНА И СЪЩА файлова система (иначе fsync не е реален)
-```
+# 0) Предварителни проверки (само четене)
+unset NODE_ENV; echo "NODE_ENV='${NODE_ENV:-}'"                          # скриптът отказва при NODE_ENV=production
+node -v; node -e "require('node:sqlite'); console.log('node:sqlite OK')" 2>&1 | tail -n 1
+for c in bash git node npm awk df mktemp timeout tee env nice ionice findmnt nproc; do command -v "$c" >/dev/null && echo "ok      $c" || echo "ЛИПСВА  $c"; done   # lsof не е в списъка — не е нужен
+cat /sys/block/*/queue/scheduler 2>/dev/null                              # при [none]/[mq-deadline] `ionice -c3` не се прилага → следи PSI (Част В)
+df -h /var/tmp; findmnt -T /var/tmp -o TARGET,FSTYPE; findmnt -T "$(dirname "$DB")" -o TARGET,FSTYPE   # една и съща файлова система
+ls -d /var/tmp/domino-5j /var/tmp/domino-measure 2>/dev/null && echo "СТОП: има стари папки — прегледай ги" || echo "няма стари папки"
+systemctl is-active pikabg-db-backup.service                              # очаквано inactive; не започвай в :38–:46
 
-Ако адресът на `origin` съдържа токен — не го копирай в история на обвивката; ползвай деплой ключа/SSH адреса. Ако двете `TARGET` са различни — подай `--work-parent` на файловата система на базата, но **не** в папката на самата база.
+# 1) Checkout на точния commit (плитък; без история)
+SHA=65cd78d5d295d2a368adf7be230fe51af8468766
+install -d -m 0755 /var/tmp/domino-5j && cd /var/tmp/domino-5j
+URL=$(git -C /var/www/belot-v2 remote get-url origin)                     # само четене
+echo "$URL" | sed -E 's#(//)[^/@]*@#\1***@#'                              # ако се вижда ***@ → адресът има токен: ползвай SSH/deploy ключ и не го пази в историята
+git init -q repo && cd repo && git remote add origin "$URL" && unset URL
+GIT_TERMINAL_PROMPT=0 nice -n 19 git fetch --depth 1 origin "$SHA"        # ако сървърът откаже fetch по SHA: git fetch origin feature/domino (пълно, по-бавно)
+git checkout -q --detach FETCH_HEAD
+[ "$(git rev-parse HEAD)" = "$SHA" ] && echo "SHA OK: $(git log -1 --format='%h %ci %s' | cut -c1-90)" || echo "SHA НЕ СЪВПАДА — СТОП"
+git status --short | wc -l                                                # очаквано 0
+
+# 2) Собствен npm ci (нисък приоритет; node_modules на production не се ползва)
+cd /var/tmp/domino-5j/repo/server
+nice -n 19 ionice -c3 npm ci --no-audit --no-fund 2>&1 | tail -n 8
+node --import tsx -e "console.log('tsx OK')"
+git -C /var/tmp/domino-5j/repo status --short | wc -l                     # очаквано 0 (npm ci не променя lock файла)
+
+# 3) Контрол „преди“ и базова линия на натоварването (запиши изхода)
+stat -c '%n %s %Y' "$DB" "$DB-wal" | tee /var/tmp/domino-5j/db-before.txt
+cat /proc/loadavg; cat /proc/pressure/io /proc/pressure/cpu
+```
 
 **Част В — стъпки, ПО ЕДНА, от най-леката; всяка първо с `--dry-run`:**
 
@@ -87,27 +132,37 @@ findmnt -T /var/tmp -o TARGET; findmnt -T "$(dirname "$DB")" -o TARGET      # т
 S=/var/tmp/domino-5j/repo/ops/domino-measure/run-domino-measure.sh
 ARGS="--checkout=/var/tmp/domino-5j/repo --production-db=$DB --work-parent=/var/tmp/domino-measure"
 
-bash $S $ARGS --step=env --dry-run && bash $S $ARGS --step=env                           # 0) само запис на средата
-bash $S $ARGS --step=analysis --dry-run && bash $S $ARGS --step=analysis                 # 1) ≈ 1 мин; ПОВТОРИ ≥ 3 пъти в различно време на деня
-bash $S $ARGS --step=contention-quick --dry-run && bash $S $ARGS --step=contention-quick # 2) ≈ 2 мин (R2: външен писател/читател/checkpoint)
-bash $S $ARGS --step=scale-quick --dry-run && bash $S $ARGS --step=scale-quick           # 3) ≈ 2–3 мин (N5: спиране/възстановяване при 250 и 1000 мача)
+# 1) Сух преглед на леките стъпки (нищо не се изпълнява; създава и веднага трие празна работна папка)
+for st in env analysis contention-quick scale-quick; do echo "### $st"; bash "$S" $ARGS --step=$st --dry-run; done
+
+# 2) ПЪРВО ПУСКАНЕ — само тези две (env = без натоварване; analysis ≈ 1 мин, един процес, суров fsync върху диска на production)
+bash "$S" $ARGS --step=env
+bash "$S" $ARGS --step=analysis          # скриптът сам отказва в :38–:46; повтори ≥ 3 пъти в различно време на деня
+
+# 3) САМО след преглед на резултата от analysis и отделно „старт“ от собственика (върху ИЗОЛИРАНА база, не production):
+bash "$S" $ARGS --step=contention-quick  # ≈ 2 мин: 40 мача × 8 s + външен писател
+bash "$S" $ARGS --step=scale-quick       # ≈ 2–3 мин: 250 и 1000 мача — спиране и възстановяване
+
+# НЕ СЕ ПУСКАТ в тази фаза: --step=contention и --step=scale (тежките; само с отделно разрешение)
 ```
 
-Във втори терминал, по време на всяка стъпка (спри веднага с `Ctrl+C` при ръст на `event loop`/IO налягане или оплаквания — скриптът чисти само собствената си временна папка):
+Във втори терминал, по време на всяка стъпка (спри веднага с `Ctrl+C` при: PSI `io` `full avg10` > 5 за повече от 10 s (`some` включва застоя на самия тест и е само информативен — виж 2.3), натоварване > 2,0, нов `[slow-loop]`, `elMax` в `[perf-minute]` над най-високата стойност от базовата линия или оплаквания — скриптът чисти само собствената си временна папка):
 
 ```bash
-watch -n 2 'uptime; cat /proc/pressure/io'
-journalctl -u "$UNIT" -f | grep --line-buffered -E "\[slow-loop\]|\[perf-minute\]"
+watch -n 2 'cat /proc/loadavg; echo; cat /proc/pressure/io; echo; cat /proc/pressure/cpu'
+read OUT ERR < <(pm2 jlist 2>/dev/null | node -pe 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")).find(x=>x.name==="belot-v2-server").pm2_env;p.pm_out_log_path+" "+p.pm_err_log_path')
+tail -F "$OUT" | grep --line-buffered -E "\[slow-loop\]|\[perf-minute\]" | cut -c1-240
 ```
 
 **Част Г — край и контрол „production базата не е докосвана“:**
 
 ```bash
-stat -c '%n %s %Y' "$DB" "$DB-wal"                      # сравни с „преди“: променя се САМО от нормалната работа на сървъра
-sudo lsof "$DB" 2>/dev/null | awk 'NR==1 || !seen[$2]++' # няма процеси на измерването
+stat -c '%n %s %Y' "$DB" "$DB-wal"; cat /var/tmp/domino-5j/db-before.txt     # променя се САМО от нормалната работа на сървъра
+who_has_db                                                                   # същите процеси като в Част А; няма процеси на измерването
 pgrep -af "dominoCrashWorker|benchDomino" || echo "няма останали процеси"
 ls -d /var/tmp/domino-measure/run-* 2>/dev/null && rm -rf /var/tmp/domino-measure/run-*    # само ако скриптът е бил убит принудително
-ls -l /var/tmp/domino-measure/domino-measure-results-*/                                    # резултатите (*.txt, *.json, env-*.txt)
+ls -l /var/tmp/domino-measure/domino-measure-results-*/                      # резултатите (*.txt, *.json, env-*.txt)
+df -h /var/tmp                                                               # свободното място се връща към началното (± няколко MB)
 ```
 
 Резултатите се копират за анализ от **локалната** машина (не се commit-ват):
@@ -117,6 +172,76 @@ scp -r <потребител>@<vps>:/var/tmp/domino-measure/domino-measure-resul
 ```
 
 **Не продължавай към deploy (фаза 4)**, ако `contention-quick` показва компенсирани записи с външен писател при нормално натоварване; `contention`/`scale` (тежките) — само с отделно разрешение. Праговете за приемане определя собственикът.
+
+### 2.2 Критерии за приемане (предложени на 29.12.2026; предпусковите проверки — `analysis`, `scale-quick` и репетицията на миграциите — са ОДОБРЕНИ от собственика на 29.12.2026)
+
+Числата са **предложения, не са измерени** и се преразглеждат след първите реални резултати (т. 4 по-горе: праговете определя собственикът). Изходните данни са от 1.1.
+
+**Преди всяка стъпка** (част от тях скриптът налага сам):
+
+| Условие | Приемливо | Стоп |
+|---|---|---|
+| Прозорец | извън `:38–:46`; `pikabg-db-backup.service` е `inactive` | в прозореца на копието |
+| Натоварване | load1 ≤ 2,0 (скриптът отказва над това); PSI `io` `some avg60` < 5 | PSI `io` `some avg10` > 10 |
+| RAM | MemAvailable ≥ 30 % и ≥ 1 GiB; без swap обмен; без OOM | swap обмен или OOM |
+| Диск | свободно ≥ 15 GB (бюджетът е в раздел 3) и ≥ 20 % | под 10 % |
+| Процеси върху базата | само процесът на сървъра и негови потомци (проверка по `ppid`, Част А) | външен процес с отворена база |
+| Версия на измерването | `git rev-parse HEAD` в checkout-а = `65cd78d5d295d2a368adf7be230fe51af8468766`, 0 променени файла | друг SHA или променени файлове |
+
+**Резултати** (скалата е „приемливо / условно — повторение и решение на собственика / стоп“):
+
+| Измерване | Приемливо | Условно | Стоп |
+|---|---|---|---|
+| `analysis`: `fsync` p99 | ≤ 20 ms | 20–50 ms | > 50 ms или max > 250 ms |
+| `analysis`: повторяемост | **преразгледано след първото пускане (2.3):** при запас ≈ 10× под прага е достатъчно 1 повторение и само ако корелацията по минути покаже влияние върху `elMax`/`snapW`; изискването за ≥ 3 пускания отпада | — | пускане > 2× първото без обяснение |
+| `contention-quick`: компенсирани записи с външен писател | **0** | — | **> 0 при нормално натоварване** (правило на runbook-а) |
+| `contention-quick`: повторения при BUSY | ≤ 1 % от записите | 1–3 % | > 3 % или изчерпан бюджет за повторения |
+| `scale-quick`: спиране при 250 и 1000 мача | ≤ 800 ms (запас 1,5× спрямо `maxStopMs` 1200) | 800–1100 ms | > 1200 ms или загубено състояние |
+| `scale-quick`: възстановяване (време до `ready`) | ≤ 2× сегашното време до `ready` на сървъра и ≤ 30 s | до 60 s с планиран прозорец | > 60 s |
+| Влияние върху живата игра по време на стъпка | `elMax` в `[perf-minute]` на минутите, застъпващи стъпката, ≤ най-високия `elMax` от базовата линия преди нея (29.12: 60,8–147,3 ms); без `[slow-loop]` (прагът по подразбиране е 150 ms — само 2,7 ms над най-високата база; `SLOW_LOOP_MS` на VPS не е проверен). „+ 50 ms“ върху единична стойност не е смислен праг при такъв разброс | — | прекъсване на стъпката |
+| След края | свободното място на `/var/tmp` е в рамките на ±50 MB от началното; няма остатъчни процеси и работни папки | — | остатъци, които не могат да се обяснят |
+
+`kill_timeout` 1600 ms (1.1) е приемлив при условие, че спирането при `scale-quick` е в „приемливо“; при „условно“ запасът от 400 ms не е достатъчен без по-голям `kill_timeout`.
+
+### 2.3 Резултати от измерванията на VPS (изпълнени от собственика)
+
+**29.12.2026 — `analysis`, 1 пускане, 28 s** (изолиран checkout `65cd78d5`; production `64cb6dce`; върху изолирана база на същата файлова система, без да се отваря production базата):
+
+| Показател | Резултат | Оценка спрямо 2.2 |
+|---|---|---|
+| `fsync` p99 / max | 1,91 / 5,11 ms | приемливо: ≈ 10× под прага 20 ms; max ≈ 50× под 250 ms |
+| SQLite `synchronous=FULL` p99 / max | 2,57 / 15,74 ms | няма праг; в рамките на очакваното |
+| Домино `saveTransition` p99 / max | 3,44 / 20,01 ms | няма праг; единичен запис без конкуренция |
+| PSI `io` `some avg10` след края | 10,92 % → 0 % след ≈ 1 min | само информативно: `some` брои и застоя на самия тест; няма остатъчно натоварване |
+| production `elMax` (последните 20 min) | 60,8–147,3 ms | базова линия на живия сървър; най-високата е 2,7 ms под прага на `[slow-loop]` (150 ms) |
+| production `snapW` max | 103,2 ms | не се приписва на теста без корелация по минути |
+| `[slow-loop]`, остатъчни процеси, рестарти на PM2 | няма / няма / 0 | приемливо |
+
+**Ограничения на извода:** (1) пуснато е при почти празен production (96–99 % свободен CPU) — оптимистичната страна; (2) `analysis` е едно непрекъснато `fsync` поточе, не конкуренция и не спиране на много мачове; (3) „няма `[slow-loop]`“ е слабо доказателство при `elMax` до 147,3 ms; (4) **не е докладвано:** резултатът от `ppid` проверката за PID 1263577 (Част А), `activeRooms` по време на теста и часът спрямо `:41`.
+
+**29.12.2026 — `scale-quick` (изпълнено от собственика; изолирана база, без production):**
+
+| Мачове | Спиране | Възстановяване | Оценка спрямо 2.2 |
+|---|---|---|---|
+| 250 | 102 ms | 865 ms | спиране ≤ 800 ms — приемливо (≈ 12× под `maxStopMs` 1200); възстановяване ≤ 30 s |
+| 1000 | 312 ms | 4288 ms | спиране ≤ 800 ms — приемливо (≈ 3,8× под `maxStopMs`, ≈ 5× под `kill_timeout` 1600); възстановяване ≤ 30 s |
+
+Нула пропуснати мачове; всички статуси `complete`/`ready`; PM2 без рестарти; без остатъчни процеси. PSI `io` `full avg10` временно 6,40 % (над предложената линия 5 %; продължителността не е докладвана), след края отново 0 %. **Не е докладвано:** `elMax`/`snapW` в минутите на стъпката (корелация по минути) и сегашното време до `ready` на сървъра (критерият „≤ 2× сегашното“ не може да се прецени). Спирането е без конкурентен трафик — реалното време при deploy зависи и от спирането на останалите игри в същите 1600 ms.
+
+**Решения на собственика (29.12.2026):** `analysis` и `scale-quick` са одобрени и изпълнени. `contention-quick` и всички тежки тестове (`contention`, `scale`) **не се пускат върху работещия VPS**; поведението при външен писател остава обосновано само от локалните измервания (docs/domino-architecture.md, раздел 45). Критериите за `contention-quick` в 2.2 остават неизползвани.
+
+**Минимален набор оставащи измервания (предложение):**
+
+| № | Какво | Натоварване на production | Нужно ли е |
+|---|---|---|---|
+| 1 | `ppid` проверката (Част А), `activeRooms` от `/health` и корелация по минути на `elMax`/`snapW` с часа на теста | няма (само четене) | да |
+| 2 | Пасивен преглед на логовете около `:41` (резервното копие): `[slow-loop]` с `at=` и `[perf-minute]` за `:41–:44` | няма (само четене) | да — вместо измерване в прозореца на копието |
+| 3 | `scale-quick` (≈ 2–3 min; 250 и 1000 мача: спиране и възстановяване) | ниско: един процес, изолирана база, `nice`/`ionice` | **да** — единственото измерване на срока `maxStopMs` 1200 ms / `kill_timeout` 1600 ms; след преглед на 1–2 и отделно „старт“ |
+| 4 | `contention-quick` (≈ 2 min; 8 модела на външен писател: 2 ms…2 s, читател 8 s като копието, checkpoint) | ниско: изолирана база | **не се пуска — решение на собственика, 29.12.2026** |
+| 5 | Повторение на `analysis` | ниско | само ако 1 покаже влияние върху `elMax`/`snapW` |
+| — | `contention` и `scale` (пълните) | средно/високо | **не** — реалният брой едновременни мачове при затворено тестване е далеч под 250 |
+
+Репетицията на миграциите върху копие (раздел 4) не е измерване на производителността, а изискване на deploy фазата; тя е единственото останало действие с реален диск I/O (≈ 5 GB) и се планира отделно, извън `:38–:46`.
 
 ## 3. Фаза 2 — Резервно копие (преди deploy)
 
@@ -130,26 +255,17 @@ scp -r <потребител>@<vps>:/var/tmp/domino-measure/domino-measure-resul
 3. **Допълнителен (препоръчително) именуван snapshot — по желание**, извън прозореца `:38–:46`: `sqlite3 /var/www/belot-v2/server/database/data/belot-v2.sqlite "VACUUM INTO '/var/backups/pikabg-db/manual/pre-domino-<UTC>.sqlite'"` + `sha256sum`. (Само четене върху production файла; консистентен при WAL.)
 4. **Запиши маркерите за връщане:** `cat /var/lib/belot-v2/deploy-state/frontend.json /var/lib/belot-v2/deploy-state/backend.json` и `git -C /var/www/belot-v2 rev-parse HEAD` — това е „от къде тръгваме“.
 
+**Бюджет на диска (оценка от 29.12.2026; базата е 2,4 GB, свободни са 28 GB):** автоматичният snapshot `VACUUM INTO` ≈ 2,4 GB (пази се 7 дни, последните две — винаги); по желание именуван snapshot (т. 3) ≈ 2,4 GB; репетицията на миграции (раздел 4.1) — разархивираната резервна база ≈ 2,4 GB (само DB архивът, директно в целевия файл — без междинно копие и без архива с качените файлове) + checkout и `node_modules` (размерът им не е измерван) → пик ≈ 7–10 GB от 28 GB. **Изискване:** свободно ≥ 15 GB преди раздели 3–4; ако е по-малко — изчисти `/var/tmp/domino-*` и не прави именувания snapshot. Времето на `VACUUM INTO` върху 2,4 GB не е измерено: прави се извън `:38–:46`, докато старият backend е онлайн, и добавя запис/четене върху същия диск (следи PSI `io`).
+
 ## 4. Фаза 3 — Миграции: репетиция върху КОПИЕ, после реалното прилагане
 
 Миграциите са четири, всички **подготвени, не изпълнявани**: `20261226_001` (схема на Домино + индекс), `_002` (две колони в `profile_progress`), `_003` (кампании: пренаписва `campaign_earn_rules` и `campaign_unit_ledger`, +`default_rule_domino`, +`units_from_domino`), `_004` (курсорът `domino_win` на повторната обработка: пренаписва `campaign_credit_reconciliation_state`). Прилагат се **автоматично при старт на новия сървър** (runner `ensureServerDatabaseReady`, по име) → **времето им се добавя към рестарта**.
 
 **4.0 (направено в подготовката):** `scripts/deploy-production.sh` не познаваше `ops/domino-measure/run-domino-measure.sh` → Smart Deploy щеше да спре със `STOP: unclassified`. Добавено е точно изброено правило (не wildcard) и тест `[10a]/[10b]` в `scripts/checkDeployProductionClassifyPath.ts` (33/33; преди това `[5b]` падаше).
 
-**4.1 Репетиция върху копие (препоръчана; не докосва production):**
+**4.1 Репетиция върху копие (не докосва production; ТОЧНИТЕ КОМАНДИ са в [domino-stage10-migration-rehearsal.md](domino-stage10-migration-rehearsal.md)):** копието е само DB архивът от най-новото пълно резервно копие (`pikabg-restore` не се ползва — изисква и архива с качените файлове, излишен за миграциите); разархивира се с ограничена скорост (40 MiB/s, `fsync` на всеки 32 MiB, `nice`/`ionice`) в `/var/tmp/domino-stage10`, защото 2,4 GB запис е най-тежката операция на етапа. `dominoStage10MigrationRehearsal.ts` (от `/var/tmp/domino-5j/repo` на `65cd78d5`) прилага миграциите през същия runner като сървъра; `domino-digest.mjs` сравнява **съдържанието** на всяка стара таблица (брой + отпечатък на всеки ред по старите колони), структурата, индексите/тригерите и `server_migrations` преди и след; второто пускане се проверява със `same` (`schema_version`, хеш на схемата, броеве редове, `applied_at` **и съдържанието на всяка таблица** — отпечатък на всеки ред, снет след първото и след второто изпълнение). Процедурата е изпълним етапен скрипт `rehearse.sh` (`preflight → extract → before → rehearse → compare → idempotent → finish`): непремината проверка **прекратява** с код 1, грешка в pipeline не се скрива (`pipefail`, без `grep -v`). Скриптът **отказва**, ако `--copy` е production файл/път, липсва или е празен. Критериите за приемане (прозорец, диск, време ≤ 10 s) са **предложение** в раздел 2 на документа.
 
-```bash
-# 1) Копие на последната резервна база — през restore скрипта (отказва да пише под /var/www/ и /var/backups/)
-mkdir -p /var/tmp/domino-stage10/restore
-pikabg-restore --db-archive <най-новият belot-v2-<stamp>.sqlite.zst> --uploads-archive <съответният uploads.tar.zst> --target-dir /var/tmp/domino-stage10/restore
-cp /var/tmp/domino-stage10/restore/belot-v2.sqlite /var/tmp/domino-stage10/copy.sqlite
-
-# 2) Репетиция (от чист checkout със собствен npm ci — НЕ от production release-а)
-cd /var/tmp/domino-5j/repo/server
-npx tsx scripts/dominoStage10MigrationRehearsal.ts --copy=/var/tmp/domino-stage10/copy.sqlite --production-db=/var/www/belot-v2/server/database/data/belot-v2.sqlite
-```
-
-Скриптът **отказва**, ако `--copy` е production файл/път, липсва или е празен. Изходът: приложените миграции, **времето** за прилагане (= добавката към рестарта), `integrity_check`/`foreign_key_check`, броя редове на всички таблици преди/след (ключовите — на кампаниите, прогреса, портфейлите — **точно същите**), повторно пускане = нищо. **Провал → deploy не се прави.** Локално върху симулирано копие: 4 миграции за 0,26 s, 180 таблици без загуба.
+**4.1а Резултат от репетицията (29.12.2026, изпълнено от собственика на VPS; подробности — `docs/domino-stage10-migration-rehearsal.md`, раздел 5):** копие от резервно копие `20261229T114100Z`; **четирите миграции са приложени за 1,12 s** (критерият е ≤ 10 s); запазени са **181 стари таблици със 3 395 059 записа** (съдържанието по старите колони е същото) и **573 структурни обекта** (индекси, тригери, изгледи); **7 нови таблици** `domino_*` (празни); `integrity_check` OK; **0 нарушения на външни ключове**; `compare` и `idempotent` — всички проверки `PASS` (второто изпълнение не променя нищо, вкл. съдържанието на всяка таблица); `finish` и `cleanup` — OK; свободно място 28 GB, PSI 0. **Ограничения на извода:** данните са до `:41` на копието; копието е току-що записано (вероятно топъл кеш — реалният рестарт може да е по-бавен); при реалния deploy сървърът е спрян по време на миграциите (`pm2 stop` → `pm2 restart`), така че конкурентни писатели няма.
 
 **4.2 Реалното прилагане** става от Smart Deploy (фаза 5): миграциите се прилагат при `pm2 restart`, след snapshot-а от фаза 2 т.2.
 
@@ -165,13 +281,13 @@ git rev-parse HEAD                                 # запиши целевия
 bash scripts/deploy-production.sh
 ```
 
-**Очакван PLAN:** `Frontend-impact файлове: 39`, `Backend code-impact: 89`, `Migration файлове: ДА (4)`, `РЕШЕНИЕ: FULL`. Ако види `unclassified` → **STOP** (не заобикаляй; поправи класификатора с точно име и тест).
+**Очакван PLAN:** `Frontend-impact файлове: 43`, `Backend code-impact: 90`, `Migration файлове: ДА (4)`, `РЕШЕНИЕ: FULL`. Ако види `unclassified` → **STOP** (не заобикаляй; поправи класификатора с точно име и тест).
 
 **Потвържденията (две, различни):** контролерът иска `MIGRATE`; backend worker-ът иска отделно `RESTART`. Ред на изпълнение: потвърждение → snapshot докато старият сървър е онлайн → проверка → `pm2 stop` → активиране на `dist` → `pm2 restart` (миграциите се прилагат тук) → health проверка с повторения → **чак тогава** frontend worker (атомичен release + HTTP проверки). Ако backend се провали — frontend **не** се пуска.
 
 **След deploy (само четене):**
 1. `curl -fsS https://www.pika.bg/health`; `pm2 describe belot-v2-server` (нов PID, `online`); маркерите: `backend.json`/`frontend.json` → `gitSha` = целевия.
-2. `journalctl -u <услуга> --since "10 min ago" | grep -E "\[domino|migrat|slow-loop"` — Домино с изключен флаг не трябва да хвърля грешки; миграциите са записани (4 нови реда в `server_migrations` — виж админ инструментите/снапшота, **не** отваряй production базата ръчно).
+2. `pm2 logs belot-v2-server --lines 400 --nostream | grep -E "\[domino|migrat|slow-loop"` — Домино с изключен флаг не трябва да хвърля грешки; миграциите са записани (4 нови реда в `server_migrations` — виж админ инструментите/снапшота, **не** отваряй production базата ръчно).
 3. **Видимост (флагът още е изключен):** Домино не се вижда за никого — картата в „Игри“ липсва; `GET /api/games/domino/access` → 404 за всички (флагът е първата бариера, отказът е еднакъв и за ролите).
 4. Проверка на другите игри (Белот, Свара, Човече) — един кратък мач/влизане; кампаниите и профилната статистика — отварят се без грешка.
 
@@ -199,7 +315,7 @@ bash scripts/deploy-production.sh
 | `DOMINO_TEST_ENABLED` изтрит/`0` + `pm2 restart` | Домино недостъпно за всички; **нови** маси/мачове — не | **рестартът прекъсва процеса**; мачовете се възстановяват при следващ старт (при флаг OFF мачовете, които се възстановяват, пак се довършват — Етап 5З) | `1` + рестарт |
 | Код: `pm2 restart` със стария `dist` | връща стария код | виж „Връщане“ в раздел 5 | — |
 
-**Наблюдение без да се пипа базата:** Админ → Домино (преглед: настройки, чакащи маси, активни мачове; само пълен admin; `GET /api/admin/domino/overview`); `journalctl … | grep -E "\[domino-admin\]|\[domino-finance\]|\[domino-match\]|\[slow-loop\]"`. Тревожни реда: `[domino-finance] unsettled` (непотвърден край — не се маркира доставено, повтаря се), `refused`, повтарящи се BUSY.
+**Наблюдение без да се пипа базата:** Админ → Домино (преглед: настройки, чакащи маси, активни мачове; само пълен admin; `GET /api/admin/domino/overview`); `pm2 logs belot-v2-server --lines 1000 --nostream | grep -E "\[domino-admin\]|\[domino-finance\]|\[domino-match\]|\[slow-loop\]"`. Тревожни реда: `[domino-finance] unsettled` (непотвърден край — не се маркира доставено, повтаря се), `refused`, повтарящи се BUSY.
 
 ## 7. Фаза 6 — Измервания след активиране (по време на тестването)
 
@@ -210,7 +326,7 @@ bash scripts/deploy-production.sh
 1. **Достъпът е по роля, не по профил** *(прието от собственика на 27.12.2026)*. Всички профили с някоя от петте роли ще имат достъп. Ако тестват само част от тях — това е организационно (няма списък по профил в кода). Решение на собственика: приемаш ли го, или се изисква ограничение по профил (отделна малка промяна).
 2. **Входовете са от ОБЩИЯ каталог `match_rooms`** *(прието от собственика на 27.12.2026)* (няма отделен за Домино) — тестерите виждат всички активни нива, на които нивото им позволява; ограничаване само за Домино не съществува (смяна на каталога би засегнала Белот/Човече/Свара).
 3. **Реалните пари са реални жълтици** на служебните профили: тестовите профили се зареждат с ограничен баланс (максимална експозиция = вход × брой играчи на мач).
-4. **Измерванията на VPS не са правени** — процедурата е готова; праговете се определят от собственика след първите реални числа.
+4. **Измервания на VPS** (29.12.2026, от собственика): изпълнени са `analysis` и `scale-quick` (2.3) и репетицията на миграциите (4.1а); `contention-quick` и тежките `contention`/`scale` **не се пускат** върху работещия VPS (решение на собственика) — поведението при външен писател е обосновано само от локалните измервания (docs/domino-architecture.md, раздел 45). Праговете в 2.2 са одобрени заедно с предпусковите проверки. **Не са измерени:** реалното време на рестарт при deploy под натоварване и корелацията по минути на `elMax`/`snapW` с часовете на измерванията.
 5. **Не са проверявани** на реални устройства: мобилното поле при платен мач; LiveKit гласът с production конфигурация. *(27.12.2026: 4-играчният платен мач през реалния сървър е проверен — `check:domino-four-player-paid-stage10`; админ интерфейсът за платените мачове — в реален Chrome, `check:domino-admin-ui-stage10`; виж 5Г.)*
 6. **Не се добавят** зрители („Гледай“), подаръци, „Готови фрази“ и оптимизиран списък на масите.
 7. **Админ формата губеше необработен избор при пререндер** *(наблюдение от 27.12.2026, не е на Домино; ПОПРАВЕНО)*: формата вече пази необработените промени през прерисуването и показва действително записаното след „Запази“ (виж 5Г). При аварийно спиране на платените мачове пак потвърди ефекта след „Запази“.
