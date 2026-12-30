@@ -55,6 +55,7 @@ import {
   createGameServerClient,
   isDominoMatchServerMessage,
   isDominoSpectatorServerMessage,
+  type DominoGiftServerMessage,
   type DominoSpectatorEndedMessage,
   type DominoSpectatorErrorCode,
   type DominoSpectatorServerMessage,
@@ -9517,6 +9518,18 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
         resync: () => { if (tableChatOwner === 'domino-match') tableChatPanel?.resync() },
       },
       sendEmojiReaction: (matchId, emojiId) => { if (client.isConnected()) client.sendDominoEmojiReaction(matchId, emojiId) },
+      // Подаръци между играчите: общата система (каталог, прозорец за избор, проверка за блокиране, цените и таксуването са на сървъра — `send_domino_gift` → общата услуга). Само участниците; зрителското поле няма тези връзки.
+      gifts: {
+        onSend: (matchId, recipientProfileId, giftItemId, requestId) => { if (client.isConnected()) client.sendDominoGift(matchId, recipientProfileId, giftItemId, requestId) },
+        onCatalogLoad: () => loadGiftItemCatalog(),
+        onRecipientProfileLoad: (profileId) => loadProfileById(profileId),
+        onBlockProfile: (profileId) => submitProfileBlock(profileId),
+        isConnected: () => client.isConnected(),
+        getWalletBalance: () => currentAuthSession?.profile.yellowCoinsBalance ?? null,
+        onBalanceUpdate: (newBalance) => {
+          if (currentAuthSession?.profile) currentAuthSession.profile.yellowCoinsBalance = newBalance
+        },
+      },
       isVoiceTable: () => dominoVoice?.phase === 'match',
       onControlsReady: () => scheduleVoiceUiRefresh(),
       // Общото известие „създаде маса“: при отваряне на полето минава към компактната лента (без „Виж“), при затваряне — към обикновения попъп (както при Белот, „Свара“ и „Човече“).
@@ -9650,6 +9663,25 @@ function handleDominoSpectatorMessage(message: DominoSpectatorServerMessage): vo
     case 'domino_spectators':
       // Кой гледа — само към участниците (индикаторът „Гледат“ в полето на участника); зрителското поле не го показва. Опашката пази реда след състоянието на мача.
       void withDominoMatchScreen((screen) => screen.applySpectators(message))
+      return
+  }
+}
+/**
+ * Домино: подаръци в мача (domino_gift_sent / domino_active_gifts / domino_gift_send_result). Подаръкът минава през същата опашка като състоянията на мача — така полетът и подаръкът върху аватара идват след отварянето на полето.
+ * Гледам ли мача (зрителско поле) — към него (то само показва); иначе към полето на участника. Отговорът на изпращането е само към участник.
+ */
+function handleDominoGiftMessage(message: DominoGiftServerMessage): void {
+  const spectating = message.type !== 'domino_gift_send_result' && dominoSpectatorMatchId !== null && message.matchId === dominoSpectatorMatchId
+  const run = spectating ? withDominoSpectatorScreen : withDominoMatchScreen
+  switch (message.type) {
+    case 'domino_gift_sent':
+      void run((screen) => screen.applyGiftSent(message))
+      return
+    case 'domino_active_gifts':
+      void run((screen) => screen.setActiveGifts(message))
+      return
+    case 'domino_gift_send_result':
+      void run((screen) => screen.applyGiftSendResult(message))
       return
   }
 }
@@ -11159,6 +11191,13 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     }
 
     if (isDominoMatchServerMessage(message)) {
+      // Подаръци в мача: към полето (участник/зрител); не са част от възстановяването на мача.
+      if (message.type === 'domino_gift_sent' || message.type === 'domino_active_gifts' || message.type === 'domino_gift_send_result') {
+        handleDominoGiftMessage(message)
+        return
+      }
+      // Общ отказ на сървъра (напр. `server_unavailable`) за чакащ подарък — прозорецът за избор показва причината; за друга заявка (команда) не прави нищо. Продължава към обичайния път.
+      if (message.type === 'domino_match_error' && message.requestId !== undefined) dominoMatchScreenRef?.failPendingGift(message.requestId, message.message)
       // Етап 5Е: сървърните съобщения на мача (известие за активен мач, защитено състояние, изход на команда, резултати). Екранът (Етап 7) се закача през `onState`/`onActiveMatch`.
       dominoRecoveryRef?.onServerMessage(message)
       return

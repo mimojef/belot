@@ -5,7 +5,9 @@
 // Сървърът е авторитетен: екранът НЕ решава правила и не променя състоянието — показва последния изглед и праща команди (`submit_domino_command`) с идентичността на хода. Нищо не се пише в
 // локално състояние преди отговора на сървъра (никакъв оптимистичен ход). Неясен изход (`pending`) не се повтаря автоматично — чака се окончателният резултат/новото състояние.
 
-import type { DominoMatchStateMessage, DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoResultsMessage, DominoSpectatorEndedMessage, DominoSpectatorsMessage, DominoSpectatorUpdateMessage, DominoWireCommand } from '../../../network/createGameServerClient'
+import type { DominoMatchStateMessage, DominoActiveGiftsMessage, DominoActiveMatchMessage, DominoCancellationsMessage, DominoCommandResultMessage, DominoEmojiReactionMessage, DominoGiftSendResultMessage, DominoGiftSentMessage, DominoResultsMessage, DominoSpectatorEndedMessage, DominoSpectatorsMessage, DominoSpectatorUpdateMessage, DominoWireCommand } from '../../../network/createGameServerClient'
+import { createDominoGifts, type DominoGiftOptions, type DominoGifts } from '../dominoGifts'
+import { dominoGiftButtonSize, placeDominoGiftButton, type DominoGiftObstacle, type DominoGiftRect } from './dominoGiftLayout'
 import type { CampaignMatchCreditSnapshot, PlayerGender } from '../../../network/createGameServerClient'
 import { readDominoBoardView, type DominoBoardMove, type DominoBoardView } from './dominoBoardTypes'
 import {
@@ -133,6 +135,11 @@ export type DominoMatchScreenDeps = {
   requestCampaignCredit?: (matchId: string) => void
   /** Етап 9А: заявка за непотвърдените известия за анулиран мач (при заподозряно липсващ мач — сървърът е авторитетът, не изводът на клиента). */
   requestCancellations?: () => void
+  /**
+   * Подаръци между играчите (общата система като в „Свара“, „Човече“ и Белот): икона до аватарите на останалите участници, общият прозорец за избор, полет и подарък върху аватара за 60 s. Плащането е на
+   * сървъра (`send_domino_gift` → общата услуга за подаръци). Липсва → без икони и прозорец (зрителят винаги е без тях, но вижда полета и подаръка върху аватара).
+   */
+  gifts?: DominoGiftOptions
   /** Мястото на монтиране (по подразбиране document.body). */
   host?: HTMLElement
   /**
@@ -160,7 +167,11 @@ const EMOJI_SEND_COOLDOWN_MS = 800
 /** Индикатор „Гледат“ (както в Белот, „Свара“ и „Човече“): общата икона „човече с лупа“ и текстът на списъка. */
 const SPECTATOR_VIEWER_ICON_URL = '/images/belot/belot-spectator-viewer.webp'
 /** Общата иконка за жълтици (същата като в лобито и в „Свара“). */
-const COIN_ICON_HTML = '<img class="dmx-coin" src="/assets/lobby/icon-coin.png" alt="" aria-hidden="true">'
+/** Иконата „подарък“ — същият рисунък като в „Не се сърди човече“ и Белот. */
+const GIFT_BOX_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="8" width="18" height="4"/><path d="M12 8v13"/><path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C11 3 12 8 12 8s1-5 4.5-5a2.5 2.5 0 0 1 0 5"/></svg>'
+/** Плавното изчезване на подаръка върху аватара при изтичане (като в „Човече“). */
+const GIFT_FADE_MS = 320
+const COIN_ICON_HTML ='<img class="dmx-coin" src="/assets/lobby/icon-coin.png" alt="" aria-hidden="true">'
 const LAUREL_SVG ='<svg class="dmx-laurel" viewBox="0 0 24 40" aria-hidden="true"><path d="M20 38C8 32 3 20 5 4 M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M5 12c3 0 5-2 5-5-3 0-5 2-5 5z M4 22c3 0 6-2 6-5-3 0-6 2-6 5z M7 31c3-1 5-3 5-6-3 1-5 3-5 6z" fill="currentColor"/></svg>'
 
 /** На десктоп заглавието, аватарите, скоринг таблото и таймерът са с 20 % по-малки от макета. */
@@ -329,6 +340,11 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
   let emojiBusyUntil = 0
   let avatarPx = 100
   const bubbles = new Map<string, { element: HTMLElement; timer: ReturnType<typeof setTimeout>; playerId: string }>()
+  // Подаръци: постоянен слой над полето (не се прерисува със състоянието; pointer-events:none, само иконите са натискаеми) + помощният модул (прозорец за избор, полет, 60-секундните подаръци).
+  let giftLayer: HTMLElement | null = null
+  let gifts: DominoGifts | null = null
+  const giftButtons = new Map<string, HTMLButtonElement>()
+  const giftOverlays = new Map<string, { node: HTMLElement; transactionId: string }>()
   // Пас (28.12.2026): балонче „ПАС“ до аватара (1,5 s) + глас „Пас“. Всеки пас се обозначава най-много веднъж (ключ мач/рунд/ход); последователните пасове се нареждат с интервал, без застъпване.
   const passBubbles = new Map<string, { element: HTMLElement; timer: ReturnType<typeof setTimeout>; playerId: string }>()
   const passKeys = new Set<string>()
@@ -492,7 +508,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     root.style.setProperty('--dm-d', String(m.d))
     root.dataset.dmLayout = m.landscape ? 'landscape' : 'portrait'
     root.dataset.dmBg = m.landscape ? 'desktop' : 'mobile'
-    if (v === null) { setStageParts(standaloneResult !== null ? [{ key: 'overlay', html: standaloneResultHtml(standaloneResult) }] : standaloneCancellation !== null ? [{ key: 'overlay', html: cancellationHtml(standaloneCancellation, 'standalone') }] : []); syncControls(null); wire(); return }
+    if (v === null) { setStageParts(standaloneResult !== null ? [{ key: 'overlay', html: standaloneResultHtml(standaloneResult) }] : standaloneCancellation !== null ? [{ key: 'overlay', html: cancellationHtml(standaloneCancellation, 'standalone') }] : []); syncControls(null); syncGifts(); wire(); return }
     const seats = seatsOf(v)
     const turn = computeDominoTurnInfo(v, deps.localProfileId)
     const selfStatus = computeDominoSelfStatus(v, deps.localProfileId)
@@ -547,6 +563,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     applyDealAnimation(handKey)
     fitRoundEndBanner()
     positionBubbles()
+    syncGifts()
     wire()
     updateTimers()
     previousView = v
@@ -578,7 +595,7 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     if (root === null) return
     const existing = new Map<string, HTMLElement>()
     for (const child of Array.from(root.children) as HTMLElement[]) {
-      if (child === layer) continue
+      if (child === layer || child === giftLayer) continue
       const key = child.dataset.dmPart
       if (key === undefined || existing.has(key) || !parts.some((part) => part.key === key && part.html !== '')) child.remove()
       else existing.set(key, child)
@@ -905,6 +922,146 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     for (const entry of bubbles.values()) { clearTimeout(entry.timer); entry.element.remove() }
     bubbles.clear()
     clearPasses()
+  }
+
+  // ── Подаръци между играчите ──
+  /** Сървърното правило: подарък между двама АКТИВНИ участници в неприключил мач, не към себе си. Зрителят (и екран без услуга за подаръци) — никога. */
+  function canGiftTo(playerId: string): boolean {
+    if (spectator || closed || deps.gifts === undefined || view === null || matchId === null || annulled) return false
+    if (view.phase === 'finished' || playerId === deps.localProfileId) return false
+    const me = view.players.find((player) => player.playerId === deps.localProfileId)
+    const other = view.players.find((player) => player.playerId === playerId)
+    return me?.status === 'active' && other?.status === 'active'
+  }
+  /** Иконата стои само докато играчът наистина играе сам: при поет от бот ход прозорецът „Ботът поде играта“ покрива масата (както скритите чат/емотикони). */
+  function giftButtonVisible(playerId: string): boolean {
+    if (!canGiftTo(playerId) || view === null) return false
+    return computeDominoSelfStatus(view, deps.localProfileId)?.replaced !== true
+  }
+  function avatarElementOf(playerId: string): HTMLElement | null {
+    return root?.querySelector<HTMLElement>(`[data-dm-avatar="${CSS.escape(playerId)}"]`) ?? null
+  }
+  /** Слоят е под постоянния слой с чата/емотиконите (отвореният чат и избор на емотикон го покриват) и под прозорците на играта. */
+  function buildGiftLayer(): HTMLElement {
+    const element = document.createElement('div')
+    element.className = 'dmx-gifts'
+    element.setAttribute('data-dm-gifts', '1')
+    return element
+  }
+  function createGiftModule(): DominoGifts {
+    return createDominoGifts({
+      options: spectator ? undefined : deps.gifts,
+      getMatchId: () => matchId,
+      canSendTo: canGiftTo,
+      getAvatarElement: avatarElementOf,
+      onChange: () => { if (!closed) syncGifts() },
+    })
+  }
+  function fadeOutGiftNode(node: HTMLElement): void {
+    node.style.transition = `opacity ${GIFT_FADE_MS}ms ease`
+    node.style.opacity = '0'
+    setTimeout(() => node.remove(), GIFT_FADE_MS)
+  }
+  /**
+   * Опреснява подаръците върху полето след всяко рисуване (и при промяна на подаръците): подаръкът върху аватара на получателя (60 s, плавно изчезване) и иконите до аватарите на останалите участници.
+   * Нищо тук не променя играта: слоят е `pointer-events:none`, само иконите са натискаеми, а позициите се мерят от вече нарисуваното.
+   */
+  function syncGifts(): void {
+    const module = gifts
+    if (module === null || giftLayer === null || root === null || closed) return
+    module.closeIfInvalid()
+    const rootRect = root.getBoundingClientRect()
+    const toLocal = (rect: DOMRect): DominoGiftRect => ({ left: rect.left - rootRect.left, top: rect.top - rootRect.top, right: rect.right - rootRect.left, bottom: rect.bottom - rootRect.top })
+
+    // Подаръкът върху аватара на получателя (без летящите и изтеклите).
+    const shown = view === null ? {} : module.overlaysFor(matchId)
+    for (const [playerId, entry] of Array.from(giftOverlays)) {
+      if (shown[playerId] !== undefined) continue
+      giftOverlays.delete(playerId)
+      fadeOutGiftNode(entry.node)
+    }
+    for (const [playerId, gift] of Object.entries(shown)) {
+      const avatar = avatarElementOf(playerId)
+      let entry = giftOverlays.get(playerId)
+      if (avatar === null) { if (entry !== undefined) entry.node.style.display = 'none'; continue }
+      if (entry === undefined || entry.transactionId !== gift.transactionId) {
+        entry?.node.remove()
+        const node = document.createElement('div')
+        node.className = 'dmx-gift-ov'
+        node.setAttribute('data-dm-gift-overlay', playerId)
+        node.setAttribute('data-dm-gift-transaction', gift.transactionId)
+        const image = document.createElement('img')
+        image.src = gift.imageUrl
+        image.alt = gift.giftName
+        image.draggable = false
+        node.appendChild(image)
+        giftLayer.appendChild(node)
+        entry = { node, transactionId: gift.transactionId }
+        giftOverlays.set(playerId, entry)
+      }
+      const rect = toLocal(avatar.getBoundingClientRect())
+      Object.assign(entry.node.style, { display: 'block', left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.right - rect.left}px`, height: `${rect.bottom - rect.top}px` })
+    }
+
+    // Иконите: само при участник, само до активните останали играчи; позицията е най-свободното място около аватара.
+    const wanted = new Set<string>()
+    const seats = view === null || spectator || deps.gifts === undefined ? [] : seatsOf(view).filter((seat) => giftButtonVisible(seat.playerId))
+    if (seats.length > 0) {
+      const inset = insets()
+      const bounds: DominoGiftRect = { left: inset.l + 2, top: inset.t + 2, right: rootRect.width - inset.r - 2, bottom: rootRect.height - inset.b - 2 }
+      const avatars = new Map<string, DominoGiftRect>()
+      for (const element of Array.from(root.querySelectorAll<HTMLElement>('[data-dm-avatar]'))) {
+        const rect = element.getBoundingClientRect()
+        if (rect.width >= 1 && rect.height >= 1) avatars.set(element.dataset.dmAvatar ?? '', toLocal(rect))
+      }
+      const fixed: DominoGiftObstacle[] = []
+      const collect = (selector: string, kind: DominoGiftObstacle['kind']): void => {
+        for (const element of Array.from(root!.querySelectorAll<HTMLElement>(selector))) {
+          const rect = element.getBoundingClientRect()
+          if (rect.width >= 1 && rect.height >= 1) fixed.push({ ...toLocal(rect), kind })
+        }
+      }
+      // Твърди пречки: другите аватари (по-долу), имена и точки, скоринг таблото, бутоните на екрана, ръката и плочките на веригата. Меки: гърбовете на плочките на противниците и свободното място на веригата
+      // (веригата се подрежда в него центрирана, но реално рядко стига до ръба — иконата може да влезе там, стига да не покрива плочка).
+      collect('[data-dm-scoreboard], [data-dm-controls] .dmx-ctl, [data-dm-viewers-toggle], .dmx-round, .dmx-brand, .dmx-who-text, .dmx-me-id, [data-dm-timer], [data-dm-hand], [data-dm-chain-tile]', 'hard')
+      collect('[data-dm-backs]', 'soft')
+      collect('[data-dm-chain]', 'area')
+      const placed: DominoGiftObstacle[] = []
+      for (const seat of seats) {
+        const avatar = avatars.get(seat.playerId)
+        if (avatar === undefined) continue
+        const others: DominoGiftObstacle[] = Array.from(avatars).filter(([id]) => id !== seat.playerId).map(([, rect]) => ({ ...rect, kind: 'hard' as const }))
+        const size = dominoGiftButtonSize(avatar.right - avatar.left)
+        const placement = placeDominoGiftButton({ slot: seat.slot, avatar, size, bounds, obstacles: [...fixed, ...others, ...placed] })
+        placed.push({ left: placement.left, top: placement.top, right: placement.left + size, bottom: placement.top + size, kind: 'hard' })
+        let button = giftButtons.get(seat.playerId)
+        if (button === undefined) {
+          const id = seat.playerId
+          const created = document.createElement('button')
+          created.type = 'button'
+          created.className = 'dmx-gift-btn'
+          created.setAttribute('data-dm-gift-button', id)
+          created.title = 'Изпрати подарък'
+          created.setAttribute('aria-label', 'Изпрати подарък')
+          created.innerHTML = GIFT_BOX_SVG
+          created.addEventListener('click', (event) => {
+            event.stopPropagation()
+            gifts?.open(id, profileOf(id).displayName)
+          })
+          giftLayer.appendChild(created)
+          giftButtons.set(id, created)
+          button = created
+        }
+        button.dataset.dmGiftSpot = placement.where
+        Object.assign(button.style, { left: `${placement.left}px`, top: `${placement.top}px`, width: `${size}px`, height: `${size}px` })
+        wanted.add(seat.playerId)
+      }
+    }
+    for (const [playerId, button] of Array.from(giftButtons)) {
+      if (wanted.has(playerId)) continue
+      button.remove()
+      giftButtons.delete(playerId)
+    }
   }
 
   /** Чатът на мача има маса (matchId) само докато участникът е активен в неприключил мач и играе сам (при поет от бот ход контролите са скрити; с „Върни се“ абонаментът се възстановява — сървърът решава същото). */
@@ -1915,6 +2072,9 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     document.documentElement.classList.add('dmx-open')
     layer = buildLayer()
     root.appendChild(layer)
+    giftLayer = buildGiftLayer()
+    root.insertBefore(giftLayer, layer)
+    gifts = createGiftModule()
     // Отвореният избор на емотикон се затваря при натискане другаде; първият жест отключва звука.
     root.addEventListener('pointerdown', (event) => {
       primeAudioOnce()
@@ -1947,6 +2107,11 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     endDealRun()
     cancelRoundEndReveal()
     clearBubbles()
+    try { gifts?.destroy() } catch { /* подаръците никога не прекъсват затварянето */ }
+    gifts = null
+    giftButtons.clear()
+    giftOverlays.clear()
+    giftLayer = null
     if (chatTargetId !== null) { chatTargetId = null; try { deps.chat?.setTarget(null) } catch { /* без значение */ } }
     chatOpen = false
     emojiOpen = false
@@ -2138,6 +2303,38 @@ export function createDominoMatchScreen(deps: DominoMatchScreenDeps) {
     applyEmojiReaction(message: DominoEmojiReactionMessage): void {
       if (root === null || closed || matchId === null || message.matchId !== matchId) return
       showEmojiBubble(message.playerId, message.emojiId)
+    },
+    /**
+     * Нов подарък в мача (domino_gift_sent): полет от изпращача към получателя, после подаръкът върху аватара за 60 s. Идва и към участниците, и към зрителите (те го виждат без икона и без прозорец).
+     * Дублиран подарък (същата транзакция) се пренебрегва; чужд мач — също.
+     */
+    applyGiftSent(message: DominoGiftSentMessage): void {
+      if (root === null || closed || gifts === null || matchId === null || message.matchId !== matchId) return
+      gifts.applySent(message.matchId, {
+        transactionId: message.transactionId,
+        giftItemId: message.giftItemId,
+        giftName: message.giftName,
+        imageUrl: message.imageUrl,
+        senderProfileId: message.senderProfileId,
+        senderDisplayName: message.senderDisplayName,
+        recipientProfileId: message.recipientProfileId,
+        sentAt: message.sentAt,
+        expiresAt: message.expiresAt,
+      })
+    },
+    /** Активните подаръци при пресен изглед (domino_active_gifts — reconnect, заявка за състояние, начало на наблюдение): върху аватарите, без полет. */
+    setActiveGifts(message: DominoActiveGiftsMessage): void {
+      if (root === null || closed || gifts === null || matchId === null || message.matchId !== matchId || !Array.isArray(message.gifts)) return
+      gifts.setActive(message.matchId, message.gifts)
+    },
+    /** Личният отговор на подарък (domino_gift_send_result) — към отворения прозорец за избор (същият requestId). */
+    applyGiftSendResult(message: DominoGiftSendResultMessage): void {
+      if (gifts === null || matchId === null || message.matchId !== matchId) return
+      gifts.handleSendResult(message)
+    },
+    /** Общ отказ на сървъра (domino_match_error със същия requestId) за чакащ подарък; true — беше за него. */
+    failPendingGift(requestId: string, text: string): boolean {
+      return gifts?.failPending(requestId, text) ?? false
     },
     /**
      * Кой гледа мача (domino_spectators) — само за индикатора „Гледат“ при участник; зрителят никога не го получава (и го пренебрегва). Списъкът се помни по мач и се показва, когато полето е на този мач.

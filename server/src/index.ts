@@ -1282,6 +1282,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'send_table_gift':
     case 'send_ludo_gift':
     case 'send_svara_gift':
+    case 'send_domino_gift':
     case 'toggle_topic_message_like':
     case 'create_topic':
     case 'subscribe_topics_directory':
@@ -8847,6 +8848,8 @@ const dominoSpectators = createDominoSpectators({
   isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
   getDisplayName: (profileId) => playerProgressStore.getPublicProfile(profileId)?.displayName ?? null,
   sendToParticipants: (matchId, message) => dominoMatchChannel.sendToParticipants(matchId, message),
+  // Подаръците в играта: зрител, който току-що започна да гледа, получава активните подаръци върху аватарите (без полет).
+  onWatchStarted: (connectionId, matchId) => dominoMatchChannel.deliverActiveGiftsTo(connectionId, matchId),
   onError: (error) => console.error('[domino-spectators] failed', error instanceof Error ? error.message : String(error)),
 })
 // Каналът на мача: команди (place/draw/leave/resume), защитено състояние, връщане в играта, непоказани резултати. Профилът е САМО от сесията на връзката; изместена връзка се игнорира (W2).
@@ -8860,6 +8863,31 @@ const dominoMatchChannel = createDominoMatchChannel({
   communication: dominoComm,
   getDisplayName: (profileId) => playerProgressStore.getPublicProfile(profileId)?.displayName ?? null,
   onMatchEnded: (matchId) => tableChat.clearTable('domino', matchId),
+  // Подаръци в играта — СЪЩАТА услуга като Белот/„Човече“/„Свара“ (баланс, плащане, блокиране, идемпотентност по requestId); context 'domino', roomId = matchId.
+  // Без лично известие (createDeliveryNotification) — презентацията е в мача. Нищо не минава през финансите/outbox на Домино.
+  gifts: {
+    send: ({ senderProfileId, recipientProfileId, giftItemId, requestId, matchId }) => {
+      const result = giftItemStore.sendGiftItem(senderProfileId, recipientProfileId, giftItemId, requestId, 'domino', matchId)
+      if (!result.ok) return { ok: false, message: result.message, ...(result.code ? { code: result.code } : {}) }
+      return {
+        ok: true,
+        isReplay: result.isReplay,
+        transactionId: result.transaction.transactionId,
+        giftItemId: result.transaction.giftItemId,
+        giftName: result.giftItem?.name ?? '',
+        imageUrl: result.giftItem?.imageUrl ?? '',
+        chargedPrice: result.transaction.chargedPrice,
+        senderBalanceAfter: result.senderBalanceAfter,
+      }
+    },
+    onImageReleased: (imageUrl) => { void tryFinalizeDeletedGiftImage(imageUrl) },
+  },
+  // Изтичането на подарък (60 s): реалният таймер е тук (каналът е чист от таймери); не държи процеса жив.
+  schedule: (callback, delayMs) => {
+    const timer = setTimeout(callback, delayMs)
+    timer.unref()
+    return () => clearTimeout(timer)
+  },
   nowMs: () => Date.now(),
   onError: (error) => console.error('[domino-channel] failed', error instanceof Error ? error.message : String(error)),
 })
@@ -23838,6 +23866,12 @@ async function tryFinalizeDeletedGiftImage(imageUrl: string): Promise<void> {
       }
     }
   }
+
+  // Същата "C" проверка за подаръците в „Домино“ (активните са в канала на мача; при изтичане/замяна/край на мача той вика отново тази функция — onImageReleased).
+  // Стартовата проверка (§7D) може да изпревари инициализацията на канала — тогава в Домино още няма активни подаръци.
+  let dominoGiftActive = false
+  try { dominoGiftActive = dominoMatchChannel.isGiftImageActive(trimmedUrl) } catch { /* още неинициализирано → няма активни */ }
+  if (dominoGiftActive) return
 
   // Същата "C" проверка за подаръците в „Свара“ (активните са в lobby-то;
   // при изтичане/замяна то вика отново тази функция — onImageReleased).

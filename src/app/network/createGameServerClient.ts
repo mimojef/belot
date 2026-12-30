@@ -2794,6 +2794,8 @@ export type DominoMatchOutgoingMessage =
   | { type: 'acknowledge_domino_cancellation'; requestId?: string; matchId: string }
   /** Етап 7В: емотикон към масата (мимолетно събитие; общият каталог „01“…„24“). */
   | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
+  /** Подарък към друг играч на масата (общата система за подаръци, контекст „domino“); requestId е задължителен — ключът за идемпотентност на плащането. Само участник; зрителят няма достъп. */
+  | { type: 'send_domino_gift'; matchId: string; recipientProfileId: string; giftItemId: string; requestId: string }
   /** „Гледай“ (наблюдение на играещ мач): само публичният изглед; сървърът проверява достъпа, VIP и заключените маси. Не е игрова команда. */
   | { type: 'watch_domino_match'; requestId?: string; matchId: string }
   | { type: 'unwatch_domino_match'; requestId?: string; matchId: string }
@@ -2817,6 +2819,25 @@ export type DominoCommandResultMessage = { type: 'domino_command_result'; matchI
 export type DominoMatchStateMessage = { type: 'domino_match_state'; matchId: string; requestId?: string; cause: DominoMatchStateCause; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>>; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null; /** Реално изплатената награда на победителя (от финансовия леджър на сървъра, след комисионата) — само към победителя във финалното състояние на платен мач; иначе липсва. */ prizeAmount?: number }
 /** Етап 7В: емотикон на играч към масата (`playerId` е от сесията на подателя; идва и към самия подател). */
 export type DominoEmojiReactionMessage = { type: 'domino_emoji_reaction'; matchId: string; playerId: string; emojiId: string }
+/** Подарък в мача (mirror на server DominoActiveGift) — само публични полета. */
+export type DominoActiveGift = {
+  transactionId: string
+  giftItemId: string
+  giftName: string
+  imageUrl: string
+  senderProfileId: string
+  senderDisplayName: string
+  recipientProfileId: string
+  sentAt: string
+  expiresAt: string
+}
+/** Нов подарък в мача — до активните участници и зрителите (полет + подарък върху аватара). */
+export type DominoGiftSentMessage = { type: 'domino_gift_sent'; matchId: string } & DominoActiveGift
+/** Личният отговор към изпращача (със същия requestId; isReplay — повторен запис без ново таксуване). */
+export type DominoGiftSendResultMessage = { type: 'domino_gift_send_result'; matchId: string; requestId: string; ok: boolean; message?: string; code?: string; transactionId?: string; chargedPrice?: number; senderBalanceAfter?: number; isReplay?: boolean }
+/** Активните подаръци при пресен изглед (reconnect/заявка за състояние/начало на наблюдение) — без полет. */
+export type DominoActiveGiftsMessage = { type: 'domino_active_gifts'; matchId: string; gifts: DominoActiveGift[] }
+export type DominoGiftServerMessage = DominoGiftSentMessage | DominoGiftSendResultMessage | DominoActiveGiftsMessage
 /** Задължителното известие за активен мач (по профил): `botControlled` — мястото е под бот и е нужна команда `resume`. */
 export type DominoActiveMatchMessage = { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
 export type DominoMatchNoneMessage = { type: 'domino_match_none'; requestId?: string }
@@ -2828,8 +2849,8 @@ export type DominoWireCancellation = { matchId: string; cancelledAt: number; ref
 export type DominoCancellationsMessage = { type: 'domino_cancellations'; requestId?: string; cancellations: DominoWireCancellation[] }
 export type DominoCancellationAcknowledgedMessage = { type: 'domino_cancellation_acknowledged'; requestId?: string; matchId: string; status: 'marked' | 'already-seen' | 'not-due' | 'not-found' }
 export type DominoMatchErrorMessage = { type: 'domino_match_error'; code: 'unauthenticated' | 'domino_not_available' | 'server_unavailable' | 'invalid_input' | 'match_not_found' | 'not_a_participant' | 'busy'; message: string; requestId?: string; matchId?: string }
-export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage | DominoEmojiReactionMessage | DominoCancellationsMessage | DominoCancellationAcknowledgedMessage
-const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction', 'domino_cancellations', 'domino_cancellation_acknowledged'])
+export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchStateMessage | DominoActiveMatchMessage | DominoMatchNoneMessage | DominoResultsMessage | DominoResultAcknowledgedMessage | DominoMatchErrorMessage | DominoEmojiReactionMessage | DominoCancellationsMessage | DominoCancellationAcknowledgedMessage | DominoGiftServerMessage
+const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction', 'domino_cancellations', 'domino_cancellation_acknowledged', 'domino_gift_sent', 'domino_gift_send_result', 'domino_active_gifts'])
 export function isDominoMatchServerMessage(message: { type: string }): message is DominoMatchServerMessage {
   return DOMINO_MATCH_SERVER_TYPES.has(message.type)
 }
@@ -4452,6 +4473,7 @@ export type GameServerClient = {
   acknowledgeDominoCancellation: (matchId: string, requestId?: string) => void
   /** Етап 7В: емотикон към масата на мача (без отговор). */
   sendDominoEmojiReaction: (matchId: string, emojiId: string) => void
+  sendDominoGift: (matchId: string, recipientProfileId: string, giftItemId: string, requestId: string) => void
   /** Наблюдение на активен мач („Гледай“): само публичният изглед; отговорът е domino_spectator_update (или domino_spectator_error). „Излез“ приключва наблюдението. Зрителят не изпраща игрови команди. */
   watchDominoMatch: (matchId: string, requestId?: string) => void
   unwatchDominoMatch: (matchId: string, requestId?: string) => void
@@ -5027,6 +5049,7 @@ export function createGameServerClient(
   function requestDominoCancellations(requestId?: string): void { send({ type: 'request_domino_cancellations', ...(requestId === undefined ? {} : { requestId }) }) }
   function acknowledgeDominoCancellation(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_cancellation', ...(requestId === undefined ? {} : { requestId }), matchId }) }
   function sendDominoEmojiReaction(matchId: string, emojiId: string): void { send({ type: 'send_domino_emoji_reaction', matchId, emojiId }) }
+  function sendDominoGift(matchId: string, recipientProfileId: string, giftItemId: string, requestId: string): void { send({ type: 'send_domino_gift', matchId, recipientProfileId, giftItemId, requestId }) }
   function subscribeSvaraWaitingTablesCount(): void { send({ type: 'subscribe_svara_waiting_tables_count' }) }
   function createSvaraTable(capacity: 2 | 3 | 4, entryFee: number, entryPercent: SvaraEntryPercent, startMode: SvaraStartMode, settings?: TableCreateSettings): string {
     const requestId = crypto.randomUUID()
@@ -5298,6 +5321,7 @@ export function createGameServerClient(
     requestDominoCancellations,
     acknowledgeDominoCancellation,
     sendDominoEmojiReaction,
+    sendDominoGift,
     subscribeSvaraWaitingTablesCount,
     createSvaraTable,
     joinSvaraTable,

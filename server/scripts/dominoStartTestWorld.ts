@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createDominoCommitmentFinder, type DominoCommitmentFinder } from '../src/games/domino/integration/dominoCommitment.js'
 import { createDominoCrossGameFinder } from '../src/games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby, type DominoLobby } from '../src/games/domino/integration/dominoLobby.js'
-import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel, type DominoChannelGiftsPort, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
 import { createDominoSpectators, type DominoSpectators } from '../src/games/domino/integration/dominoSpectators.js'
 import { createDominoFinancePort, type DominoFinanceDiagnostic } from '../src/games/domino/finance/dominoFinanceEffects.js'
 import { reconcileDominoFinance } from '../src/games/domino/finance/dominoFinanceReconcile.js'
@@ -132,6 +132,8 @@ export class Ports {
 export type StartWorldOptions = {
   /** Наблюдение на мач („Гледай“): каналът получава регистъра на зрителите (като в index.ts); без опцията — както досега. */
   spectators?: boolean
+  /** Подаръци в играта: каналът получава порта към общата услуга (като в index.ts) и таймерите му вървят по фалшивия часовник на света. */
+  gifts?: DominoChannelGiftsPort
   /** Етап 7В: каналът на мача получава и общуването (гласът на мача, името за чата на мача, край на историята на чата) — като в index.ts. */
   social?: boolean
   voice?: boolean
@@ -358,11 +360,13 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       isVipActive: (profileId) => !ports.notVip.has(profileId),
       getDisplayName: (profileId) => `Player ${profileId}`,
       sendToParticipants: (matchId, message) => channel.sendToParticipants(matchId, message),
+      onWatchStarted: (connectionId, matchId) => channel.deliverActiveGiftsTo(connectionId, matchId),
       isFeatureEnabled: () => !ports.flagOff,
       onError,
     })
     channel = createDominoMatchChannel({
       ...(options.spectators === true ? { spectators } : {}),
+      ...(options.gifts === undefined ? {} : { gifts: options.gifts, schedule: (callback: () => void, delayMs: number) => { const handle = scheduler.setTimer(callback, delayMs); return () => scheduler.clearTimer(handle) } }),
       getConnection: (connectionId) => conns.get(connectionId) ?? null,
       getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
       send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },

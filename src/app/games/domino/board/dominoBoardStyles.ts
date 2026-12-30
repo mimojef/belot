@@ -241,6 +241,14 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx-pass[data-side="right"]::after { left:-.3em; top:50%; margin-top:-.3em; }
 .dmx-pass[data-side="left"]::after { right:-.3em; top:50%; margin-top:-.3em; }
 @keyframes dmx-pass-pop { 0% { opacity:0; scale:.6; } 12% { opacity:1; scale:1.08; } 22% { scale:1; } 86% { opacity:1; } 100% { opacity:0; } }
+/* Подаръци между играчите: слой под чата/емотиконите (z 30) и под прозорците на играта (z 40); не хваща натискания — само иконите са натискаеми. Иконата е същата като в „Човече“ и Белот (злато върху тъмно), подаръкът върху аватара — кръгъл, за 60 s. */
+.dmx-gifts { position:absolute; inset:0; z-index:29; pointer-events:none; }
+.dmx .dmx-gift-btn { position:absolute; display:flex; align-items:center; justify-content:center; padding:0; margin:0; border-radius:10px; background:linear-gradient(180deg,rgba(28,28,28,.97) 0%,rgba(10,10,10,.98) 100%); border:2px solid rgba(255,224,128,.96); color:rgba(255,224,128,.98); box-shadow:0 6px 14px rgba(0,0,0,.4),0 0 6px rgba(255,224,128,.28); cursor:pointer; pointer-events:auto; -webkit-tap-highlight-color:transparent; touch-action:manipulation; transition:background .15s ease,border-color .15s ease; }
+.dmx .dmx-gift-btn::after { content:''; position:absolute; inset:-5px; }
+.dmx .dmx-gift-btn:hover { background:linear-gradient(180deg,rgba(48,48,48,.98) 0%,rgba(22,22,22,.99) 100%); border-color:#ffe080; }
+.dmx .dmx-gift-btn svg { width:62%; height:62%; pointer-events:none; }
+.dmx .dmx-gift-ov { position:absolute; display:none; border-radius:50%; overflow:hidden; pointer-events:none; }
+.dmx .dmx-gift-ov img { width:100%; height:100%; object-fit:cover; display:block; }
 
 /* Нисък хоризонтален екран (телефон в пейзаж): по-широка карта, за да не се скролира в нея (напр. 14 плочки за теглене) */
 @media (orientation:landscape) and (max-height:520px) { .dmx-card { width:min(100%,560px); } .dmx-card h2 { font-size:max(${p(56)},20px); } .dmx-card p { font-size:max(${p(36)},14px); } .dmx-trophy { font-size:max(${p(120)},40px); } .dmx-draw-grid .dtb { width:max(${p(100)},34px); height:max(${p(156)},52px); } }

@@ -609,7 +609,7 @@ await check('[9] протокол: строг парсер на командит
   ]) eq(parseDominoMatchMessage(bad as Record<string, unknown>), null, `rejected: ${JSON.stringify(bad)}`)
   eq([readDominoMatchRequestId({ requestId: 'ok' }), readDominoMatchRequestId({ requestId: 5 }), readDominoMatchRequestId(null)], ['ok', undefined, undefined])
   // Етап 7В добавя единствено мимолетния емотикон (проверява се в check:domino-match-social-7v); четирите съобщения на 5Е са непроменени.
-  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_cancellation', 'acknowledge_domino_result', 'request_domino_cancellations', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'submit_domino_command'])
+  eq([...DOMINO_MATCH_MESSAGE_TYPES].sort(), ['acknowledge_domino_cancellation', 'acknowledge_domino_result', 'request_domino_cancellations', 'request_domino_match_state', 'request_domino_results', 'send_domino_emoji_reaction', 'send_domino_gift', 'submit_domino_command'])
 })
 
 

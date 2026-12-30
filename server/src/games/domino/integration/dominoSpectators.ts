@@ -11,6 +11,7 @@
 // Без време, таймери и случайност (периодичната проверка се вика отвън); грешка в получател или модул никога не се разпространява към другите игри.
 
 import type { DominoRuntimeDelivery, DominoRuntimeNotification } from '../runtime/index.js'
+import type { DominoGiftServerMessage } from '../protocol/dominoMatchProtocol.js'
 import { evaluateDominoAccess, type DominoAccessSession } from '../tables/dominoAccess.js'
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
 import { readDominoSpectatorRequestId, type DominoSpectatorClientMessage, type DominoSpectatorEndReason, type DominoSpectatorErrorCode, type DominoSpectatorServerMessage, type DominoSpectatorViewer } from '../protocol/dominoSpectatorProtocol.js'
@@ -34,7 +35,7 @@ export type DominoSpectatorDeps = {
   getConnection: (connectionId: string) => DominoSpectatorConnection | null
   /** Авторитетната сесия на връзката (валидна, неотменена); null — няма. */
   getSession: (connectionId: string) => DominoAccessSession
-  send: (connectionId: string, message: DominoSpectatorServerMessage) => void
+  send: (connectionId: string, message: DominoSpectatorServerMessage | DominoGiftServerMessage) => void
   module: DominoSpectatorModulePort
   /** Активен VIP на профила (наблюдението е VIP функция, както в Свара и Човече). */
   isVipActive: (profileId: string) => boolean
@@ -42,6 +43,8 @@ export type DominoSpectatorDeps = {
   getDisplayName: (profileId: string) => string | null
   /** Известие към живите връзки на участниците на мача. */
   sendToParticipants: (matchId: string, message: DominoSpectatorServerMessage) => void
+  /** Зрителят току-що започна да гледа (след първото публично състояние): пресен изглед на несъстоянийните неща — активните подаръци върху аватарите (без полет). */
+  onWatchStarted?: (connectionId: string, matchId: string) => void
   isFeatureEnabled?: () => boolean
   onError: (cause: unknown) => void
 }
@@ -82,7 +85,7 @@ export function createDominoSpectators(deps: DominoSpectatorDeps) {
     counters.errors += 1
     try { deps.onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
   }
-  function send(connectionId: string, message: DominoSpectatorServerMessage): void {
+  function send(connectionId: string, message: DominoSpectatorServerMessage | DominoGiftServerMessage): void {
     try { deps.send(connectionId, message) } catch (cause) { report(cause) }
   }
   function sendError(connectionId: string, code: DominoSpectatorErrorCode, options: { requestId?: string; matchId?: string } = {}): void {
@@ -261,6 +264,9 @@ export function createDominoSpectators(deps: DominoSpectatorDeps) {
     }
     current.lastRevision = null // повторно „Гледай“ на същия мач → ново пълно състояние
     deliver(connectionId, message.matchId, delivery, true)
+    if (watchers.get(connectionId)?.matchId === message.matchId) {
+      try { deps.onWatchStarted?.(connectionId, message.matchId) } catch (cause) { report(cause) }
+    }
     publishViewers(message.matchId)
   }
 
@@ -384,6 +390,10 @@ export function createDominoSpectators(deps: DominoSpectatorDeps) {
     shutdown,
     endForProfiles,
     viewersMessage,
+    /** Подарък в мача към всички, които в момента го гледат (презентация; само публични полета). */
+    sendToWatchers: (matchId: string, message: DominoGiftServerMessage): void => {
+      for (const connectionId of [...(byMatch.get(matchId) ?? [])]) send(connectionId, message)
+    },
     /** Връзката гледа мач (общо) / точно този мач (за отказ на игрови команди към него). */
     isSpectating: (connectionId: string): boolean => watchers.has(connectionId),
     isWatching: (connectionId: string, matchId: string): boolean => watchers.get(connectionId)?.matchId === matchId,

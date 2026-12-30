@@ -18,9 +18,9 @@ import type { DominoRuntimeCommandResult, DominoRuntimeDelivery, DominoRuntimeNo
 import type { DominoMarkCancellationSeen, DominoMarkResultSeen, DominoStoreActionResult, DominoStoreRead, DominoUnseenCancellation, DominoUnseenResult } from '../store/index.js'
 import { evaluateDominoAccess, type DominoAccessSession } from '../tables/dominoAccess.js'
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
-import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCancellation, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
+import type { DominoActiveGift, DominoGiftServerMessage, DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCancellation, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
 import type { DominoSpectatorServerMessage } from '../protocol/dominoSpectatorProtocol.js'
-import { readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
+import { DOMINO_GIFT_OVERLAY_DURATION_MS, readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
 
 export type DominoChannelConnection = { profileId: string | null; status: string }
 
@@ -60,7 +60,22 @@ export type DominoChannelSpectatorsPort = {
   endForProfiles: (profileIds: readonly string[]) => void
   /** Текущият списък на зрителите на мача за участник, който току-що е получил пълно състояние (праща се винаги, и празен — началният списък за индикатора „Гледат“). */
   viewersMessage: (matchId: string) => DominoSpectatorServerMessage | null
+  /** Подарък в мача към всички, които в момента го гледат (само публични полета: презентация — полет + аватар). Липсва → зрителите не виждат подаръците. */
+  sendToWatchers?: (matchId: string, message: DominoGiftServerMessage) => void
   shutdown: () => void
+}
+
+/**
+ * Подаръци в играта (като „Свара“ и „Човече“): плащането, идемпотентността по requestId, проверките за баланс и блокиране са в ОБЩАТА услуга (index.ts → giftItemStore.sendGiftItem, context 'domino',
+ * roomId = matchId). Каналът решава само КОЙ на КОГО може да подари в мача и разпраща презентацията; нищо от това не минава през двигателя, оркестратора и финансите на Домино. Липсва → подаряването е недостъпно.
+ */
+export type DominoGiftSendOutcome =
+  | { ok: true; isReplay: boolean; transactionId: string; giftItemId: string; giftName: string; imageUrl: string; chargedPrice: number; senderBalanceAfter: number | null }
+  | { ok: false; message: string; code?: string }
+export type DominoChannelGiftsPort = {
+  send: (input: { senderProfileId: string; recipientProfileId: string; giftItemId: string; requestId: string; matchId: string }) => DominoGiftSendOutcome
+  /** Изображението вече не е активен подарък в Домино (изтичане/замяна/край на мача) — за финализиране на изтрит подарък. */
+  onImageReleased?: (imageUrl: string) => void
 }
 
 /** Членство в чата на мача (формата на `GameTableAdapter.findMembership` на общия регистър на масите). */
@@ -87,6 +102,10 @@ export type DominoMatchChannelDeps = {
   getDisplayName?: (profileId: string) => string | null
   /** Етап 7В: мачът е доказано приключил — историята на чата му приключва. */
   onMatchEnded?: (matchId: string) => void
+  /** Подаръците в играта (по избор): липсва → `send_domino_gift` се отказва с „Подаряването временно не е налично“. */
+  gifts?: DominoChannelGiftsPort
+  /** Таймерът за изтичането на подарък (60 s): връща функция за отмяна. Каналът не ползва реален таймер — сървърът подава `setTimeout` (без да държи процеса жив), проверките — фалшив часовник. Липсва → подаръците не изтичат по таймер (при заявка/разпращане изтеклите така или иначе не се пращат — срокът се сверява с `nowMs`). */
+  schedule?: (callback: () => void, delayMs: number) => () => void
   /** Епоха в ms (за `result_seen_at`). */
   nowMs: () => number
   isFeatureEnabled?: () => boolean
@@ -114,7 +133,10 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   const matchOfProfile = new Map<string, string>()
   /** Профил → последният приет емотикон (мимолетно събитие; най-много един на `DOMINO_EMOJI_MIN_INTERVAL_MS`). */
   const lastEmojiAt = new Map<string, number>()
-  const counters = { commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0, emojis: 0, emojisDropped: 0 }
+  /** Активните подаръци: мач → получател → подаръкът (най-много един върху аватар; новият замества стария) и отмяната на таймера му. Пази се само докато мачът тече. */
+  const activeGifts = new Map<string, Map<string, { gift: DominoActiveGift; cancel: () => void }>>()
+  const schedule = deps.schedule ?? ((): (() => void) => () => undefined)
+  const counters = { commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0, emojis: 0, emojisDropped: 0, gifts: 0, giftReplays: 0, giftsRefused: 0 }
   let stopped = false
 
   function report(cause: unknown): void {
@@ -336,6 +358,8 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     // Участникът, който се връща/презарежда, вижда веднага и кой гледа мача.
     const viewers = deps.spectators?.viewersMessage(matchId) ?? null
     if (viewers !== null) send(connectionId, viewers)
+    // … и активните подаръци върху аватарите (без нов полет).
+    deliverActiveGiftsTo(connectionId, matchId)
   }
 
   // ── Социално общуване в мача (Етап 7В) ──
@@ -357,6 +381,128 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       if (player.status !== 'active') continue
       send(liveConnectionOf(player.playerId), { type: 'domino_emoji_reaction', matchId: message.matchId, playerId: profileId, emojiId: message.emojiId })
     }
+  }
+
+  // ── Подаръци в играта ──
+  /** Изображението на подаръка вече не е активна справка (изтичане/замяна/край на мача) — за финализирането на изтрит подарък в общата услуга. */
+  function releaseGiftImage(imageUrl: string): void {
+    if (!imageUrl) return
+    try { deps.gifts?.onImageReleased?.(imageUrl) } catch (cause) { report(cause) }
+  }
+  function currentGifts(matchId: string): DominoActiveGift[] {
+    const now = deps.nowMs()
+    return [...activeGifts.get(matchId)?.values() ?? []].map((entry) => entry.gift).filter((gift) => Date.parse(gift.expiresAt) > now)
+  }
+  function rememberGift(matchId: string, gift: DominoActiveGift): void {
+    const byRecipient = activeGifts.get(matchId) ?? new Map<string, { gift: DominoActiveGift; cancel: () => void }>()
+    const previous = byRecipient.get(gift.recipientProfileId)
+    previous?.cancel()
+    const cancel = schedule(() => {
+      const entries = activeGifts.get(matchId)
+      if (entries?.get(gift.recipientProfileId)?.gift.transactionId !== gift.transactionId) return
+      entries.delete(gift.recipientProfileId)
+      if (entries.size === 0) activeGifts.delete(matchId)
+      releaseGiftImage(gift.imageUrl)
+    }, Math.max(0, Date.parse(gift.expiresAt) - deps.nowMs()))
+    byRecipient.set(gift.recipientProfileId, { gift, cancel })
+    activeGifts.set(matchId, byRecipient)
+    // Замененият подарък вече не е активна справка към своето изображение.
+    if (previous !== undefined && previous.gift.imageUrl !== gift.imageUrl) releaseGiftImage(previous.gift.imageUrl)
+  }
+  function clearMatchGifts(matchId: string): void {
+    const entries = activeGifts.get(matchId)
+    if (entries === undefined) return
+    activeGifts.delete(matchId)
+    for (const { gift, cancel } of entries.values()) { cancel(); releaseGiftImage(gift.imageUrl) }
+  }
+  /** Пресен изглед (reconnect, заявка за състояние, начало на наблюдение): активните подаръци към ЕДНА връзка, без полет. Празно → нищо. */
+  function deliverActiveGiftsTo(connectionId: string, matchId: string): void {
+    try {
+      if (stopped) return
+      const gifts = currentGifts(matchId)
+      if (gifts.length > 0) send(connectionId, { type: 'domino_active_gifts', matchId, gifts })
+    } catch (cause) {
+      report(cause)
+    }
+  }
+  /** Нов подарък към живите връзки на активните участници (вкл. подателя — полетът му е по ехото на сървъра) и към зрителите. */
+  function publishGift(matchId: string, view: DominoMatchView, message: DominoGiftServerMessage, senderConnectionId: string): void {
+    const sent = new Set<string>()
+    const deliverOnce = (connectionId: string | undefined): void => {
+      if (connectionId === undefined || sent.has(connectionId)) return
+      sent.add(connectionId)
+      send(connectionId, message)
+    }
+    deliverOnce(senderConnectionId)
+    for (const player of view.players) if (player.status === 'active') deliverOnce(liveConnectionOf(player.playerId))
+    try { deps.spectators?.sendToWatchers?.(matchId, message) } catch (cause) { report(cause) }
+  }
+
+  /**
+   * Подарък към друг играч на масата: само активен участник на неприключил мач към друг активен участник; зрителят — никога. Всеки отказ отговаря с `domino_gift_send_result` със СЪЩИЯ requestId (за да се
+   * освободи прозорецът за избор), БЕЗ да стигне до общата услуга (нищо не се таксува). Плащането, балансът, блокирането и идемпотентността са само в общата услуга; повторен requestId е успех без втори полет/запис.
+   */
+  function gift(connectionId: string, profileId: string, message: Extract<DominoMatchClientMessage, { type: 'send_domino_gift' }>, entitled: boolean): void {
+    const refuse = (text: string, code?: string): void => {
+      counters.giftsRefused += 1
+      send(connectionId, { type: 'domino_gift_send_result', matchId: message.matchId, requestId: message.requestId, ok: false, message: text, ...(code === undefined ? {} : { code }) })
+    }
+    if (deps.gifts === undefined) { refuse('Подаряването временно не е налично.'); return }
+    // Зрителят не влияе на мача и не участва във финансови операции.
+    if (deps.spectators?.isWatching(connectionId, message.matchId) === true) { refuse('Не участваш в тази игра.'); return }
+    // Като командите: профил без право на Домино ползва само собствения си активен мач.
+    if (!entitled) {
+      const own = ownMatchOf(profileId)
+      if (!own.ok || own.matchId !== message.matchId) { refuse('Не участваш в тази игра.'); return }
+    }
+    const delivery = deps.module.getDelivery(message.matchId, profileId)
+    if (delivery === null || delivery.audience !== 'participant') { refuse('Не участваш в тази игра.'); return }
+    const view = delivery.view
+    if (view.phase === 'finished') { refuse('Играта вече е приключила.'); return }
+    if (view.players.find((player) => player.playerId === profileId)?.status !== 'active') { refuse('Не участваш в тази игра.'); return }
+    if (message.recipientProfileId === profileId) { refuse('Не можеш да си изпратиш подарък сам на себе си.'); return }
+    const recipient = view.players.find((player) => player.playerId === message.recipientProfileId)
+    if (recipient === undefined || recipient.status !== 'active') { refuse('Играчът вече не е на масата.'); return }
+    let outcome: DominoGiftSendOutcome
+    try {
+      outcome = deps.gifts.send({ senderProfileId: profileId, recipientProfileId: recipient.playerId, giftItemId: message.giftItemId, requestId: message.requestId, matchId: message.matchId })
+    } catch (cause) {
+      report(cause)
+      refuse('Подаряването временно не е налично.')
+      return
+    }
+    if (!outcome.ok) { refuse(outcome.message, outcome.code); return }
+    // Идемпотентен повтор (същият requestId) — успех без втори полет/запис.
+    if (outcome.isReplay) counters.giftReplays += 1
+    else {
+      counters.gifts += 1
+      const now = deps.nowMs()
+      let senderName: string | null = null
+      try { senderName = deps.getDisplayName?.(profileId) ?? null } catch (cause) { report(cause) }
+      const activeGift: DominoActiveGift = {
+        transactionId: outcome.transactionId,
+        giftItemId: outcome.giftItemId,
+        giftName: outcome.giftName,
+        imageUrl: outcome.imageUrl,
+        senderProfileId: profileId,
+        senderDisplayName: senderName ?? 'Играч',
+        recipientProfileId: recipient.playerId,
+        sentAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + DOMINO_GIFT_OVERLAY_DURATION_MS).toISOString(),
+      }
+      rememberGift(message.matchId, activeGift)
+      publishGift(message.matchId, view, { type: 'domino_gift_sent', matchId: message.matchId, ...activeGift }, connectionId)
+    }
+    send(connectionId, {
+      type: 'domino_gift_send_result',
+      matchId: message.matchId,
+      requestId: message.requestId,
+      ok: true,
+      transactionId: outcome.transactionId,
+      chargedPrice: outcome.chargedPrice,
+      isReplay: outcome.isReplay,
+      ...(outcome.senderBalanceAfter !== null ? { senderBalanceAfter: outcome.senderBalanceAfter } : {}),
+    })
   }
 
   /**
@@ -455,6 +601,9 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
           emoji(profileId, message)
           return
         }
+        case 'send_domino_gift':
+          gift(connectionId, profileId, message, access.entitled)
+          return
         case 'acknowledge_domino_result': {
           const marked = deps.module.markResultSeen(message.matchId, profileId, deps.nowMs())
           if (marked.status !== 'done') { sendError(connectionId, 'server_unavailable', { ...withRequest(requestId), matchId: message.matchId }); return }
@@ -523,6 +672,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
             lastEmojiAt.delete(profileId)
           }
           players.delete(note.matchId)
+          clearMatchGifts(note.matchId)
           try { deps.onMatchEnded?.(note.matchId) } catch (cause) { report(cause) }
           return
         }
@@ -605,6 +755,8 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     players.clear()
     matchOfProfile.clear()
     lastEmojiAt.clear()
+    for (const entries of activeGifts.values()) for (const { cancel } of entries.values()) cancel()
+    activeGifts.clear()
   }
 
   return {
@@ -617,6 +769,16 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     onMatchCancelled,
     sendToParticipants,
     findChatMembership,
+    /** Активните подаръци към зрител, който току-що започна да гледа (без полет). */
+    deliverActiveGiftsTo,
+    /** Активен ли е подарък в Домино с това изображение (за финализирането на изтрит подарък в index.ts — като активните подаръци в Белот, „Свара“ и „Човече“). */
+    isGiftImageActive(imageUrl: string): boolean {
+      const now = deps.nowMs()
+      for (const entries of activeGifts.values()) {
+        for (const { gift: active } of entries.values()) if (active.imageUrl === imageUrl && Date.parse(active.expiresAt) > now) return true
+      }
+      return false
+    },
     shutdown,
     stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size }),
   }

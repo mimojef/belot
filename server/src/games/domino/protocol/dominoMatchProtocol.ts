@@ -25,6 +25,7 @@ export const DOMINO_MATCH_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_domino_results',
   'acknowledge_domino_result',
   'send_domino_emoji_reaction',
+  'send_domino_gift',
   'request_domino_cancellations',
   'acknowledge_domino_cancellation',
 ])
@@ -53,6 +54,27 @@ export type DominoMatchClientMessage =
   | { type: 'acknowledge_domino_cancellation'; requestId?: string; matchId: string }
   /** Емотикон към масата (Етап 7В): мимолетно социално събитие — не влиза в състоянието на мача, не се записва и не променя нищо в играта. Подателят е само от сесията. */
   | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
+  /**
+   * Подарък към друг играч на масата (общата система за подаръци, контекст „domino“, roomId = matchId). Изпращат само активни участници на неприключил мач; зрителите — никога.
+   * `requestId` е ЗАДЪЛЖИТЕЛЕН — ключът за идемпотентност на плащането (двойно натискане/повторно изпращане не таксува два пъти). Подателят е само от сесията.
+   */
+  | { type: 'send_domino_gift'; matchId: string; recipientProfileId: string; giftItemId: string; requestId: string }
+
+/** Колко време подаръкът стои върху аватара на получателя (като в Белот, „Свара“ и „Човече“). */
+export const DOMINO_GIFT_OVERLAY_DURATION_MS = 60_000
+
+/** Активен подарък върху аватара на получателя (60 s) — само публични полета (като `SvaraActiveGift`). */
+export type DominoActiveGift = {
+  transactionId: string
+  giftItemId: string
+  giftName: string
+  imageUrl: string
+  senderProfileId: string
+  senderDisplayName: string
+  recipientProfileId: string
+  sentAt: string
+  expiresAt: string
+}
 
 /** Решението за говорене преди включване на микрофона (формата на общата гласова услуга; като `svara_table_updated` / `ludo_game_state`). */
 export type DominoMatchVoiceSpeak = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
@@ -86,6 +108,15 @@ export type DominoWireCancellation = {
   amount: number
 }
 
+/**
+ * Подаръците в мача (както `svara_gift_*`): `domino_gift_sent` — нов подарък към активните участници и зрителите (полет + аватар, само публични полета); `domino_gift_send_result` — личният отговор към изпращача
+ * (със същия `requestId`; `isReplay` — повторен запис без ново таксуване); `domino_active_gifts` — активните подаръци при пресен изглед (reconnect/заявка за състояние/начало на наблюдение), без полет.
+ */
+export type DominoGiftServerMessage =
+  | ({ type: 'domino_gift_sent'; matchId: string } & DominoActiveGift)
+  | { type: 'domino_gift_send_result'; matchId: string; requestId: string; ok: boolean; message?: string; code?: string; transactionId?: string; chargedPrice?: number; senderBalanceAfter?: number; isReplay?: boolean }
+  | { type: 'domino_active_gifts'; matchId: string; gifts: readonly DominoActiveGift[] }
+
 export type DominoMatchServerMessage =
   /** Изходът на командата. `pending` — неясен запис: окончателният изход идва със следващо `domino_command_result` със същия `requestId`; командата не се повтаря автоматично. */
   | { type: 'domino_command_result'; matchId: string; requestId?: string; status: DominoCommandResultStatus; revision?: number; reason?: string; resolved?: true }
@@ -108,6 +139,7 @@ export type DominoMatchServerMessage =
     }
   /** Емотикон на играч (Етап 7В): към активните участници на мача (вкл. подателя — като при Белот/Човече собствената анимация се показва след ехото на сървъра). `playerId` е от сесията на подателя. */
   | { type: 'domino_emoji_reaction'; matchId: string; playerId: string; emojiId: string }
+  | DominoGiftServerMessage
   /** Задължителното известие: профилът има активен мач. `botControlled` — мястото е под бот и е нужна команда `resume` („Върни се“). Визуалният попъп е Етап 7. */
   | { type: 'domino_active_match'; matchId: string; botControlled: boolean; phase: string }
   /** Профилът няма активен мач (отговор на `request_domino_match_state`). */
@@ -206,6 +238,12 @@ export function parseDominoMatchMessage(input: Record<string, unknown>): DominoM
       // Без requestId: мимолетно събитие без отговор; точен набор от ключове, идентификатор на мач и идентификатор на емотикон от общия каталог.
       return hasOnlyKeys(input, ['type', 'matchId', 'emojiId']) && validId(input.matchId) && typeof input.emojiId === 'string' && DOMINO_EMOJI_ID_PATTERN.test(input.emojiId)
         ? { type: 'send_domino_emoji_reaction', matchId: input.matchId, emojiId: input.emojiId }
+        : null
+    case 'send_domino_gift':
+      // requestId е задължителен (идемпотентност на плащането); точен набор от ключове; идентификаторите са по общото правило (без водещи/крайни интервали, ограничена дължина).
+      if (!hasOnlyKeys(input, ['type', 'requestId', 'matchId', 'recipientProfileId', 'giftItemId']) || request.requestId === undefined) return null
+      return validId(input.matchId) && validId(input.recipientProfileId) && validId(input.giftItemId)
+        ? { type: 'send_domino_gift', matchId: input.matchId, recipientProfileId: input.recipientProfileId, giftItemId: input.giftItemId, requestId: request.requestId }
         : null
     default:
       return null
