@@ -183,10 +183,10 @@ check('[8] празен списък с маси: предоставената �
     assert.ok(domino.includes(layout) && svara.includes(layout), `еднакво като при „Свара“: ${layout}`)
   }
   assert.equal(domino.includes('DOMINO_ICON_URL'), false, 'старата рисувана икона вече не е при празния списък')
-  // Без други визуални промени: иконата в заглавията/чакалнята остава рисуваната, а празният списък е само в „Чакащи маси“.
+  // Без други визуални промени: иконата в заглавията/чакалнята остава рисуваната, а празният списък е във всеки от трите раздела („Чакащи“, „Играещи“, „Приключили“) — като при „Човече“ и „Свара“.
   const controller = source('src', 'app', 'games', 'domino', 'createDominoLobbyController.ts')
   assert.equal((controller.match(/iconUrl: DOMINO_ICON_URL/g) ?? []).length, 2, 'чакалнята ползва непроменената икона')
-  assert.equal((controller.match(/renderEmptyState\(/g) ?? []).length, 2, 'една дефиниция и едно извикване (празният списък „Чакащи маси“)')
+  assert.equal((controller.match(/renderEmptyState\(/g) ?? []).length, 4, 'една дефиниция и три извиквания (празен списък във всеки от трите раздела)')
 })
 
 console.log(`\nDomino lobby client 7A (checkDominoLobbyClient7A): ${passed} passed, ${failed} failed`)

@@ -6,8 +6,12 @@
 // значката за глас (tableListVoiceBadge) и стиловете на лобито на „Човече“ (светъл мобилен и тъмен десктоп вариант). Без случайни маси: няма подбор и „Играй случайно“.
 //
 // Игровото поле НЕ е част от този етап: при започнал мач (`domino_room_left` с причина 'started') лобито показва ясно съобщение; екранът на играта е следващ етап.
+//
+// Разделите „Чакащи“ / „Играещи“ / „Приключили“ са същите като в „Не се сърди човече“ и „Свара“ (раздели с брояч, карти, празни състояния, светъл мобилен и тъмен десктоп вариант):
+// чакащите са масите от `domino_rooms_list`, играещите и приключилите (последните 2 часа) — от `domino_games_list`, който сървърът праща при заявка и при всяка промяна на мачовете.
+// Само изглед: без „Гледай“ (наблюдението на мачове не е част от тази версия).
 
-import type { DominoCreateRoomInput, DominoRoomLeftReason, DominoRoomVoiceSpeakSnapshot, DominoRoomView } from '../../network/createGameServerClient'
+import type { DominoCreateRoomInput, DominoGameListView, DominoRoomLeftReason, DominoRoomVoiceSpeakSnapshot, DominoRoomView } from '../../network/createGameServerClient'
 import { VIOLET_3D_BUTTON_CLASS } from '../../../ui/layout/violet3dButton'
 import { renderTableListVoiceBadge } from '../../tables/tableListVoiceBadge'
 import { DESKTOP_CREATE_BACKDROP_STYLE, DESKTOP_CREATE_CARD_STYLE, DESKTOP_CREATE_THEME_ATTRIBUTE, ensureMobileCreateFormStyles, MOBILE_CREATE_BACKDROP_STYLE, MOBILE_CREATE_CARD_STYLE, renderMobileCreateHeader } from '../../lobby/mobileCreateForm'
@@ -16,6 +20,7 @@ import { bindTableWaitingCountdown, ensureTableWaitingRoomStyles, renderTableWai
 import { sharedServerClock } from '../../network/serverClock'
 import { createDefaultTableCreateDraft, formatTableWaitUntil, readTableCreateDraft, readTableCreateForm, renderTableCreateForm, type TableCreateDraft, type TableCreateEntry, type TableCreateFormConfig } from '../../tables/tableCreateForm'
 import { DOMINO_EMPTY_ICON_SRC, DOMINO_ICON_URL, renderDominoLobbyBanner } from './dominoBanners'
+import { computeFinishedDeadlines, filterVisibleFinished, nextFinishedExpiryDelayMs } from './dominoFinishedWindow'
 import type { DominoCreationOptions, DominoTurnSecondsOption } from './dominoAccess'
 
 /** Имената на полетата в общата форма (същите като в заявката към сървъра). */
@@ -25,6 +30,10 @@ const DOMINO_PLAYER_COUNTS = [2, 4] as const
 const DOMINO_PENDING_TIMEOUT_MS = 15_000
 
 export type DominoLobbyMessageKind = 'info' | 'warning' | 'error'
+/** Разделите на лобито (като „Човече“ и „Свара“). */
+export type DominoLifecycleTab = 'waiting' | 'playing' | 'finished'
+/** Играч без достъпен профил (изтрит/непознат) — същият текст като в „Свара“. */
+const UNKNOWN_PLAYER_NAME = 'Профилът не е достъпен'
 
 export type DominoLobbyTableInvites = {
   pendingCount: (tableId: string) => number
@@ -62,6 +71,8 @@ type Options = {
   onBack: () => void
   /** Поиска се списък (при отваряне/свързване); отговорът е domino_rooms_list. */
   onRefresh: () => void
+  /** Поискват се „Играещи“ и „Приключили“ (при отваряне); отговорът е domino_games_list, после при всяка промяна на мачовете. */
+  onRefreshGames: () => void
   onCreate: (input: DominoCreateRoomInput) => void
   onJoin: (roomId: string) => void
   onLeave: (roomId: string) => void
@@ -103,6 +114,7 @@ const SLOT_CSS = `
 `
 const LIGHT_CSS = `
   [data-domino-light="1"].dom-lobby-page { padding:4px 0 20px; }
+  [data-domino-light="1"] .dom-tabs-row { display:flex; gap:6px; }
   [data-domino-light="1"] .dom-slots { grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px; }
   [data-domino-light="1"] .dom-slot-occupant { border-color:#E4E7EC; background:#F9FAFB; }
   [data-domino-light="1"] .dom-slot-avatar-wrap { background:#F4F0FF; border-color:#D9CCFF; }
@@ -128,6 +140,13 @@ const CREATE_PLUS = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"
 
 export function createDominoLobbyController(options: Options) {
   let rooms: DominoRoomView[] = []
+  // „Играещи“ / „Приключили“ — само каквото е изпратил сървърът (domino_games_list); приключилите са за последните 2 часа (прозорецът е на сървъра).
+  let playingGames: DominoGameListView[] = []
+  let finishedGames: DominoGameListView[] = []
+  // Срок (местен час) на всеки приключил мач: отворено лоби го изважда само, щом 2-часовият му прозорец изтече (без нов push и без презареждане).
+  let finishedDeadlines = new Map<string, number>()
+  let finishedExpiryTimer: ReturnType<typeof setTimeout> | null = null
+  let lifecycleTab: DominoLifecycleTab = 'waiting'
   let myRoom: DominoRoomView | null = null
   let myVoiceTableId: string | null = null
   let myVoiceSpeak: DominoRoomVoiceSpeakSnapshot | null = null
@@ -200,13 +219,15 @@ export function createDominoLobbyController(options: Options) {
 
   // ─── Рисуване ───────────────────────────────────────────────────────────
 
-  function occupantSlotHtml(player: DominoRoomView['players'][number]): string {
+  /** Играч на място: в чакащата маса (с „Създател“) и в картите на играещите/приключилите мачове (име/снимка `null` → „Профилът не е достъпен“). */
+  function occupantSlotHtml(player: { profileId: string; displayName: string | null; avatarUrl: string | null; isCreator?: boolean }): string {
     const avatarInner = player.avatarUrl
       ? `<img src="${esc(player.avatarUrl)}" alt="" style="width:100%;height:100%;object-fit:cover;" />`
       : '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:16px;color:rgba(128,128,128,0.7);">👤</div>'
+    const name = player.displayName !== null && player.displayName.trim() !== '' ? player.displayName : UNKNOWN_PLAYER_NAME
     return `<div class="dom-slot-occupant" data-domino-slot-player="${esc(player.profileId)}">
       <div class="dom-slot-avatar-wrap">${avatarInner}</div>
-      <div class="dom-slot-name-wrap"><div class="dom-slot-name">${esc(player.displayName)}</div>${player.isCreator ? '<div class="dom-slot-creator">Създател</div>' : ''}</div>
+      <div class="dom-slot-name-wrap"><div class="dom-slot-name">${esc(name)}</div>${player.isCreator === true ? '<div class="dom-slot-creator">Създател</div>' : ''}</div>
     </div>`
   }
 
@@ -309,17 +330,110 @@ export function createDominoLobbyController(options: Options) {
     </div>`
   }
 
+  /** Насрочва прерисуване в момента, в който най-близкият приключил мач излезе от прозореца; после насрочва следващия. Нищо не прави при унищожен контролер. */
+  function scheduleFinishedExpiry(): void {
+    if (finishedExpiryTimer !== null) { clearTimeout(finishedExpiryTimer); finishedExpiryTimer = null }
+    if (destroyed) return
+    const delay = nextFinishedExpiryDelayMs(finishedDeadlines, Date.now())
+    if (delay === null) return
+    finishedExpiryTimer = setTimeout(() => {
+      finishedExpiryTimer = null
+      if (destroyed) return
+      finishedGames = filterVisibleFinished(finishedGames, finishedDeadlines, Date.now())
+      scheduleFinishedExpiry()
+      // Собствената чакалня не се прекъсва (списъкът се показва при връщане в него — render() го филтрира).
+      if (myRoom === null || !ownRoomOpen) render()
+    }, delay)
+  }
+
   function renderList(): string {
     // Собствената маса е най-отгоре („ТВОЯТА МАСА“ + „ВЛЕЗ“) и се брои веднъж — по най-пресните данни.
     const waiting = myRoom === null ? rooms : [myRoom, ...rooms.filter((room) => room.id !== myRoom!.id)]
+    // „Приключили“: само мачовете още в 2-часовия прозорец (и в брояча, и в списъка).
+    const finished = filterVisibleFinished(finishedGames, finishedDeadlines, Date.now())
     const createButton = light
       ? `<button data-domino-create-open="1" class="lobby-violet-btn ${VIOLET_3D_BUTTON_CLASS}" style="${LIGHT_PRIMARY_BUTTON_STYLE}display:inline-flex;align-items:center;justify-content:center;gap:8px;height:42px;padding:0 14px;flex:1 1 auto;min-width:0;font-size:14px;line-height:normal;">${CREATE_PLUS}<span>Създай игра</span></button>`
       : `<button data-domino-create-open="1" style="${DARK_CREATE_BUTTON}">${CREATE_PLUS}<span>Създай игра</span></button>`
-    const heading = `<div data-domino-list-heading="1" style="margin-bottom:${light ? '10px' : '14px'};font-size:${light ? '14px' : '15px'};font-weight:800;color:${light ? '#344054' : 'rgba(255,255,255,.85)'};">Чакащи маси <span data-domino-list-count="1" style="font-weight:700;color:${light ? '#667085' : 'rgba(255,255,255,.55)'};">(${waiting.length})</span></div>`
-    const content = waiting.length === 0
-      ? renderEmptyState('В момента няма чакащи маси. Създай нова.')
-      : `<div style="display:grid;gap:10px;">${waiting.map(roomCardHtml).join('')}</div>`
-    return `${renderActionRow(createButton)}${heading}${content}`
+    const tabsHtml = `<div class="dom-tabs-row" data-domino-lifecycle-tabs="1" style="margin-bottom:${light ? '12px' : '16px'};" role="tablist">
+      ${lifecycleTabButtonHtml('waiting', 'Чакащи', waiting.length)}
+      ${lifecycleTabButtonHtml('playing', 'Играещи', playingGames.length)}
+      ${lifecycleTabButtonHtml('finished', 'Приключили', finished.length)}
+    </div>`
+    const grid = (cards: string[]): string => `<div style="display:grid;gap:10px;">${cards.join('')}</div>`
+    const content = lifecycleTab === 'waiting'
+      ? (waiting.length === 0 ? renderEmptyState('В момента няма чакащи маси. Създай нова.') : grid(waiting.map(roomCardHtml)))
+      : lifecycleTab === 'playing'
+        ? (playingGames.length === 0 ? renderEmptyState('В момента няма играещи игри.') : grid(playingGames.map((game) => gameCardHtml(game, 'playing'))))
+        : (finished.length === 0 ? renderEmptyState('В момента няма приключили игри.') : grid(finished.map((game) => gameCardHtml(game, 'finished'))))
+    // „Създай игра“ е само в „Чакащи“ (като при „Човече“); в другите раздели редът има само „Назад“.
+    return `${renderActionRow(lifecycleTab === 'waiting' ? createButton : '')}${tabsHtml}${content}`
+  }
+
+  /** Раздел с брояч — същите стилове като `lifecycleTabButtonHtml` на „Човече“ и „Свара“ (светъл мобилен и тъмен десктоп вариант). */
+  function lifecycleTabButtonHtml(tab: DominoLifecycleTab, label: string, count: number): string {
+    const isActive = lifecycleTab === tab
+    const common = `type="button" role="tab" data-domino-lifecycle-tab="${tab}" data-domino-tab-count="${count}" data-active="${isActive ? 'true' : 'false'}" aria-selected="${isActive ? 'true' : 'false'}"`
+    if (light) {
+      return `<button ${common} style="
+      flex:1 1 0;min-width:0;display:flex;align-items:center;justify-content:center;gap:4px;
+      height:40px;padding:0 4px;box-sizing:border-box;border-radius:10px;
+      border:1px solid ${isActive ? '#D9CCFF' : '#E4E7EC'};background:${isActive ? '#F4F0FF' : '#FFFFFF'};
+      color:${isActive ? '#6941C6' : '#475467'};box-shadow:0 1px 2px rgba(16,24,40,0.05);
+      font-family:inherit;font-size:12px;font-weight:800;cursor:pointer;white-space:nowrap;
+    "><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${label}</span>
+      <span data-domino-tab-badge="1" style="
+        flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;
+        background:${isActive ? '#7950E8' : '#F2F4F7'};color:${isActive ? '#FFFFFF' : '#475467'};
+        border-radius:999px;font-size:11px;font-weight:800;
+      ">${count}</span>
+    </button>`
+    }
+    // grid-area — за подредбата на телефон (2 реда: „Играещи“ + „Приключили“, под тях „Чакащи“); на десктоп контейнерът е flex и свойството се игнорира.
+    return `<button ${common} style="
+      display:flex;align-items:center;gap:4px;min-width:0;grid-area:${tab};
+      background:${isActive ? 'rgba(212,165,32,0.18)' : 'rgba(255,255,255,0.05)'};
+      border:1px solid ${isActive ? 'rgba(212,165,32,0.55)' : 'rgba(255,255,255,0.1)'};
+      border-radius:9px;color:${isActive ? '#f4c95b' : 'rgba(255,255,255,0.6)'};
+      font-size:13px;font-weight:700;cursor:pointer;flex:1 1 auto;justify-content:center;padding:7px 4px;
+    "><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${label}</span>
+      <span data-domino-tab-badge="1" style="
+        display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 4px;flex-shrink:0;
+        background:${isActive ? 'rgba(212,165,32,0.35)' : 'rgba(255,255,255,0.1)'};
+        border-radius:999px;font-size:11px;font-weight:800;
+      ">${count}</span>
+    </button>`
+  }
+
+  function formatDateTime(timestampMs: number): string {
+    const date = new Date(timestampMs)
+    return `${date.toLocaleDateString('bg-BG', { day: '2-digit', month: '2-digit' })} ${date.toLocaleTimeString('bg-BG', { hour: '2-digit', minute: '2-digit' })}`
+  }
+
+  /** Карта на играещ или приключил мач — като `gameCardHtml` на „Човече“: състояние, вход (+ знак за глас при играещ), играчите по места, победител и край при приключил. Без бутони за действие. */
+  function gameCardHtml(game: DominoGameListView, kind: 'playing' | 'finished'): string {
+    const slotsHtml = Array.from({ length: game.capacity }, (_, index) => {
+      const player = game.players[index]
+      return player ? occupantSlotHtml(player) : '<div class="dom-slot-empty">—</div>'
+    }).join('')
+    const winner = kind === 'finished' && game.winnerProfileId !== null ? game.players.find((player) => player.profileId === game.winnerProfileId) ?? null : null
+    const statusLabel = kind === 'playing' ? 'Играе се' : 'Приключила'
+    const statusColor = light ? (kind === 'playing' ? '#6941C6' : '#475467') : (kind === 'playing' ? '#f4c95b' : 'rgba(255,255,255,.85)')
+    const winnerName = winner === null ? '' : (winner.displayName !== null && winner.displayName.trim() !== '' ? winner.displayName : UNKNOWN_PLAYER_NAME)
+    const winnerLine = winner === null
+      ? ''
+      : `<div data-domino-game-winner="1" style="margin-top:10px;font-size:12px;font-weight:800;color:${light ? '#B54708;overflow-wrap:anywhere' : '#f4c95b'};">🏆 Победител: ${esc(winnerName)}</div>`
+    const footerLine = kind === 'finished' && game.finishedAt !== null
+      ? `<div data-domino-game-finished-at="1" style="margin-top:10px;${light ? 'font-size:12px;font-weight:600;color:#667085;' : 'font-size:11px;color:rgba(255,255,255,.45);'}">Приключила: ${formatDateTime(game.finishedAt)}</div>`
+      : ''
+    return `<article data-domino-game="${esc(game.matchId)}" data-domino-game-kind="${kind}" style="${light ? LIGHT_PANEL_STYLE : DARK_PANEL}">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+        <strong style="color:${statusColor};">${statusLabel}</strong>
+        <div style="${light ? LIGHT_META_STYLE : 'color:rgba(255,255,255,.62);font-size:13px;'}display:flex;align-items:center;gap:6px;"><span>Вход ${formatAmount(game.entryFee)}</span>${kind === 'playing' ? voiceBadgeHtml(game.voice === true) : ''}</div>
+      </div>
+      <div class="dom-slots">${slotsHtml}</div>
+      ${winnerLine}
+      ${footerLine}
+    </article>`
   }
 
   function waitingInviteRoom(room: DominoRoomView) {
@@ -463,8 +577,14 @@ export function createDominoLobbyController(options: Options) {
       commitPage(`<section data-domino-lobby="1" class="dom-lobby-page" style="background:#030303;color:#fff;font-family:Arial,sans-serif;box-sizing:border-box;overflow-x:hidden;">
       <style>
         [data-domino-lobby-back]:hover { border-color:rgba(212,165,32,.55); color:#f4c95b; background:rgba(212,165,32,.08); }
+        [data-domino-lifecycle-tab]:hover { filter:brightness(1.1); }
         .dom-lobby-page { padding:clamp(14px,3vw,32px); }
-        @media (max-width: 480px) { .dom-lobby-page { padding:12px 7px; margin:0 -12px; } }
+        .dom-tabs-row { display:flex; gap:8px; }
+        @media (max-width: 480px) {
+          .dom-lobby-page { padding:12px 7px; margin:0 -12px; }
+          .dom-tabs-row { display:grid; grid-template-columns:1fr 1fr; grid-template-areas:"playing finished" "waiting waiting"; gap:6px; }
+          [data-domino-lifecycle-tab] { font-size:12px; }
+        }
         ${SLOT_CSS}
       </style>
       <div style="max-width:920px;margin:0 auto;">
@@ -528,6 +648,12 @@ export function createDominoLobbyController(options: Options) {
       ownRoomOpen = true
       render()
       options.onWalletRefresh?.()
+    }))
+    options.root.querySelectorAll<HTMLElement>('[data-domino-lifecycle-tab]').forEach((el) => el.addEventListener('click', () => {
+      const tab = el.dataset.dominoLifecycleTab as DominoLifecycleTab
+      if (tab === lifecycleTab || (tab !== 'waiting' && tab !== 'playing' && tab !== 'finished')) return
+      lifecycleTab = tab
+      render()
     }))
     options.root.querySelector('[data-domino-create-open]')?.addEventListener('click', () => {
       createOpen = true
@@ -644,6 +770,7 @@ export function createDominoLobbyController(options: Options) {
 
   render()
   options.onRefresh()
+  options.onRefreshGames()
   options.onWalletRefresh?.()
   return {
     /** domino_rooms_list: цялото състояние (всички маси + собствената). Гласовата маса не е в списъка — пази се от последния domino_room_updated за същата маса. */
@@ -652,6 +779,20 @@ export function createDominoLobbyController(options: Options) {
       const listed = next.find((room) => room.viewer.seated) ?? (ownRoomId === null ? null : next.find((room) => room.id === ownRoomId) ?? null)
       adoptMyRoom(listed)
       if (listed === null) leavePending = false
+      render()
+    },
+    /**
+     * domino_games_list: „Играещи“ и „Приключили“ — цялото състояние (заменя предишното). Прерисува се само ако списъкът е на екрана: в чакалнята на собствената маса (чат, глас) нищо не се пипа;
+     * при връщане в списъка („Изчакай в лоби“) render() показва вече получените данни.
+     */
+    setGames(playing: DominoGameListView[], finished: DominoGameListView[], serverNow?: number) {
+      playingGames = playing
+      finishedGames = finished
+      // Сроковете са спрямо сървърното „сега“ от самия списък (резервно — калибрираният сървърен часовник), не спрямо часовника на клиента.
+      const basis = typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0 ? serverNow : sharedServerClock.getServerNow()
+      finishedDeadlines = computeFinishedDeadlines(finished, basis, Date.now())
+      scheduleFinishedExpiry()
+      if (myRoom !== null && ownRoomOpen) return
       render()
     },
     /** domino_room_updated: състоянието на масата на седнал участник (създаване/сядане по моя заявка, всяка промяна). */
@@ -708,6 +849,7 @@ export function createDominoLobbyController(options: Options) {
     focusInvitedRoom(roomId: string) {
       if (myRoom !== null) return
       invitedRoomId = roomId
+      lifecycleTab = 'waiting' // поканената маса е в „Чакащи“
       message = 'Поканата е приета. Влез в масата и заеми свободно място.'
       messageKind = 'info'
       render()
@@ -722,6 +864,7 @@ export function createDominoLobbyController(options: Options) {
       destroyed = true
       if (createPendingTimer !== null) { clearTimeout(createPendingTimer); createPendingTimer = null }
       if (startPendingTimer !== null) { clearTimeout(startPendingTimer); startPendingTimer = null }
+      if (finishedExpiryTimer !== null) { clearTimeout(finishedExpiryTimer); finishedExpiryTimer = null }
       disposeWaitingCountdown()
       options.root.innerHTML = ''
       createModalKey = null

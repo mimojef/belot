@@ -154,7 +154,7 @@ async function main() {
   // Закриване: Alfa напуска → масата се затваря
   await clearPrompts(alfa)
   await alfa.locator('[data-domino-room-leave]').click()
-  await alfa.waitForSelector('[data-domino-list-heading]', { timeout: 15000 }); await alfa.waitForTimeout(800)
+  await alfa.waitForSelector('[data-domino-lifecycle-tabs]', { timeout: 15000 }); await alfa.waitForTimeout(800)
   check('Alfa: след напускане списъкът няма нейната маса', (await alfa.locator('[data-domino-room]').count()) === 0)
   await beta.waitForTimeout(800)
   check('Beta: списъкът без масата', (await beta.locator('[data-domino-room]').count()) === 0)

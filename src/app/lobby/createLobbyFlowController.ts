@@ -1118,6 +1118,8 @@ export type CreateLobbyFlowControllerOptions = {
   onLudoRoomStart?: () => void
   // Домино (Етап 7А): лобито на масите — само изпращане на команди (сървърът решава всичко); отговорите идват през handleServerMessage.
   onDominoRoomsOpen?: () => void
+  /** „Играещи“/„Приключили“ (както `onLudoGamesOpen`): заявява списъците; сървърът ги праща и при всяка промяна на мачовете. */
+  onDominoGamesOpen?: () => void
   onDominoRoomCreate?: (input: DominoCreateRoomInput) => void
   onDominoRoomJoin?: (roomId: string) => void
   onDominoRoomLeave?: (roomId: string) => void
@@ -4881,6 +4883,7 @@ export function createLobbyFlowController(
         onCommunicationRendered: (input) => options.onDominoCommunicationRendered?.(input),
         onBack: showMoreGamesPage,
         onRefresh: () => options.onDominoRoomsOpen?.(),
+        onRefreshGames: () => options.onDominoGamesOpen?.(),
         onCreate: (input) => options.onDominoRoomCreate?.(input),
         onJoin: (roomId) => options.onDominoRoomJoin?.(roomId),
         onLeave: (roomId) => options.onDominoRoomLeave?.(roomId),
@@ -24168,7 +24171,11 @@ export function createLobbyFlowController(
       // текстовият чат и гласът в чакалнята продължават след прекъсването.
       if (state.currentScreen === 'ludo-lobby' && _ludoLobbyController) options.onLudoRoomsOpen?.()
       // Домино (Етап 7А): отворено лоби/чакалня — сървърът привързва масата към новата връзка (request_domino_rooms_list), чатът и гласът продължават.
-      if (state.currentScreen === 'domino-lobby' && _dominoLobbyController) options.onDominoRoomsOpen?.()
+      if (state.currentScreen === 'domino-lobby' && _dominoLobbyController) {
+        options.onDominoRoomsOpen?.()
+        // Сървърът забравя абонамента за „Играещи“/„Приключили“ с връзката — заявява се наново.
+        options.onDominoGamesOpen?.()
+      }
       // Етап 5: висящите покани (изпратени и получени) — от сървъра при всяка
       // нова връзка (refresh/reconnect), на която и да е страница.
       if (options.getAuthSession?.()?.profile?.profileId) {
@@ -24228,6 +24235,11 @@ export function createLobbyFlowController(
     if (message.type === 'domino_rooms_list') {
       _dominoLobbyController?.setRooms(message.rooms, message.ownRoomId)
       options.onDominoRoomEvent?.({ kind: 'list', rooms: message.rooms })
+      return true
+    }
+    // „Играещи“/„Приключили“: само изглед (броячите и картите са от сървърния списък); без контролер (мач на екрана, друг екран) съобщението няма какво да обнови — следващото отваряне го заявява наново.
+    if (message.type === 'domino_games_list') {
+      _dominoLobbyController?.setGames(message.playing, message.finished, message.serverNow)
       return true
     }
     if (message.type === 'domino_room_updated') {

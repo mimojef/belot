@@ -20,7 +20,8 @@ import { createDominoRuntime } from '../runtime/dominoRuntime.js'
 import type { DominoRuntime, DominoRuntimeCommandResult, DominoRuntimeDelivery, DominoRuntimeLimits, DominoRuntimeNotification, DominoRuntimeOptions, DominoRuntimePersistence } from '../runtime/index.js'
 import { createDominoShutdown } from '../shutdown/dominoShutdown.js'
 import type { DominoShutdown, DominoShutdownLimits, DominoShutdownReport } from '../shutdown/dominoShutdownTypes.js'
-import type { DominoMatchStore, DominoStoreEffect } from '../store/index.js'
+import type { DominoLobbyMatchSummary, DominoMatchStore, DominoStoreEffect } from '../store/index.js'
+import type { DominoLobbyGameRecord, DominoLobbyGamesSource } from './dominoLobby.js'
 import type { DominoParticipationCheck } from '../tables/dominoParticipation.js'
 import type { DominoStartClaim, DominoWaitingRoomsStore } from '../tables/dominoWaitingRoomsStore.js'
 import { createDominoMatchOrchestrator, type DominoMatchOrchestrator, type DominoOrchestratorScheduler } from './dominoMatchOrchestrator.js'
@@ -79,6 +80,11 @@ export type DominoMatchModuleDeps = {
   /** Мачът е доказано записан и масата е затворена (Етап 5Е). */
   onMatchStarted?: (matchId: string) => void
   /**
+   * Мачовете за „Играещи“/„Приключили“ в лобитата са се променили: мач е започнал (след доказан запис) или е приключил (след записания край). Анулирането минава през outbox-а (там е отделната връзка).
+   * Не хвърля към извикващия: грешката се докладва.
+   */
+  onLobbyGamesChanged?: () => void
+  /**
    * Етап 5Ж: НЕЗАВИСИМ четец на споделената база (отделна връзка само за четене, `query_only`; в production — втора връзка към същия файл). Ползва се САМО за ангажимента по профил, когато
    * собствената връзка на Домино е недостъпна (fail-stop, повредено отваряне): така „недостъпно хранилище на Домино“ не прави профил с мач „неизвестен“ и не блокира профили без мач.
    */
@@ -133,6 +139,10 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
   function report(cause: unknown): void {
     try { deps.onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
   }
+  /** Мач е започнал или приключил → лобитата опресняват „Играещи“/„Приключили“ (слято и без абонати без четене — на страната на лобито). Не хвърля. */
+  function notifyLobbyGamesChanged(): void {
+    try { deps.onLobbyGamesChanged?.() } catch (cause) { report(cause) }
+  }
   function fail(code: string, cause?: unknown): void {
     if (state === 'failed' || state === 'stopped') return
     state = 'failed'
@@ -171,6 +181,7 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
           orchestrator?.onNotification(note)
           if (note.kind === 'match-finished') outboxProcessor?.kick()
           try { deps.onMatchNotification?.(note) } catch (cause) { report(cause) }
+          if (note.kind === 'match-finished') notifyLobbyGamesChanged()
         },
         ...(deps.limits?.runtime === undefined ? {} : { limits: deps.limits.runtime }),
       }
@@ -209,7 +220,11 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
         ...(deps.targetScoreFor === undefined ? {} : { targetScoreFor: deps.targetScoreFor }),
         ...(deps.retryDelaysMs === undefined ? {} : { retryDelaysMs: deps.retryDelaysMs }),
         ...(deps.heldPollMs === undefined ? {} : { heldPollMs: deps.heldPollMs }),
-        ...(deps.onMatchStarted === undefined ? {} : { onMatchStarted: deps.onMatchStarted }),
+        ...(deps.onMatchStarted === undefined && deps.onLobbyGamesChanged === undefined ? {} : {
+          onMatchStarted: (matchId: string): void => {
+            try { deps.onMatchStarted?.(matchId) } finally { notifyLobbyGamesChanged() }
+          },
+        }),
       })
       const createdRecovery = (deps.createRecovery ?? createDominoRecovery)(
         { store: openedStore, runtime: createdRuntime },
@@ -457,6 +472,24 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     },
     /** Етап 9А: админ изглед САМО ЗА ЧЕТЕНЕ на активните мачове (публични данни; никога не хвърля; недостъпно хранилище → `available: false`). */
     adminMatches: (): DominoAdminMatchesResult => listDominoAdminMatches(state === 'failed' || state === 'stopped' || state === 'disabled' ? null : store, runtime === null ? null : { getDelivery: (matchId, viewerId) => runtime!.getDelivery(matchId, viewerId) }),
+    /**
+     * „Играещи“ и „Приключили“ за лобито — САМО ЗА ЧЕТЕНЕ, от ТРАЙНОТО хранилище (истината; не от паметта на runtime): играещите и приключилите от `finishedSince` (ms) насам, най-много `limit` във всеки списък.
+     * Недостъпно/повредено/изключено хранилище → `available: false` (празният списък не е доказателство, че няма мачове). Никога не хвърля. Анулираните мачове не са тук.
+     */
+    listLobbyGames: (finishedSince: number, limit: number): DominoLobbyGamesSource => {
+      const unavailable: DominoLobbyGamesSource = { available: false, playing: [], finished: [] }
+      if (store === null || state === 'failed' || state === 'stopped' || state === 'disabled') return unavailable
+      try {
+        const playing = store.listLobbyMatches({ status: 'in-progress' }, limit)
+        const finished = store.listLobbyMatches({ status: 'finished', finishedSince }, limit)
+        if (playing.status !== 'ok' || finished.status !== 'ok') return unavailable
+        const record = (match: DominoLobbyMatchSummary): DominoLobbyGameRecord => ({
+          matchId: match.matchId, capacity: match.capacity, entryFee: match.entryFee, startedAt: match.startedAt, finishedAt: match.finishedAt,
+          winnerProfileId: match.winnerProfileId, voice: readDominoVoiceTableId(match.settings) !== null, players: match.players,
+        })
+        return { available: true, playing: playing.value.map(record), finished: finished.value.map(record) }
+      } catch (cause) { report(cause); return unavailable }
+    },
     /** Диагностика: състояние, причина за повреда, отчет на възстановяването и на спирането, броячи на оркестратора и runtime. */
     describe: () => ({
       state: readiness(),

@@ -1208,6 +1208,7 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'request_private_rooms_list':
     // Домино (Етап 5В): маршрутизира се ПРЕДИ тази защита (като Свара); dominoLobby.handle получава флага за спиране и отговаря server_unavailable.
     case 'request_domino_rooms_list':
+    case 'request_domino_games_list':
     case 'create_domino_room':
     case 'join_domino_room':
     case 'leave_domino_room':
@@ -8712,6 +8713,8 @@ const dominoLobby = createDominoLobby({
     return profile === null ? null : { displayName: profile.displayName, avatarUrl: profile.avatarUrl ?? null }
   },
   send: (connectionId, message) => safeSendToConnection(connectionId, message),
+  // „Играещи“/„Приключили“ (последните 2 часа) — от трайното хранилище на мачовете, само четене; промените се разпращат от notifyGamesChanged (старт, край, анулиране на мач).
+  games: { list: (finishedSinceMs, limit) => dominoMatchModule.listLobbyGames(finishedSinceMs, limit), now: () => Date.now() },
   sendCrossGameBlocked: (connectionId, location) => isKnownCrossGameLocation(location) && sendCrossGameCommitmentBlockedIfNeeded(connectionId, location as CrossGameCommitmentLocation),
   onRoomCreated: (room) => notifyPrivateTableCreated('domino', room.id, room.creatorProfileId),
   // Масата не е вече в чакалнята (старт, изтичане, затваряне) → поканите и чатът ѝ приключват.
@@ -8793,7 +8796,7 @@ const dominoMatchModule = createDominoMatchModule({
         }),
       }),
       onError: (error) => console.error('[domino-completion] failed', error instanceof Error ? error.message : String(error)),
-    }), createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => dominoMatchChannel.onMatchCancelled(ids, matchId) }, (error) => console.error('[domino-channel] cancel notice live delivery failed', error instanceof Error ? error.message : String(error)))],
+    }), createDominoCancelNoticeLiveHandler({ onMatchCancelled: (ids, matchId) => { dominoMatchChannel.onMatchCancelled(ids, matchId); dominoLobby.notifyGamesChanged() } }, (error) => console.error('[domino-channel] cancel notice live delivery failed', error instanceof Error ? error.message : String(error)))],
   },
   // Новите мачове (стартовата бариера) се затварят от флага; започнатите се възстановяват и довършват независимо от него.
   // Етап 9А: и администраторът може да спре новите мачове (започнатите продължават и се довършват).
@@ -8818,6 +8821,8 @@ const dominoMatchModule = createDominoMatchModule({
   // Етап 5Е: защитеното състояние към участниците при всеки приет преход, възстановяване и старт.
   onMatchNotification: (note) => dominoMatchChannel.onNotification(note),
   onMatchStarted: (matchId) => dominoMatchChannel.onMatchStarted(matchId),
+  // Старт и край на мач (след доказан запис) → „Играещи“/„Приключили“ в лобитата (слят микротакт; без абонати не се чете нищо). Анулирането — през outbox-а (createDominoCancelNoticeLiveHandler).
+  onLobbyGamesChanged: () => dominoLobby.notifyGamesChanged(),
 })
 dominoMatchModuleRef = dominoMatchModule
 

@@ -2731,6 +2731,7 @@ export type DominoRoomView = {
 /** requestId е по избор (до 64 знака) и се връща в отказите. Създаването носи полетата на заявката плоско (непознато поле → отказ). */
 export type DominoLobbyOutgoingMessage =
   | { type: 'request_domino_rooms_list'; requestId?: string }
+  | { type: 'request_domino_games_list'; requestId?: string }
   | { type: 'create_domino_room'; requestId?: string; capacity: 2 | 4; entryFee: number; startMode: 'manual' | 'auto'; waitMinutes: 5 | 10 | 15 | 30; turnSeconds?: 5 | 10 | 15 | 20 | 30; locked?: boolean; voiceEnabled?: boolean }
   | { type: 'join_domino_room'; requestId?: string; roomId: string }
   | { type: 'leave_domino_room'; requestId?: string; roomId: string }
@@ -2739,16 +2740,39 @@ export type DominoLobbyOutgoingMessage =
 /** Защо масата вече не е на играча (left — сам напусна; removed — премахнат от създателя; released — освободен без наказание; closed — създателят напусна; expired — изтече срокът; started — мачът започна). */
 export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started' | 'disabled'
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: DominoRoomView[]; ownRoomId: string | null }
+/** Играч в карта на играещ/приключил мач; изтрит/непознат профил → име и снимка `null` (екранът показва „Профилът не е достъпен“). */
+export type DominoGameOccupantView = { profileId: string; displayName: string | null; avatarUrl: string | null }
+/** Мач за разделите „Играещи“/„Приключили“ (сървър: dominoLobbyProtocol.ts) — само публични данни; играчите са по места. `voice` е само за играещ мач с гласов чат. */
+export type DominoGameListView = {
+  matchId: string
+  status: 'playing' | 'finished'
+  capacity: 2 | 4
+  entryFee: number
+  players: DominoGameOccupantView[]
+  winnerProfileId: string | null
+  startedAt: number
+  finishedAt: number | null
+  voice?: true
+}
+/** Играещите и приключилите (последните 2 часа), най-новите първи; праща се при заявка и при всяка промяна (старт, край, анулиране на мач). */
+export type DominoGamesListMessage = {
+  type: 'domino_games_list'
+  requestId?: string
+  /** Сървърното „сега“ към момента на списъка: от него клиентът смята кога приключилите мачове излизат от прозореца (независимо от собствения си часовник). */
+  serverNow?: number
+  playing: DominoGameListView[]
+  finished: DominoGameListView[]
+}
 /** Решението за говорене преди включване на микрофона (Етап 5Г; като при Свара и Човече). `voiceTableId` и `voiceSpeak` са само за седнал участник в маса с глас — никога в списъка. */
 export type DominoRoomVoiceSpeakSnapshot = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
 export type DominoRoomUpdatedMessage = { type: 'domino_room_updated'; room: DominoRoomView; voiceTableId?: string; voiceSpeak?: DominoRoomVoiceSpeakSnapshot | null }
 export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; reason: DominoRoomLeftReason; matchId?: string }
 /** `voiceCode` (Етап 5Г) — само при отказ на гласовата резервация (domino_room_voice_unavailable): кодът на общата услуга (voice_chat_vip_required, voice_chat_capacity_reached …). */
 export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
-export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoGamesListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
 /** Етап 7А: настройките на нова маса (плоските полета на `create_domino_room`; сървърът ги валидира отново и никога не ги коригира тихо). */
 export type DominoCreateRoomInput = { capacity: 2 | 4; entryFee: number; startMode: 'manual' | 'auto'; waitMinutes: 5 | 10 | 15 | 30; turnSeconds: 5 | 10 | 15 | 20 | 30; locked: boolean; voiceEnabled: boolean }
-const DOMINO_LOBBY_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_rooms_list', 'domino_room_updated', 'domino_room_left', 'domino_error'])
+const DOMINO_LOBBY_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_rooms_list', 'domino_games_list', 'domino_room_updated', 'domino_room_left', 'domino_error'])
 export function isDominoLobbyServerMessage(message: { type: string }): message is DominoLobbyServerMessage {
   return DOMINO_LOBBY_SERVER_TYPES.has(message.type)
 }
@@ -4394,6 +4418,7 @@ export type GameServerClient = {
   requestSvaraTablesList: () => void
   /** Домино (Етап 5Е): защитеното състояние (без matchId — активният мач на профила), команда, непоказани резултати, потвърждение на резултат. Командите НЕ се повтарят автоматично. */
   requestDominoRoomsList: (requestId?: string) => void
+  requestDominoGamesList: (requestId?: string) => void
   createDominoRoom: (input: DominoCreateRoomInput, requestId?: string) => void
   joinDominoRoom: (roomId: string, requestId?: string) => void
   leaveDominoRoom: (roomId: string, requestId?: string) => void
@@ -4960,6 +4985,8 @@ export function createGameServerClient(
   // Домино — лоби и чакални (Етап 7А). Само изпращане: правилата, правото и състоянието са на сървъра; `roomId` пази от закъсняла команда към друга маса.
   function dominoRequestFields(requestId?: string): { requestId?: string } { return requestId === undefined ? {} : { requestId } }
   function requestDominoRoomsList(requestId?: string): void { send({ type: 'request_domino_rooms_list', ...dominoRequestFields(requestId) }) }
+  /** „Играещи“ и „Приключили“ (само четене); отговорът е domino_games_list, после при всяка промяна на мачовете. */
+  function requestDominoGamesList(requestId?: string): void { send({ type: 'request_domino_games_list', ...dominoRequestFields(requestId) }) }
   function createDominoRoom(input: DominoCreateRoomInput, requestId?: string): void {
     send({ type: 'create_domino_room', ...dominoRequestFields(requestId), capacity: input.capacity, entryFee: input.entryFee, startMode: input.startMode, waitMinutes: input.waitMinutes, turnSeconds: input.turnSeconds,
       ...(input.locked ? { locked: true } : {}), ...(input.voiceEnabled ? { voiceEnabled: true } : {}) })
@@ -5231,6 +5258,7 @@ export function createGameServerClient(
     unwatchBelotRoom,
     requestSvaraTablesList,
     requestDominoRoomsList,
+    requestDominoGamesList,
     createDominoRoom,
     joinDominoRoom,
     leaveDominoRoom,

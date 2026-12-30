@@ -103,10 +103,12 @@ const names = (view: Frame): string[] => view.players.map((player: Frame) => pla
 // ── [1] Протокол ────────────────────────────────────────────────────────────
 
 await check('[1] протокол: строг парсер (точни ключове, идентификатори, requestId, ≤ 16 полета); реалният parseClientMessage; типизиран отказ за познат тип с грешна форма', async () => {
-  eq([...DOMINO_LOBBY_MESSAGE_TYPES].sort(), ['create_domino_room', 'join_domino_room', 'leave_domino_room', 'remove_domino_room_player', 'request_domino_rooms_list', 'start_domino_room'])
+  eq([...DOMINO_LOBBY_MESSAGE_TYPES].sort(), ['create_domino_room', 'join_domino_room', 'leave_domino_room', 'remove_domino_room_player', 'request_domino_games_list', 'request_domino_rooms_list', 'start_domino_room'])
   // Валидни форми.
   eq(parseDominoLobbyMessage({ type: 'request_domino_rooms_list' }), { type: 'request_domino_rooms_list' })
   eq(parseDominoLobbyMessage({ type: 'request_domino_rooms_list', requestId: 'r-1' }), { type: 'request_domino_rooms_list', requestId: 'r-1' })
+  eq(parseDominoLobbyMessage({ type: 'request_domino_games_list', requestId: 'g-1' }), { type: 'request_domino_games_list', requestId: 'g-1' })
+  eq(parseDominoLobbyMessage({ type: 'request_domino_games_list', roomId: 'x' }), null)
   for (const type of ['join_domino_room', 'leave_domino_room', 'start_domino_room'] as const) eq(parseDominoLobbyMessage({ type, roomId: 'abc', requestId: 'q' }), { type, requestId: 'q', roomId: 'abc' })
   eq(parseDominoLobbyMessage({ type: 'remove_domino_room_player', roomId: 'r', targetProfileId: 'p' }), { type: 'remove_domino_room_player', roomId: 'r', targetProfileId: 'p' })
   const created = parseDominoLobbyMessage({ type: 'create_domino_room', capacity: 4, entryFee: 5000, startMode: 'auto', waitMinutes: 30, requestId: 'x' })

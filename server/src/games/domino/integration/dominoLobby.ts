@@ -23,11 +23,28 @@ import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
 import { DOMINO_GAME_ID, parseDominoTableRequest } from '../tables/dominoTableConfig.js'
 import type { DominoRoomFailure, DominoRoomCloseReason, DominoStartClaim, DominoWaitingRoom, DominoWaitingRoomEvent, DominoWaitingRoomsStore } from '../tables/dominoWaitingRoomsStore.js'
 import { toDominoRoomListView, toDominoRoomListViews, toDominoTableInviteView, type DominoTableInviteView } from '../tables/dominoWaitingRoomViews.js'
-import type { DominoLobbyClientMessage, DominoLobbyServerMessage, DominoRoomLeftReason, DominoRoomVoiceSpeak } from '../protocol/dominoLobbyProtocol.js'
-import { DOMINO_LOBBY_ID_MAX_LENGTH, readDominoRequestId } from '../protocol/dominoLobbyProtocol.js'
+import type { DominoGameListView, DominoGamesListMessage, DominoLobbyClientMessage, DominoLobbyServerMessage, DominoRoomLeftReason, DominoRoomVoiceSpeak } from '../protocol/dominoLobbyProtocol.js'
+import { DOMINO_FINISHED_VISIBILITY_HOURS, DOMINO_LOBBY_GAMES_LIMIT, DOMINO_LOBBY_ID_MAX_LENGTH, readDominoRequestId } from '../protocol/dominoLobbyProtocol.js'
 
 export type DominoLobbyConnection = { profileId: string | null; status: string }
 export type DominoLobbyProfile = { displayName: string; avatarUrl: string | null }
+
+/** Мач за разделите „Играещи“/„Приключили“ така, както го дава трайното хранилище (през модула на мачовете): публични данни, играчите по места. */
+export type DominoLobbyGameRecord = {
+  matchId: string
+  capacity: 2 | 4
+  entryFee: number
+  startedAt: number
+  finishedAt: number | null
+  winnerProfileId: string | null
+  /** Мач с гласов чат (знак; идентификаторът на гласовата маса не излиза от сървъра). */
+  voice: boolean
+  players: ReadonlyArray<{ profileId: string; seat: number }>
+}
+/** `available: false` — хранилището на мачовете не е достъпно: празният списък НЕ е доказателство, че няма мачове (лобито не разпраща такъв списък). */
+export type DominoLobbyGamesSource = { available: boolean; playing: readonly DominoLobbyGameRecord[]; finished: readonly DominoLobbyGameRecord[] }
+/** Профил, изтрит от системата, е заменен в приключилите мачове с несвързан заместител `deleted-…` — той няма име и снимка. */
+const DELETED_PROFILE_PREFIX = 'deleted-'
 
 /** Членство за общия текстов чат (структурно съвпада с `GameTableMembership` на `tables/gameTableRegistry.ts`). */
 export type DominoChatMembership = {
@@ -62,6 +79,15 @@ export type DominoLobbyDeps = {
   getProfileRole: (profileId: string) => string | null
   getProfile: (profileId: string) => DominoLobbyProfile | null
   send: (connectionId: string, message: DominoLobbyServerMessage) => void
+  /**
+   * „Играещи“ и „Приключили“: играещите и приключилите от `finishedSinceMs` насам (най-много `limit` във всеки списък, най-новите първи) — от трайното хранилище на мачовете (само четене).
+   * Липсва `games` → разделите са винаги празни. Грешка се докладва и не пречи на лобито (списък не се разпраща).
+   */
+  games?: {
+    list: (finishedSinceMs: number, limit: number) => DominoLobbyGamesSource
+    /** Часовникът за прозореца на приключилите (подава се отвън: тук няма реален часовник; тестовете подават фалшив). Задължителен, щом има списък. */
+    now: () => number
+  }
   isFeatureEnabled?: () => boolean
   /** Общият попъп „Вече участвате в друга игра“ (`cross_game_commitment_blocked`); true — изпратен. */
   sendCrossGameBlocked?: (connectionId: string, location: Readonly<Record<string, unknown>>) => boolean
@@ -100,7 +126,10 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
   const isFeatureEnabled = deps.isFeatureEnabled ?? isDominoTestFeatureEnabled
   /** Връзки, които са поискали списъка (получават го при всяка промяна, докато имат достъп и са живи). */
   const subscribers = new Set<string>()
+  /** Връзки, които са поискали „Играещи“/„Приключили“ (получават ги при всяка промяна на мачовете, докато имат достъп и са живи). */
+  const gamesSubscribers = new Set<string>()
   let listBroadcastPending = false
+  let gamesBroadcastPending = false
   let stopped = false
 
   function report(cause: unknown): void {
@@ -177,6 +206,75 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
       ownRoomId: store.getRoomByProfileId(profileId)?.id ?? null,
     }
   }
+  // ── „Играещи“ / „Приключили“ ──
+  /**
+   * Списъкът на мачовете — еднакъв за всички получатели (публични данни), затова се строи ВЕДНЪЖ на разпращане. Имената и снимките са от публичните профили (веднъж на профил);
+   * изтрит/непознат профил → `null`. Недостъпно хранилище или грешка → `null` (нищо не се разпраща: празният списък не е доказателство). Не хвърля.
+   */
+  function buildGamesMessage(requestId?: string): DominoGamesListMessage | null {
+    if (deps.games === undefined) return { type: 'domino_games_list', ...(requestId === undefined ? {} : { requestId }), playing: [], finished: [] }
+    let source: DominoLobbyGamesSource
+    let serverNow: number
+    try {
+      serverNow = deps.games.now()
+      const finishedSince = Math.max(0, serverNow - DOMINO_FINISHED_VISIBILITY_HOURS * 3_600_000)
+      source = deps.games.list(finishedSince, DOMINO_LOBBY_GAMES_LIMIT)
+    } catch (cause) { report(cause); return null }
+    if (!source.available) return null
+    const profiles = new Map<string, DominoLobbyProfile | null>()
+    const profileOf = (profileId: string): DominoLobbyProfile | null => {
+      if (profileId.startsWith(DELETED_PROFILE_PREFIX)) return null
+      if (!profiles.has(profileId)) {
+        let found: DominoLobbyProfile | null = null
+        try { found = deps.getProfile(profileId) } catch (cause) { report(cause) }
+        profiles.set(profileId, found)
+      }
+      return profiles.get(profileId) ?? null
+    }
+    const view = (game: DominoLobbyGameRecord, status: 'playing' | 'finished'): DominoGameListView => ({
+      matchId: game.matchId,
+      status,
+      capacity: game.capacity,
+      entryFee: game.entryFee,
+      players: [...game.players].sort((a, b) => a.seat - b.seat).map((player) => {
+        const profile = profileOf(player.profileId)
+        return { profileId: player.profileId, displayName: profile?.displayName ?? null, avatarUrl: profile?.avatarUrl ?? null }
+      }),
+      winnerProfileId: status === 'finished' ? game.winnerProfileId : null,
+      startedAt: game.startedAt,
+      finishedAt: status === 'finished' ? game.finishedAt : null,
+      ...(status === 'playing' && game.voice ? { voice: true as const } : {}),
+    })
+    return {
+      type: 'domino_games_list',
+      ...(requestId === undefined ? {} : { requestId }),
+      serverNow,
+      playing: source.playing.map((game) => view(game, 'playing')),
+      finished: source.finished.map((game) => view(game, 'finished')),
+    }
+  }
+  /** Мачовете са се променили (старт, край, анулиране): списъкът се разпраща на абонираните връзки, слят в един микротакт. Без абонати не се чете нищо. Не хвърля. */
+  function notifyGamesChanged(): void {
+    if (gamesBroadcastPending || stopped || gamesSubscribers.size === 0) return
+    gamesBroadcastPending = true
+    queueMicrotask(() => {
+      gamesBroadcastPending = false
+      if (!stopped) broadcastGames()
+    })
+  }
+  function broadcastGames(): void {
+    const recipients: string[] = []
+    for (const connectionId of [...gamesSubscribers]) {
+      const connection = deps.getConnection(connectionId)
+      if (connection === null || connection.status !== 'connected' || !accessOf(connectionId).allowed) { gamesSubscribers.delete(connectionId); continue }
+      recipients.push(connectionId)
+    }
+    if (recipients.length === 0) return
+    const message = buildGamesMessage()
+    if (message === null) return
+    for (const connectionId of recipients) send(connectionId, message)
+  }
+
   function markListDirty(): void {
     if (listBroadcastPending || stopped) return
     listBroadcastPending = true
@@ -292,6 +390,14 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
         send(connectionId, listMessageFor(profileId, requestId))
         return
       }
+      case 'request_domino_games_list': {
+        // Само четене: не пипа маси, участие и пари. Недостъпно хранилище → отказ (празен списък би подвел), а абонаментът остава за следващата промяна.
+        gamesSubscribers.add(connectionId)
+        const games = buildGamesMessage(requestId)
+        if (games === null) sendError(connectionId, 'server_unavailable', requestId === undefined ? {} : { requestId })
+        else send(connectionId, games)
+        return
+      }
       case 'create_domino_room': {
         const request = parseDominoTableRequest(message.fields)
         if (!request.ok) {
@@ -352,6 +458,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
   /** Затворена връзка: мястото се пази (връзката не е напускане) до края на срока на масата; връзката се освобождава. */
   function onConnectionClosed(connectionId: string): void {
     subscribers.delete(connectionId)
+    gamesSubscribers.delete(connectionId)
     store.detachConnection(connectionId)
   }
 
@@ -392,6 +499,7 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
   function shutdown(): void {
     stopped = true
     subscribers.clear()
+    gamesSubscribers.clear()
     store.shutdown()
   }
 
@@ -405,6 +513,8 @@ export function createDominoLobby(deps: DominoLobbyDeps) {
     canConnectionAccess: (connectionId: string): boolean => accessOf(connectionId).allowed,
     canProfileAccess,
     notifyStartFailure,
+    /** Мач е започнал, приключил или е анулиран → „Играещи“/„Приключили“ се разпращат наново на абонираните (слят микротакт). Вика се СЛЕД трайния запис; не хвърля. */
+    notifyGamesChanged,
     shutdown,
     /** Хранилището (за тестове и диагностика); командите минават само през `handle`. */
     store,

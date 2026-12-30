@@ -8343,6 +8343,7 @@ lobby = createLobbyFlowController({
   onLudoRoomStart: () => { client.startLudoRoom() },
   // Домино (Етап 7А): лобито на масите — само команди към сървъра; правилата и състоянието са там.
   onDominoRoomsOpen: () => { client.requestDominoRoomsList() },
+  onDominoGamesOpen: () => { client.requestDominoGamesList() },
   onDominoRoomCreate: (input) => { client.createDominoRoom(input) },
   onDominoRoomJoin: (roomId) => { client.joinDominoRoom(roomId) },
   onDominoRoomLeave: (roomId) => { client.leaveDominoRoom(roomId) },

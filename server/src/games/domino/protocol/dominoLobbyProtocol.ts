@@ -16,9 +16,14 @@ export const DOMINO_REQUEST_ID_MAX_LENGTH = 64
 export const DOMINO_LOBBY_ID_MAX_LENGTH = 128
 /** Най-много полета на заявката за създаване (без `type` и `requestId`); 5А допуска 7 известни, останалите се отказват като непознати. */
 export const DOMINO_CREATE_ROOM_MAX_FIELDS = 16
+/** Приключилите мачове се виждат 2 часа — като „Не се сърди човече“ (`LUDO_FINISHED_VISIBILITY_HOURS`) и „Свара“ (`SVARA_FINISHED_VISIBILITY_HOURS`). */
+export const DOMINO_FINISHED_VISIBILITY_HOURS = 2
+/** Таван на редовете във всеки от двата списъка (защита на отговора при голям брой мачове); най-новите първи. */
+export const DOMINO_LOBBY_GAMES_LIMIT = 100
 
 export const DOMINO_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   'request_domino_rooms_list',
+  'request_domino_games_list',
   'create_domino_room',
   'join_domino_room',
   'leave_domino_room',
@@ -29,6 +34,8 @@ export const DOMINO_LOBBY_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 export type DominoLobbyClientMessage =
   /** Списък на масите (отговор веднага + при всяка промяна, докато връзката е жива и има достъп). Връща мястото на профила към тази връзка (reconnect) — като при „Човече“. */
   | { type: 'request_domino_rooms_list'; requestId?: string }
+  /** Раздели „Играещи“ и „Приключили“ (като `request_ludo_games_list`): отговор веднага + при всяка промяна (старт, край, анулиране), докато връзката е жива и има достъп. Само за четене. */
+  | { type: 'request_domino_games_list'; requestId?: string }
   /** `fields` са всички полета освен `type` и `requestId`; съдържанието се валидира от `parseDominoTableRequest` (capacity, entryFee, startMode, turnSeconds, waitMinutes, locked, voiceEnabled). */
   | { type: 'create_domino_room'; requestId?: string; fields: Readonly<Record<string, unknown>> }
   | { type: 'join_domino_room'; requestId?: string; roomId: string }
@@ -41,6 +48,33 @@ export type DominoLobbyClientMessage =
 export type DominoRoomLeftReason = 'left' | 'removed' | 'released' | 'closed' | 'expired' | 'started' | 'disabled'
 
 export type DominoRoomsListMessage = { type: 'domino_rooms_list'; requestId?: string; rooms: readonly DominoRoomListView[]; ownRoomId: string | null }
+
+/** Играч в карта на играещ/приключил мач. Името и снимката са публичният профил; изтрит/непознат профил → `null` (клиентът показва „Профилът не е достъпен“). */
+export type DominoGameOccupantView = { profileId: string; displayName: string | null; avatarUrl: string | null }
+/**
+ * Мач за разделите „Играещи“ / „Приключили“ — само публични данни (без ръце, купчина, резултат по рундове и идентификатор на гласова маса). Играчите са по места.
+ * `winnerProfileId` и `finishedAt` са само за приключил мач; `voice` е само за играещ мач с глас (знакът до входа, като при „Човече“).
+ */
+export type DominoGameListView = {
+  matchId: string
+  status: 'playing' | 'finished'
+  capacity: 2 | 4
+  entryFee: number
+  players: readonly DominoGameOccupantView[]
+  winnerProfileId: string | null
+  startedAt: number
+  finishedAt: number | null
+  voice?: true
+}
+/** Играещите (най-новите първи) и приключилите през последните `DOMINO_FINISHED_VISIBILITY_HOURS` часа (най-новите първи). Еднакъв за всички получатели с достъп. */
+export type DominoGamesListMessage = {
+  type: 'domino_games_list'
+  requestId?: string
+  /** Сървърното „сега“, спрямо което е изчислен прозорецът: клиентът смята от него кога приключилите мачове излизат от списъка (независимо от своя часовник). Липсва, когато лобито няма източник на мачове. */
+  serverNow?: number
+  playing: readonly DominoGameListView[]
+  finished: readonly DominoGameListView[]
+}
 /** Решението за говорене преди включване на микрофона (формата на общата гласова услуга: същата подкана като в останалите игри). */
 export type DominoRoomVoiceSpeak = { canSpeak: boolean; blockedReason: 'vip_required' | 'muted' | null; mutedUntil: string | null }
 
@@ -54,7 +88,7 @@ export type DominoRoomLeftMessage = { type: 'domino_room_left'; roomId: string; 
 /** `voiceCode` (Етап 5Г) е само при отказ на гласовата резервация (`domino_room_voice_unavailable`): кодът на общата услуга, напр. `voice_chat_vip_required`, `voice_chat_capacity_reached`. */
 export type DominoErrorMessage = { type: 'domino_error'; code: string; message: string; requestId?: string; field?: string | null; voiceCode?: string }
 
-export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
+export type DominoLobbyServerMessage = DominoRoomsListMessage | DominoGamesListMessage | DominoRoomUpdatedMessage | DominoRoomLeftMessage | DominoErrorMessage
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= DOMINO_LOBBY_ID_MAX_LENGTH && value.trim() === value
@@ -85,6 +119,7 @@ export function parseDominoLobbyMessage(input: Record<string, unknown>): DominoL
 
   switch (input.type) {
     case 'request_domino_rooms_list':
+    case 'request_domino_games_list':
       return hasOnlyKeys(input, ['type', 'requestId']) ? { type: input.type, ...withId } : null
     case 'create_domino_room': {
       const keys = Object.keys(input).filter((key) => key !== 'type' && key !== 'requestId')

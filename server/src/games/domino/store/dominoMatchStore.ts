@@ -64,6 +64,8 @@ import type {
   DominoStoreRow,
   DominoStoreSqlParam,
   DominoStoreStats,
+  DominoLobbyMatchQuery,
+  DominoLobbyMatchSummary,
   DominoStoreTransaction,
   DominoStoreUnavailable,
   DominoStoreWriteResult,
@@ -240,6 +242,11 @@ export type DominoMatchStore = {
   getTableRecord(matchId: string): DominoStoreRead<DominoTableRecord | null>
   getMatchResult(matchId: string): DominoStoreRead<DominoStoredResult | null>
   listParticipants(matchId: string): DominoStoreRead<readonly DominoStoredParticipant[]>
+  /**
+   * „Играещи“ / „Приключили“ за лобито: най-новите `limit` мача (играещите — по начало, приключилите — по край, най-новите първи) с участниците по места, в ЕДНА заявка.
+   * Само публични данни; не чете и не парсва snapshot; не пише. Анулираните мачове не се връщат.
+   */
+  listLobbyMatches(query: DominoLobbyMatchQuery, limit: number): DominoStoreRead<readonly DominoLobbyMatchSummary[]>
   /** Активното участие на профила (индексирано търсене) — `unavailable` НЕ е „няма участие“. */
   findActiveMatchForProfile(profileId: string): DominoStoreRead<string | null>
   listActiveCommitments(): DominoStoreRead<ReadonlyMap<string, string>>
@@ -1239,6 +1246,59 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
     })
   }
 
+  /**
+   * Играещи/приключили за лобито — ЕДНА заявка (най-новите `limit` мача + участниците им по места). Без парсване на snapshot: само таблиците на масата, участниците и резултата.
+   * Играещите: `in-progress`; приключилите: `finished` с край ≥ `finishedSince` (покрит от частичния индекс `idx_domino_match_snapshots_finished_at`; на стара база без индекса — само по-бавно).
+   * Реда на мачовете пази външният ORDER BY; настройките с повредена стойност се четат като празни (мач без глас), без да се къса списъкът.
+   */
+  const LOBBY_PLAYING_SQL = `WITH m AS (
+      SELECT t.match_id AS match_id, t.entry_fee AS entry_fee, t.capacity AS capacity, t.started_at_ms AS started_at_ms, t.settings_json AS settings_json,
+             NULL AS finished_at_ms, NULL AS winner_profile_id, t.started_at_ms AS sort_ms
+        FROM domino_match_snapshots s JOIN domino_match_tables t ON t.match_id = s.match_id
+       WHERE s.match_status = 'in-progress'
+       ORDER BY t.started_at_ms DESC, t.match_id LIMIT ?)
+    SELECT m.match_id, m.entry_fee, m.capacity, m.started_at_ms, m.settings_json, m.finished_at_ms, m.winner_profile_id, p.profile_id AS profile_id, p.seat AS seat
+      FROM m JOIN domino_match_players p ON p.match_id = m.match_id ORDER BY m.sort_ms DESC, m.match_id, p.seat`
+  const LOBBY_FINISHED_SQL = `WITH m AS (
+      SELECT t.match_id AS match_id, t.entry_fee AS entry_fee, t.capacity AS capacity, t.started_at_ms AS started_at_ms, t.settings_json AS settings_json,
+             s.finished_at_ms AS finished_at_ms, r.winner_profile_id AS winner_profile_id, s.finished_at_ms AS sort_ms
+        FROM domino_match_snapshots s JOIN domino_match_tables t ON t.match_id = s.match_id JOIN domino_match_results r ON r.match_id = s.match_id
+       WHERE s.match_status = 'finished' AND s.finished_at_ms >= ?
+       ORDER BY s.finished_at_ms DESC, s.match_id LIMIT ?)
+    SELECT m.match_id, m.entry_fee, m.capacity, m.started_at_ms, m.settings_json, m.finished_at_ms, m.winner_profile_id, p.profile_id AS profile_id, p.seat AS seat
+      FROM m JOIN domino_match_players p ON p.match_id = m.match_id ORDER BY m.sort_ms DESC, m.match_id, p.seat`
+
+  function listLobbyMatches(query: DominoLobbyMatchQuery, limit: number): DominoStoreRead<readonly DominoLobbyMatchSummary[]> {
+    return read(() => {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw new DominoStoreError('invalid-argument')
+      if (query.status === 'finished' && (!Number.isSafeInteger(query.finishedSince) || query.finishedSince < 0)) throw new DominoStoreError('invalid-argument')
+      const found = query.status === 'in-progress'
+        ? rows<Record<string, unknown>>(LOBBY_PLAYING_SQL, limit)
+        : rows<Record<string, unknown>>(LOBBY_FINISHED_SQL, query.finishedSince, limit)
+      const matches: Array<Omit<DominoLobbyMatchSummary, 'players'> & { players: Array<{ profileId: string; seat: number }> }> = []
+      let current: (typeof matches)[number] | null = null
+      for (const item of found) {
+        const matchId = String(item.match_id)
+        if (current === null || current.matchId !== matchId) {
+          let settings: Record<string, DominoTableSettingValue> = {}
+          try {
+            const parsed: unknown = JSON.parse(String(item.settings_json))
+            if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) settings = parsed as Record<string, DominoTableSettingValue>
+          } catch { settings = {} }
+          current = {
+            matchId, entryFee: Number(item.entry_fee), capacity: Number(item.capacity) as 2 | 4, startedAt: Number(item.started_at_ms),
+            finishedAt: item.finished_at_ms === null || item.finished_at_ms === undefined ? null : Number(item.finished_at_ms),
+            winnerProfileId: item.winner_profile_id === null || item.winner_profile_id === undefined ? null : String(item.winner_profile_id),
+            settings, players: [],
+          }
+          matches.push(current)
+        }
+        current.players.push({ profileId: String(item.profile_id), seat: Number(item.seat) })
+      }
+      return matches
+    })
+  }
+
   function markResultSeen(matchId: string, profileId: string, seenAt: number): DominoStoreActionResult<DominoMarkResultSeen> {
     assertOpen()
     if (!validId(matchId) || !validId(profileId) || typeof seenAt !== 'number' || !Number.isSafeInteger(seenAt) || seenAt < 0) throw new DominoStoreError('invalid-argument')
@@ -1382,6 +1442,7 @@ export function createDominoMatchStoreForDatabase(database: DominoStoreDatabase,
       return item === undefined ? null : resultOf(item)
     }),
     listParticipants: (matchId) => read(() => rows<Record<string, unknown>>(`SELECT ${PLAYER_COLUMNS} FROM domino_match_players WHERE match_id = ? ORDER BY seat`, matchId).map(participantOf)),
+    listLobbyMatches,
     findActiveMatchForProfile: (profileId) => read(() => row<{ match_id: string }>('SELECT match_id FROM domino_match_players WHERE profile_id = ? AND commitment = 1', profileId)?.match_id ?? null),
     listActiveCommitments: () => read(() => new Map(rows<{ profile_id: string; match_id: string }>('SELECT profile_id, match_id FROM domino_match_players WHERE commitment = 1').map((item) => [item.profile_id, item.match_id]))),
     findUnseenResults: (profileId) => read(() => rows<Record<string, unknown>>(UNSEEN_RESULTS_SQL, profileId)

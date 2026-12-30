@@ -260,6 +260,26 @@ export type DominoUnseenCancellation = {
 
 export type DominoMarkCancellationSeen = 'marked' | 'already-seen' | 'not-due' | 'not-found'
 
+/**
+ * Раздели „Играещи“ / „Приключили“ в лобито: само публичните данни на мач (без snapshot, ръце, купчина и вътрешно състояние). Само четене.
+ * `finishedAt` и `winnerProfileId` са само за приключил мач (от фиксирания краен резултат); анулираните мачове никога не са тук.
+ */
+export type DominoLobbyMatchSummary = {
+  matchId: string
+  entryFee: number
+  capacity: 2 | 4
+  startedAt: number
+  finishedAt: number | null
+  winnerProfileId: string | null
+  /** Настройките на масата (от тях модулът чете само знака „гласов чат“; идентификаторът на гласовата маса не напуска сървъра). */
+  settings: Readonly<Record<string, DominoTableSettingValue>>
+  /** По места. */
+  players: ReadonlyArray<{ profileId: string; seat: number }>
+}
+
+/** `in-progress` — играещите; `finished` — приключилите, чийто край е НЕ по-рано от `finishedSince` (ms). */
+export type DominoLobbyMatchQuery = { status: 'in-progress' } | { status: 'finished'; finishedSince: number }
+
 export type DominoOutboxEventType = 'match-finished' | 'match-cancelled'
 
 export type DominoOutboxEvent = {
