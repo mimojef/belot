@@ -1,5 +1,5 @@
 // Свара — наддаване в едно раздаване (чиста логика, Етап 2Б.2Б/2Б.3.7.0).
-import { isSvaraBetSizeAllowed } from './svaraBetSizes.js'
+import { isSvaraBetSizeAllowed, SVARA_BET_MULTIPLIERS } from './svaraBetSizes.js'
 //
 // Потвърдени правила (спецификация 2Б.2Б, раздели 4–6):
 //   • Първи действа следващият след дилъра; дилърът е последен.
@@ -45,7 +45,7 @@ import { isSvaraBetSizeAllowed } from './svaraBetSizes.js'
 // Суми: total = общият ДОБРОВОЛЕН залог на играча в раздаването (без Входа).
 //
 // Допустими целеви суми на нов залог/повишаване (svaraBetSizes.ts — единственият източник, общ със сървъра, ботовете
-// и бутоните на клиента): min, ×5, ×10, ×20, ×50 от минимума на хода (min само когато няма „Плати“) или целият остатък
+// и бутоните на клиента): min, ×2, ×3, ×5, ×10 от минимума на хода (min само когато няма „Плати“) или целият остатък
 // (= Ол-ин). Проверява се ЦЕЛЕВИЯТ размер; действително удържаните чипове (цел − вече внесеното) не се проверяват за
 // кратност и не се закръгляват — възстановени мачове с некръгли наличности продължават непроменени.
 
@@ -331,7 +331,7 @@ export function applySvaraBettingAction(input: SvaraBettingState, playerId: stri
   const requireAllowedBetSize = (kind: 'bet' | 'blind-bet', total: number) => {
     if (!rules.strictBetSizes || total === maxTotal) return
     if (!isSvaraBetSizeAllowed(describeSvaraBettingOptions(input, playerId, stack), kind, total)) {
-      fail('bet-size-not-allowed', `${total} is not an allowed ${kind} size; use the minimum, ×5, ×10, ×20, ×50 of it or all-in`)
+      fail('bet-size-not-allowed', `${total} is not an allowed ${kind} size; use the minimum, ${SVARA_BET_MULTIPLIERS.map((factor) => `×${factor}`).join(', ')} of it or all-in`)
     }
   }
 

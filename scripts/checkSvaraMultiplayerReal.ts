@@ -581,10 +581,11 @@ try {
     await g.restart(crash)
     await g.allInToEnd(); await g.leave()
   })
-  await scenario('2 players: x5/x10/x20/x50, duplicate/revision/identity guards, reveal/hide/timeout', 2, async (g) => {
+  await scenario('2 players: x2/x3/x5/x10, duplicate/revision/identity guards, reveal/hide/timeout', 2, async (g) => {
     const hands = ['AS KS QS', 'AH 8D 9C']
     await g.start([0, 1, 0, 1, 0].map((dealer) => g.deck(hands, dealer)))
-    for (const [i, factor] of [5, 10, 20, 50].entries()) {
+    // Множителите за повишаване (от 30.12.2026): ×2, ×3, ×5, ×10 (преди ×5, ×10, ×20, ×50).
+    for (const [i, factor] of [2, 3, 5, 10].entries()) {
       await g.betting()
       const actor = g.actor()
       if (i > 0) await g.action('look')

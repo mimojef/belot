@@ -24,7 +24,7 @@ import type {
 import { computeSvaraRingState, SVARA_DEADLINE_LABEL, SVARA_DEADLINE_TOTAL_MS, svaraTurnTotalMs } from './svaraCountdown'
 import { svaraPlaceholderAvatarSrc, svaraPlaceholderName } from './svaraTableAssets'
 import { renderSvaraMatchEndPopupHtml, resolveSvaraMatchEndOutcome } from './svaraMatchEndPopup'
-import { deriveSvaraActionButtons, type SvaraActionButton } from './svaraBettingActions'
+import { deriveSvaraActionButtons, SVARA_MULTIPLIERS, type SvaraActionButton } from './svaraBettingActions'
 import { formatSvaraLastBetBadge, getLastSvaraBetBadge } from './svaraBettingBadges'
 import { svaraDealingAnimationMs, type SvaraDealingVisualState } from './svaraTableAnimation'
 import { computeSvaraResultVisualState, type SvaraResultVisualState } from './svaraResultAnimation'
@@ -400,16 +400,16 @@ function actionButtonVariant(kind: SvaraActionButton['kind']): 'default' | 'prim
 //
 // Винаги на мястото си под сукното и с постоянна височина (масата не
 // подскача): 8 фиксирани места —
-//   Виж | Плати X | ×5 | ×10
-//   ×20 | ×50 | Ол-ин | Бягам
+//   Виж | Плати X | ×2 | ×3
+//   ×5 | ×10 | Ол-ин | Бягам
 // (телефон: 2 реда по 4; desktop: един ред). Недостъпното действие е
 // неактивен бутон на същото място. Винаги точно 8 места (телефон: никога
 // повече от 4 на ред). „Без залог“ (специалното 4-то раздаване на двама) и
 // „Върни се“ заемат мястото на „Виж“, когато то не е нужно. „Без залог“ не
 // изключва „Плати“ (там то открива с минимума), затова в единственото
 // решение, в което „Без залог“ и „Виж“ са нужни едновременно (преди „Виж“),
-// „Без залог“ заема мястото на „×50“. „Остани на тъмно“ (27.11.2026) също
-// заема мястото на „×50“ — двете никога не са нужни едновременно.
+// „Без залог“ заема мястото на последния множител („×10“). „Остани на тъмно“ (27.11.2026) също
+// заема мястото на последния множител — двете никога не са нужни едновременно.
 
 /** Телефон: ширина на екрана, до която панелът е 2 реда по 4 (виж stageSize в svaraRealScene.ts). */
 export const SVARA_ACTION_PANEL_PHONE_MAX_WIDTH_PX = 559
@@ -423,13 +423,13 @@ export const SVARA_ACTION_PANEL_HEIGHT_DESKTOP_PX = ACTION_BUTTON_HEIGHT_PX + 2 
 const ACTION_SLOTS: ReadonlyArray<{ kind: SvaraActionButton['kind']; label: string }> = [
   { kind: 'look', label: 'Виж' },
   { kind: 'pay', label: 'Плати' },
-  { kind: 'x5', label: '×5' },
-  { kind: 'x10', label: '×10' },
-  { kind: 'x20', label: '×20' },
-  { kind: 'x50', label: '×50' },
+  // Множителите са от единния източник (SVARA_BET_MULTIPLIERS през SVARA_MULTIPLIERS) — не са преписани на ръка.
+  ...SVARA_MULTIPLIERS.map((m) => ({ kind: m.kind, label: `×${m.factor}` })),
   { kind: 'all-in', label: 'Ол-ин' },
   { kind: 'fold', label: 'Бягам' },
 ]
+/** Мястото на последния множител: „Без залог“ и „Остани на тъмно“ го заемат, когато са нужни. */
+const LAST_MULTIPLIER_KIND = SVARA_MULTIPLIERS[SVARA_MULTIPLIERS.length - 1]!.kind
 
 const ACTION_BUTTON_BASE = `box-sizing:border-box;width:100%;height:${ACTION_BUTTON_HEIGHT_PX}px;min-width:0;padding:0 4px;border-radius:9px;font-size:12px;font-weight:800;line-height:1.1;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;`
 const DISABLED_STYLE = 'opacity:.4;cursor:not-allowed;'
@@ -462,12 +462,12 @@ export function renderSvaraActionPanelHtml(buttons: SvaraActionButton[], actionP
     `<button type="button" data-svara-action-slot="${kind}" disabled aria-disabled="true" style="${ACTION_BUTTON_BASE}${ACTION_BUTTON_STYLE[actionButtonVariant(kind)]}${DISABLED_STYLE}">${esc(label)}</button>`
   const returnButton = `<button type="button" data-svara-action-button="request-return" ${actionPending ? 'disabled' : ''} style="${ACTION_BUTTON_BASE}${ACTION_BUTTON_STYLE.default}${actionPending ? DISABLED_STYLE : ''}">Върни се</button>`
   const noBet = byKind.get('no-bet')
-  const noBetSlot = noBet ? (byKind.has('look') ? 'x50' : 'look') : null
+  const noBetSlot = noBet ? (byKind.has('look') ? LAST_MULTIPLIER_KIND : 'look') : null
   // „Остани на тъмно“ (27.11.2026) — само за непогледнал играч (има „Виж“),
-  // затова заема мястото на „×50“ (като „Без залог“ преди „Виж“).
+  // затова заема мястото на последния множител („×10“) (като „Без залог“ преди „Виж“).
   const stayBlind = byKind.get('stay-blind')
   const cells = ACTION_SLOTS.map((slot, i) => {
-    if (stayBlind && slot.kind === 'x50') return real(stayBlind)
+    if (stayBlind && slot.kind === LAST_MULTIPLIER_KIND) return real(stayBlind)
     if (noBet && slot.kind === noBetSlot) return real(noBet)
     const button = byKind.get(slot.kind)
     if (button) return real(button)

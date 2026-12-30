@@ -5,7 +5,7 @@
 // Покрива (виж заданието §18):
 //   B1.  Правилните бутони при нормален ход (canAct, различни фази).
 //   B2.  "Плати" = call, когато има какво да се плаща.
-//   B3.  ×5/×10/×20/×50 = min * множител, не на Входа/остатъка.
+//   B3.  ×2/×3/×5/×10 = min * множител (от 30.12.2026; преди ×5/×10/×20/×50), не на Входа/остатъка.
 //   B4.  Първоначален залог (без call, bet.min директно от сървъра).
 //   B5.  Залагане на тъмно — blindBet.min, изпраща blind-bet.
 //   B6.  Недостатъчни чипове — бутон неактивен (disabled), не скрит.
@@ -69,19 +69,22 @@ check('[B4] Първи залог: само bet (без call), "Плати" = be
   assertEqual(JSON.stringify(pay!.command), JSON.stringify({ type: 'act', action: { kind: 'bet', total: 80 } }), 'командата трябва да носи total=min, не added delta')
 })
 
-// ─── B3: множителите ×5/×10/×20/×50 спрямо МИНИМУМА, не Входа/остатъка ─
+// ─── B3: множителите ×2/×3/×5/×10 спрямо МИНИМУМА, не Входа/остатъка ─
 
-check('[B3] ×5/×10/×20/×50 = bet.min * множител (80 -> 400/800/1600/4000)', () => {
+check('[B3] ×2/×3/×5/×10 = bet.min * множител (80 -> 160/240/400/800); бутоните подават действителните нови множители', () => {
   const betting: SvaraBettingOptions = { ...NONE, canAct: true, fold: true, bet: { min: 80, max: 5000 } }
   const buttons = deriveSvaraActionButtons(betting, true)
-  const amounts = (['x5', 'x10', 'x20', 'x50'] as const).map((kind) => buttons.find((b) => b.kind === kind)?.amount)
-  assertEqual(JSON.stringify(amounts), JSON.stringify([400, 800, 1600, 4000]), 'min * 5/10/20/50')
-  assertEqual(JSON.stringify(buttons.filter((b) => b.kind.startsWith('x')).map((b) => b.label)), JSON.stringify(['×5', '×10', '×20', '×50']), 'надписите на множителите')
-  assert(!buttons.some((b) => ['x2', 'x3', 'x4'].includes(b.kind)), 'старите ×2/×3/×4 вече не съществуват')
-  for (const kind of ['x5', 'x10', 'x20', 'x50'] as const) {
+  const amounts = (['x2', 'x3', 'x5', 'x10'] as const).map((kind) => buttons.find((b) => b.kind === kind)?.amount)
+  assertEqual(JSON.stringify(amounts), JSON.stringify([160, 240, 400, 800]), 'min * 2/3/5/10')
+  assertEqual(JSON.stringify(buttons.filter((b) => b.kind.startsWith('x')).map((b) => b.label)), JSON.stringify(['×2', '×3', '×5', '×10']), 'надписите на множителите')
+  assert(!buttons.some((b) => ['x4', 'x20', 'x50'].includes(b.kind)), 'старите ×20/×50 (и ×4) вече не съществуват')
+  for (const kind of ['x2', 'x3', 'x5', 'x10'] as const) {
     const btn = buttons.find((b) => b.kind === kind)!
     assertEqual(btn.command.type, 'act', `${kind} трябва да е act команда`)
     assertEqual((btn.command as { action: { kind: string } }).action.kind, 'bet', `${kind} трябва да изпраща kind:'bet' (не blind, не added delta)`)
+    // Командата носи ДЕЙСТВИТЕЛНАТА сума на новия множител, не само нов надпис: total = min × множител (не старите 400/800/1600/4000).
+    assertEqual((btn.command as { action: { total: number } }).action.total, 80 * Number(kind.slice(1)), `${kind}: total = 80 × ${kind.slice(1)}`)
+    assertEqual(btn.amount, 80 * Number(kind.slice(1)), `${kind}: показаната сума = подаваната`)
   }
 })
 
@@ -96,6 +99,7 @@ check('[B2] Call наличен (someone already bet) -> "Плати" праща
   // ×N продължават да съществуват паралелно (повишаване над call-а), от bet.min=160.
   const x5 = buttons.find((b) => b.kind === 'x5')!
   assertEqual(x5.amount, 800, '×5 трябва да остане базиран на bet.min (повишаване), не на call стойността')
+  assertEqual(buttons.find((b) => b.kind === 'x2')!.amount, 320, '×2 = 2 × bet.min (160), не 2 × call')
 })
 
 // ─── B5: залагане на тъмно ───────────────────────────────────────────────
@@ -107,6 +111,8 @@ check('[B5] blindBet наличен (преди поглеждане) -> "Пла
   assertEqual(JSON.stringify(pay.command), JSON.stringify({ type: 'act', action: { kind: 'blind-bet', total: 10 } }), '"Плати" на тъмно трябва да изпрати blind-bet с total=min')
   const x10 = buttons.find((b) => b.kind === 'x10')!
   assertEqual(JSON.stringify((x10.command as { action: unknown }).action), JSON.stringify({ kind: 'blind-bet', total: 100 }), '×10 на тъмно трябва да е blind-bet total=100')
+  const x2blind = buttons.find((b) => b.kind === 'x2')!
+  assertEqual(JSON.stringify((x2blind.command as { action: unknown }).action), JSON.stringify({ kind: 'blind-bet', total: 20 }), '×2 на тъмно трябва да е blind-bet total=20')
 })
 
 check('[B5] Не изобретяваме отделен бутон "На тъмно" — СЪЩИТЕ Плати/×N бутони решават blind спрямо server options', () => {
@@ -114,7 +120,7 @@ check('[B5] Не изобретяваме отделен бутон "На тъм
   const normalBetting: SvaraBettingOptions = { ...NONE, canAct: true, fold: true, bet: { min: 5, max: 200 } }
   const blindButtons = deriveSvaraActionButtons(blindBetting, false).map((b) => b.kind)
   const normalButtons = deriveSvaraActionButtons(normalBetting, true).map((b) => b.kind)
-  assertEqual(JSON.stringify(blindButtons.filter((k) => k !== 'look')), JSON.stringify(normalButtons.filter((k) => k !== 'look')), 'същият набор от бутонни типове (pay/x5-x50/all-in/fold) в двата случая — само изпращаната команда се различава')
+  assertEqual(JSON.stringify(blindButtons.filter((k) => k !== 'look')), JSON.stringify(normalButtons.filter((k) => k !== 'look')), 'същият набор от бутонни типове (pay/x2-x10/all-in/fold) в двата случая — само изпращаната команда се различава')
 })
 
 // ─── B10: Погледни — само canAct && !looked ──────────────────────────────
@@ -133,18 +139,18 @@ check('[B10] Погледни никога не се показва, ако иг
 // ─── B6: недостатъчни чипове -> disabled, не скрито ──────────────────────
 
 check('[B6] ×N с total > max е НЕАКТИВЕН (disabled), не е премахнат от списъка', () => {
-  const betting: SvaraBettingOptions = { ...NONE, canAct: true, fold: true, bet: { min: 20, max: 450 } }
+  const betting: SvaraBettingOptions = { ...NONE, canAct: true, fold: true, bet: { min: 20, max: 150 } }
   const buttons = deriveSvaraActionButtons(betting, true)
-  const disabled = (['x5', 'x10', 'x20', 'x50'] as const).map((kind) => buttons.find((b) => b.kind === kind)!.disabled)
-  assertEqual(JSON.stringify(disabled), JSON.stringify([false, false, false, true]), '×5=100, ×10=200, ×20=400 <= 450 активни; ×50=1000 > 450 НЕАКТИВЕН')
-  assert(buttons.some((b) => b.kind === 'x50'), '×50 трябва да ПРИСЪСТВА в списъка (само disabled), не да липсва')
+  const disabled = (['x2', 'x3', 'x5', 'x10'] as const).map((kind) => buttons.find((b) => b.kind === kind)!.disabled)
+  assertEqual(JSON.stringify(disabled), JSON.stringify([false, false, false, true]), '×2=40, ×3=60, ×5=100 <= 150 активни; ×10=200 > 150 НЕАКТИВЕН')
+  assert(buttons.some((b) => b.kind === 'x10'), '×10 трябва да ПРИСЪСТВА в списъка (само disabled), не да липсва')
 })
 
 check('[B6] Сума точно равна на наличното (max) е позволена; с 1 над нея — не', () => {
-  const exact = deriveSvaraActionButtons({ ...NONE, canAct: true, fold: true, bet: { min: 20, max: 400 } }, true).find((b) => b.kind === 'x20')!
-  assertEqual(exact.disabled, false, '×20=400 == max -> активен')
-  const over = deriveSvaraActionButtons({ ...NONE, canAct: true, fold: true, bet: { min: 20, max: 399 } }, true).find((b) => b.kind === 'x20')!
-  assertEqual(over.disabled, true, '×20=400 > 399 -> неактивен')
+  const exact = deriveSvaraActionButtons({ ...NONE, canAct: true, fold: true, bet: { min: 20, max: 200 } }, true).find((b) => b.kind === 'x10')!
+  assertEqual(exact.disabled, false, '×10=200 == max -> активен')
+  const over = deriveSvaraActionButtons({ ...NONE, canAct: true, fold: true, bet: { min: 20, max: 199 } }, true).find((b) => b.kind === 'x10')!
+  assertEqual(over.disabled, true, '×10=200 > 199 -> неактивен')
 })
 
 // ─── B8: Ол-ин — точната сума, без total поле ───────────────────────────
@@ -342,10 +348,10 @@ function applyResult(state: SvaraBettingState, playerId: string, command: unknow
   }
 }
 
-function checkMultipliersAgainstEngine(label: string, state: SvaraBettingState, playerId: string, stack: number, looked: boolean, expected: Record<'x5' | 'x10' | 'x20' | 'x50', number | 'disabled'>): void {
+function checkMultipliersAgainstEngine(label: string, state: SvaraBettingState, playerId: string, stack: number, looked: boolean, expected: Record<'x2' | 'x3' | 'x5' | 'x10', number | 'disabled'>): void {
   check(label, () => {
     const buttons = deriveSvaraActionButtons(describeSvaraBettingOptions(state, playerId, stack), looked)
-    for (const kind of ['x5', 'x10', 'x20', 'x50'] as const) {
+    for (const kind of ['x2', 'x3', 'x5', 'x10'] as const) {
       const button = buttons.find((b) => b.kind === kind)
       assert(button !== undefined, `${kind} трябва да присъства`)
       const want = expected[kind]
@@ -364,26 +370,26 @@ function checkMultipliersAgainstEngine(label: string, state: SvaraBettingState, 
   })
 }
 
-checkMultipliersAgainstEngine('[B20] Първи залог след „Виж“ (Вход 10, баланс 1000): ×5/×10/×20/×50 = 50/100/200/500 се приемат от сървъра',
-  engineState({ a: 1000, b: 1000 }, 10, ['a']), 'a', 1000, true, { x5: 50, x10: 100, x20: 200, x50: 500 })
+checkMultipliersAgainstEngine('[B20] Първи залог след „Виж“ (Вход 10, баланс 1000): ×2/×3/×5/×10 = 20/30/50/100 се приемат от сървъра',
+  engineState({ a: 1000, b: 1000 }, 10, ['a']), 'a', 1000, true, { x2: 20, x3: 30, x5: 50, x10: 100 })
 
-checkMultipliersAgainstEngine('[B20] Ограничен баланс 300: ×50=500 е неактивен и сървърът го отказва',
-  engineState({ a: 300, b: 1000 }, 10, ['a']), 'a', 300, true, { x5: 50, x10: 100, x20: 200, x50: 'disabled' })
+checkMultipliersAgainstEngine('[B20] Ограничен баланс 60: ×10=100 е неактивен и сървърът го отказва; ×2/×3/×5 = 20/30/50 са активни',
+  engineState({ a: 60, b: 1000 }, 10, ['a']), 'a', 60, true, { x2: 20, x3: 30, x5: 50, x10: 'disabled' })
 
-checkMultipliersAgainstEngine('[B20] На тъмно (минимум 2 × Вход = 20): ×5/×10/×20 → blind-bet 100/200/400, ×50=1000 над баланса 500',
-  engineState({ a: 500, b: 500 }, 10, []), 'a', 500, false, { x5: 100, x10: 200, x20: 400, x50: 'disabled' })
+checkMultipliersAgainstEngine('[B20] На тъмно (минимум 2 × Вход = 20): ×2/×3/×5 → blind-bet 40/60/100, ×10=200 над баланса 150',
+  engineState({ a: 150, b: 500 }, 10, []), 'a', 150, false, { x2: 40, x3: 60, x5: 100, x10: 'disabled' })
 
-check('[B20] Повишаване след залог (Вход 10, залог 50 → минимум 60): ×N са спрямо 60 и сървърът ги приема', () => {
-  const opened = applySvaraBettingAction(engineState({ a: 1000, b: 2000 }, 10, ['a', 'b']), 'a', { kind: 'bet', total: 50 }, 1000).state
-  const options = describeSvaraBettingOptions(opened, 'b', 2000)
+check('[B20] Повишаване след залог (Вход 10, залог 50 → минимум 60, баланс 500): ×2/×3/×5 = 120/180/300 са спрямо 60 и сървърът ги приема; ×10=600 е над баланса', () => {
+  const opened = applySvaraBettingAction(engineState({ a: 1000, b: 500 }, 10, ['a', 'b']), 'a', { kind: 'bet', total: 50 }, 1000).state
+  const options = describeSvaraBettingOptions(opened, 'b', 500)
   assertEqual(options.bet?.min, 60, 'минимумът за повишаване')
   const buttons = deriveSvaraActionButtons(options, true)
-  const expected = { x5: 300, x10: 600, x20: 1200, x50: 'disabled' } as const
-  for (const kind of ['x5', 'x10', 'x20', 'x50'] as const) {
+  const expected = { x2: 120, x3: 180, x5: 300, x10: 'disabled' } as const
+  for (const kind of ['x2', 'x3', 'x5', 'x10'] as const) {
     const button = buttons.find((b) => b.kind === kind)!
-    const result = applyResult(opened, 'b', button.command, 2000)
+    const result = applyResult(opened, 'b', button.command, 500)
     if (expected[kind] === 'disabled') {
-      assert(button.disabled && !result.ok && result.code === 'insufficient-chips', `${kind}=3000 > 2000 трябва да е неактивен и отказан`)
+      assert(button.disabled && !result.ok && result.code === 'insufficient-chips', `${kind}=600 > 500 трябва да е неактивен и отказан`)
     } else {
       assert(!button.disabled && result.ok && result.added === expected[kind], `${kind}: очаквано ${expected[kind]}, получено ${JSON.stringify(result)}`)
     }
@@ -411,23 +417,23 @@ function phoneColumns(html: string): number {
   return Number(/grid-template-columns:repeat\((\d+),/.exec(media)?.[1])
 }
 
-check('[B21] 4-то раздаване на двама, преди „Виж“ (9 позволени действия): „Без залог“ е на мястото на ×50, 8 места, 4 на ред', () => {
+check('[B21] 4-то раздаване на двама, преди „Виж“ (9 позволени действия): „Без залог“ е на мястото на последния множител (×10), 8 места, 4 на ред', () => {
   const state = createSvaraBetting({ order: ['a', 'b'], stacks: { a: 200, b: 200 }, folded: [], entryChips: 2, allowNoBet: true })
   const options = describeSvaraBettingOptions(state, 'a', 200)
   assert(options.noBet && options.blindBet !== null, 'сценарият трябва да позволява „Без залог“ и откриване на тъмно')
   const buttons = deriveSvaraActionButtons(options, false)
   assertEqual(buttons.length, 9, 'деветте позволени действия')
   const html = renderSvaraActionPanelHtml(buttons, false, false)
-  assertEqual(JSON.stringify(panelCells(html)), JSON.stringify(['look', 'pay', 'x5', 'x10', 'x20', 'no-bet', 'all-in', 'fold']), 'редът на местата')
+  assertEqual(JSON.stringify(panelCells(html)), JSON.stringify(['look', 'pay', 'x2', 'x3', 'x5', 'no-bet', 'all-in', 'fold']), 'редът на местата')
   assertEqual(phoneColumns(html), 4, 'телефон: 4 на ред')
   assert(!html.includes('repeat(9') && !html.includes('repeat(5'), 'никога 5 (или 9) колони')
 })
 
-check('[B21] Същото раздаване след „Виж“: „Без залог“ е на мястото на „Виж“, „Плати“ и ×50 остават', () => {
+check('[B21] Същото раздаване след „Виж“: „Без залог“ е на мястото на „Виж“, „Плати“ и ×10 остават', () => {
   const state = lookAtSvaraCards(createSvaraBetting({ order: ['a', 'b'], stacks: { a: 200, b: 200 }, folded: [], entryChips: 2, allowNoBet: true }), 'a')
   const buttons = deriveSvaraActionButtons(describeSvaraBettingOptions(state, 'a', 200), true)
   const cells = panelCells(renderSvaraActionPanelHtml(buttons, false, false))
-  assertEqual(JSON.stringify(cells), JSON.stringify(['no-bet', 'pay', 'x5', 'x10', 'x20', 'x50', 'all-in', 'fold']), 'редът на местата')
+  assertEqual(JSON.stringify(cells), JSON.stringify(['no-bet', 'pay', 'x2', 'x3', 'x5', 'x10', 'all-in', 'fold']), 'редът на местата')
 })
 
 check('[B21] Не е на ход / обикновен залог / „Върни се“ — винаги точно 8 места и 4 на ред на телефон', () => {

@@ -782,7 +782,7 @@ try {
     await compareBrowserToAuthoritativeSnapshot(otherSession.page, actor.label === 'A' ? userB.profileId : userA.profileId)
   })
 
-  await check('[T15] Реално повишаване (×5) от следващия играч -> точната сума (min×5), не приблизителна', async () => {
+  await check('[T15] Реално повишаване (×3 — от новите множители ×2/×3/×5/×10) от следващия играч -> точната сума (min×3), не приблизителна; няма ×20/×50', async () => {
     const actor = await findActor()
     if (actor.label === actorLabel) throw new Error('turn must have moved to the OTHER player after a valid bet')
     const before = await readSeatTotals(actor.page)
@@ -791,15 +791,35 @@ try {
       await actor.page.click('[data-svara-action-button="look"]')
       await sleep(300)
     }
-    await actor.page.waitForSelector('[data-svara-action-button="x5"]:not([disabled])', { timeout: 10_000 })
-    const x5Label = await actor.page.locator('[data-svara-action-button="x5"]').textContent()
-    await actor.page.click('[data-svara-action-button="x5"]')
+    await actor.page.waitForSelector('[data-svara-action-button="x3"]:not([disabled])', { timeout: 10_000 })
+    // Панелът има точно новите множители (30.12.2026): ×2, ×3, ×5, ×10 по ред — без ×20/×50 (нито бутон, нито празно място);
+    // надписът е от същия множител, чийто вид (data-svara-action-button) подава бутонът.
+    const multiplierCells = await actor.page.locator('[data-svara-action-bar] [data-svara-action-button^="x"], [data-svara-action-bar] [data-svara-action-slot^="x"]')
+      .evaluateAll((els) => els.map((el) => ({ kind: el.getAttribute('data-svara-action-button') ?? el.getAttribute('data-svara-action-slot'), label: (el.textContent ?? '').trim() })))
+    assert.deepEqual(multiplierCells, [
+      { kind: 'x2', label: '×2' }, { kind: 'x3', label: '×3' }, { kind: 'x5', label: '×5' }, { kind: 'x10', label: '×10' },
+    ], 'the raise multiplier cells are exactly ×2, ×3, ×5, ×10 (no ×20/×50)')
+    const beforeSnapshot = await compareBrowserToAuthoritativeSnapshot(actor.page, actor.label === 'A' ? userA.profileId : userB.profileId)
+    const raiseMin = beforeSnapshot.you.betting?.bet?.min
+    if (typeof raiseMin !== 'number') throw new Error('the authoritative snapshot must give the raise minimum (you.betting.bet.min) after "Виж"')
+    const commandsBefore = sentCommands.get(actor.page)!.length
+    await actor.page.click('[data-svara-action-button="x3"]')
     await actor.page.waitForFunction(() => (document.querySelector('[data-svara-lobby="1"]')?.textContent ?? '').length > 0, undefined, { timeout: 5_000 })
     await sleep(600)
+    // Бутонът ПОДАВА действителния множител: командата към сървъра носи total = min × 3 (не само нов надпис).
+    const sentAct = sentCommands.get(actor.page)!.slice(commandsBefore).map((frame) => frame.command).find((command) => command?.type === 'act')
+    assert.deepEqual(sentAct, { type: 'act', action: { kind: 'bet', total: raiseMin * 3 } }, 'the ×3 button sends bet total = min × 3')
     const after = await readSeatTotals(actor.page)
-    if (before.selfStack === null || after.selfStack === null) throw new Error(`could not read stacks around ×5 raise (x5 label was "${x5Label}")`)
+    if (before.selfStack === null || after.selfStack === null) throw new Error('could not read stacks around the ×3 raise')
     const actuallyAdded = before.selfStack - after.selfStack
-    if (actuallyAdded <= 0) throw new Error(`×5 raise did not actually deduct any chips (before=${before.selfStack}, after=${after.selfStack})`)
+    if (actuallyAdded <= 0) throw new Error('×3 raise did not actually deduct any chips (before=' + before.selfStack + ', after=' + after.selfStack + ')')
+    // Сървърът приема точно тази сума: последното действие в журнала на раздаването е залог с total = min × 3 от този играч.
+    const afterSnapshot = await compareBrowserToAuthoritativeSnapshot(actor.page, actor.label === 'A' ? userA.profileId : userB.profileId)
+    const lastAction = (afterSnapshot.round?.kind === 'ordinary' || afterSnapshot.round?.kind === 'svara') ? afterSnapshot.round.actions.at(-1) : undefined
+    assert.equal(lastAction?.playerId, afterSnapshot.you.playerId, 'the last logged action is the actor\'s')
+    assert.equal(lastAction?.kind, 'bet', 'the last logged action is a bet')
+    assert.equal(lastAction?.total, raiseMin * 3, 'the server logged the raise as min × 3')
+    assert.equal(lastAction?.added, actuallyAdded, 'the chips the server added equal the stack the browser shows leaving')
     await compareBrowserToAuthoritativeSnapshot(actor.page, actor.label === 'A' ? userA.profileId : userB.profileId)
     await compareBrowserToAuthoritativeSnapshot(other(actor.label).page, actor.label === 'A' ? userB.profileId : userA.profileId)
     assert(sentCommands.get(sessionA.page)!.some((frame) => frame.command?.type === 'act'))

@@ -6,7 +6,7 @@
 // разрешените опции в конкретни бутони/суми, по модела на заданието §3:
 //
 //   "Плати" = call (ако има какво да се плаща) ИЛИ отваря на минимума
-//   ×5/×10/×20/×50 = множители на МИНИМУМА на текущия залог/повишаване (НЕ на
+//   ×2/×3/×5/×10 = множители на МИНИМУМА на текущия залог/повишаване (НЕ на
 //             Входа, НЕ на остатъка) — bet.min/blindBet.min * N; над max (наличните
 //             чипове) бутонът е неактивен — по-голяма сума се прави само с Ол-ин
 //   Ол-ин   = реалната цел (voluntary + stack), директно от сървъра
@@ -21,7 +21,7 @@
 import type { SvaraBettingOptions, SvaraParticipantCommand } from '../../../network/createGameServerClient'
 import { SVARA_BET_MULTIPLIERS, svaraBetSizeLadder } from '../../../../../server/src/games/svara/engine/svaraBetSizes'
 
-export type SvaraMultiplierKind = 'x5' | 'x10' | 'x20' | 'x50'
+export type SvaraMultiplierKind = `x${(typeof SVARA_BET_MULTIPLIERS)[number]}`
 export type SvaraActionButtonKind = 'look' | 'pay' | SvaraMultiplierKind | 'all-in' | 'no-bet' | 'stay-blind' | 'fold'
 
 export type SvaraActionButton = {
@@ -33,7 +33,8 @@ export type SvaraActionButton = {
   disabled: boolean
 }
 
-export const SVARA_MULTIPLIERS: ReadonlyArray<{ kind: SvaraMultiplierKind; factor: 5 | 10 | 20 | 50 }> =
+/** Бутоните за повишаване по ред — ЕДИНСТВЕНО от SVARA_BET_MULTIPLIERS (сървърната проверка, ботовете и панелът ползват същия източник): надписът, видът и подаваната сума идват от един и същ множител. */
+export const SVARA_MULTIPLIERS: ReadonlyArray<{ kind: SvaraMultiplierKind; factor: (typeof SVARA_BET_MULTIPLIERS)[number] }> =
   SVARA_BET_MULTIPLIERS.map((factor) => ({ kind: `x${factor}` as SvaraMultiplierKind, factor }))
 
 /**
@@ -56,7 +57,7 @@ export function deriveSvaraActionButtons(betting: SvaraBettingOptions | null, lo
   // describeSvaraBettingOptions) — ползваме каквото е налично, blindBet има
   // приоритет само защото никога не съвпадат едновременно.
   // Допустимите суми идват от ЕДИНИЯ източник (server/.../svaraBetSizes.ts) — същият, по който сървърът проверява
-  // и ботовете избират: min (само когато няма „Плати“), ×5, ×10, ×20, ×50.
+  // и ботовете избират: min (само когато няма „Плати“), ×2, ×3, ×5, ×10.
   const ladder = svaraBetSizeLadder(betting)
   const actionKind: 'bet' | 'blind-bet' = ladder?.kind ?? 'bet'
   const minSize = ladder?.sizes.find((size) => size.factor === 1)

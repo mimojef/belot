@@ -29,6 +29,7 @@
     "check:svara-tables-subscription-real": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraTablesSubscriptionReal.ts",
     "check:svara-table-layout": "npx tsx scripts/checkSvaraTableLayout.ts",
     "check:svara-betting-actions": "npx tsx scripts/checkSvaraBettingActions.ts",
+    "check:svara-raise-multipliers-panel": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraRaiseMultipliersPanel.ts",
     "check:svara-client-real-integration": "npx tsx scripts/checkSvaraClientRealIntegration.ts",
     "check:svara-integration-infrastructure": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraRealIntegrationHarness.ts",
     "check:svara-multiplayer-real": "node server/node_modules/tsx/dist/cli.mjs scripts/checkSvaraMultiplayerReal.ts",

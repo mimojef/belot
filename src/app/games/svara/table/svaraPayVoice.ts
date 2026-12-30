@@ -20,7 +20,7 @@ export function playSvaraPayVoice(gender: SvaraVoiceGender): void {
   playSvaraSound(svaraVoiceSrc('pay', gender), { volume: 0.7 })
 }
 
-/** „Залагам!“ — първото откриване на светло („Заложи“ или ×5/×10/×20/×50). */
+/** „Залагам!“ — първото откриване на светло („Заложи“ или ×2/×3/×5/×10). */
 export function playSvaraBetVoice(gender: SvaraVoiceGender): void {
   playSvaraSound(svaraVoiceSrc('bet', gender), { volume: 0.7 })
 }
