@@ -356,10 +356,16 @@ check('[6] изолация: двигателят, протоколът, runtime
   // 27.12.2026 — визуални корекции по нареждане на собственика след личното тестване: отделен 30-секунден срок за задължително теглене (dominoMatchTiming.ts, dominoMatchCommands.ts) и интервал за раздаване
   // 1,6 s / 2,2 s при старта на мача (dominoMatchTiming.ts — стойностите; dominoRuntimeCore.ts — зависимостта `dealMsFor`; dominoRuntime.ts — продуктовият вход я задава). Правилата на играта, финансите и протоколът не се променят — само сроковете (docs/domino-architecture.md, раздели 57 и 58).
   const timingStage = new Set(['server/src/games/domino/engine/dominoMatchCommands.ts', 'server/src/games/domino/engine/dominoMatchTiming.ts', 'server/src/games/domino/runtime/dominoRuntimeCore.ts', 'server/src/games/domino/runtime/dominoRuntime.ts'])
-  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file) && !timingStage.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V, the listed Stage 9A files and the owner-ordered timing files of 27.12.2026 changed)')
+  // 30.12.2026 — „Гледай“ (13746efb): само комуникационният слой на наблюдателите — приемникът на връзките на зрителите, правото за наблюдение (чисто четене на настройките на масата) и протоколът на зрителите. Трите файла ползват само типове от
+  // двигателя/runtime/хранилището; няма запис, пари или промяна на играта. Двигателят, runtime, трайността, хранилището, възстановяването, спирането и финансите остават под същото ограничение.
+  const spectatorStage = new Set(['server/src/games/domino/integration/dominoSpectators.ts', 'server/src/games/domino/integration/dominoWatchAccess.ts', 'server/src/games/domino/protocol/dominoSpectatorProtocol.ts'])
+  if (changed !== null) assert.deepEqual(changed.filter((file) => !socialStage.has(file) && !stage9a.has(file) && !timingStage.has(file) && !spectatorStage.has(file)), [], 'the approved game logic, finances and server are untouched (only the communication layer of Stage 7V, the spectator communication files of 30.12.2026, the listed Stage 9A files and the owner-ordered timing files of 27.12.2026 changed)')
   const boardDir = join(root, 'src', 'app', 'games', 'domino', 'board')
   // Етап 7В: общите услуги на платформата (каталог на анимираните емотикони, индикатор „говори“ на гласовия интерфейс) — единствените допустими външни модули освен мрежовите типове.
   const SHARED_SERVICES = ['animatedEmoji/animatedEmojiAssets', 'voice/ui/voiceSpeakingIndicator']
+  // 30.12.2026 — подаръците между играчите: единственият допустим „../“ импорт освен общите услуги по-горе е собственият модул на Домино `../dominoGifts` (games/domino/dominoGifts.ts), по точен път. Той ползва само общите модули за подаръци
+  // (src/app/gifts/*, прозорецът за блокиран профил) и типове от мрежовия клиент — без мрежа, хранилище и сървърен код; пращането минава през функциите, подадени от main.ts. Всеки друг „../“ импорт остава забранен.
+  const DOMINO_OWN_MODULES = ['../dominoGifts']
   const files = readdirSync(boardDir).filter((name) => name.endsWith('.ts'))
   assert.ok(files.length >= 6)
   for (const file of files) {
@@ -367,7 +373,7 @@ check('[6] изолация: двигателят, протоколът, runtime
     const source = readFileSync(join(boardDir, file), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '')
     assert.ok(!/server\/src|\.\.\/\.\.\/\.\.\/\.\.\/server/.test(source), `${file}: no server code`)
     assert.ok(!/\bfetch\(|new WebSocket|XMLHttpRequest|localStorage|sessionStorage/.test(source), `${file}: no network or storage`)
-    for (const match of source.matchAll(/^import (?:type )?[^'"]*from '([^']+)'/gm)) assert.ok(match[1]!.startsWith('./') || match[1]!.includes('network/createGameServerClient') || SHARED_SERVICES.some((shared) => match[1]!.endsWith(shared)), `${file}: unexpected import ${match[1]}`)
+    for (const match of source.matchAll(/^import (?:type )?[^'"]*from '([^']+)'/gm)) assert.ok(match[1]!.startsWith('./') || match[1]!.includes('network/createGameServerClient') || SHARED_SERVICES.some((shared) => match[1]!.endsWith(shared)) || DOMINO_OWN_MODULES.includes(match[1]!), `${file}: unexpected import ${match[1]}`)
   }
   // фоновете: оптимизиран WebP със същите размери като одобрените
   const dimension = (name: string): { width: number; height: number; kb: number } => {

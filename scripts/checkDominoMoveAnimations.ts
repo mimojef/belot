@@ -546,7 +546,9 @@ async function main(): Promise<void> {
     const { page, close } = await open('mobile', prior)
     const quiet = async (label: string, m: unknown): Promise<void> => {
       await page.evaluate((x) => (window as unknown as { __dm: Dm }).__dm.applyState(x), m)
-      const running = await page.evaluate(() => document.getAnimations().length + document.querySelectorAll('.dmx-flying, .dmx-flip-back').length)
+      // Безкрайната пулсация на знаците в краищата на веригата (.dmx-end) е украса, не анимация на ход, и се появява със закъснение след кацането на плочка (прозорецът за теглене) — не се брои (както в applyAndProbe).
+      // Всяка друга анимация и всеки летящ/обръщащ се елемент остават забранени при повторение/пълно състояние.
+      const running = await page.evaluate(() => document.getAnimations().filter((animation) => !((animation.effect as KeyframeEffect | null)?.target as Element | null | undefined)?.classList?.contains('dmx-end')).length + document.querySelectorAll('.dmx-flying, .dmx-flip-back').length)
       assert(running === 0, `${label}: ${running} animation(s) started`)
     }
     const reset = (): Promise<void> => page.evaluate((x) => (window as unknown as { __dm: Dm }).__dm.applyState(x), full(prior))
