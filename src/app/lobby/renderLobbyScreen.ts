@@ -96,6 +96,7 @@ import {
   type PrivateRoomInviteEligibleFriend,
 } from './privateRoomPopupMarkup'
 import { renderMoreGamesScreen } from '../games/ludo/renderMoreGamesScreen'
+import { renderDominoCardBanner } from '../games/domino/dominoBanners'
 import { isLudoFeatureEnabled } from '../games/ludo/ludoFeatureFlag'
 import { renderSvaraPage, type SvaraPageStatus } from '../games/svara/renderSvaraPage'
 // Правила/Съвети/Научи/ЧЗВ/За Pika.bg/Честна игра — lazy (dynamic import при
@@ -277,8 +278,9 @@ const MISSION_TYPE_LABELS: Record<string, string> = {
 }
 
 /**
- * 'game-guest-svara' / 'game-guest-ludo' — гост натисна картата на игра в
+ * 'game-guest-svara' / 'game-guest-ludo' / 'game-guest-domino' — гост натисна картата на игра в
  * „Игри“: прозорец „нужен е профил“ с „Влез“ / „Регистрирай се“ (играта не се отваря).
+ * „Домино“ се показва на гост само при публичния сигнал „достъпно за всички“ (dominoOpenToAll).
  */
 /**
  * „Гледай“ без активен VIP — ЕДИН и същ прозорец в Белот, „Свара“ и „Не се
@@ -299,10 +301,12 @@ export function renderSpectatorVipPopup(state: LobbyScreenState, light: boolean)
   })
 }
 
-export type LobbyAuthModalMode = 'closed' | 'cta' | 'login' | 'register' | 'forgot-password' | 'lobby-chat-guest' | 'game-guest-svara' | 'game-guest-ludo'
+export type LobbyAuthModalMode = 'closed' | 'cta' | 'login' | 'register' | 'forgot-password' | 'lobby-chat-guest' | 'game-guest-svara' | 'game-guest-ludo' | 'game-guest-domino'
 
-export function isGuestGameAuthModalMode(mode: LobbyAuthModalMode): mode is 'game-guest-svara' | 'game-guest-ludo' {
-  return mode === 'game-guest-svara' || mode === 'game-guest-ludo'
+export type GuestGameId = 'svara' | 'ludo' | 'domino'
+
+export function isGuestGameAuthModalMode(mode: LobbyAuthModalMode): mode is `game-guest-${GuestGameId}` {
+  return mode === 'game-guest-svara' || mode === 'game-guest-ludo' || mode === 'game-guest-domino'
 }
 
 let _persistentAvatarInput: HTMLInputElement | null = null
@@ -857,6 +861,8 @@ export type LobbyScreenState = {
   canShowSvaraEntry: boolean
   /** Показва картата "Домино" в "Игри" — server-derived (session.dominoTestAccess), виж app/games/domino/dominoAccess.ts. Само UX; затворен тестов достъп. */
   canShowDominoEntry: boolean
+  /** Публичният сигнал „Домино е достъпно за всички регистрирани“ (/api/settings/public → dominoOpenToAll): банерът в "Игри" се показва и на ГОСТИ (прозорец „нужен е профил“) САМО при true. Не е достъп до играта. */
+  dominoOpenToAll: boolean
   /** Брой чакащи маси на "Свара" (фаза lobby) от svara_tables_list — значката на "Частни маси – Свара". */
   svaraWaitingTablesCount: number
   /** /games/svara — 'granted' едва след 200 от GET /api/games/svara/access. */
@@ -3526,7 +3532,7 @@ function renderAuthModal(state: LobbyScreenState, isGuestMobileLobby = false): s
 
   const bonusText = formatAmount(state.signupBonusYellowCoins)
   if (isGuestGameAuthModalMode(state.authModalMode)) {
-    return renderGuestGameAuthModal(state.authModalMode === 'game-guest-svara' ? 'svara' : 'ludo')
+    return renderGuestGameAuthModal(state.authModalMode.slice('game-guest-'.length) as GuestGameId)
   }
   if (isGuestMobileLobby && state.authModalMode === 'cta') {
     return renderGuestMobileLobbyAuthCtaModal(state, bonusText)
@@ -3717,20 +3723,26 @@ function renderAuthModal(state: LobbyScreenState, isGuestMobileLobby = false): s
  * Същите data-* като останалите режими: X, фон, клик извън прозореца;
  * „Влез“ / „Регистрирай се“ отварят съществуващите форми (login/register).
  */
-function renderGuestGameAuthModal(game: 'svara' | 'ludo'): string {
+function renderGuestGameAuthModal(game: GuestGameId): string {
   const th = AUTH_MODAL_DARK_THEME
-  const name = game === 'svara' ? '„Свара“' : '„Не се сърди човече“'
-  const banner = game === 'svara' ? '/images/games/svara-banner.webp' : '/images/games/ludo-banner.webp'
+  const name = game === 'svara' ? '„Свара“' : game === 'domino' ? '„Домино“' : '„Не се сърди човече“'
+  const bannerBorder = 'border:1px solid rgba(212,165,32,0.45);'
+  // Банерът на „Домино“ е от същия модул като картата в „Игри“ (изображението или резервният заместител); рамката е същата като при „Свара“ / „Човече“.
+  const banner = game === 'domino'
+    ? `<div data-lobby-guest-game-banner="domino" style="${bannerBorder}border-radius:10px;overflow:hidden;line-height:0;">${renderDominoCardBanner('10px')}</div>`
+    : `<img src="${game === 'svara' ? '/images/games/svara-banner.webp' : '/images/games/ludo-banner.webp'}" alt="" style="display:block;width:100%;height:auto;border-radius:10px;${bannerBorder}" />`
   const info = game === 'svara'
     ? 'Игра с виртуални чипове за 2–4 играчи. Входът е с виртуални жълтици; играта е само за развлечение и жълтиците не се осребряват (раздел 10А от Общите условия).'
-    : 'Класическата игра за 2 или 4 играчи — с приятели или с други играчи от Pika.bg.'
+    : game === 'domino'
+      ? 'Класическата игра с плочки (домино) за 2 или 4 играчи — с приятели или с други играчи от Pika.bg.'
+      : 'Класическата игра за 2 или 4 играчи — с приятели или с други играчи от Pika.bg.'
   return `
     <div data-lobby-auth-modal-root="1" data-lobby-guest-game-modal="${game}" ${th.root.replace('padding:24px;', 'padding:16px;box-sizing:border-box;')}>
       <div data-lobby-auth-modal-backdrop="1" ${th.backdrop}></div>
       <div role="dialog" aria-modal="true" aria-labelledby="lobby-guest-game-title" ${th.dialog.replace('width:min(92vw,480px);', 'width:min(100%,460px);box-sizing:border-box;max-height:calc(100dvh - 32px);overflow-y:auto;')}>
         ${th.close}
         <div style="display:grid;gap:14px;text-align:center;">
-          <img src="${banner}" alt="" style="display:block;width:100%;height:auto;border-radius:10px;border:1px solid rgba(212,165,32,0.45);" />
+          ${banner}
           <div id="lobby-guest-game-title" style="font-size:22px;line-height:1.25;font-weight:900;${th.title}">За да играете ${name}, е необходим регистриран профил</div>
           <div style="font-size:14px;line-height:1.55;${th.muted}font-weight:600;">${info}</div>
           <div style="font-size:14px;line-height:1.55;${th.muted}font-weight:600;">Влезте в профила си или създайте нов, за да сядате на маси и да играете с други играчи.</div>
@@ -10027,7 +10039,7 @@ function renderMobileLobbyScreenContent(
           : state.view === 'terms' || state.view === 'privacy' || state.view === 'contact'
             ? renderPublicLegalPage(state.view, true, isLightInfoView)
           : state.view === 'more-games'
-            ? renderMoreGamesScreen(true, isLudoFeatureEnabled(), state.canShowSvaraEntry, isLightInfoView, state.profile.profileId !== null, state.canShowDominoEntry)
+            ? renderMoreGamesScreen(true, isLudoFeatureEnabled(), state.canShowSvaraEntry, isLightInfoView, state.profile.profileId !== null, state.canShowDominoEntry, state.dominoOpenToAll)
           : state.view === 'ludo-lobby'
             ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
           : state.view === 'domino-lobby'
@@ -18443,7 +18455,7 @@ export function renderLobbyScreen(
               : state.view === 'terms' || state.view === 'privacy' || state.view === 'contact'
                 ? renderPublicLegalPage(state.view)
               : state.view === 'more-games'
-                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null, state.canShowDominoEntry)
+                ? renderMoreGamesScreen(false, isLudoFeatureEnabled(), state.canShowSvaraEntry, false, state.profile.profileId !== null, state.canShowDominoEntry, state.dominoOpenToAll)
               : state.view === 'ludo-lobby'
                 ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
               : state.view === 'domino-lobby'
@@ -18829,7 +18841,7 @@ export function renderLobbyScreen(
     const open = (event: Event) => {
       event.preventDefault()
       const game = card.dataset.lobbyGuestGame
-      if (game === 'svara' || game === 'ludo') options.onAuthModeChange(`game-guest-${game}`)
+      if (game === 'svara' || game === 'ludo' || game === 'domino') options.onAuthModeChange(`game-guest-${game}`)
     }
     card.addEventListener('click', open)
     card.addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') open(event) })

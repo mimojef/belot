@@ -180,7 +180,7 @@ import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './gam
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
 import { DOMINO_SPECTATOR_MESSAGE_TYPES, type DominoSpectatorClientMessage } from './games/domino/protocol/dominoSpectatorProtocol.js'
 import { createDominoSpectators } from './games/domino/integration/dominoSpectators.js'
-import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPaidMatchesProvider, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
+import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoOpenToAllRegistered, isDominoTestFeatureEnabled, setDominoPaidMatchesProvider, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
 import { createDominoAdminControl } from './games/domino/integration/dominoAdminControl.js'
 import { createDominoCompletionHandler, DOMINO_COMPLETION_SOURCE, type DominoCompletionCampaignInput } from './games/domino/integration/dominoCompletion.js'
 import { buildDominoAdminOverview } from './games/domino/integration/dominoAdminOverview.js'
@@ -16533,6 +16533,8 @@ async function handlePublicSettingsRequest(
     settings: {
       signupBonusYellowCoins: settings.signupBonusYellowCoins,
       profileNameChangePrice: settings.profileNameChangePrice,
+      // Само за банера на „Домино“ в „Игри“ за гости (прозорец „нужен е профил“); не е достъп до играта.
+      dominoOpenToAll: isDominoOpenToAllRegistered(),
     },
   })
   return true

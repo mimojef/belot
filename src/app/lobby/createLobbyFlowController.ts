@@ -100,6 +100,7 @@ import {
   markLobbyRootHtmlStale,
   discardAdminSettingsFormEdits,
   GUEST_MOBILE_LOBBY_BOTTOM_NAV_CLEARANCE,
+  isGuestGameAuthModalMode,
   syncTopicThreadSentinelsDom,
   syncTopicThreadOwnReplyNoticeDom,
   syncTopicThreadDividerDom,
@@ -546,6 +547,8 @@ export type CreateLobbyFlowControllerOptions = {
    */
   isAuthSessionConfirmed?: () => boolean
   getSignupBonusYellowCoins?: () => number
+  /** Публичният сигнал „Домино е достъпно за всички регистрирани“ (/api/settings/public) — само за банера в „Игри“ за гости (прозорец „нужен е профил“); не дава достъп до играта. */
+  getDominoOpenToAll?: () => boolean
   getProfileNameChangePrice?: () => number
   getOnlinePlayersCount?: () => number
   getApiBaseUrl?: () => string
@@ -6890,6 +6893,7 @@ export function createLobbyFlowController(
       canDeleteLobbyChat: isPikaAnnouncementAuthorAuthSession(authSession),
       canShowSvaraEntry: canShowSvaraEntry(authSession),
       canShowDominoEntry: canShowDominoEntry(authSession),
+      dominoOpenToAll: options.getDominoOpenToAll?.() === true,
       svaraPageStatus: state.svaraPageStatus,
       svaraActiveGame: state.svaraActiveGame,
       svaraWaitingTablesCount: state.svaraWaitingTablesCount,
@@ -24152,7 +24156,7 @@ export function createLobbyFlowController(
 
   // Прозорецът „нужен е профил“ за игрите в „Игри“ (гост) се затваря и с Escape.
   document.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || (state.authModalMode !== 'game-guest-svara' && state.authModalMode !== 'game-guest-ludo')) return
+    if (event.key !== 'Escape' || !isGuestGameAuthModalMode(state.authModalMode)) return
     state.authModalMode = 'closed'
     state.authErrorText = null
     render()

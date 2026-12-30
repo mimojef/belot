@@ -7,6 +7,10 @@
 // САМО при showSvara (server-derived session.svaraTestAccess, виж
 // app/games/svara/svaraAccess.ts). При false HTML-ът изобщо не съдържа
 // картата; самата страница /games/svara пак проверява достъпа в сървъра.
+//
+// "Домино" — за регистриран по сървърния сигнал dominoTestAccess; за ГОСТ само при публичния
+// сигнал dominoOpenToAll („достъпно за всички“, /api/settings/public) и само като вход към
+// прозореца „нужен е профил“ (data-lobby-guest-game="domino"), като „Свара“ и „Човече“.
 
 //
 // light — светлият мобилен дизайн (renderLobbyScreen.ts,
@@ -23,13 +27,14 @@ import { renderDominoCardBanner } from '../domino/dominoBanners'
 
 const GAMES_GRID_STYLE ='display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));align-items:start;'
 
-export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, showSvara = false, light = false, isMember = false, showDomino = false): string {
+export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, showSvara = false, light = false, isMember = false, showDomino = false, dominoOpenToAll = false): string {
   // Гост (без профил/сесия): „Свара“ и „Човече“ се виждат, но картите само
   // отварят прозореца „нужен е профил“ (data-lobby-guest-game) — не играта.
   // Регистриран: досегашното поведение (Свара — само при showSvara).
   if (!isMember) showSvara = true
-  // „Домино“ (Етап 7А): само за регистриран профил със сървърния сигнал за достъп; гостът никога не я вижда.
-  showDomino = isMember && showDomino
+  // „Домино“: регистриран — само със сървърния сигнал за достъп (Етап 7А). Гост — банерът се показва САМО когато Домино е достъпно за всички регистрирани
+  // (публичният сигнал dominoOpenToAll от /api/settings/public) и води само към прозореца „нужен е профил“ (data-lobby-guest-game), никога към играта.
+  showDomino = isMember ? showDomino : dominoOpenToAll
   if (light) return renderLightMoreGamesScreen(showLudo, showSvara, isMember, showDomino)
   const padding = useMobileLayout ? '14px 12px 40px' : '28px 40px 60px'
 
@@ -86,7 +91,7 @@ export function renderMoreGamesScreen(useMobileLayout = false, showLudo = true, 
 
       <div
         data-domino-play-card="1"
-        data-domino-play-button="1"
+        ${playAttributes('domino', isMember)}
         role="button"
         tabindex="0"
         aria-label="Играй Домино"
@@ -145,7 +150,7 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
 
       <div
         data-domino-play-card="1"
-        data-domino-play-button="1"
+        ${playAttributes('domino', isMember)}
         role="button"
         tabindex="0"
         aria-label="Играй Домино"
@@ -157,7 +162,7 @@ function renderLightMoreGamesScreen(showLudo: boolean, showSvara: boolean, isMem
 }
 
 /** Регистриран — досегашните куки на играта; гост — само прозорецът „нужен е профил“ (renderLobbyScreen.ts). */
-function playAttributes(game: 'ludo' | 'svara', isMember: boolean): string {
+function playAttributes(game: 'ludo' | 'svara' | 'domino', isMember: boolean): string {
   if (!isMember) return `data-lobby-guest-game="${game}"`
-  return game === 'ludo' ? 'data-ludo-play-button="1"' : 'data-svara-play-button="1"'
+  return game === 'ludo' ? 'data-ludo-play-button="1"' : game === 'svara' ? 'data-svara-play-button="1"' : 'data-domino-play-button="1"'
 }

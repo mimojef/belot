@@ -53,6 +53,18 @@ function readFeatureFlag(isFeatureEnabled: () => boolean): boolean {
   }
 }
 
+/**
+ * „Домино е достъпно за всички регистрирани профили“ = флагът DOMINO_TEST_ENABLED И настройката „Достъпно за всички“ (флагът е първи, както в evaluateDominoAccess).
+ * Единственият сигнал, който се показва и на ГОСТИ (GET /api/settings/public → dominoOpenToAll) — само за банера в „Игри“ и прозореца „нужен е профил“;
+ * не дава никакъв достъп (играта, масите и съобщенията си проверяват сесията и ролята както преди). Грешка при четене → false (fail-closed).
+ */
+export function isDominoOpenToAllRegistered(
+  isFeatureEnabled: () => boolean = isDominoTestFeatureEnabled,
+  isPublicAccess: () => boolean = isDominoPublicAccessEnabled,
+): boolean {
+  return readFeatureFlag(isFeatureEnabled) && readFeatureFlag(isPublicAccess)
+}
+
 export function evaluateDominoAccess(
   session: DominoAccessSession,
   isFeatureEnabled: () => boolean = isDominoTestFeatureEnabled,

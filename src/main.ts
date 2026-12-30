@@ -960,6 +960,8 @@ let supportUnreadIntervalId: ReturnType<typeof setInterval> | null = null
 let publicSignupBonusYellowCoins = 100000
 let publicProfileNameChangePrice = 50000
 let publicOnlinePlayersCount = 0
+// „Домино е достъпно за всички регистрирани“ (GET /api/settings/public → dominoOpenToAll): само за банера в „Игри“ за гости; не е достъп до играта.
+let publicDominoOpenToAll = false
 
 type AuthSession = {
   sessionId: string
@@ -1042,6 +1044,7 @@ type PublicSettingsResponse = {
   settings?: {
     signupBonusYellowCoins?: number
     profileNameChangePrice?: number
+    dominoOpenToAll?: boolean
   }
   message?: string
 }
@@ -3085,6 +3088,8 @@ async function loadPublicSettings(): Promise<void> {
       if (typeof data.onlinePlayersCount === 'number') {
         publicOnlinePlayersCount = data.onlinePlayersCount
       }
+      // Старият сървър няма полето → false (банерът за гости остава скрит).
+      publicDominoOpenToAll = data.settings?.dominoOpenToAll === true
       if (!activeRoom.hasActiveRoom()) lobby.render()
     }
   } catch {
@@ -8205,6 +8210,7 @@ lobby = createLobbyFlowController({
     submitProfileUpdate(targetProfileId, avatarFile, avatarCrop, galleryFiles),
   onPresetAvatarApply: (targetProfileId, avatarUrl) => submitPresetAvatarUrl(targetProfileId, avatarUrl),
   getSignupBonusYellowCoins: () => publicSignupBonusYellowCoins,
+  getDominoOpenToAll: () => publicDominoOpenToAll,
   getOnlinePlayersCount: () => publicOnlinePlayersCount,
   getProfileNameChangePrice: () => publicProfileNameChangePrice,
   getApiBaseUrl: () => getApiBaseUrl(),

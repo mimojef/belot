@@ -123,6 +123,9 @@ check('[7] изолация: началното лоби не е промене�
   const lobby = source('src', 'app', 'lobby', 'renderLobbyScreen.ts').split('\n')
   const allowed = [
     /'domino-lobby'/, /canShowDominoEntry/, /data-domino-lobby-mount/, /isMobileDominoLobbyView/, /Домино \(\/games\/domino\)/, /Показва картата "Домино"/,
+    // Банерът на „Домино“ за гости в „Игри“ (прозорец „нужен е профил“; само при публичния сигнал dominoOpenToAll) — вж. checkDominoGuestBanner.ts.
+    /dominoBanners'/, /dominoOpenToAll/, /GuestGameId/, /game-guest-svara' \|\| mode === 'game-guest-ludo' \|\| mode === 'game-guest-domino'/, /LobbyAuthModalMode = /,
+    /game === 'domino'/, /renderDominoCardBanner\('10px'\)/, /data-lobby-guest-game-banner="domino"/, /Банерът на „Домино“ е от същия модул/, /плочки \(домино\) за 2 или 4 играчи/, /'game-guest-domino' — гост натисна/,
   ]
   const unexpected = lobby.map((line, index) => ({ line, index })).filter(({ line }) => /domino|домино/i.test(line) && !allowed.some((pattern) => pattern.test(line)))
   assert.deepEqual(unexpected.map(({ index, line }) => `${index + 1}: ${line.trim().slice(0, 100)}`), [], 'всяко споменаване на Домино в renderLobbyScreen е в разрешен контекст')

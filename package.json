@@ -14,6 +14,7 @@
     "check:domino-turn-clock": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoTurnClock.ts",
     "check:domino-draw-gate": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoDrawGate.ts",
     "check:domino-lobby-client-7a": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoLobbyClient7A.ts",
+    "check:domino-guest-banner": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoGuestBanner.ts",
     "check:ludo-lobby-empty-icon": "node server/node_modules/tsx/dist/cli.mjs scripts/checkLudoLobbyEmptyIcon.ts",
     "check:domino-lobby-tabs": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoLobbyTabs.ts",
     "check:domino-lobby-finished-expiry": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoLobbyFinishedExpiry.ts",

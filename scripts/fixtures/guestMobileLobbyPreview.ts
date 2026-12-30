@@ -12,7 +12,9 @@
 // ?trial=N / ?trial=loading (пробните игри в popup-а на масата за 5 000),
 // ?bonus=N (бонус при регистрация), ?rewards=none|error|empty и ?claim=error
 // ("Ежедневни награди"), ?path=/learn (старт на информационен екран),
-// ?routing=1 (URL синхронизация + "Назад" като в сайта).
+// ?routing=1 (URL синхронизация + "Назад" като в сайта),
+// ?domino=public (публичният сигнал /api/settings/public → dominoOpenToAll е true — банерът на „Домино“ за гости; по подразбиране липсва, както при стар сървър),
+// ?path=/games/domino|/games/ludo|/games/svara (директен URL на играта: контролерът стартира на този път, както при отваряне на адреса в сайта).
 import '/src/style.css'
 import { createLobbyFlowController } from '/src/app/lobby/createLobbyFlowController.ts'
 import { __setLudoFeatureFlagOverrideForTests } from '/src/app/games/ludo/ludoFeatureFlag.ts'
@@ -32,8 +34,10 @@ __setLudoFeatureFlagOverrideForTests(params.get('ludo') !== '0')
 // кликове върху такива връзки презареждат прегледа със същите параметри.
 const INFO_PATHS = new Set(['/rules', '/strategy', '/learn', '/faq', '/fair-play', '/about', '/terms', '/privacy', '/contact', '/lobby'])
 const previewUrl = window.location.pathname
+// Директните адреси на игрите: само за старт (?path=…), не са връзки в прегледа.
+const GAME_START_PATHS = new Set(['/games', '/games/ludo', '/games/svara', '/games/domino'])
 const startPath = params.get('path')
-if (startPath !== null && INFO_PATHS.has(startPath)) {
+if (startPath !== null && (INFO_PATHS.has(startPath) || GAME_START_PATHS.has(startPath))) {
   history.replaceState(null, '', `${startPath}${window.location.search}`)
 }
 document.addEventListener('click', (event) => {
@@ -82,6 +86,8 @@ const controller = createLobbyFlowController({
     : null,
   // Бонусът при регистрация (/api/settings/public): ?bonus=N, по подразбиране 50 000.
   getSignupBonusYellowCoins: () => intParam('bonus', 50000),
+  // /api/settings/public → dominoOpenToAll (тестов отговор): ?domino=public; без параметъра — false (като при стар сървър).
+  getDominoOpenToAll: () => params.get('domino') === 'public',
   joinGuestTrial: (stake: number) => { calls.push(`joinGuestTrial:${stake}`) },
   // GET /api/guest/trial-status (тестов отговор): ?trial=N оставащи пробни
   // игри от 3 (по подразбиране 3; 0 = изчерпани), ?trial=loading = без отговор.
