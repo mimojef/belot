@@ -10031,7 +10031,7 @@ function renderMobileLobbyScreenContent(
           : state.view === 'ludo-lobby'
             ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
           : state.view === 'domino-lobby'
-            ? '<div data-domino-lobby-mount="1"></div>'
+            ? `<div data-domino-lobby-mount="1"></div>${renderSpectatorVipPopup(state, true)}`
           : state.view === 'svara'
             ? `${renderSvaraPage(state.svaraPageStatus, true, state.profile.profileId !== null && state.svaraActiveGame !== true)}${renderSpectatorVipPopup(state, true)}`
           : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'
@@ -18447,7 +18447,7 @@ export function renderLobbyScreen(
               : state.view === 'ludo-lobby'
                 ? `<div data-ludo-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
               : state.view === 'domino-lobby'
-                ? '<div data-domino-lobby-mount="1"></div>'
+                ? `<div data-domino-lobby-mount="1"></div>${renderSpectatorVipPopup(state, false)}`
               : state.view === 'svara'
                 ? `${renderSvaraPage(state.svaraPageStatus, false)}${renderSpectatorVipPopup(state, false)}`
               : state.view === 'rules' || state.view === 'strategy' || state.view === 'learn' || state.view === 'faq' || state.view === 'about' || state.view === 'fair-play'

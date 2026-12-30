@@ -27,6 +27,7 @@ import type { DominoStartClaim, DominoWaitingRoomsStore } from '../tables/domino
 import { createDominoMatchOrchestrator, type DominoMatchOrchestrator, type DominoOrchestratorScheduler } from './dominoMatchOrchestrator.js'
 import type { DominoCommunicationMatch, DominoTableCommunication } from './dominoTableCommunication.js'
 import { readDominoVoiceTableId } from './dominoVoiceSettings.js'
+import { readDominoWatchAccess, type DominoWatchAccess } from './dominoWatchAccess.js'
 import { findDominoActiveMatchInSharedDatabase, type DominoDeletionDatabase } from './dominoProfileDeletion.js'
 import { createDominoFinanceSettlementHandler, createDominoOutboxProcessor, type DominoOutboxHandler, type DominoOutboxProcessor } from '../finance/dominoOutboxProcessor.js'
 import type { DominoOutboxEvent } from '../store/dominoStoreTypes.js'
@@ -427,6 +428,19 @@ export function createDominoMatchModule(deps: DominoMatchModuleDeps) {
     getDelivery: (matchId: string, viewerId: string): DominoRuntimeDelivery | null => {
       if (runtime === null) return null
       try { return runtime.getDelivery(matchId, viewerId) } catch (cause) { report(cause); return null }
+    },
+    /** Публичният изглед на мача за НАБЛЮДАТЕЛ (един общ за всички; без ръце, купчина и скрити позиции) — кеширан от runtime за ревизията; null — мачът не е в runtime. Само четене. */
+    getPublicDelivery: (matchId: string): DominoRuntimeDelivery | null => {
+      if (runtime === null) return null
+      try { return runtime.getDelivery(matchId, null) } catch (cause) { report(cause); return null }
+    },
+    /** Правото за наблюдение на мача (заключена маса + поканените), записано при старта в настройките на масата. `unavailable` — хранилището не може да отговори (fail-closed: никой не гледа). Само четене. */
+    getWatchAccess: (matchId: string): { status: 'ok'; value: DominoWatchAccess } | { status: 'unavailable' } => {
+      if (store === null || state === 'failed' || state === 'stopped' || state === 'disabled') return { status: 'unavailable' }
+      try {
+        const record = store.getTableRecord(matchId)
+        return record.status === 'ok' && record.value !== null ? { status: 'ok', value: readDominoWatchAccess(record.value.settings) } : { status: 'unavailable' }
+      } catch (cause) { report(cause); return { status: 'unavailable' } }
     },
     /** Участниците по места (за разпращането; копие на състоянието само при първа нужда за мача). */
     getMatchPlayers: (matchId: string): readonly string[] | null => {

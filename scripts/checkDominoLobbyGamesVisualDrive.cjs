@@ -3,7 +3,7 @@
  * (`npm run visual:domino-lobby` от папка server; в друг терминал; изчакай „ДОМИНО — ЛОКАЛЕН ВИЗУАЛЕН ТЕСТ“). Среда със СВЕЖА база: скриптът създава маса, стартира и прекратява мач — след пускане рестартирай средата.
  * Двама наблюдатели стоят в лобито (десктоп и телефон) и не презареждат: броячите и списъците трябва да се обновят от сървърния push при създаване на маса, старт и край на мач.
  * Проверява: табове и броячи, подредба (десктоп — един ред; телефон — „Играещи“+„Приключили“ над „Чакащи“), празни състояния, „Създай игра“ само в „Чакащи“, карта на играещ и на приключил мач
- * (играчи, вход, победител, час на края), възстановяване след презареждане, без бутон „Гледай“. Снимки: DOMINO_VISUAL_SHOTS (по подразбиране временна папка).
+ * (играчи, вход, победител, час на края), възстановяване след презареждане, бутон „Гледай“ само в „Играещи“ (раздел 67). Снимки: DOMINO_VISUAL_SHOTS (по подразбиране временна папка).
  * Пускане (от корена): node scripts/checkDominoLobbyGamesVisualDrive.cjs
  */
 const { chromium } = require('../node_modules/playwright-core')
@@ -150,7 +150,7 @@ async function main() {
     const card = page.locator('[data-domino-game][data-domino-game-kind="playing"]').first()
     const text = (await card.innerText()).replace(/\s+/g, ' ')
     check(`${name}: карта на играещ мач — „Играе се“, „Вход“, Alfa и Beta, без победител/край`, text.includes('Играе се') && /Вход/.test(text) && text.includes('Alfa') && text.includes('Beta') && !text.includes('Победител') && (await card.locator('[data-domino-game-winner],[data-domino-game-finished-at]').count()) === 0, text)
-    check(`${name}: „Играещи“ няма бутон „Гледай“ (наблюдението е извън обхвата)`, !/Гледай/i.test(await page.locator('[data-domino-lobby]').innerText()) && (await page.locator('[data-domino-game] button').count()) === 0)
+    check(`${name}: „Играещи“ има точно един бутон „Гледай“ (раздел 67; не-участник), без други бутони в картата`, (await card.locator('[data-domino-watch-match]').count()) === 1 && /Гледай/.test(text) && (await page.locator('[data-domino-game] button').count()) === 1)
     check(`${name}: картата не излиза извън екрана`, await card.evaluate((el) => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.right <= window.innerWidth + 1 }))
     await shot(page, `g3-${tag}-playing-card`)
   }

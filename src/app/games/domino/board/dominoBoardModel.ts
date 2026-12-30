@@ -66,6 +66,21 @@ export function computeDominoSeats(view: DominoBoardView, localId: string): { se
   return { seats, selfInRound: selfIndex >= 0 }
 }
 
+/**
+ * Зрител („Гледай“): няма собствено място и не вижда ничия ръка — само публичния изглед. Гледната точка (долното място) е първият още оставащ в рунда играч по реда на масата (стабилна при напускане
+ * на други играчи), останалите са по обичайното правило. Нито едно място не е „собствено“ (`isSelf` винаги false): ръката на мястото долу е от гърбове по сървърния брой.
+ */
+export function dominoSpectatorAnchor(view: DominoBoardView): string | null {
+  const inRound = new Set(view.round.players.map((entry) => entry.playerId))
+  return view.players.find((player) => inRound.has(player.playerId))?.playerId ?? view.round.players[0]?.playerId ?? null
+}
+
+export function computeDominoSpectatorSeats(view: DominoBoardView): { seats: DominoSeat[]; anchorId: string | null } {
+  const anchorId = dominoSpectatorAnchor(view)
+  if (anchorId === null) return { seats: [], anchorId: null }
+  return { seats: computeDominoSeats(view, anchorId).seats.map((seat) => ({ ...seat, isSelf: false })), anchorId }
+}
+
 export type DominoScoreRow = { playerId: string; score: number; status: DominoBoardPlayer['status']; control: DominoBoardPlayer['control']; isCurrent: boolean; isSelf: boolean }
 
 /** Редовете на скоринг таблото: всички първоначални участници по реда на масата (напусналите и елиминираните — отбелязани). */

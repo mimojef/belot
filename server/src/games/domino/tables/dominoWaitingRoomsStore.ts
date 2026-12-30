@@ -107,6 +107,10 @@ export type DominoStartClaim = Readonly<{
   turnSeconds: DominoTurnSeconds
   startMode: DominoStartMode
   voiceTableId: string | null
+  /** Заключена маса (само с покана): остава заключена и за наблюдателите на започналия мач. */
+  locked: boolean
+  /** Профилите с право за сядане на заключена маса (поканени/приели; без значение за отворена маса) — основа на правото за наблюдение. */
+  authorizedProfileIds: readonly string[]
   /** Участниците в реда на сядане. */
   profileIds: readonly string[]
   claimedAt: number
@@ -405,6 +409,8 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
       turnSeconds: room.turnSeconds,
       startMode: room.startMode,
       voiceTableId: room.voiceTableId,
+      locked: room.locked,
+      authorizedProfileIds: Object.freeze([...room.authorized]),
       profileIds: Object.freeze(room.members.map((member) => member.profileId)),
       claimedAt: deps.clock.now(),
     })

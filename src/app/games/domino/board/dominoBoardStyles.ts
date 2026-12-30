@@ -149,6 +149,8 @@ button.dtb:hover { filter:brightness(1.15); }
 /* ── Ръка ── */
 .dmx-hand { display:flex; flex-wrap:wrap; justify-content:center; align-items:flex-end; gap:calc(var(--hu,50px)*.16) calc(var(--hu,50px)*.18); min-height:calc(var(--hu,50px)*2.35); margin:0 auto; max-width:calc(var(--hu,50px)*(1.18*var(--cols,99) - .18) + 1px); }
 .dmx-hand .dt { --u:var(--hu,50px); width:var(--hu,50px); height:calc(var(--hu,50px)*2); }
+/* Зрител: ръката на мястото долу е от гърбове (скритите плочки никога не се показват) — същия размер като лицевите плочки на участника. */
+.dmx-hand .dtb { width:var(--hu,50px); height:calc(var(--hu,50px)*2); }
 /* Светещата поставка: ПРЕДИ ръката в дървото (зад плочките) и малко по-ниско — плочките стъпват върху нея, а тя не закрива долния им ръб, нито зеленото осветяване. Горният ѝ ръб е точно под долния ръб на плочката (бордът на 3D плочката е ~.09 от дебелината) — 20 % от височината ѝ остава скрита зад борда, така че плочката опира в нея. */
 .dmx-bottom { --dm-bottom-pad:${p(44)}; }
 .dmx-hand-rail { position:absolute; left:${p(36)}; right:${p(36)}; bottom:calc(var(--dm-bottom-pad) - var(--hu,50px)*.09 - ${p(8)}); height:${p(10)}; border-radius:99px; background:linear-gradient(90deg,rgba(60,90,230,.2),rgba(110,140,255,.9),rgba(60,90,230,.2)); box-shadow:0 0 ${p(16)} rgba(100,140,255,.6); pointer-events:none; }
@@ -204,6 +206,16 @@ button.dtb:hover { filter:brightness(1.15); }
 .dmx[data-dm-ctl-stack="1"] .dmx-voice-slot { order:-1; }
 .dmx-voice-slot .pvg.pvg--anchored { position:relative; width:100%; height:100%; margin:0; border:0; background:transparent; box-shadow:none; border-radius:50%; }
 .dmx-voice-slot .pvg.pvg--anchored svg { width:52%; height:52%; }
+/* Индикатор „Гледат“ (само при участник): иконата е под бутона „Меню“, а списъкът — под иконата; под бутона няма друго съдържание нито в портрет, нито в хоризонтален изглед. */
+.dmx-viewers { position:absolute; right:calc(${p(28)} + var(--dm-sar)); top:calc(${p(124)} + var(--dm-sat)); width:max(${p(88)},40px); height:max(${p(88)},40px); pointer-events:auto; }
+.dmx-viewers[hidden] { display:none; }
+.dmx-viewers-btn { position:relative; z-index:2; display:block; width:100%; height:100%; border:0; background:transparent; padding:0; margin:0; cursor:pointer; -webkit-tap-highlight-color:transparent; }
+.dmx-viewers-btn img { width:100%; height:100%; object-fit:contain; display:block; pointer-events:none; }
+.dmx-viewers-backdrop { position:fixed; inset:0; z-index:1; background:transparent; }
+.dmx-viewers-pop { position:absolute; top:calc(100% + 6px); right:0; z-index:3; width:max-content; max-width:min(280px,calc(100vw - 24px)); max-height:240px; overflow-y:auto; box-sizing:border-box; padding:8px 14px; background:rgba(15,23,42,.98); border:1px solid rgba(212,165,32,.4); border-radius:12px; box-shadow:0 12px 32px rgba(0,0,0,.5); font-family:Inter,system-ui,sans-serif; text-align:left; }
+.dmx-viewer-row { padding:8px 0; border-bottom:1px solid rgba(255,255,255,.08); color:#f0e6cf; font-size:13px; font-weight:400; line-height:1.4; }
+.dmx-viewer-row:last-child { border-bottom:0; }
+.dmx-viewer-name { font-weight:700; color:#d4a520; }
 .dmx-av { position:relative; display:flex; flex:0 0 auto; }
 .dmx-sheet-backdrop { position:absolute; left:0; right:0; top:var(--dm-vv-top,0px); height:var(--dm-vv-h,100%); display:flex; align-items:flex-start; justify-content:center; padding:calc(max(${p(180)},56px) + var(--dm-sat)) calc(${p(20)} + var(--dm-sar)) calc(${p(20)} + var(--dm-sab)) calc(${p(20)} + var(--dm-sal)); background:rgba(4,9,50,.45); pointer-events:auto; }
 .dmx-sheet-backdrop[hidden] { display:none; }

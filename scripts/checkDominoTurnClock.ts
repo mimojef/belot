@@ -126,7 +126,10 @@ check('[4] свързване: pong → проба на общия часовн�
   const main = source('src', 'main.ts')
   assert.ok(main.includes("import { createServerClockSync } from './app/network/serverClockSync'"), 'main.ts го ползва')
   assert.ok(main.includes('const dominoClockSync = createServerClockSync({ sendPing: () => { if (client.isConnected()) client.ping() } })'), 'пингът се праща само при отворен сокет')
-  assert.ok(main.includes('startClockSync: () => { dominoClockSync.start(); return () => dominoClockSync.stop() },'), 'подава се на полето')
+  // Калибрирането е общо за полето на участника и за зрителското поле (броене на ползвателите): тръгва при първия, спира при последния.
+  assert.ok(/function acquireDominoClock\(\): \(\) => void \{\s*if \(dominoClockUsers === 0\) dominoClockSync\.start\(\)/.test(main), 'тръгва при първия ползвател')
+  assert.ok(/if \(dominoClockUsers === 0\) dominoClockSync\.stop\(\)/.test(main), 'спира при последния ползвател')
+  assert.ok((main.match(/startClockSync: acquireDominoClock,/g) ?? []).length === 2, 'подава се и на полето на участника, и на зрителското поле')
 })
 
 check('[5] срокът и таймерът не са пипани: сървърният двигател/таймингът са непроменени; броячът е пак „срок − сървърно време“, без нулиране на клиентския таймер', () => {

@@ -19,6 +19,7 @@ import type { DominoMarkCancellationSeen, DominoMarkResultSeen, DominoStoreActio
 import { evaluateDominoAccess, type DominoAccessSession } from '../tables/dominoAccess.js'
 import { isDominoTestFeatureEnabled } from '../tables/dominoFeatureFlag.js'
 import type { DominoMatchClientMessage, DominoMatchErrorCode, DominoMatchServerMessage, DominoMatchStateCause, DominoMatchVoiceSpeak, DominoWireCancellation, DominoWireCommand, DominoWireResult } from '../protocol/dominoMatchProtocol.js'
+import type { DominoSpectatorServerMessage } from '../protocol/dominoSpectatorProtocol.js'
 import { readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
 
 export type DominoChannelConnection = { profileId: string | null; status: string }
@@ -46,6 +47,22 @@ export type DominoChannelCommunicationPort = {
   matchVoiceFor: (matchId: string, profileId: string) => { voiceTableId: string; voiceSpeak: DominoMatchVoiceSpeak | null } | null
 }
 
+/**
+ * Наблюдението на мача („Гледай“; `dominoSpectators.ts`): зрителите не са участници и не минават през канала на мача — каналът само ги уведомява за събитията на runtime и за затворени връзки, отказва им игровите команди
+ * и им показва кой от участниците гледа. Липсва → без наблюдение.
+ */
+export type DominoChannelSpectatorsPort = {
+  onNotification: (note: DominoRuntimeNotification) => void
+  onConnectionClosed: (connectionId: string) => void
+  /** Връзката гледа ТОЗИ мач (команда към него от зрител се отказва). */
+  isWatching: (connectionId: string, matchId: string) => boolean
+  /** Профилите са започнали собствен мач: наблюдението им приключва. */
+  endForProfiles: (profileIds: readonly string[]) => void
+  /** Текущият списък на зрителите на мача за участник, който току-що е получил пълно състояние (праща се винаги, и празен — началният списък за индикатора „Гледат“). */
+  viewersMessage: (matchId: string) => DominoSpectatorServerMessage | null
+  shutdown: () => void
+}
+
 /** Членство в чата на мача (формата на `GameTableAdapter.findMembership` на общия регистър на масите). */
 export type DominoMatchChatMembership = {
   tableId: string
@@ -60,8 +77,10 @@ export type DominoMatchChannelDeps = {
   getConnection: (connectionId: string) => DominoChannelConnection | null
   /** Авторитетната сесия на връзката (валидна, неотменена); null — няма. */
   getSession: (connectionId: string) => DominoAccessSession
-  send: (connectionId: string, message: DominoMatchServerMessage) => void
+  send: (connectionId: string, message: DominoMatchServerMessage | DominoSpectatorServerMessage) => void
   module: DominoChannelModulePort
+  /** Наблюдението на мача (по избор): уведомяване за събитията, отказ на команди от зрител и индикатор „Гледат“ към участниците. */
+  spectators?: DominoChannelSpectatorsPort
   /** Етап 7В: гласът на мача (общата гласова услуга през `dominoComm`); липсва → състоянието е без гласови полета. */
   communication?: DominoChannelCommunicationPort
   /** Етап 7В: името за чата на мача (публичният профил); липсва → чат на мача няма (fail-closed). */
@@ -102,7 +121,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     counters.errors += 1
     try { deps.onError(cause) } catch { /* грешката на самия отчет не се разпространява */ }
   }
-  function send(connectionId: string | undefined, message: DominoMatchServerMessage): void {
+  function send(connectionId: string | undefined, message: DominoMatchServerMessage | DominoSpectatorServerMessage): void {
     if (connectionId === undefined) return
     try { deps.send(connectionId, message) } catch (cause) { report(cause) }
   }
@@ -314,6 +333,9 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     liveByProfile.set(profileId, connectionId)
     matchOfProfile.set(profileId, matchId)
     send(connectionId, stateMessage(delivery, 'request', message.requestId, true, profileId))
+    // Участникът, който се връща/презарежда, вижда веднага и кой гледа мача.
+    const viewers = deps.spectators?.viewersMessage(matchId) ?? null
+    if (viewers !== null) send(connectionId, viewers)
   }
 
   // ── Социално общуване в мача (Етап 7В) ──
@@ -385,6 +407,8 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       const profileId = access.profileId
       switch (message.type) {
         case 'submit_domino_command': {
+          // Зрителят не влияе на мача: команда към мача, който гледа връзката, се отказва без да стига до runtime.
+          if (deps.spectators?.isWatching(connectionId, message.matchId) === true) { sendError(connectionId, 'not_a_participant', { ...withRequest(requestId), matchId: message.matchId }); return }
           if (!access.entitled) {
             const own = ownMatchOf(profileId)
             if (!own.ok) { sendError(connectionId, own.code, { ...withRequest(requestId), matchId: message.matchId }); return }
@@ -474,12 +498,15 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
 
   /** Затворена връзка: не е напускане на мача. Освобождава само разпращането към нея; висящите изходи на команди не се повтарят. */
   function onConnectionClosed(connectionId: string): void {
+    try { deps.spectators?.onConnectionClosed(connectionId) } catch (cause) { report(cause) }
     for (const [profileId, live] of liveByProfile) if (live === connectionId) { liveByProfile.delete(profileId); lastEmojiAt.delete(profileId) }
     for (const [key, entry] of pending) if (entry.connectionId === connectionId) pending.delete(key)
   }
 
   /** Известията на runtime (през модула): състоянието към участниците; окончателният изход на команда с неясен запис. */
   function onNotification(note: DominoRuntimeNotification): void {
+    // Зрителите (ако има наблюдение) са отделен получател: тяхна грешка не пречи на участниците и обратно.
+    try { deps.spectators?.onNotification(note) } catch (cause) { report(cause) }
     try {
       switch (note.kind) {
         case 'match-updated':
@@ -528,6 +555,21 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     try {
       players.delete(matchId)
       deliverToParticipants(matchId, 'update')
+      // Участниците на новия мач вече не са зрители (един профил — един активен мач; наблюдението на друг мач приключва).
+      const participants = playersOf(matchId)
+      if (participants !== null) deps.spectators?.endForProfiles(participants)
+    } catch (cause) {
+      report(cause)
+    }
+  }
+
+  /** Към живите връзки на участниците на мача: служебно известие (индикаторът „Гледат“ от наблюдението). Никога не хвърля. */
+  function sendToParticipants(matchId: string, message: DominoSpectatorServerMessage): void {
+    try {
+      if (stopped) return
+      const participants = playersOf(matchId)
+      if (participants === null) return
+      for (const profileId of participants) send(liveConnectionOf(profileId), message)
     } catch (cause) {
       report(cause)
     }
@@ -557,6 +599,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
 
   function shutdown(): void {
     stopped = true
+    try { deps.spectators?.shutdown() } catch (cause) { report(cause) }
     liveByProfile.clear()
     pending.clear()
     players.clear()
@@ -572,6 +615,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     onNotification,
     onMatchStarted,
     onMatchCancelled,
+    sendToParticipants,
     findChatMembership,
     shutdown,
     stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size }),

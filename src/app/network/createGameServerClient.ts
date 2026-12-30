@@ -2794,6 +2794,9 @@ export type DominoMatchOutgoingMessage =
   | { type: 'acknowledge_domino_cancellation'; requestId?: string; matchId: string }
   /** Етап 7В: емотикон към масата (мимолетно събитие; общият каталог „01“…„24“). */
   | { type: 'send_domino_emoji_reaction'; matchId: string; emojiId: string }
+  /** „Гледай“ (наблюдение на играещ мач): само публичният изглед; сървърът проверява достъпа, VIP и заключените маси. Не е игрова команда. */
+  | { type: 'watch_domino_match'; requestId?: string; matchId: string }
+  | { type: 'unwatch_domino_match'; requestId?: string; matchId: string }
 export type DominoMatchPlayerView = { playerId: string; status: 'active' | 'leaving' | 'eliminated'; control: 'human' | 'bot'; controlEpoch: number; canResume: boolean; resumePending: boolean; score: number }
 /** Защитеният изглед на мача за получателя (подмножество на полетата; екранът на Етап 7 го уточнява). Никога чужди ръце, купчина или скрити позиции. */
 export type DominoMatchViewSnapshot = {
@@ -2829,6 +2832,22 @@ export type DominoMatchServerMessage = DominoCommandResultMessage | DominoMatchS
 const DOMINO_MATCH_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_command_result', 'domino_match_state', 'domino_active_match', 'domino_match_none', 'domino_results', 'domino_result_acknowledged', 'domino_match_error', 'domino_emoji_reaction', 'domino_cancellations', 'domino_cancellation_acknowledged'])
 export function isDominoMatchServerMessage(message: { type: string }): message is DominoMatchServerMessage {
   return DOMINO_MATCH_SERVER_TYPES.has(message.type)
+}
+
+// Домино — НАБЛЮДЕНИЕ на активен мач („Гледай“). Отделени от съобщенията на мача: зрителят не е участник и не влиза във възстановяването на мача.
+/** Публичният изглед на мача за зрител (без ръце, купчина и скрити позиции; `view.round.own` е винаги null). `events` — събитията на прехода `prevRevision → revision`; при `resync` — само изгледът. */
+export type DominoSpectatorUpdateMessage = { type: 'domino_spectator_update'; matchId: string; revision: number; prevRevision: number; resync: boolean; view: DominoMatchViewSnapshot; events: Array<Record<string, unknown>> }
+export type DominoSpectatorEndReason = 'finished' | 'unavailable' | 'forbidden' | 'vip_required' | 'left'
+export type DominoSpectatorEndedMessage = { type: 'domino_spectator_ended'; matchId: string; reason: DominoSpectatorEndReason }
+/** Към участниците: кой гледа мача в момента. */
+export type DominoSpectatorViewer = { profileId: string; displayName: string }
+export type DominoSpectatorsMessage = { type: 'domino_spectators'; matchId: string; spectators: DominoSpectatorViewer[] }
+export type DominoSpectatorErrorCode = 'unauthenticated' | 'domino_not_available' | 'server_unavailable' | 'invalid_input' | 'match_not_found' | 'table_locked' | 'vip_required' | 'wrong_phase' | 'not_allowed'
+export type DominoSpectatorErrorMessage = { type: 'domino_spectator_error'; code: DominoSpectatorErrorCode; message: string; requestId?: string; matchId?: string }
+export type DominoSpectatorServerMessage = DominoSpectatorUpdateMessage | DominoSpectatorEndedMessage | DominoSpectatorsMessage | DominoSpectatorErrorMessage
+const DOMINO_SPECTATOR_SERVER_TYPES: ReadonlySet<string> = new Set(['domino_spectator_update', 'domino_spectator_ended', 'domino_spectators', 'domino_spectator_error'])
+export function isDominoSpectatorServerMessage(message: { type: string }): message is DominoSpectatorServerMessage {
+  return DOMINO_SPECTATOR_SERVER_TYPES.has(message.type)
 }
 
 export type LudoRoomsListMessage = { type: 'ludo_rooms_list'; rooms: LudoRoomSnapshot[] }
@@ -4105,6 +4124,7 @@ export type ServerMessage =
   | SvaraMatchSnapshotMessage
   | DominoLobbyServerMessage
   | DominoMatchServerMessage
+  | DominoSpectatorServerMessage
   | LudoRoomsListMessage
   | LudoRoomUpdatedMessage
   | LudoRoomLeftMessage
@@ -4432,6 +4452,9 @@ export type GameServerClient = {
   acknowledgeDominoCancellation: (matchId: string, requestId?: string) => void
   /** Етап 7В: емотикон към масата на мача (без отговор). */
   sendDominoEmojiReaction: (matchId: string, emojiId: string) => void
+  /** Наблюдение на активен мач („Гледай“): само публичният изглед; отговорът е domino_spectator_update (или domino_spectator_error). „Излез“ приключва наблюдението. Зрителят не изпраща игрови команди. */
+  watchDominoMatch: (matchId: string, requestId?: string) => void
+  unwatchDominoMatch: (matchId: string, requestId?: string) => void
   /** Етап 6Б6Б: само броячът на чакащите маси (изход от режима „пълен списък“). Само към сървър с connected.svaraWaitingTablesCount. */
   subscribeSvaraWaitingTablesCount: () => void
   /** Връща requestId на заявката (отказът svara_lobby_error носи същия). */
@@ -4997,6 +5020,8 @@ export function createGameServerClient(
   function removeDominoRoomPlayer(roomId: string, targetProfileId: string, requestId?: string): void { send({ type: 'remove_domino_room_player', ...dominoRequestFields(requestId), roomId, targetProfileId }) }
   function requestDominoMatchState(matchId?: string, requestId?: string): void { send({ type: 'request_domino_match_state', ...(requestId === undefined ? {} : { requestId }), ...(matchId === undefined ? {} : { matchId }) }) }
   function submitDominoCommand(matchId: string, command: DominoWireCommand, requestId?: string): void { send({ type: 'submit_domino_command', ...(requestId === undefined ? {} : { requestId }), matchId, command }) }
+  function watchDominoMatch(matchId: string, requestId?: string): void { send({ type: 'watch_domino_match', ...(requestId === undefined ? {} : { requestId }), matchId }) }
+  function unwatchDominoMatch(matchId: string, requestId?: string): void { send({ type: 'unwatch_domino_match', ...(requestId === undefined ? {} : { requestId }), matchId }) }
   function requestDominoResults(requestId?: string): void { send({ type: 'request_domino_results', ...(requestId === undefined ? {} : { requestId }) }) }
   function acknowledgeDominoResult(matchId: string, requestId?: string): void { send({ type: 'acknowledge_domino_result', ...(requestId === undefined ? {} : { requestId }), matchId }) }
   function requestDominoCancellations(requestId?: string): void { send({ type: 'request_domino_cancellations', ...(requestId === undefined ? {} : { requestId }) }) }
@@ -5266,6 +5291,8 @@ export function createGameServerClient(
     removeDominoRoomPlayer,
     requestDominoMatchState,
     submitDominoCommand,
+    watchDominoMatch,
+    unwatchDominoMatch,
     requestDominoResults,
     acknowledgeDominoResult,
     requestDominoCancellations,

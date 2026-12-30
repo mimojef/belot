@@ -24,6 +24,7 @@ import type { DominoParticipationCheck } from '../tables/dominoParticipation.js'
 import type { DominoReleaseCause, DominoStartClaim, DominoWaitingRoom, DominoWaitingRoomsStore } from '../tables/dominoWaitingRoomsStore.js'
 import type { DominoCommunicationMatch, DominoTableCommunication } from './dominoTableCommunication.js'
 import { dominoVoiceTableSettings, readDominoVoiceTableId } from './dominoVoiceSettings.js'
+import { dominoWatchAccessSettings } from './dominoWatchAccess.js'
 
 export type DominoOrchestratorRuntime = Pick<DominoRuntime, 'startMatch' | 'getMatchInfo' | 'getMatchStateCopy' | 'acknowledgeMatchResult'>
 export type DominoOrchestratorStore = Pick<DominoMatchStore, 'getTableRecord' | 'loadMatch'>
@@ -254,7 +255,8 @@ export function createDominoMatchOrchestrator(deps: DominoMatchOrchestratorDeps)
       playerIds: [...claim.profileIds],
       turnSeconds: claim.turnSeconds,
       ...(targetScore === undefined ? {} : { targetScore }),
-      table: { tableId: claim.roomId, creatorProfileId: claim.creatorProfileId, entryFee: claim.entryFee, settings: dominoVoiceTableSettings(claim.voiceTableId) },
+      // Гласовата маса и правото за наблюдение (заключена маса + поканените) — в `settings` на масата на мача, без миграция.
+      table: { tableId: claim.roomId, creatorProfileId: claim.creatorProfileId, entryFee: claim.entryFee, settings: { ...dominoVoiceTableSettings(claim.voiceTableId), ...dominoWatchAccessSettings(claim.locked, claim.authorizedProfileIds, claim.profileIds) } },
       ...(effects === undefined ? {} : { effects: [...effects] }),
     })
     switch (result.status) {

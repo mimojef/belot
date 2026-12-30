@@ -13,6 +13,7 @@ import type { ClientBidAction, ClientMessage, PrivateRoomWaitMinutes } from './m
 import { parseSvaraLobbyMessage, SVARA_LOBBY_MESSAGE_TYPES } from '../games/svara/protocol/svaraLobbyProtocol.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, parseDominoLobbyMessage } from '../games/domino/protocol/dominoLobbyProtocol.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, parseDominoMatchMessage } from '../games/domino/protocol/dominoMatchProtocol.js'
+import { DOMINO_SPECTATOR_MESSAGE_TYPES, parseDominoSpectatorMessage } from '../games/domino/protocol/dominoSpectatorProtocol.js'
 import {
   DEFAULT_HUMAN_TURN_TIMEOUT_MS,
   isHumanTurnTimeoutMs,
@@ -189,6 +190,7 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
     if (SVARA_LOBBY_MESSAGE_TYPES.has(parsed.type)) return parseSvaraLobbyMessage(parsed)
     if (DOMINO_LOBBY_MESSAGE_TYPES.has(parsed.type)) return parseDominoLobbyMessage(parsed)
     if (DOMINO_MATCH_MESSAGE_TYPES.has(parsed.type)) return parseDominoMatchMessage(parsed)
+    if (DOMINO_SPECTATOR_MESSAGE_TYPES.has(parsed.type)) return parseDominoSpectatorMessage(parsed)
 
     if (parsed.type === 'ping') {
       return { type: 'ping' }

@@ -2,6 +2,7 @@ import type { HumanTurnTimeoutMs } from '../shared/humanTurnTimeoutOptions.js'
 import type { SvaraLobbyClientMessage, SvaraLobbyServerMessage } from '../games/svara/protocol/svaraLobbyProtocol.js'
 import type { DominoLobbyClientMessage, DominoLobbyServerMessage } from '../games/domino/protocol/dominoLobbyProtocol.js'
 import type { DominoMatchClientMessage, DominoMatchServerMessage } from '../games/domino/protocol/dominoMatchProtocol.js'
+import type { DominoSpectatorClientMessage, DominoSpectatorServerMessage } from '../games/domino/protocol/dominoSpectatorProtocol.js'
 import type {
   ActiveTableGiftSnapshot,
   PlayerIdentitySnapshot,
@@ -148,6 +149,8 @@ export type ClientMessage =
   // Домино (Етап 5В, затворен тестов достъп): лоби и чакални; чатът и поканите са общите table_chat_* / table_invite_* с gameId 'domino'.
   | DominoLobbyClientMessage
   | DominoMatchClientMessage
+  // Домино: наблюдение на активен мач („Гледай“) — отделен протокол от мача (зрителят не е участник).
+  | DominoSpectatorClientMessage
   // Гласов чат (Етап 2б) — presence/lease на частната маса; без токени.
   | VoicePresenceClientMessage
   | {
@@ -2293,6 +2296,7 @@ export type ServerMessage =
   | SvaraLobbyServerMessage
   | DominoLobbyServerMessage
   | DominoMatchServerMessage
+  | DominoSpectatorServerMessage
   | VoiceServerMessage
   | ConnectedMessage
   | NetFlagsMessage

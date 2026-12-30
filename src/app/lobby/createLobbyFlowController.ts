@@ -1120,6 +1120,8 @@ export type CreateLobbyFlowControllerOptions = {
   onDominoRoomsOpen?: () => void
   /** „Играещи“/„Приключили“ (както `onLudoGamesOpen`): заявява списъците; сървърът ги праща и при всяка промяна на мачовете. */
   onDominoGamesOpen?: () => void
+  /** „Гледай“ в „Играещи“ на Домино (както `onSvaraWatch`/`onLudoWatchMatch`): заявка за наблюдение — сървърът проверява достъпа, VIP и заключените маси; полето се отваря от получения публичен изглед. */
+  onDominoWatchMatch?: (matchId: string) => void
   onDominoRoomCreate?: (input: DominoCreateRoomInput) => void
   onDominoRoomJoin?: (roomId: string) => void
   onDominoRoomLeave?: (roomId: string) => void
@@ -1864,6 +1866,8 @@ export type LobbyFlowController = {
   navigateToLudoLobby: () => void
   /** Лобито на „Домино“ (/games/domino; достъпът се презаверява от сървъра). */
   navigateToDominoLobby: () => void
+  /** Съобщение в лобито на Домино (напр. отказ на „Гледай“); без отворено лоби — нищо. */
+  showDominoLobbyMessage: (text: string, kind?: 'info' | 'warning' | 'error') => void
   /** Отказ „Вече участвате в друга игра“ (общ попъп): освобождава чакащите бутони в лобитата на игрите. */
   releasePendingGameRequests: () => void
   // Belot Spectator Mode ("Гледай", Phase 3A) — session state getters +
@@ -4203,6 +4207,8 @@ export function createLobbyFlowController(
   let _dominoLobbyController: DominoLobbyController | null = null
   let _isOpeningDominoLobbyOverlay = false
   let _dominoRemountOwnRoomOpen = false
+  /** Разделът („Чакащи“/„Играещи“/„Приключили“) на лобито на Домино при remount (напр. след прозореца „Наблюдението е VIP функция“). */
+  let _dominoRemountLifecycleTab: 'waiting' | 'playing' | 'finished' = 'waiting'
   // Пореден номер на проверката на достъпа (GET /api/games/domino/access): остаряла проверка (екранът е напуснат/отворен наново) не се прилага.
   let _dominoAccessRequestSeq = 0
   // TOCTOU guard за openLudoLobbyOverlay() (виж task-а "Ludo games-list
@@ -4868,10 +4874,13 @@ export function createLobbyFlowController(
       if (!liveMountRoot || _dominoLobbyController || state.currentScreen !== 'domino-lobby' || requestSeq !== _dominoAccessRequestSeq) return
       const ownRoomWasOpen = _dominoRemountOwnRoomOpen
       _dominoRemountOwnRoomOpen = false
+      const lifecycleTabWas = _dominoRemountLifecycleTab
+      _dominoRemountLifecycleTab = 'waiting'
       _dominoLobbyController = createDominoLobbyController({
         root: liveMountRoot,
         localProfileId: profileId,
         initialOwnRoomOpen: ownRoomWasOpen,
+        initialLifecycleTab: lifecycleTabWas,
         creationOptions: access.creationOptions,
         getBalance: () => options.getAuthSession?.()?.profile?.yellowCoinsBalance ?? null,
         getLevel: () => options.getAuthSession?.()?.profile?.level ?? null,
@@ -4884,6 +4893,8 @@ export function createLobbyFlowController(
         onBack: showMoreGamesPage,
         onRefresh: () => options.onDominoRoomsOpen?.(),
         onRefreshGames: () => options.onDominoGamesOpen?.(),
+        // „Гледай“ е VIP функция (както в Белот, „Свара“ и „Човече“): без VIP → общият прозорец; сървърът проверява отново.
+        onWatch: (matchId) => { void gateSpectatorWatch(() => options.onDominoWatchMatch?.(matchId)) },
         onCreate: (input) => options.onDominoRoomCreate?.(input),
         onJoin: (roomId) => options.onDominoRoomJoin?.(roomId),
         onLeave: (roomId) => options.onDominoRoomLeave?.(roomId),
@@ -9812,6 +9823,7 @@ export function createLobbyFlowController(
       if (mountRoot && mountRoot.childElementCount === 0) {
         if (_dominoLobbyController) {
           _dominoRemountOwnRoomOpen = _dominoLobbyController.isOwnRoomOpen()
+          _dominoRemountLifecycleTab = _dominoLobbyController.getLifecycleTab()
           _dominoLobbyController.destroy()
           _dominoLobbyController = null
         }
@@ -27990,6 +28002,7 @@ export function createLobbyFlowController(
     navigateToSvaraTables: () => showSvaraPage(),
     navigateToLudoLobby: () => showLudoLobbyPage(),
     navigateToDominoLobby: () => showDominoLobbyPage(),
+    showDominoLobbyMessage: (text, kind = 'error') => { _dominoLobbyController?.showMessage(text, kind) },
     releasePendingGameRequests: () => { _svaraLobbyController?.showMessage('') },
     navigateToTournamentDetail: (tournamentId: string) => {
       showTournamentDetail(tournamentId)

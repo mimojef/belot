@@ -45,6 +45,7 @@
     "check:domino-lobby-stage5v": "tsx scripts/checkTableLobbyStage5V.ts",
     "check:domino-lobby-real-stage5v": "tsx scripts/checkTableLobbyRealStage5V.ts",
     "check:domino-lobby-games": "tsx scripts/checkDominoLobbyGames.ts",
+    "check:domino-spectator": "tsx scripts/checkDominoSpectator.ts",
     "check:domino-voice-stage5g": "tsx scripts/checkDominoVoiceStage5G.ts",
     "check:domino-voice-integration-stage5g": "tsx scripts/checkTableVoiceStage5G.ts",
     "check:domino-voice-real-stage5g": "tsx scripts/checkTableVoiceRealStage5G.ts",

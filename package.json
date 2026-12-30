@@ -180,7 +180,9 @@
     "check:profile-popup-gift-coins-privilege": "npx tsx scripts/checkProfilePopupGiftCoinsPrivilege.ts",
     "deploy:frontend": "VERIFY_BASE_URL=https://www.pika.bg bash scripts/deployFrontendAtomic.sh",
     "check:domino-pass-bubble": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoPassBubble.ts",
-    "check:domino-winner-window": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoWinnerWindow.ts"
+    "check:domino-winner-window": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoWinnerWindow.ts",
+    "check:domino-spectator-browser": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoSpectatorBrowser.ts",
+    "check:domino-spectator-indicator": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoSpectatorIndicator.ts"
   },
   "devDependencies": {
     "playwright": "^1.61.1",

@@ -20,6 +20,8 @@ const audioPort: DominoMatchAudioPort = {
   dealTick: () => { audio.push({ name: 'deal-tick', at: performance.now() }) },
   roundEnded: () => { audio.push({ name: 'round-end', at: performance.now() }) },
   matchEnded: () => { audio.push({ name: 'match-end', at: performance.now() }) },
+  // Индикатор „Гледат“: звукът „зрител гледа“ при реален преход от 0 към ≥ 1 зрител.
+  spectatorViewerAppears: () => { audio.push({ name: 'viewer-appears', at: performance.now() }) },
   // Пас (28.12.2026): записва се гласът с пола на профила (`pass:male|female|unknown`) и мигът му.
   pass: (gender) => { audio.push({ name: `pass:${gender ?? 'unknown'}`, at: performance.now() }) },
   isEnabled: () => true,

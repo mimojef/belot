@@ -10,6 +10,7 @@ import { createDominoCommitmentFinder, type DominoCommitmentFinder } from '../sr
 import { createDominoCrossGameFinder } from '../src/games/domino/integration/dominoCrossGame.js'
 import { createDominoLobby, type DominoLobby } from '../src/games/domino/integration/dominoLobby.js'
 import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel, type DominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { createDominoSpectators, type DominoSpectators } from '../src/games/domino/integration/dominoSpectators.js'
 import { createDominoFinancePort, type DominoFinanceDiagnostic } from '../src/games/domino/finance/dominoFinanceEffects.js'
 import { reconcileDominoFinance } from '../src/games/domino/finance/dominoFinanceReconcile.js'
 import type { DominoOutboxHandler } from '../src/games/domino/finance/dominoOutboxProcessor.js'
@@ -116,6 +117,8 @@ export class Ports {
   /** Колко независими четци са отворени (и колко са затворени) — доказва, че четецът се ползва само при нужда и се затваря със спирането. */
   readersOpened = 0
   readersClosed = 0
+  /** Профили без активен VIP (наблюдението е VIP функция; по подразбиране всички са VIP). */
+  readonly notVip = new Set<string>()
   roleOf = (profileId: string): string => (this.noRole.has(profileId) ? 'player' : 'admin')
   readonly calls: string[] = []
   check = (input: DominoParticipationInput): DominoParticipationVerdict => {
@@ -127,6 +130,8 @@ export class Ports {
 }
 
 export type StartWorldOptions = {
+  /** Наблюдение на мач („Гледай“): каналът получава регистъра на зрителите (като в index.ts); без опцията — както досега. */
+  spectators?: boolean
   /** Етап 7В: каналът на мача получава и общуването (гласът на мача, името за чата на мача, край на историята на чата) — като в index.ts. */
   social?: boolean
   voice?: boolean
@@ -152,6 +157,8 @@ export type Proc = {
   module: DominoMatchModule
   /** Етап 5Е: каналът на мача и търсачът на ангажименти (както в index.ts). */
   channel: DominoMatchChannel
+  /** Регистърът на зрителите (винаги създаден; към канала е свързан само при `options.spectators`). */
+  spectators: DominoSpectators
   commitments: DominoCommitmentFinder
   frames: Map<string, Frame[]>
   errors: unknown[]
@@ -255,6 +262,8 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     // eslint-disable-next-line prefer-const
     let channel: DominoMatchChannel
     // eslint-disable-next-line prefer-const
+    let spectators: DominoSpectators
+    // eslint-disable-next-line prefer-const
     let commitments: DominoCommitmentFinder
     // Портът за участие както в index.ts: СОБСТВЕНИЯТ активен мач на Домино е първият източник, после решението на теста.
     const ownMatchFinder = createDominoCrossGameFinder([
@@ -341,7 +350,19 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       getWaitingRoomId: (profileId) => lobby.store.getRoomByProfileId(profileId)?.id ?? null,
       findActiveMatchOf: (profileId) => module.findActiveMatchOf(profileId),
     })
+    spectators = createDominoSpectators({
+      getConnection: (connectionId) => conns.get(connectionId) ?? null,
+      getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
+      send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
+      module,
+      isVipActive: (profileId) => !ports.notVip.has(profileId),
+      getDisplayName: (profileId) => `Player ${profileId}`,
+      sendToParticipants: (matchId, message) => channel.sendToParticipants(matchId, message),
+      isFeatureEnabled: () => !ports.flagOff,
+      onError,
+    })
     channel = createDominoMatchChannel({
+      ...(options.spectators === true ? { spectators } : {}),
       getConnection: (connectionId) => conns.get(connectionId) ?? null,
       getSession: (connectionId) => { const connection = conns.get(connectionId); return connection === undefined ? null : { account: { role: ports.roleOf(connection.profileId) }, profile: { profileId: connection.profileId } } },
       send: (connectionId, message) => { const list = frames.get(connectionId) ?? []; list.push(message as Frame); frames.set(connectionId, list) },
@@ -351,7 +372,7 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       isFeatureEnabled: () => !ports.flagOff,
       onError,
     })
-    return { scheduler, fault, store, comm, lobby, module, channel, commitments, frames, errors, failures, refusals: [], claims: [], unsettled: [], chatEnded: [], conns, state, stopped: false }
+    return { scheduler, fault, store, comm, lobby, module, channel, spectators, commitments, frames, errors, failures, refusals: [], claims: [], unsettled: [], chatEnded: [], conns, state, stopped: false }
   }
 
   let proc = startProcess()
@@ -468,6 +489,16 @@ export function createStartWorld(options: StartWorldOptions = {}) {
     channelSend(connectionId: string, message: Record<string, unknown>): void {
       proc.channel.handle(connectionId, message as never, false)
       proc.scheduler.runImmediates()
+    },
+    /** Съобщение за наблюдение („Гледай“/„Излез“) от ТАЗИ връзка (профилът е само от връзката); връзката трябва да е отворена. */
+    spectatorSend(connectionId: string, message: Record<string, unknown>, shuttingDown = false): void {
+      proc.spectators.handle(connectionId, message as never, shuttingDown)
+      proc.scheduler.runImmediates()
+    },
+    /** Нова връзка на профила БЕЗ известие за мач (зрител): само регистрация на сесията. */
+    openSpectatorConnection(i: number, connectionId: string = `s${i}`): string {
+      proc.conns.set(connectionId, { profileId: P(i), status: 'connected' })
+      return connectionId
     },
     /** Изместена връзка: старата не е 'connected' (като `handleDisconnect` на index.ts). */
     displace(connectionId: string): void {

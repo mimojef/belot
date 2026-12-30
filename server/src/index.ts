@@ -178,6 +178,8 @@ import { createDominoCancelNoticeLiveHandler, createDominoMatchChannel } from '.
 import { createDominoTableCommunication } from './games/domino/integration/dominoTableCommunication.js'
 import { DOMINO_LOBBY_MESSAGE_TYPES, type DominoLobbyClientMessage } from './games/domino/protocol/dominoLobbyProtocol.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, type DominoMatchClientMessage } from './games/domino/protocol/dominoMatchProtocol.js'
+import { DOMINO_SPECTATOR_MESSAGE_TYPES, type DominoSpectatorClientMessage } from './games/domino/protocol/dominoSpectatorProtocol.js'
+import { createDominoSpectators } from './games/domino/integration/dominoSpectators.js'
 import { areDominoPaidMatchesOpen, canSessionAccessDomino, computeDominoFormulaPrize, createDominoParticipationCheck, createDominoWaitingRoomsStore, isDominoTestFeatureEnabled, setDominoPaidMatchesProvider, setDominoPublicAccessProvider } from './games/domino/tables/index.js'
 import { createDominoAdminControl } from './games/domino/integration/dominoAdminControl.js'
 import { createDominoCompletionHandler, DOMINO_COMPLETION_SOURCE, type DominoCompletionCampaignInput } from './games/domino/integration/dominoCompletion.js'
@@ -1293,6 +1295,9 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'send_ludo_phrase_reaction':
     // Домино (Етап 7В): мимолетен емотикон; каналът отговаря (отпада) при спиране сам.
     case 'send_domino_emoji_reaction':
+    // Домино: наблюдение на мач — маршрутизира се ПРЕДИ тази защита; „Гледай“ отговаря server_unavailable при спиране, а „Излез“ е позволен винаги.
+    case 'watch_domino_match':
+    case 'unwatch_domino_match':
     case 'subscribe_ad_campaign_management':
     case 'unsubscribe_ad_campaign_management':
     case 'request_pending_ad_campaigns':
@@ -8832,8 +8837,21 @@ const dominoCommitments = createDominoCommitmentFinder({
   getWaitingRoomId: (profileId) => dominoLobby.store.getRoomByProfileId(profileId)?.id ?? null,
   findActiveMatchOf: (profileId) => dominoMatchModule.findActiveMatchOf(profileId),
 })
+// Наблюдение на активен мач („Гледай“): зрителите получават САМО публичния изглед; не влизат в runtime, оркестратор и финанси. Достъп: Домино + не-участник + заключена маса само за поканени + VIP
+// (като Свара/Човече); правото се проверява наново при всяка доставка и периодично (виж revalidateSpectatorVipAccess).
+const dominoSpectators = createDominoSpectators({
+  getConnection: (connectionId) => getConnectionById(serverState, connectionId),
+  getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
+  send: (connectionId, message) => safeSendToConnection(connectionId, message),
+  module: dominoMatchModule,
+  isVipActive: (profileId) => vipStore.getStatus(profileId).isActive,
+  getDisplayName: (profileId) => playerProgressStore.getPublicProfile(profileId)?.displayName ?? null,
+  sendToParticipants: (matchId, message) => dominoMatchChannel.sendToParticipants(matchId, message),
+  onError: (error) => console.error('[domino-spectators] failed', error instanceof Error ? error.message : String(error)),
+})
 // Каналът на мача: команди (place/draw/leave/resume), защитено състояние, връщане в играта, непоказани резултати. Профилът е САМО от сесията на връзката; изместена връзка се игнорира (W2).
 const dominoMatchChannel = createDominoMatchChannel({
+  spectators: dominoSpectators,
   getConnection: (connectionId) => getConnectionById(serverState, connectionId),
   getSession: (connectionId) => dominoSessionGetters.get(connectionId)?.() ?? null,
   send: (connectionId, message) => safeSendToConnection(connectionId, message),
@@ -30124,11 +30142,13 @@ function handleWsConnectionAuthenticated(
         let invalidSvaraMessage = false
         let invalidDominoMessage = false
         let invalidDominoMatchMessage = false
+        let invalidDominoSpectatorMessage = false
         try {
           const rawMessage: unknown = JSON.parse(rawText)
           invalidSvaraMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && SVARA_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
           invalidDominoMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_LOBBY_MESSAGE_TYPES.has(rawMessage.type)
           invalidDominoMatchMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_MATCH_MESSAGE_TYPES.has(rawMessage.type)
+          invalidDominoSpectatorMessage = isRecord(rawMessage) && typeof rawMessage.type === 'string' && DOMINO_SPECTATOR_MESSAGE_TYPES.has(rawMessage.type)
         } catch { /* malformed JSON uses the existing generic error */ }
         // Познат тип на Домино със грешна форма → типизиран отказ (след проверка на достъпа и връзката), без промяна.
         if (invalidDominoMessage) {
@@ -30137,6 +30157,10 @@ function handleWsConnectionAuthenticated(
         }
         if (invalidDominoMatchMessage) {
           dominoMatchChannel.rejectInvalid(connection.id, JSON.parse(rawText))
+          return
+        }
+        if (invalidDominoSpectatorMessage) {
+          dominoSpectators.rejectInvalid(connection.id, JSON.parse(rawText))
           return
         }
         if (invalidSvaraMessage) {
@@ -30188,6 +30212,12 @@ function handleWsConnectionAuthenticated(
       if (DOMINO_MATCH_MESSAGE_TYPES.has(message.type)) {
         // Домино (Етап 5Е): игрови команди, защитено състояние, връщане в играта и непоказани резултати. Профилът е само от сесията на връзката; изместена връзка се игнорира.
         dominoMatchChannel.handle(connection.id, message as DominoMatchClientMessage, isServerShuttingDown)
+        return
+      }
+
+      if (DOMINO_SPECTATOR_MESSAGE_TYPES.has(message.type)) {
+        // Домино: наблюдение на активен мач („Гледай“). Профилът е само от сесията на връзката; зрителят няма игрови команди и не влиза в мача.
+        dominoSpectators.handle(connection.id, message as DominoSpectatorClientMessage, isServerShuttingDown)
         return
       }
 
@@ -36357,6 +36387,7 @@ function revalidateSpectatorVipAccess(): void {
     safeSendToConnection(connectionId, { type: 'ludo_spectator_ended', matchId, reason: 'vip_required' })
   }
   svaraLobby.revalidateSpectators()
+  dominoSpectators.revalidate()
 }
 setInterval(() => {
   try { revalidateSpectatorVipAccess() } catch (error) {

@@ -54,6 +54,10 @@ import type { AdminBelotVisualAssetKind, AdminBelotVisualResult } from './app/ad
 import {
   createGameServerClient,
   isDominoMatchServerMessage,
+  isDominoSpectatorServerMessage,
+  type DominoSpectatorEndedMessage,
+  type DominoSpectatorErrorCode,
+  type DominoSpectatorServerMessage,
   type ConnectedMessage,
   type AdminSettingsSnapshot,
   type AdminStatsSnapshot,
@@ -444,7 +448,7 @@ const privateRoomCreatedNotification = createPrivateRoomCreatedNotification({
     if (activeRoom.hasActiveRoom()) return 'belot'
     if (lobby?.hasActiveLudoMatch()) return 'ludo'
     if (lobby?.hasActiveSvaraGameView()) return 'svara'
-    if (dominoMatchScreenRef?.isOpen() === true) return 'domino'
+    if (dominoMatchScreenRef?.isOpen() === true || dominoSpectatorScreenRef?.isOpen() === true) return 'domino'
     return null
   },
   areInGameNotificationsEnabled: () => privateRoomInGameNotificationsEnabled,
@@ -8344,6 +8348,7 @@ lobby = createLobbyFlowController({
   // Домино (Етап 7А): лобито на масите — само команди към сървъра; правилата и състоянието са там.
   onDominoRoomsOpen: () => { client.requestDominoRoomsList() },
   onDominoGamesOpen: () => { client.requestDominoGamesList() },
+  onDominoWatchMatch: (matchId) => { requestDominoSpectate(matchId) },
   onDominoRoomCreate: (input) => { client.createDominoRoom(input) },
   onDominoRoomJoin: (roomId) => { client.joinDominoRoom(roomId) },
   onDominoRoomLeave: (roomId) => { client.leaveDominoRoom(roomId) },
@@ -9413,6 +9418,8 @@ const dominoAudio: DominoMatchAudioPort = {
   dealTick: () => gameAudio.playCardMove(),
   roundEnded: () => { if (document.visibilityState === 'visible') playGameSound('/audio/game-sounds/scoring.mp3', { volume: 0.3 }) },
   matchEnded: () => gameAudio.playMatchEnded(),
+  // Индикатор „Гледат“: същият общ звук „зрител гледа“ като в Белот и „Свара“; общата настройка „Звуци по време на игра“ важи (playGameSound), само при видим таб.
+  spectatorViewerAppears: () => { if (document.visibilityState === 'visible') playGameSound('/audio/game-sounds/spectator-viewer-appears.mp3') },
   // Пас (28.12.2026): същите мъжки/женски гласове „Пас“ като в Белот, през общия контролер (реч на опашка — последователните пасове не се застъпват; настройката „Звуци по време на игра“ важи).
   pass: (gender) => gameAudio.playBidBubble('Пас', gender),
   isEnabled: () => isGameSoundsEnabled(),
@@ -9425,6 +9432,44 @@ const dominoAudio: DominoMatchAudioPort = {
  * network/serverClockSync.ts). Без това броячът се сравнява с неточния часовник на устройството (часовник, изостанал с 2,7 s, показваше ход от 5 s като 7–8 s).
  */
 const dominoClockSync = createServerClockSync({ sendPing: () => { if (client.isConnected()) client.ping() } })
+/** Калибрирането е общо за полето на участника и за зрителското поле (никога не са отворени заедно, но затварянето на едното не бива да спира другото): броят на ползвателите решава кога да тръгне/спре. */
+let dominoClockUsers = 0
+function acquireDominoClock(): () => void {
+  if (dominoClockUsers === 0) dominoClockSync.start()
+  dominoClockUsers += 1
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    dominoClockUsers -= 1
+    if (dominoClockUsers === 0) dominoClockSync.stop()
+  }
+}
+/** Известните имена/аватари (виж `dominoKnownProfiles`) — общи за полето на участника и на зрителя. */
+function dominoKnownProfilesView(): ReadonlyMap<string, { displayName: string; avatarUrl: string | null }> {
+  const self = currentAuthSession
+  if (self?.profile.profileId) dominoKnownProfiles.set(self.profile.profileId, { displayName: self.profile.displayName, avatarUrl: self.profile.avatarUrl ?? null })
+  return dominoKnownProfiles
+}
+async function loadDominoProfileInfo(profileId: string): Promise<{ displayName: string; avatarUrl: string | null } | null> {
+  const result = await loadProfileById(profileId)
+  if (result.ok) {
+    // Етап 7В: името/аватарът стават известни и за гласовия панел.
+    dominoKnownProfiles.set(profileId, { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null })
+    dominoProfileGenders.set(profileId, result.profile.gender ?? null)
+    if (dominoVoice?.phase === 'match') scheduleVoiceUiRefresh()
+  }
+  return result.ok ? { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null } : null
+}
+/** Пас (28.12.2026): полът на профила избира мъжкия/женския глас; неуспешна заявка → хвърля (екранът опитва пак до 3 пъти), непознат пол → null → мъжки глас. */
+async function loadDominoProfileGender(profileId: string): Promise<PlayerGender | null> {
+  if (dominoProfileGenders.has(profileId)) return dominoProfileGenders.get(profileId) ?? null
+  const result = await loadProfileById(profileId)
+  if (!result.ok) throw new Error('profile-unavailable')
+  const gender = result.profile.gender ?? null
+  dominoProfileGenders.set(profileId, gender)
+  return gender
+}
 
 async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {
   if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
@@ -9433,31 +9478,10 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
     const screen = createDominoMatchScreen({
       localProfileId,
       getServerNow: () => sharedServerClock.getServerNow(),
-      startClockSync: () => { dominoClockSync.start(); return () => dominoClockSync.stop() },
-      knownProfiles: () => {
-        const self = currentAuthSession
-        if (self?.profile.profileId) dominoKnownProfiles.set(self.profile.profileId, { displayName: self.profile.displayName, avatarUrl: self.profile.avatarUrl ?? null })
-        return dominoKnownProfiles
-      },
-      loadProfile: async (profileId) => {
-        const result = await loadProfileById(profileId)
-        if (result.ok) {
-          // Етап 7В: името/аватарът стават известни и за гласовия панел.
-          dominoKnownProfiles.set(profileId, { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null })
-          dominoProfileGenders.set(profileId, result.profile.gender ?? null)
-          if (dominoVoice?.phase === 'match') scheduleVoiceUiRefresh()
-        }
-        return result.ok ? { displayName: result.profile.displayName, avatarUrl: result.profile.avatarUrl ?? null } : null
-      },
-      // Пас (28.12.2026): полът на профила избира мъжкия/женския глас; неуспешна заявка → хвърля (екранът опитва пак до 3 пъти), непознат пол → null → мъжки глас.
-      loadGender: async (profileId) => {
-        if (dominoProfileGenders.has(profileId)) return dominoProfileGenders.get(profileId) ?? null
-        const result = await loadProfileById(profileId)
-        if (!result.ok) throw new Error('profile-unavailable')
-        const gender = result.profile.gender ?? null
-        dominoProfileGenders.set(profileId, gender)
-        return gender
-      },
+      startClockSync: acquireDominoClock,
+      knownProfiles: dominoKnownProfilesView,
+      loadProfile: loadDominoProfileInfo,
+      loadGender: loadDominoProfileGender,
       sendCommand: (matchId, command, requestId) => {
         if (!client.isConnected()) return false
         client.submitDominoCommand(matchId, command, requestId)
@@ -9521,6 +9545,118 @@ function withDominoMatchScreen(action: (screen: import('./app/games/domino/board
     try { action(await loadDominoMatchScreen()) } catch (error) { console.error('[domino-board] failed', error instanceof Error ? error.message : String(error)) }
   })
   return dominoMatchScreenQueue
+}
+
+// ── Домино: наблюдение („Гледай“) ──
+// Второ, отделно поле (същият екран в режим „зрител“): само публичният изглед от `domino_spectator_*`; никакви команди, чат, потвърждения, баланс или задължително връщане. Не е „мач на профила“ — не влиза в
+// `getIsInDominoMatch`/задължителното връщане/възстановяването на участника; броя се само като отворена игра за известията (`getActiveGame`).
+type DominoMatchScreenInstance = import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen
+/** Мачът, който гледаме или чакаме отговор за („Гледай“ е натиснато); null — не гледаме. Заявява се наново при нова връзка. */
+let dominoSpectatorMatchId: string | null = null
+let dominoSpectatorScreenRef: DominoMatchScreenInstance | null = null
+let dominoSpectatorScreenLoading: Promise<DominoMatchScreenInstance> | null = null
+let dominoSpectatorQueue: Promise<void> = Promise.resolve()
+
+function loadDominoSpectatorScreen(): Promise<DominoMatchScreenInstance> {
+  if (dominoSpectatorScreenRef !== null) return Promise.resolve(dominoSpectatorScreenRef)
+  dominoSpectatorScreenLoading ??= import('./app/games/domino/board/createDominoMatchScreen').then(({ createDominoMatchScreen }) => {
+    const screen = createDominoMatchScreen({
+      spectator: true,
+      localProfileId: currentAuthSession?.profile.profileId ?? '',
+      getServerNow: () => sharedServerClock.getServerNow(),
+      startClockSync: acquireDominoClock,
+      knownProfiles: dominoKnownProfilesView,
+      loadProfile: loadDominoProfileInfo,
+      loadGender: loadDominoProfileGender,
+      // Зрителят не праща игрови команди и не потвърждава резултати (нищо от това не е свързано с мрежата); „заявка за състояние“ е повторна заявка за наблюдение.
+      sendCommand: () => false,
+      acknowledgeResult: () => {},
+      requestState: (id) => { if (client.isConnected()) client.watchDominoMatch(id) },
+      audio: dominoAudio,
+      onViewChanged: () => {
+        try { privateRoomCreatedNotification.syncGameState() } catch { /* известието никога не спира играта */ }
+        try { lobby.syncCampaignRewardCongratulationsWithGameState() } catch { /* попъпът никога не спира играта */ }
+      },
+      // Изход (или „Към лобито“ след края): наблюдението спира (идемпотентно на сървъра); лобито остава отдолу — „Играещи“/„Приключили“ се опресняват.
+      onClose: (_reason, id) => {
+        if (dominoSpectatorMatchId === id) dominoSpectatorMatchId = null
+        if (client.isConnected()) {
+          client.unwatchDominoMatch(id)
+          client.requestDominoGamesList()
+        }
+      },
+    })
+    dominoSpectatorScreenRef = screen
+    return screen
+  })
+  return dominoSpectatorScreenLoading
+}
+
+/** Подава съобщение на зрителското поле по ред (динамичното зареждане не размества съобщенията). */
+function withDominoSpectatorScreen(action: (screen: DominoMatchScreenInstance) => void): Promise<void> {
+  dominoSpectatorQueue = dominoSpectatorQueue.then(async () => {
+    try { action(await loadDominoSpectatorScreen()) } catch (error) { console.error('[domino-spectator] failed', error instanceof Error ? error.message : String(error)) }
+  })
+  return dominoSpectatorQueue
+}
+
+/** „Гледай“ от секция „Играещи“: само заявка — сървърът проверява достъпа, VIP и заключените маси; полето се отваря от първото публично състояние. */
+function requestDominoSpectate(matchId: string): void {
+  if (dominoMatchScreenRef?.isOpen() === true) return
+  if (!client.isConnected()) { lobby.showDominoLobbyMessage('Няма връзка със сървъра.', 'error'); return }
+  dominoSpectatorMatchId = matchId
+  client.watchDominoMatch(matchId)
+}
+
+/** Отказът на сървъра → причината за прекратяване на отворено поле (или съобщение в лобито, ако полето още не е отворено). */
+function spectatorEndReasonOfError(code: DominoSpectatorErrorCode): DominoSpectatorEndedMessage['reason'] {
+  if (code === 'vip_required') return 'vip_required'
+  if (code === 'table_locked' || code === 'not_allowed') return 'forbidden'
+  return 'unavailable'
+}
+
+function handleDominoSpectatorMessage(message: DominoSpectatorServerMessage): void {
+  switch (message.type) {
+    case 'domino_spectator_update':
+      // Само за мача, който гледаме; собствено игрово поле има предимство (сървърът така или иначе не праща на участник).
+      if (message.matchId !== dominoSpectatorMatchId || dominoMatchScreenRef?.isOpen() === true) return
+      void withDominoSpectatorScreen((screen) => screen.applySpectatorState(message))
+      return
+    case 'domino_spectator_ended':
+      if (message.matchId !== dominoSpectatorMatchId) return
+      void withDominoSpectatorScreen((screen) => {
+        if (message.reason === 'left') {
+          // Започнах свой мач: сървърът прекрати наблюдението — полето се затваря тихо, мачът на участника го поема.
+          dominoSpectatorMatchId = null
+          screen.close()
+          return
+        }
+        if (screen.applySpectatorEnded(message)) return
+        // Полето още не е било отворено (отказ/край преди първото състояние): съобщение в лобито.
+        dominoSpectatorMatchId = null
+        if (message.reason !== 'finished') lobby.showDominoLobbyMessage(spectatorEndText(message.reason), 'warning')
+      })
+      return
+    case 'domino_spectator_error':
+      // Отказ на заявката „Гледай“ (или на повторната заявка след нова връзка). Без чакаща заявка (остаряло/чуждо) — игнорира се.
+      if (dominoSpectatorMatchId === null || (message.matchId !== undefined && message.matchId !== dominoSpectatorMatchId)) return
+      void withDominoSpectatorScreen((screen) => {
+        const openId = screen.isOpen() ? screen.getMatchId() : null
+        if (openId !== null && openId === dominoSpectatorMatchId && screen.applySpectatorEnded({ type: 'domino_spectator_ended', matchId: openId, reason: spectatorEndReasonOfError(message.code) })) return
+        dominoSpectatorMatchId = null
+        lobby.showDominoLobbyMessage(message.message, 'error')
+      })
+      return
+    case 'domino_spectators':
+      // Кой гледа — само към участниците (индикаторът „Гледат“ в полето на участника); зрителското поле не го показва. Опашката пази реда след състоянието на мача.
+      void withDominoMatchScreen((screen) => screen.applySpectators(message))
+      return
+  }
+}
+function spectatorEndText(reason: DominoSpectatorEndedMessage['reason']): string {
+  if (reason === 'vip_required') return 'Наблюдението е прекратено — нужен е активен VIP.'
+  if (reason === 'forbidden') return 'Наблюдението не е разрешено.'
+  return 'Масата вече не е налична за наблюдение.'
 }
 
 /**
@@ -10889,6 +11025,8 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       lobbySoftReconnect.noteConnected(message.serverInstanceId, readConnectedAuthIdentity(message))
       // Етап 6: нова връзка → историята на чата на масата отново (пропуснатите съобщения).
       tableChatPanel?.resync()
+      // Домино „Гледай“: сървърът забравя абонамента с връзката — заявява се наново (следва ново пълно публично състояние; отказът затваря полето със съобщение).
+      if (dominoSpectatorMatchId !== null) client.watchDominoMatch(dominoSpectatorMatchId)
       return
     }
 
@@ -11011,6 +11149,12 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       lobby.markReconnectSyncSessionInGame()
       lobby.suspendLobbyChatForActiveRoom()
       showSessionInGameOverlay(message.roomId, message.reconnectToken)
+      return
+    }
+
+    // Домино „Гледай“: публичните съобщения на наблюдателя — отделно от възстановяването на участника (то не ги вижда).
+    if (isDominoSpectatorServerMessage(message)) {
+      handleDominoSpectatorMessage(message)
       return
     }
 
