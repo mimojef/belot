@@ -342,6 +342,14 @@ export type ClientMessage =
       inviteId: string
       accept: boolean
     }
+  // Етап 2 „приоритет на турнирите“: отговор на tournament_start_warning.
+  // 'continue' = съгласие със последствията от доброволното напускане и
+  // еднократно повтаряне на заявката, която е била спряна; 'cancel' = отказ.
+  | {
+      type: 'resolve_tournament_start_warning'
+      warningId: string
+      decision: 'continue' | 'cancel'
+    }
   | {
       type: 'request_private_rooms_list'
     }
@@ -1468,6 +1476,25 @@ export type CrossGameCommitmentBlockedMessage = {
   location: CrossGameCommitmentLocation
 }
 
+/**
+ * Етап 2 „приоритет на турнирите“: заявка за НОВА игра (или приемане на
+ * покана / реванш) е спряна, защото до турнир, в който профилът е записан,
+ * остават под 20 минути (или турнирът стартира при запълване — тогава
+ * startsAt е null и клиентът не показва таймер). Заявката се пази на
+ * сървъра и се изпълнява само след resolve_tournament_start_warning с
+ * 'continue' и този warningId (еднократно).
+ */
+export type TournamentStartWarningMessage = {
+  type: 'tournament_start_warning'
+  warningId: string
+  tournamentId: string
+  tournamentName: string
+  startMode: 'fill' | 'scheduled'
+  startsAt: string | null
+  // Типът на спряната заявка (само за клиентска диагностика/текст).
+  requestType: string
+}
+
 export type EmojiReactionMessage = {
   type: 'emoji_reaction'
   roomId: RoomId
@@ -2311,6 +2338,7 @@ export type ServerMessage =
   | ProfileVisibilityChangedMessage
   | SessionInGameMessage
   | CrossGameCommitmentBlockedMessage
+  | TournamentStartWarningMessage
   | PlayerProfileMessage
   | RoomCreatedMessage
   | RoomJoinedMessage

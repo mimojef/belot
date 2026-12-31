@@ -31,6 +31,7 @@ import type {
   TournamentTeamId,
 } from './tournamentTypes.js'
 import { getTournamentRoundLadder } from './tournamentTypes.js'
+import type { UpcomingTournamentRow } from './tournamentStartWarning.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -167,6 +168,9 @@ export type TournamentCoordinator = {
   }) => TournamentSemifinalResultAcknowledgeResult
   getAssignmentForProfile: (profileId: ProfileId) => TournamentMatchAssignment | null
   getActiveTournamentIdForProfile: (profileId: ProfileId) => TournamentId | null
+  // Етап 2 „приоритет на турнирите“: само 'open' турнири с потвърдено
+  // записване (отменени/започнали/приключили не се връщат).
+  getUpcomingTournamentRowsForProfile: (profileId: ProfileId) => UpcomingTournamentRow[]
   hasUnresolvedBotReplacement: (tournamentId: TournamentId, profileId: ProfileId) => boolean
   acknowledgeTournamentBotReplacementReturn: (
     tournamentId: TournamentId,
@@ -525,6 +529,18 @@ export async function createTournamentCoordinator(
       AND t.status IN ('open', 'starting', 'semifinal_in_progress', 'final_in_progress')
     ORDER BY CASE WHEN t.status = 'open' THEN 1 ELSE 0 END ASC, te.created_at ASC
     LIMIT 1;
+  `)
+
+  // Етап 2: бъдещи турнири (само status='open'), в които профилът е записан
+  // с 'confirmed' — вход за pickTournamentStartWarning.
+  const selectUpcomingTournamentRowsForProfileStatement = prepare(`
+    SELECT t.tournament_id, t.name, t.start_mode, t.scheduled_start_at, t.fill_expires_at
+    FROM tournament_entries te
+    JOIN tournaments t
+      ON t.tournament_id = te.tournament_id
+    WHERE te.profile_id = ?
+      AND te.status = 'confirmed'
+      AND t.status = 'open';
   `)
 
   // Authoritative "unresolved bot-replacement" evidence (§"КРИТИЧНО
@@ -2731,6 +2747,23 @@ export async function createTournamentCoordinator(
     return row === undefined ? null : (row.tournament_id as TournamentId)
   }
 
+  function getUpcomingTournamentRowsForProfile(profileId: ProfileId): UpcomingTournamentRow[] {
+    const rows = selectUpcomingTournamentRowsForProfileStatement.all(profileId) as Array<{
+      tournament_id: string
+      name: string
+      start_mode: string
+      scheduled_start_at: string | null
+      fill_expires_at: string | null
+    }>
+    return rows.map((row) => ({
+      tournamentId: row.tournament_id,
+      tournamentName: row.name,
+      startMode: row.start_mode === 'scheduled' ? 'scheduled' : 'fill',
+      scheduledStartAt: row.scheduled_start_at,
+      fillExpiresAt: row.fill_expires_at,
+    }))
+  }
+
   // Единствената authoritative проверка "has this human an unresolved
   // bot-replacement in this tournament" (§"КРИТИЧНО РАЗГРАНИЧЕНИЕ" в
   // допълнението) — вижда КОЯТО И ДА Е replacement row за профила в целия
@@ -2827,6 +2860,7 @@ export async function createTournamentCoordinator(
     acknowledgeSemifinalResult,
     getAssignmentForProfile,
     getActiveTournamentIdForProfile,
+    getUpcomingTournamentRowsForProfile,
     hasUnresolvedBotReplacement,
     acknowledgeTournamentBotReplacementReturn,
     getHealth(): TournamentCoordinatorHealth {

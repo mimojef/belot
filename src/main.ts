@@ -160,6 +160,7 @@ import type { DominoMatchAudioPort } from './app/games/domino/board/createDomino
 import { isGameSoundsEnabled, playGameSound, setGameSoundsEnabled } from './app/audio/gameSoundSettings'
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
 import { sharedServerClock } from './app/network/serverClock'
+import { showTournamentStartWarningModal } from './app/tournamentWarning/showTournamentStartWarningModal'
 import { createServerClockSync } from './app/network/serverClockSync'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
@@ -11213,6 +11214,26 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
       // Отказаното сядане не оставя бутона „+“ да чака отговор (без премигване/повторен опит).
       lobby.releasePendingGameRequests()
       showCrossGameCommitmentModal(message.location)
+      return
+    }
+
+    // Етап 2 „приоритет на турнирите“: сървърът е спрял заявка за нова игра/
+    // покана/реванш, защото скоро започва турнир, в който профилът е записан.
+    // „Продължи“ повтаря спряната заявка еднократно (на сървъра); „Отказ“ я
+    // изхвърля. Връщането във вече започната игра не стига дотук.
+    if (message.type === 'tournament_start_warning') {
+      const warningId = message.warningId
+      showTournamentStartWarningModal(
+        { tournamentName: message.tournamentName, startMode: message.startMode, startsAt: message.startsAt },
+        {
+          getServerNow: () => sharedServerClock.getServerNow(),
+          onContinue: () => client.resolveTournamentStartWarning(warningId, 'continue'),
+          onCancel: () => {
+            lobby.releasePendingGameRequests()
+            client.resolveTournamentStartWarning(warningId, 'cancel')
+          },
+        },
+      )
       return
     }
 

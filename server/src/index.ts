@@ -382,6 +382,7 @@ import {
   type TournamentCoordinator,
   type TournamentMatchAssignment,
 } from './tournament/tournamentCoordinator.js'
+import { isGuardedNewGameRequest, pickTournamentStartWarning } from './tournament/tournamentStartWarning.js'
 import {
   createTournamentAdminStore,
   type TournamentIntegrityState,
@@ -1315,6 +1316,9 @@ function isShutdownGuardedClientMessage(message: ClientMessage): boolean {
     case 'request_table_invite_state':
     // Гласов чат — само in-memory presence/lease; при shutdown няма какво да пази.
     case 'voice_presence':
+    // Етап 2 (приоритет на турнирите): маршрутизира се ПРЕДИ тази защита и само
+    // повтаря пазената заявка — тя минава през диспечера (и през тази защита) отново.
+    case 'resolve_tournament_start_warning':
       return false
   }
 
@@ -10369,6 +10373,75 @@ function findCrossGameCommitment(profileId: string, forGame: CrossGameCommitment
     if (location !== null) return location
   }
   return null
+}
+
+// ─── Етап 2 „приоритет на турнирите“: предупреждение преди нова игра ─────────
+// Заявка за нова игра (виж TOURNAMENT_START_WARNING_GUARDED_TYPES), когато до
+// турнир с потвърдено записване остават под 20 минути (или турнирът стартира
+// при запълване), се спира и пази на сървъра. Играчът избира:
+//  • „Отказ“  → пазената заявка се изхвърля;
+//  • „Продължи“ → пазената заявка се изпълнява ЕДНОКРАТНО (вж.
+//    resolveTournamentStartWarning). Автоматичното извеждане от текущи игри
+//    при реален старт на турнира НЕ е част от този етап.
+// Връщането във вече започната игра (resume/reconnect) не се пази тук.
+const TOURNAMENT_START_WARNING_TTL_MS = 5 * 60_000
+const pendingTournamentStartWarnings = new Map<ConnectionId, {
+  warningId: string
+  rawText: string
+  requestType: string
+  expiresAt: number
+}>()
+// Връзки, чиято пазена заявка се повтаря В МОМЕНТА (синхронно) — предпазителят
+// не ги спира втори път.
+const tournamentStartWarningBypassConnections = new Set<ConnectionId>()
+
+/** Участие в КОЯТО И ДА Е игра (за разлика от findCrossGameCommitment, без изключена игра). */
+function findAnyGameCommitment(profileId: string): CrossGameCommitmentLocation | null {
+  for (const [, find] of CROSS_GAME_COMMITMENT_FINDERS) {
+    const location = find(profileId)
+    if (location !== null) return location
+  }
+  return null
+}
+
+function findTournamentStartWarningForProfile(profileId: string, requestType: string) {
+  const rows = tournamentCoordinator?.getUpcomingTournamentRowsForProfile(profileId) ?? []
+  if (rows.length === 0) return null
+  const warning = pickTournamentStartWarning(rows, Date.now())
+  if (warning === null) return null
+  // Вече има игра/ангажимент → заявката само се пренасочва/отказва от
+  // съществуващите проверки и не започва нова игра. Реванш винаги започва
+  // нов мач, затова при него предупреждаваме и когато има приключила стая.
+  if (requestType !== 'request_replay' &&
+      (findProfileInGameSession(profileId) !== null || findAnyGameCommitment(profileId) !== null)) return null
+  return warning
+}
+
+function resolveTournamentStartWarning(
+  connectionId: ConnectionId,
+  warningId: string,
+  decision: 'continue' | 'cancel',
+  replay: (rawText: string) => void,
+): void {
+  const pending = pendingTournamentStartWarnings.get(connectionId)
+  // Еднократно: всяко решение (и отказът) изчерпва пазената заявка.
+  if (pending === undefined || pending.warningId !== warningId) return
+  pendingTournamentStartWarnings.delete(connectionId)
+  if (decision === 'cancel') return
+  if (pending.expiresAt <= Date.now()) {
+    safeSendToConnection(connectionId, {
+      type: 'error',
+      code: 'tournament_start_warning_expired',
+      message: 'Предупреждението изтече. Опитайте отново.',
+    })
+    return
+  }
+  tournamentStartWarningBypassConnections.add(connectionId)
+  try {
+    replay(pending.rawText)
+  } finally {
+    tournamentStartWarningBypassConnections.delete(connectionId)
+  }
 }
 
 function findActiveBelotCommitment(profileId: string): CrossGameCommitmentLocation | null {
@@ -30591,6 +30664,46 @@ function handleWsConnectionAuthenticated(
         }
       }
 
+      // Етап 2 „приоритет на турнирите“: отговор на предупреждението.
+      if (message.type === 'resolve_tournament_start_warning') {
+        resolveTournamentStartWarning(
+          connection.id,
+          message.warningId,
+          message.decision,
+          (rawTextToReplay) => { socket.emit('message', Buffer.from(rawTextToReplay, 'utf8')) },
+        )
+        return
+      }
+
+      // Етап 2 „приоритет на турнирите“: нова игра/покана/реванш при близък
+      // турнир → предупреждение вместо изпълнение (виж коментара при
+      // pendingTournamentStartWarnings). Reconnect/resume не са в списъка.
+      if (isGuardedNewGameRequest(message) && !tournamentStartWarningBypassConnections.has(connection.id)) {
+        const warningProfileId = getConnectionById(serverState, connection.id)?.profileId
+        const tournamentWarning = warningProfileId
+          ? findTournamentStartWarningForProfile(warningProfileId, message.type)
+          : null
+        if (tournamentWarning !== null) {
+          const warningId = randomUUID()
+          pendingTournamentStartWarnings.set(connection.id, {
+            warningId,
+            rawText,
+            requestType: message.type,
+            expiresAt: Date.now() + TOURNAMENT_START_WARNING_TTL_MS,
+          })
+          safeSendToConnection(connection.id, {
+            type: 'tournament_start_warning',
+            warningId,
+            tournamentId: tournamentWarning.tournamentId,
+            tournamentName: tournamentWarning.tournamentName,
+            startMode: tournamentWarning.startMode,
+            startsAt: tournamentWarning.startsAt,
+            requestType: message.type,
+          })
+          return
+        }
+      }
+
       if (SVARA_LOBBY_MESSAGE_TYPES.has(message.type)) {
         // Сядане/създаване в „Свара“ при участие в друга игра: същият отказ като
         // в Белот/Човече — активен Белот мач → възстановяване (session_in_game),
@@ -35283,6 +35396,7 @@ function handleWsConnectionAuthenticated(
   })
 
   socket.on('close', (code, reason) => mainThreadTimings.time('ws', 'close', () => {
+    pendingTournamentStartWarnings.delete(connection.id)
     svaraLobby.disconnect(connection.id)
     // Captured ПРЕДИ handleDisconnect() мутира connection state-а по-долу —
     // това е единствената точка, в която currentRoomId/currentSeat/connectedAt

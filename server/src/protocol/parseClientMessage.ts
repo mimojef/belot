@@ -1057,6 +1057,24 @@ export function parseClientMessage(rawText: string): ClientMessage | null {
       }
     }
 
+    if (parsed.type === 'resolve_tournament_start_warning') {
+      const warningId = normalizeRequiredText(parsed.warningId)
+
+      if (warningId === null) {
+        return null
+      }
+
+      if (parsed.decision !== 'continue' && parsed.decision !== 'cancel') {
+        return null
+      }
+
+      return {
+        type: 'resolve_tournament_start_warning',
+        warningId,
+        decision: parsed.decision,
+      }
+    }
+
     if (parsed.type === 'subscribe_ad_campaign_management') {
       return { type: 'subscribe_ad_campaign_management' }
     }

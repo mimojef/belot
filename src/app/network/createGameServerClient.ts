@@ -1128,6 +1128,12 @@ export type ClientMessage =
       inviteId: string
       accept: boolean
     }
+  // Етап 2 „приоритет на турнирите“: отговор на tournament_start_warning.
+  | {
+      type: 'resolve_tournament_start_warning'
+      warningId: string
+      decision: 'continue' | 'cancel'
+    }
   | {
       type: 'request_private_rooms_list'
     }
@@ -2470,6 +2476,22 @@ export type CrossGameCommitmentBlockedMessage = {
   type: 'cross_game_commitment_blocked'
   message: string
   location: CrossGameCommitmentLocation
+}
+
+/**
+ * Етап 2 „приоритет на турнирите“: заявката за нова игра е спряна на сървъра,
+ * защото до турнир, в който профилът е записан, остават под 20 минути (или
+ * турнирът стартира при запълване — тогава startsAt е null и няма таймер).
+ * Заявката се изпълнява само след resolveTournamentStartWarning(…, 'continue').
+ */
+export type TournamentStartWarningMessage = {
+  type: 'tournament_start_warning'
+  warningId: string
+  tournamentId: string
+  tournamentName: string
+  startMode: 'fill' | 'scheduled'
+  startsAt: string | null
+  requestType: string
 }
 
 export type MatchFoundMessage = {
@@ -4117,6 +4139,7 @@ export type ServerMessage =
   | ProfileVisibilityChangedMessage
   | SessionInGameMessage
   | CrossGameCommitmentBlockedMessage
+  | TournamentStartWarningMessage
   | EmojiReactionMessage
   | PhraseReactionMessage
   | TableGiftItemSentMessage
@@ -4489,6 +4512,8 @@ export type GameServerClient = {
   inviteToTable: (gameId: TableInviteGameId, tableId: string, toProfileIds: string[]) => void
   cancelTableInvite: (gameId: TableInviteGameId, inviteId: string) => void
   respondTableInvite: (gameId: TableInviteGameId, inviteId: string, accept: boolean) => void
+  /** Етап 2 „приоритет на турнирите“: „Продължи“ (повтаря спряната заявка еднократно) или „Отказ“. */
+  resolveTournamentStartWarning: (warningId: string, decision: 'continue' | 'cancel') => void
   requestTableInviteState: (gameId: TableInviteGameId) => void
   /** ВРЕМЕННО — тестови ботове за Свара. */
   fillSvaraTableWithBots: (matchId: string) => void
@@ -5114,6 +5139,10 @@ export function createGameServerClient(
     send({ type: 'respond_private_room_invite', inviteId, accept })
   }
 
+  function resolveTournamentStartWarning(warningId: string, decision: 'continue' | 'cancel'): void {
+    send({ type: 'resolve_tournament_start_warning', warningId, decision })
+  }
+
   function invitePrivateRoomPartner(toProfileId: string): void {
     send({ type: 'invite_private_room_partner', toProfileId })
   }
@@ -5331,6 +5360,7 @@ export function createGameServerClient(
     inviteToTable,
     cancelTableInvite,
     respondTableInvite,
+    resolveTournamentStartWarning,
     requestTableInviteState,
     fillSvaraTableWithBots, // ВРЕМЕННО — тестови ботове
     requestSvaraTableState,
