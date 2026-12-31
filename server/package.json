@@ -261,7 +261,6 @@
     "check:tournament-solo-lifecycle-reconciliation": "tsx scripts/checkTournamentSoloLifecycleReconciliation.ts",
     "check:tournament-refund-logout-session-guard": "tsx scripts/checkTournamentRefundLogoutSessionGuard.ts --server-root=.",
     "check:tournament-noshow-attendance": "tsx scripts/checkTournamentNoShowAttendance.ts",
-    "check:tournament-attendance-diagnostics": "tsx scripts/checkTournamentAttendanceDiagnostics.ts",
     "check:tournament-autocancel-economy-notice": "tsx scripts/checkTournamentAutoCancelEconomyNotice.ts",
     "check:tournaments-frontend-source": "tsx scripts/checkTournamentsFrontendSource.ts --project-root=..",
     "check:tournament-card-navigation": "tsx scripts/checkTournamentCardNavigation.ts --project-root=..",

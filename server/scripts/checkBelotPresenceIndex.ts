@@ -100,25 +100,8 @@ const index = createBelotPresenceIndex({
   seatOrder: SERVER_SEAT_ORDER,
 })
 
-// Диагностичната референция (getBusyReference) трябва да е огледало на същите обходи:
-// null ⇔ не е зает; иначе точно онази стая/връзка, която би върнал оригиналният обход
-// (първо активна игра ≠ except, после ПЪРВОТО съвпадащо прикачване към приключила стая).
-function referenceMatchesScans(profileId: string, except: string): boolean {
-  const reference = index.getBusyReference(profileId, except)
-  const other = refFindOther(profileId, except)
-  if (other !== null) return reference !== null && reference.source === 'active_match' && reference.roomId === other.id && reference.connectionId === null
-  const ended = refFindReplayable(profileId)
-  if (ended === null || ended.id === except) return reference === null
-  if (reference === null || reference.source !== 'replayable_ended_room' || reference.roomId !== ended.id || reference.connectionId === null) return false
-  const connection = state.connections[reference.connectionId]
-  return connection !== undefined && connection.profileId === profileId && connection.currentRoomId === ended.id
-}
-
 function same(profileId: string, except: string): boolean {
-  return index.isProfileOnline(profileId) === refIsOnline(profileId) &&
-    index.isProfileBusyInOtherBelotMatch(profileId, except) === refBusy(profileId, except) &&
-    (index.getBusyReference(profileId, except) !== null) === refBusy(profileId, except) &&
-    referenceMatchesScans(profileId, except)
+  return index.isProfileOnline(profileId) === refIsOnline(profileId) && index.isProfileBusyInOtherBelotMatch(profileId, except) === refBusy(profileId, except)
 }
 
 // Мутации (като в index.ts: чисти замени и промени на място)
@@ -151,29 +134,6 @@ console.log('\n[1] deterministic cases')
   pureSetConnection(makeConnection('c6b', 'p6', 'connected', 'e3', 'bottom'))
   check('first matching attachment decides (e2 is except → not busy, like the original)', index.isProfileBusyInOtherBelotMatch('p6', 'e2') === refBusy('p6', 'e2') && refBusy('p6', 'e2') === false)
   check('…and the other order', index.isProfileBusyInOtherBelotMatch('p6', 'e3') === refBusy('p6', 'e3') && refBusy('p6', 'e3') === true)
-}
-
-console.log('\n[1b] getBusyReference (diagnostics only): which room blocks, and why')
-{
-  const active = index.getBusyReference('p1', 'x')
-  check('p1 blocked by an ACTIVE match r1 (no connection id)', active !== null && active.source === 'active_match' && active.roomId === 'r1' && active.connectionId === null, JSON.stringify(active))
-  check('own room excluded → no reference (the tournament room never blocks itself)', index.getBusyReference('p1', 'r1') === null)
-  const viaPublic = index.getBusyReference('p2', 'x')
-  check('seat identified through publicProfile also yields a reference (p2 → r1)', viaPublic !== null && viaPublic.roomId === 'r1' && viaPublic.source === 'active_match')
-  check('waiting room → no reference (p3)', index.getBusyReference('p3', 'x') === null)
-  check('left participant → no reference (p4)', index.getBusyReference('p4', 'x') === null)
-  // p5 е участник в „ended“ (status playing, replayable) → активната игра има предимство пред прикачването
-  const p5 = index.getBusyReference('p5', 'x')
-  check('p5 sits in a playing room "ended" → active match takes precedence over the attachment', p5 !== null && p5.source === 'active_match' && p5.roomId === 'ended' && p5.connectionId === null, JSON.stringify(p5))
-  // само „приключила стая с Преиграй“: p6 е прикачен към e2/e3 (status finished, replayable)
-  const p6 = index.getBusyReference('p6', 'e3')
-  check('p6 blocked by a finished room with replay (e2), with the attached connection id', p6 !== null && p6.source === 'replayable_ended_room' && p6.roomId === 'e2' && p6.connectionId === 'c6a', JSON.stringify(p6))
-  check('first matching attachment decides: e2 is the tournament room → no reference (same as busy=false)', index.getBusyReference('p6', 'e2') === null)
-  check('unknown profile → no reference', index.getBusyReference('nobody', 'x') === null)
-  const statsBefore = index.getStats()
-  for (let i = 0; i < 50; i += 1) index.getBusyReference('p1', 'x')
-  const statsAfter = index.getStats()
-  check('getBusyReference does not touch the query counters nor trigger rebuilds', statsAfter.busyQueries === statsBefore.busyQueries && statsAfter.onlineQueries === statsBefore.onlineQueries && statsAfter.roomRebuilds === statsBefore.roomRebuilds && statsAfter.connectionRebuilds === statsBefore.connectionRebuilds, JSON.stringify({ statsBefore, statsAfter }))
 }
 
 console.log('\n[2] changes are visible immediately (also in the middle of a tick)')

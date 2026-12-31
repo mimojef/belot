@@ -23,13 +23,6 @@ import { seatParticipantInRoom } from '../core/seatParticipantInRoom.js'
 import { initializeRoomAuthoritativeGameState } from '../game/initializeRoomAuthoritativeGameState.js'
 import type { ServerAuthoritativeGameState } from '../game/serverGameTypes.js'
 import { dbDateToUtc } from '../db/dbDate.js'
-import {
-  classifyAttendanceParticipant,
-  createAttendanceWaitTracker,
-  type AttendanceBlocker,
-  type AttendanceParticipantDiagnostic,
-  type AttendanceWaitContext,
-} from '../diagnostics/tournamentAttendanceDiagnostics.js'
 import { getLocalTournamentTestTimingOverrides } from '../localTournamentTest/localTournamentTestModeGuard.js'
 import type {
   TournamentId,
@@ -241,15 +234,6 @@ type TournamentCoordinatorDeps = {
   // различен от тази турнирна стая. Такъв играч се брои за неявил се, докато
   // се освободи — сроковете (3 мин / 20 s) и ботът „вместо X“ са същите.
   isProfileBusyInOtherBelotMatch?: (profileId: ProfileId, tournamentRoomId: string) => boolean
-  // САМО диагностика на присъствието (diagnostics/tournamentAttendanceDiagnostics.ts):
-  // коя стая прави профила „зает“ — ID, вид, статус и дали е активна игра или
-  // приключила стая с „Преиграй“. Вика се само за вече решени „липсващи“ и
-  // никога не влияе на решенията; грешките се поглъщат.
-  getProfileBusyDetail?: (profileId: ProfileId, tournamentRoomId: string) => AttendanceBlocker | null
-  // Приемник на диагностичните редове за присъствие (един JSON ред на извикване).
-  // Липсва ли — диагностиката е изключена. Ограничаването на обема е отговорност
-  // на подателя (index.ts подава ограничен по брой/минута writer).
-  logAttendanceDiagnostic?: (line: string) => void
   // Извиква се веднъж, когато runtime стаята на турнирен мач бъде построена
   // (създадена или възстановена) — турнирът има предимство пред опашката и
   // чакащите частни маси. Никога не влияе на турнирната логика.
@@ -1428,123 +1412,6 @@ export async function createTournamentCoordinator(
     return online
   }
 
-  // ─── Диагностика на присъствието (САМО наблюдение) ──────────────────────────
-  // Вика се винаги СЛЕД като getMissingAssignments вече е решил кой липсва;
-  // приема решението като вход, не го преизчислява и не го променя. Извиква
-  // допълнителни проверки (online/busy/неразрешено заместване) само за вече
-  // липсващите участници — на пътя „всички са налични“ няма нито една допълнителна
-  // заявка. Не пише в базата, не пипа стаи и таймери; всяка грешка се поглъща
-  // (веднъж се съобщава), за да не може диагностиката да счупи тика.
-  const attendanceWaitTracker = deps.logAttendanceDiagnostic === undefined
-    ? null
-    : createAttendanceWaitTracker({ write: deps.logAttendanceDiagnostic })
-  let attendanceDiagnosticsFailureReported = false
-
-  function reportAttendanceDiagnosticsFailure(error: unknown): void {
-    if (attendanceDiagnosticsFailureReported) return
-    attendanceDiagnosticsFailureReported = true
-    try {
-      logError('[tournament-coordinator] attendance diagnostics failed (further failures are silent)', error)
-    } catch {
-      // logError сам не бива да може да счупи тика
-    }
-  }
-
-  function diagnoseAttendanceParticipants(
-    match: MatchRow,
-    room: ServerRoom,
-    missing: SeatAssignment[],
-  ): AttendanceParticipantDiagnostic[] {
-    const missingSeats = new Set(missing.map((assignment) => assignment.seat))
-    return getSeatAssignments(match).map((assignment) => {
-      const present = !missingSeats.has(assignment.seat)
-      if (present) {
-        return classifyAttendanceParticipant({
-          seat: assignment.seat,
-          team: assignment.team,
-          profileId: assignment.profileId,
-          present: true,
-          online: true,
-          busy: false,
-          blocker: null,
-          unresolvedReplacement: false,
-        })
-      }
-      const busy = deps.isProfileBusyInOtherBelotMatch?.(assignment.profileId, room.id) === true
-      let blocker: AttendanceBlocker | null = null
-      if (busy) {
-        try {
-          blocker = deps.getProfileBusyDetail?.(assignment.profileId, room.id) ?? null
-        } catch (error) {
-          reportAttendanceDiagnosticsFailure(error)
-        }
-      }
-      return classifyAttendanceParticipant({
-        seat: assignment.seat,
-        team: assignment.team,
-        profileId: assignment.profileId,
-        present: false,
-        online: deps.isProfileOnline(assignment.profileId),
-        busy,
-        blocker,
-        unresolvedReplacement: hasUnresolvedBotReplacement(match.tournament_id as TournamentId, assignment.profileId),
-      })
-    })
-  }
-
-  // Снема състоянието на участниците ВЕДНЪЖ, веднага след решението на
-  // getMissingAssignments и ПРЕДИ каквито и да е записи (иначе след вмъкване на
-  // замествания „неразрешено заместване“ би се четяло вече променено). Връща null,
-  // ако диагностиката е изключена или се счупи — тогава всичко по-надолу е no-op.
-  function captureAttendanceDiagnosticContext(
-    match: MatchRow,
-    room: ServerRoom,
-    missing: SeatAssignment[],
-  ): AttendanceWaitContext | null {
-    if (attendanceWaitTracker === null) return null
-    try {
-      return {
-        tournamentId: match.tournament_id,
-        matchId: match.match_id,
-        roomId: room.id,
-        roundType: match.round_type,
-        deadlineKind: match.deadline_kind,
-        windowStartedAt: match.attendance_started_at,
-        deadlineAt: match.attendance_deadline_at ?? match.no_show_deadline_at,
-        participants: diagnoseAttendanceParticipants(match, room, missing),
-      }
-    } catch (error) {
-      reportAttendanceDiagnosticsFailure(error)
-      return null
-    }
-  }
-
-  // Първо наблюдение на мача в „awaiting_players“ → ред „wait_started“; после ред
-  // само при реална промяна на състоянието на участник (никога на всеки тик).
-  function observeAttendanceDiagnostics(context: AttendanceWaitContext | null): void {
-    if (attendanceWaitTracker === null || context === null) return
-    try {
-      attendanceWaitTracker.observe(context)
-    } catch (error) {
-      reportAttendanceDiagnosticsFailure(error)
-    }
-  }
-
-  // Приключване на изчакването — вика се само след реално записан resolve.
-  function recordAttendanceResolvedDiagnostics(
-    context: AttendanceWaitContext | null,
-    kind: 'all_present' | 'bots_inserted',
-    botSeats: Seat[],
-    gameStartAt: string | null,
-  ): void {
-    if (attendanceWaitTracker === null || context === null) return
-    try {
-      attendanceWaitTracker.resolved(context, { kind, gameStartAt, botSeats })
-    } catch (error) {
-      reportAttendanceDiagnosticsFailure(error)
-    }
-  }
-
   function createAttendanceSnapshot(match: MatchRow, room: ServerRoom): TournamentAttendanceSnapshot {
     const nowIso = utcNow()
     const missing = getMissingAssignments(match, room).map(createPlayerSummary)
@@ -1987,10 +1854,6 @@ export async function createTournamentCoordinator(
     const room = deps.getRoom(match.room_id)
     if (room === null) return match
     const missing = getMissingAssignments(match, room)
-    // Само наблюдение (никога не хвърля, нищо не пише в базата): снемане на
-    // причините за всеки липсващ участник + ред в лога само при промяна.
-    const attendanceDiagnosticContext = captureAttendanceDiagnosticContext(match, room, missing)
-    observeAttendanceDiagnostics(attendanceDiagnosticContext)
     if (missing.length === 0) {
       const nowIso = utcNow()
       const gameStartAt = computeGameStartAt(match, nowIso)
@@ -2000,7 +1863,6 @@ export async function createTournamentCoordinator(
           matchId: match.match_id,
           gameStartAt,
         })
-        recordAttendanceResolvedDiagnostics(attendanceDiagnosticContext, 'all_present', [], gameStartAt)
       }
       return selectMatchByIdStatement.get(match.match_id) as MatchRow
     }
@@ -2056,12 +1918,6 @@ export async function createTournamentCoordinator(
     }
 
     const resolved = selectMatchByIdStatement.get(match.match_id) as MatchRow
-    recordAttendanceResolvedDiagnostics(
-      attendanceDiagnosticContext,
-      'bots_inserted',
-      missing.map((item) => item.seat),
-      resolved.game_start_at,
-    )
     // Старият "X се заместват временно от ботове..." banner е премахнат
     // (§"ПРЕМАХНИ СЕГАШНИТЕ BOT-TAKEOVER POPUPS ПО ВРЕМЕ НА GAMEPLAY" в task
     // spec-а) — информацията вече се показва постоянно през "БОТ" badge-а
