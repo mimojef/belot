@@ -10,7 +10,8 @@
  *       (Човече/Свара/Домино); офлайн участник; 20-секундният таймер тръгва едва след освобождаването;
  *       забрана за нови игри (и за предупреждение, потвърдено СЛЕД старта); без дублиране при повторни тикове.
  *   [B] отменен турнир: никой не се извежда, няма забрана.
- *   [C] рестарт на сървъра веднага след старта (преди първия тик): извеждането става след рестарта и е еднократно.
+ *   [C] рестарт на сървъра след старта, но преди тика, който извежда (подравнено с тика на координатора през /health):
+ *       преди рестарта няма награда/санкция; извеждането става след рестарта и е еднократно.
  */
 import { DatabaseSync } from 'node:sqlite'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
@@ -86,6 +87,22 @@ async function waitForHealth(port: number, timeoutMs = 60_000): Promise<boolean>
     await sleep(200)
   }
   return false
+}
+/** Време на последния тик на координатора (от /health; същият ISO низ, който сървърът пази в lastTickAt). */
+async function coordinatorLastTickAt(): Promise<string | null> {
+  const r = await fetch(`http://127.0.0.1:${port}/health`); const h = await r.json() as any
+  return typeof h.tournamentCoordinator?.lastTickAt === 'string' ? h.tournamentCoordinator.lastTickAt : null
+}
+/** Изчаква нов тик на координатора и връща момента (клиентски часовник), в който е забелязан. Следващият тик е след един пълен интервал (5 s). */
+async function waitForCoordinatorTick(timeoutMs = 15_000): Promise<number> {
+  const first = await coordinatorLastTickAt()
+  const end = Date.now() + timeoutMs
+  while (Date.now() < end) {
+    const seen = await coordinatorLastTickAt()
+    if (seen !== null && seen !== first) return Date.now()
+    await sleep(40)
+  }
+  throw new Error('timeout: no coordinator tick observed in /health')
 }
 async function killServer(server: RunningServer | null): Promise<void> {
   if (!server || server.child.exitCode !== null) return
@@ -235,8 +252,9 @@ dbFile = isolated.dbFile
 let server: RunningServer | null = null
 console.log('\ncheckTournamentAutoExit\n')
 
-async function createFillTournament(creator: TestClient, name: string): Promise<string> {
-  const r = await http('POST', '/api/tournaments', creator.cookie, { name, entryFee: 5000, teamCapacity: 4, visibility: 'public', startMode: 'fill' })
+/** shuffleEnabled: „с разбъркване“ → турнирът стартира синхронно в заявката на последното записване (иначе го вдига тикът на планировчика). */
+async function createFillTournament(creator: TestClient, name: string, shuffleEnabled = false): Promise<string> {
+  const r = await http('POST', '/api/tournaments', creator.cookie, { name, entryFee: 5000, teamCapacity: 4, visibility: 'public', startMode: 'fill', ...(shuffleEnabled ? { shuffleEnabled: true } : {}) })
   if (r.status !== 200 || !r.body?.ok) throw new Error(`create tournament ${name}: ${r.status} ${JSON.stringify(r.body)}`)
   return r.body.tournament.tournamentId as string
 }
@@ -520,32 +538,44 @@ try {
     assertTrue(!c3.frames.slice(from).some((f) => isBlocked(f) || isWarning(f)), 'no block/warning')
   })
 
-  // ═══ [C] Рестарт след старта (преди първия тик) ═══
+  // ═══ [C] Рестарт след старта (преди извеждането) ═══
   console.log('\n=== [C] рестарт на сървъра веднага след старта: извеждане след рестарта, еднократно ===')
   const rs = []
   for (let i = 1; i <= 8; i++) rs.push(await mkUser(`r${i}`))
   const rOpp = await mkUser('ro')
-  const restartId = await createFillTournament(rs[0]!, 'AutoExit Restart')
+  // Детерминизъм: извеждането е работа на тика на координатора (интервал 5 s). Турнир „при запълване“ БЕЗ разбъркване
+  // стартира в тика на планировчика, който е с същия интервал и само десетки ms преди тика на координатора — прозорецът
+  // „стартирал, но още не изведен“ тогава е по-тесен от латентността на проверка + убиване. Затова тук турнирът е „с
+  // разбъркване“: стартира синхронно В заявката на последното записване (ПРЕДИ тя да върне отговор), а записването
+  // подравняваме с тик на координатора, наблюдаван през /health — следващият тик е след цял интервал (≈5 s).
+  const restartId = await createFillTournament(rs[0]!, 'AutoExit Restart', true)
   for (const p of rs.slice(0, 7)) await joinTournament(p, restartId)
   await startLudoMatch(rs[0]!, rOpp)
+  assertEqual(tournamentStatus(restartId), 'open', 'still open with 7/8')
+  const tickSeenAt = await waitForCoordinatorTick()
   await joinTournament(rs[7]!, restartId)
-  // Спираме сървъра ВЕДНАГА щом турнирът е стартиран (преди първия тик на координатора).
-  const killDeadline = Date.now() + 30_000
-  while (tournamentStatus(restartId) === 'open' && Date.now() < killDeadline) await sleep(15)
   await killServer(server)
-  const preKill = { payouts: ludoPayouts(rOpp.profileId), debits: ludoDebits(rs[0]!.profileId), status: tournamentStatus(restartId) }
-  console.log(`  (сървърът е спрян; към момента: статус=${preKill.status}, награди=${preKill.payouts})`)
+  const killedAfterTickMs = Date.now() - tickSeenAt
+  const preKill = {
+    payouts: ludoPayouts(rOpp.profileId), leaverPayouts: ludoPayouts(rs[0]!.profileId), debits: ludoDebits(rs[0]!.profileId),
+    penalties: penalties(rs[0]!.profileId), status: tournamentStatus(restartId),
+  }
+  console.log(`  (сървърът е спрян ${killedAfterTickMs} ms след последния тик на координатора; статус=${preKill.status}, награди=${preKill.payouts}, санкции=${preKill.penalties})`)
   server = startServer(isolated.serverDir, port)
   if (!(await waitForHealth(port))) { console.error(server.output().slice(-3000)); throw new Error('server did not restart') }
-  await check('рестарт: преди освобождаването няма награда/санкция (турнирът е стартиран, играчът още е в играта)', () => {
-    assertTrue(preKill.status !== 'open', `status ${preKill.status}`); assertEqual(preKill.payouts, 0, 'payouts before restart'); assertEqual(preKill.debits, 1, 'debit')
+  await check('рестарт: турнирът е стартиран, а преди освобождаването няма награда/санкция (играчът още е в играта)', () => {
+    assertTrue(killedAfterTickMs < 2_500, `kill came ${killedAfterTickMs} ms after the last coordinator tick (the next tick is due ≈5 s after it) — the precondition is not guaranteed`)
+    assertTrue(preKill.status !== 'open', `status ${preKill.status}`)
+    assertEqual(preKill.payouts, 0, 'payouts before restart'); assertEqual(preKill.leaverPayouts, 0, 'leaver payouts before restart')
+    assertEqual(preKill.penalties, 0, 'penalties before restart'); assertEqual(preKill.debits, 1, 'debit')
   })
   await until('released after restart', () => ludoPayouts(rOpp.profileId) === 1, 60_000)
     .catch((e) => console.error(`  restart release wait: ${e.message}`))
   await check('след рестарта: играчът е изведен и наградата на противника е точно 1×', () => { assertEqual(ludoPayouts(rOpp.profileId), 1, 'payout'); assertEqual(ludoPayouts(rs[0]!.profileId), 0, 'leaver payout') })
-  const afterRestart = JSON.stringify([ludoPayouts(rOpp.profileId), ludoDebits(rs[0]!.profileId), balanceOf(rOpp.profileId), balanceOf(rs[0]!.profileId)])
+  const restartSnapshot = () => JSON.stringify([ludoPayouts(rOpp.profileId), ludoDebits(rs[0]!.profileId), penalties(rs[0]!.profileId), balanceOf(rOpp.profileId), balanceOf(rs[0]!.profileId)])
+  const afterRestart = restartSnapshot()
   await sleep(13_000)
-  await check('след рестарта и още тикове: няма повторна награда/дебит (еднократност)', () => assertEqual(JSON.stringify([ludoPayouts(rOpp.profileId), ludoDebits(rs[0]!.profileId), balanceOf(rOpp.profileId), balanceOf(rs[0]!.profileId)]), afterRestart, 'snapshot'))
+  await check('след рестарта и още тикове: няма повторна награда/дебит/санкция (еднократност)', () => assertEqual(restartSnapshot(), afterRestart, 'snapshot'))
 
   void players
   }
