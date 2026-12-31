@@ -2494,6 +2494,17 @@ export type TournamentStartWarningMessage = {
   requestType: string
 }
 
+/**
+ * Етап 4 „приоритет на турнирите“: заявка за нова обикновена игра е отказана,
+ * защото профилът участва в ЗАПОЧНАЛ турнир (до отпадане/приключване на
+ * участието). Важи за четирите игри; не се пази заявка за повторение.
+ */
+export type TournamentParticipationBlockedMessage = {
+  type: 'tournament_participation_blocked'
+  tournamentId: string
+  message: string
+}
+
 export type MatchFoundMessage = {
   type: 'match_found'
   roomId: string
@@ -4140,6 +4151,7 @@ export type ServerMessage =
   | SessionInGameMessage
   | CrossGameCommitmentBlockedMessage
   | TournamentStartWarningMessage
+  | TournamentParticipationBlockedMessage
   | EmojiReactionMessage
   | PhraseReactionMessage
   | TableGiftItemSentMessage

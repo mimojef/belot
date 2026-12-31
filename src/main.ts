@@ -161,6 +161,7 @@ import { isGameSoundsEnabled, playGameSound, setGameSoundsEnabled } from './app/
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
 import { sharedServerClock } from './app/network/serverClock'
 import { showTournamentStartWarningModal } from './app/tournamentWarning/showTournamentStartWarningModal'
+import { showTournamentParticipationBlockedModal } from './app/tournamentWarning/showTournamentParticipationBlockedModal'
 import { createServerClockSync } from './app/network/serverClockSync'
 import { createLudoConnectionBar } from './app/network/reconnect/ludoConnectionBar'
 import { createLobbyReconnect, type LobbyReconnect } from './app/network/reconnect/lobbyReconnect'
@@ -11234,6 +11235,17 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
           },
         },
       )
+      return
+    }
+
+    // Етап 4 „приоритет на турнирите“: нова обикновена игра е отказана — участвате в
+    // започнал турнир. Заявката не се пази; само се освобождава чакащото бутон състояние.
+    if (message.type === 'tournament_participation_blocked') {
+      lobby.releasePendingGameRequests()
+      showTournamentParticipationBlockedModal({
+        message: message.message,
+        onOpenTournament: () => { void resolveAndRouteTournamentReturn(message.tournamentId) },
+      })
       return
     }
 

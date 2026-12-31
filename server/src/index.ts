@@ -7856,6 +7856,31 @@ function leaveAllOrdinaryGamesForProfile(
   return { belot, ludo, svara, domino, combined: combineVoluntaryLeaveOutcomes([belot, ludo, svara, domino]) }
 }
 
+/**
+ * Етап 3 „приоритет на турнирите“: реална заетост в ДРУГИ обикновени игри
+ * (активният Белот мач се отчита отделно от belotPresenceIndex): чакаща частна
+ * маса/опашка в Белот, чакаща стая или мач в Човече, маса или мач в Свара,
+ * чакаща маса или мач в Домино. „Недостъпно хранилище“ (Свара/Домино) = заето
+ * (fail-closed) — липсата на данни не е свобода.
+ */
+function isProfileBusyInOtherGame(profileId: string): boolean {
+  if (findActiveBelotCommitment(profileId) !== null) return true
+  if (findActiveLudoCommitment(profileId) !== null) return true
+  if (findSvaraCommitmentResult(profileId) !== null) return true
+  return dominoCommitments.find(profileId).status !== 'free'
+}
+
+/**
+ * Етап 3: автоматично извеждане на участник в турнир от всички обикновени игри —
+ * същите механизми като доброволното „Изход“ (Етап 1), с последствията му;
+ * платеният Белот прилага съществуващата санкция (acceptPenalty = true:
+ * съгласието е предупреждението „Продължи“/известието при записване).
+ * Идемпотентно; профилът е свободен само при left/not_participating.
+ */
+function releaseProfileFromOrdinaryGamesForTournament(profileId: string): VoluntaryLeaveOutcome {
+  return leaveAllOrdinaryGamesForProfile(profileId, { acceptPenalty: true, source: 'tournament_priority' }).combined
+}
+
 // ─── "Играещи"/"Приключили" lobby listing за /games/ludo (виж
 // ludoRoomMatchStore.ts) — mirror на private-room-ите PrivateGamesListMessage
 // pattern-а. Individual game — един players масив, без team A/B.
@@ -30665,6 +30690,8 @@ function handleWsConnectionAuthenticated(
       }
 
       // Етап 2 „приоритет на турнирите“: отговор на предупреждението.
+      // (Повторената заявка минава през този диспечер отново — Етап 4 по-долу
+      // я спира, ако турнирът междувременно е започнал.)
       if (message.type === 'resolve_tournament_start_warning') {
         resolveTournamentStartWarning(
           connection.id,
@@ -30673,6 +30700,29 @@ function handleWsConnectionAuthenticated(
           (rawTextToReplay) => { socket.emit('message', Buffer.from(rawTextToReplay, 'utf8')) },
         )
         return
+      }
+
+      // Етап 4 „приоритет на турнирите“: участник в ЗАПОЧНАЛ турнир не започва
+      // нови обикновени игри, докато не отпадне или участието му не приключи.
+      // Преди предупреждението и без bypass — важи и за „Продължи“ върху
+      // предупреждение, отворено преди старта на турнира.
+      if (isGuardedNewGameRequest(message)) {
+        const blockedProfileId = getConnectionById(serverState, connection.id)?.profileId
+        const startedTournamentId = blockedProfileId
+          ? tournamentCoordinator?.getStartedTournamentIdForProfile(blockedProfileId) ?? null
+          : null
+        if (startedTournamentId !== null) {
+          // Клиентът вече е минал на екрана за търсене → първо обратно в лобито.
+          if (message.type === 'join_matchmaking') {
+            safeSendToConnection(connection.id, { type: 'matchmaking_left', removed: false })
+          }
+          safeSendToConnection(connection.id, {
+            type: 'tournament_participation_blocked',
+            tournamentId: startedTournamentId,
+            message: 'Участвате в турнир, който вече е започнал. Не можете да започвате други игри, докато не отпаднете или не приключи участието ви.',
+          })
+          return
+        }
       }
 
       // Етап 2 „приоритет на турнирите“: нова игра/покана/реванш при близък
@@ -35877,6 +35927,9 @@ try {
     // Едно Белот участие (Вариант Б) — зает в друг Belot мач = неявил се.
     isProfileBusyInOtherBelotMatch: (profileId, tournamentRoomId) =>
       belotPresenceIndex.isProfileBusyInOtherBelotMatch(profileId, tournamentRoomId),
+    // Етап 3: заетост във всички игри + автоматично извеждане при старт на турнира.
+    isProfileBusyInOtherGame: (profileId) => isProfileBusyInOtherGame(profileId),
+    releaseProfileFromOrdinaryGames: (profileId) => releaseProfileFromOrdinaryGamesForTournament(profileId),
     onMatchRoomCreated: (room) => {
       releaseBelotCommitmentsForTournamentRoom(room)
     },

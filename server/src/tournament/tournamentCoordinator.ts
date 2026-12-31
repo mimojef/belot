@@ -32,6 +32,7 @@ import type {
 } from './tournamentTypes.js'
 import { getTournamentRoundLadder } from './tournamentTypes.js'
 import type { UpcomingTournamentRow } from './tournamentStartWarning.js'
+import { isVoluntaryLeaveReleased, type VoluntaryLeaveOutcome } from '../core/voluntaryLeave.js'
 
 type SqliteDatabase = InstanceType<typeof import('node:sqlite').DatabaseSync>
 
@@ -171,6 +172,10 @@ export type TournamentCoordinator = {
   // Етап 2 „приоритет на турнирите“: само 'open' турнири с потвърдено
   // записване (отменени/започнали/приключили не се връщат).
   getUpcomingTournamentRowsForProfile: (profileId: ProfileId) => UpcomingTournamentRow[]
+  // Етап 4: ИЗЧАКВАН турнир (starting/in-progress), в който профилът още участва
+  // (confirmed/finalist) — докато отпадне или участието приключи, нови обикновени
+  // игри не се започват. 'open' регистрация и отменени турнири не се броят.
+  getStartedTournamentIdForProfile: (profileId: ProfileId) => TournamentId | null
   hasUnresolvedBotReplacement: (tournamentId: TournamentId, profileId: ProfileId) => boolean
   acknowledgeTournamentBotReplacementReturn: (
     tournamentId: TournamentId,
@@ -238,6 +243,15 @@ type TournamentCoordinatorDeps = {
   // различен от тази турнирна стая. Такъв играч се брои за неявил се, докато
   // се освободи — сроковете (3 мин / 20 s) и ботът „вместо X“ са същите.
   isProfileBusyInOtherBelotMatch?: (profileId: ProfileId, tournamentRoomId: string) => boolean
+  // Етап 3 „приоритет на турнирите“: реална заетост в ДРУГИ обикновени игри —
+  // Белот (чакаща маса/опашка), Човече, Свара, Домино (вкл. „недостъпно хранилище“
+  // = заето, fail-closed). Допълва isProfileBusyInOtherBelotMatch: заетият се брои
+  // за неявил се (и не е „зелен“), докато не бъде РЕАЛНО освободен.
+  isProfileBusyInOtherGame?: (profileId: ProfileId, tournamentRoomId: string) => boolean
+  // Етап 3: автоматично извеждане на участник от ВСИЧКИ обикновени игри (същите
+  // механизми като доброволното „Изход“, със санкциите му). Вика се на всеки tick,
+  // докато профилът е зает; идемпотентно. Освободен е само при left/not_participating.
+  releaseProfileFromOrdinaryGames?: (profileId: ProfileId) => VoluntaryLeaveOutcome
   // Извиква се веднъж, когато runtime стаята на турнирен мач бъде построена
   // (създадена или възстановена) — турнирът има предимство пред опашката и
   // чакащите частни маси. Никога не влияе на турнирната логика.
@@ -541,6 +555,18 @@ export async function createTournamentCoordinator(
     WHERE te.profile_id = ?
       AND te.status = 'confirmed'
       AND t.status = 'open';
+  `)
+
+  // Етап 4: започнал турнир, в който профилът още участва.
+  const selectStartedParticipationStatement = prepare(`
+    SELECT te.tournament_id
+    FROM tournament_entries te
+    JOIN tournaments t
+      ON t.tournament_id = te.tournament_id
+    WHERE te.profile_id = ?
+      AND te.status IN ('confirmed', 'finalist')
+      AND t.status IN ('starting', 'semifinal_in_progress', 'final_in_progress')
+    LIMIT 1;
   `)
 
   // Authoritative "unresolved bot-replacement" evidence (§"КРИТИЧНО
@@ -1103,6 +1129,9 @@ export async function createTournamentCoordinator(
   // tick) — турнирното съдържание (без времевите полета) и самата записана
   // стая. Служи само за разпознаване на доказан дубликат в същия tick.
   let tickCommittedViews: Map<string, { room: ServerRoom; signature: string }> | null = null
+  // Етап 3: заетостта в други игри се чете на заявка (Свара/Домино — по SQL), затова
+  // в рамките на един tick се пази; чисти се при всяко освобождаване и в края на tick.
+  let tickBusyCache: Map<string, boolean> | null = null
 
   function commitRoom(room: ServerRoom): void {
     const startedAt = performance.now()
@@ -1388,12 +1417,25 @@ export async function createTournamentCoordinator(
   // resolve (gameplay reclaim ЧРЕЗ tryTakeoverNoShowBot, ИЛИ STATE A/B
   // acknowledge ЧРЕЗ acknowledgeTournamentBotReplacementReturn) редът се
   // маркира 'completed' и presence отново разчита само на isProfileOnline.
+  // Етап 3: заетост в КОЯТО И ДА Е друга обикновена игра (Белот мач, чакаща маса/
+  // опашка, Човече, Свара, Домино). Само освободен профил е „наличен“.
+  function isBusyInOrdinaryGame(profileId: ProfileId, tournamentRoomId: string): boolean {
+    const key = `${profileId}|${tournamentRoomId}`
+    const cached = tickBusyCache?.get(key)
+    if (cached !== undefined) return cached
+    const busy =
+      deps.isProfileBusyInOtherBelotMatch?.(profileId, tournamentRoomId) === true ||
+      deps.isProfileBusyInOtherGame?.(profileId, tournamentRoomId) === true
+    tickBusyCache?.set(key, busy)
+    return busy
+  }
+
   function getPresentSeats(match: MatchRow, room: ServerRoom): Set<Seat> {
     const present = new Set<Seat>()
     for (const assignment of getSeatAssignments(match)) {
       if (
         deps.isProfileOnline(assignment.profileId) &&
-        deps.isProfileBusyInOtherBelotMatch?.(assignment.profileId, room.id) !== true &&
+        !isBusyInOrdinaryGame(assignment.profileId, room.id) &&
         !hasUnresolvedBotReplacement(match.tournament_id as TournamentId, assignment.profileId)
       ) {
         present.add(assignment.seat)
@@ -1418,10 +1460,11 @@ export async function createTournamentCoordinator(
   // за самата attendance логика. Reuse на СЪЩИЯ deps.isProfileOnline — не
   // дублира project-wide connection logic, само не го смесва с replacement
   // lifecycle-а.
-  function getOnlineSeats(match: MatchRow): Set<Seat> {
+  function getOnlineSeats(match: MatchRow, room: ServerRoom): Set<Seat> {
     const online = new Set<Seat>()
     for (const assignment of getSeatAssignments(match)) {
-      if (deps.isProfileOnline(assignment.profileId)) {
+      // Зеленият статус е реална готовност: на линия И освободен от други игри.
+      if (deps.isProfileOnline(assignment.profileId) && !isBusyInOrdinaryGame(assignment.profileId, room.id)) {
         online.add(assignment.seat)
       }
     }
@@ -1438,7 +1481,7 @@ export async function createTournamentCoordinator(
     // профили). Иначе играч, който реално е login-нат, но още не е
     // reclaim-нал bot mястото си от предишен round, би се показал грешно
     // като "Офлайн" на другите играчи.
-    const online = getOnlineSeats(match)
+    const online = getOnlineSeats(match, room)
     const roster = getSeatAssignments(match).map((assignment) => ({
       ...createPlayerSummary(assignment),
       isOnline: online.has(assignment.seat),
@@ -1865,6 +1908,63 @@ export async function createTournamentCoordinator(
     return addMsIso(resolvedAtIso, START_COUNTDOWN_MS)
   }
 
+  // Етап 3 „приоритет на турнирите“: участник, който още е в обикновена игра, се
+  // извежда автоматично (същият път като „Изход“, с последиците му; важи и за
+  // офлайн). Ниво-задвижвано и идемпотентно: вика се на всеки tick за всеки
+  // runnable мач, докато профилът е зает — така покрива и старт през HTTP/scheduler,
+  // повторни събития, едновременни заявки и рестарт (състоянието е в паметта на
+  // игрите/DB, не в тази функция). pending/retry_later/refused НЕ освобождават:
+  // профилът остава неявил се и опитът се повтаря. Турнирни стаи не се пипат
+  // (механизмите ги изключват), а при успех участникът веднага получава
+  // назначението си през съществуващия notifyAssignment.
+  const releaseOutcomeLog = new Map<string, string>()
+  // Извеждането важи САМО докато тече изчакването за явяване на ТОЗИ мач: мачът още чака
+  // (`awaiting_players`), не е решен (`attendance_resolution_kind` е празно) и срокът за явяване не е
+  // изтекъл. След `all_present` / вмъкване на ботове / старт на играта извеждане не продължава.
+  function isAttendanceWaitingOpen(match: MatchRow): boolean {
+    if (match.status !== 'awaiting_players' || match.attendance_resolution_kind !== null) return false
+    const deadlineAt = match.attendance_deadline_at ?? match.no_show_deadline_at
+    return deadlineAt === null || Date.parse(deadlineAt) > Date.now()
+  }
+
+  function releaseOccupiedAssignments(match: MatchRow): void {
+    if (deps.releaseProfileFromOrdinaryGames === undefined || match.room_id === null) return
+    if (!isAttendanceWaitingOpen(match)) {
+      if (releaseOutcomeLog.size > 0) {
+        for (const key of [...releaseOutcomeLog.keys()]) if (key.startsWith(`${match.match_id}|`)) releaseOutcomeLog.delete(key)
+      }
+      return
+    }
+    const room = deps.getRoom(match.room_id)
+    if (room === null) return
+    for (const assignment of getSeatAssignments(match)) {
+      if (!isBusyInOrdinaryGame(assignment.profileId, room.id)) continue
+      // Само участник, който още е активен в стартирания турнир (confirmed/finalist) — не и отпаднал/приключил.
+      if (getStartedTournamentIdForProfile(assignment.profileId) !== match.tournament_id) continue
+      let outcome: VoluntaryLeaveOutcome
+      try {
+        outcome = deps.releaseProfileFromOrdinaryGames(assignment.profileId)
+      } catch (error) {
+        logError('[tournament-coordinator] auto-exit from ordinary games failed', error)
+        continue
+      }
+      tickBusyCache?.clear()
+      const stillBusy = isBusyInOrdinaryGame(assignment.profileId, room.id)
+      const logKey = `${match.match_id}|${assignment.seat}`
+      if (isVoluntaryLeaveReleased(outcome) && !stillBusy) {
+        releaseOutcomeLog.delete(logKey)
+        deps.notifyAssignment(assignment.profileId, toAssignment(match, room, assignment))
+        continue
+      }
+      // Не е освободен — ще се опита пак на следващия tick; логваме само при промяна.
+      const signature = `${outcome.status}:${'reason' in outcome ? outcome.reason : ''}:${stillBusy}`
+      if (releaseOutcomeLog.get(logKey) !== signature) {
+        releaseOutcomeLog.set(logKey, signature)
+        console.warn(`[tournament-priority] participant not released yet match=${match.match_id} seat=${assignment.seat} outcome=${signature}`)
+      }
+    }
+  }
+
   function resolveAttendance(match: MatchRow): MatchRow {
     if (match.room_id === null || match.status !== 'awaiting_players') return match
     const room = deps.getRoom(match.room_id)
@@ -2247,6 +2347,7 @@ export async function createTournamentCoordinator(
       if (result === 'recovered') recoveredRoomsLastTick += 1
       let match = selectMatchByIdStatement.get(initialMatch.match_id) as MatchRow
       attendanceMatchesTracked += match.status === 'awaiting_players' || match.status === 'countdown' ? 1 : 0
+      releaseOccupiedAssignments(match)
       match = resolveAttendance(match)
       startResolvedMatchIfDue(match)
       processedLastTick += 1
@@ -2323,6 +2424,7 @@ export async function createTournamentCoordinator(
     let tournamentsThisTick = 0
     resetTickCounters()
     tickCommittedViews = new Map()
+    tickBusyCache = new Map()
     currentTickMatchDurationsMs = []
     nextAssignmentIndex = new Map()
     lastTickAt = utcNow()
@@ -2368,6 +2470,7 @@ export async function createTournamentCoordinator(
     } finally {
       inFlight = false
       tickCommittedViews = null
+      tickBusyCache = null
       nextAssignmentIndex = null
       const durationMs = performance.now() - tickStartedAtMs
       const matchDurationsMs = currentTickMatchDurationsMs ?? []
@@ -2747,6 +2850,11 @@ export async function createTournamentCoordinator(
     return row === undefined ? null : (row.tournament_id as TournamentId)
   }
 
+  function getStartedTournamentIdForProfile(profileId: ProfileId): TournamentId | null {
+    const row = selectStartedParticipationStatement.get(profileId) as { tournament_id: string } | undefined
+    return row === undefined ? null : (row.tournament_id as TournamentId)
+  }
+
   function getUpcomingTournamentRowsForProfile(profileId: ProfileId): UpcomingTournamentRow[] {
     const rows = selectUpcomingTournamentRowsForProfileStatement.all(profileId) as Array<{
       tournament_id: string
@@ -2861,6 +2969,7 @@ export async function createTournamentCoordinator(
     getAssignmentForProfile,
     getActiveTournamentIdForProfile,
     getUpcomingTournamentRowsForProfile,
+    getStartedTournamentIdForProfile,
     hasUnresolvedBotReplacement,
     acknowledgeTournamentBotReplacementReturn,
     getHealth(): TournamentCoordinatorHealth {
