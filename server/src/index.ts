@@ -382,7 +382,14 @@ import {
   type TournamentCoordinator,
   type TournamentMatchAssignment,
 } from './tournament/tournamentCoordinator.js'
-import { isGuardedNewGameRequest, pickTournamentStartWarning } from './tournament/tournamentStartWarning.js'
+import {
+  buildLegacyTournamentRefusalMessages,
+  buildTournamentStartWarningLegacyText,
+  clientSupportsTournamentPriorityProtocol,
+  isGuardedNewGameRequest,
+  pickTournamentStartWarning,
+  TOURNAMENT_PARTICIPATION_BLOCKED_MESSAGE,
+} from './tournament/tournamentStartWarning.js'
 import {
   createTournamentAdminStore,
   type TournamentIntegrityState,
@@ -10503,6 +10510,21 @@ function findTournamentStartWarningForProfile(profileId: string, requestType: st
   if (requestType !== 'request_replay' &&
       (findProfileInGameSession(profileId) !== null || findAnyGameCommitment(profileId) !== null)) return null
   return warning
+}
+
+/**
+ * Отказ към връзка БЕЗ заявен протокол „приоритет на турнирите“ (стар клиент) на заявка за нова игра.
+ * Праща САМО съобщения, които старият клиент вече обработва във всяка игра и които освобождават чакащите
+ * му бутони и екрани (вж. buildLegacyTournamentRefusalMessages). Не презарежда и не пипа активни игри.
+ */
+function sendTournamentPriorityLegacyRefusal(
+  connectionId: ConnectionId,
+  request: { type: string; requestId?: unknown },
+  text: string,
+): void {
+  for (const refusal of buildLegacyTournamentRefusalMessages(request, text)) {
+    safeSendToConnection(connectionId, refusal)
+  }
 }
 
 function resolveTournamentStartWarning(
@@ -30353,6 +30375,10 @@ function handleWsConnectionAuthenticated(
   if (authSession !== null && authSession.profile.profileId !== null) {
     coPlayAccountIdByConnection.set(connection.id, authSession.account.accountId)
   }
+  // Съвместимост със стар (кеширан) клиент: само клиент, заявил протокола „приоритет на
+  // турнирите“ (?tp=1 в URL на WS), познава tournament_start_warning / tournament_participation_blocked.
+  // За останалите вместо тях се връща обичайният отказ на играта (виж sendTournamentPriorityLegacyRefusal).
+  const clientSupportsTournamentPriority = clientSupportsTournamentPriorityProtocol(request.url)
   svaraLobby.attachConnection(connection.id, {
     profileId: connection.profileId,
     getSession: () => {
@@ -30779,6 +30805,11 @@ function handleWsConnectionAuthenticated(
           ? tournamentCoordinator?.getStartedTournamentIdForProfile(blockedProfileId) ?? null
           : null
         if (startedTournamentId !== null) {
+          // Стар клиент (без заявен протокол): обичайният отказ на играта със същия текст — ограничението е същото.
+          if (!clientSupportsTournamentPriority) {
+            sendTournamentPriorityLegacyRefusal(connection.id, message, TOURNAMENT_PARTICIPATION_BLOCKED_MESSAGE)
+            return
+          }
           // Клиентът вече е минал на екрана за търсене → първо обратно в лобито.
           if (message.type === 'join_matchmaking') {
             safeSendToConnection(connection.id, { type: 'matchmaking_left', removed: false })
@@ -30786,7 +30817,7 @@ function handleWsConnectionAuthenticated(
           safeSendToConnection(connection.id, {
             type: 'tournament_participation_blocked',
             tournamentId: startedTournamentId,
-            message: 'Участвате в турнир, който вече е започнал. Не можете да започвате други игри, докато не отпаднете или не приключи участието ви.',
+            message: TOURNAMENT_PARTICIPATION_BLOCKED_MESSAGE,
           })
           return
         }
@@ -30801,6 +30832,12 @@ function handleWsConnectionAuthenticated(
           ? findTournamentStartWarningForProfile(warningProfileId, message.type)
           : null
         if (tournamentWarning !== null) {
+          // Стар клиент не може да покаже предупреждението и да събере съгласието → заявката се отказва
+          // (не се задържа и не се изпълнява) с обичайния отказ на играта; „обновете страницата“ го води до новия клиент.
+          if (!clientSupportsTournamentPriority) {
+            sendTournamentPriorityLegacyRefusal(connection.id, message, buildTournamentStartWarningLegacyText(tournamentWarning, Date.now()))
+            return
+          }
           const warningId = randomUUID()
           pendingTournamentStartWarnings.set(connection.id, {
             warningId,

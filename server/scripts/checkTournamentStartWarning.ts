@@ -152,7 +152,9 @@ async function registerAndLogin(port: number, tag: string) {
   return { cookie, profileId: body.session.profile.profileId as string }
 }
 async function connectWs(port: number, cookie: string, profileId: string): Promise<TestClient> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Cookie: cookie } })
+  // Играе ролята на НОВ клиент: заявява протокола „приоритет на турнирите“ (?tp=1). Без параметъра сървърът го третира
+  // като стар клиент и връща обичайния отказ вместо предупреждение — това се проверява в checkTournamentLegacyClient.ts.
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?tp=1`, { headers: { Cookie: cookie } })
   const frames: any[] = []
   ws.on('message', (d) => { try { frames.push(JSON.parse(d.toString())) } catch { /* ignore */ } })
   await new Promise<void>((ok, bad) => { ws.once('open', () => ok()); ws.once('error', bad) })

@@ -142,7 +142,9 @@ async function http(method: string, pathname: string, cookie: string | null, bod
   return { status: res.status, body: parsed }
 }
 async function connectWs(tag: string, cookie: string, profileId: string): Promise<TestClient> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers: { Cookie: cookie } })
+  // Играе ролята на НОВ клиент: заявява протокола „приоритет на турнирите“ (?tp=1) — иначе сървърът връща обичайния отказ
+  // вместо tournament_participation_blocked / tournament_start_warning (вж. checkTournamentLegacyClient.ts).
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ws?tp=1`, { headers: { Cookie: cookie } })
   const frames: any[] = []
   ws.on('message', (d) => { try { frames.push(JSON.parse(d.toString())) } catch { /* ignore */ } })
   ws.on('error', () => { /* игнор */ })

@@ -4599,6 +4599,25 @@ export type GameServerClient = {
   clickAdCampaignDispatch: (dispatchId: string) => void
 }
 
+/**
+ * Протокол „приоритет на турнирите“ (версия 1): ТОЗИ клиент познава и показва tournament_start_warning
+ * и tournament_participation_blocked. Заявява се при свързване (?tp=1 в URL на WebSocket); сървърът
+ * праща тези съобщения само на връзка, която го е заявила — иначе връща обичайния отказ на играта.
+ * Стар сървър параметъра просто игнорира (`ws` сравнява пътя без query низа).
+ */
+export const TOURNAMENT_PRIORITY_PROTOCOL_PARAM = 'tp'
+export const TOURNAMENT_PRIORITY_PROTOCOL_VERSION = 1
+
+function withTournamentPriorityProtocol(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.searchParams.set(TOURNAMENT_PRIORITY_PROTOCOL_PARAM, String(TOURNAMENT_PRIORITY_PROTOCOL_VERSION))
+    return parsed.toString()
+  } catch {
+    return rawUrl
+  }
+}
+
 function getDefaultServerUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const hostname = window.location.hostname
@@ -4635,7 +4654,7 @@ function safeParseServerMessage(rawText: string): ServerMessage | null {
 export function createGameServerClient(
   options: CreateGameServerClientOptions = {},
 ): GameServerClient {
-  const url = options.url ?? getDefaultServerUrl()
+  const url = withTournamentPriorityProtocol(options.url ?? getDefaultServerUrl())
   let socket: WebSocket | null = null
   // Последен признак на живот (open или съобщение) на ТЕКУЩИЯ socket — за
   // liveness проверката (createConnectionLivenessMonitor).

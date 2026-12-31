@@ -259,6 +259,7 @@
     "check:tournament-auto-exit": "tsx scripts/checkTournamentAutoExit.ts",
     "check:tournament-auto-exit-race": "tsx scripts/checkTournamentAutoExit.ts --race",
     "check:tournament-auto-exit-boundary": "tsx scripts/checkTournamentAutoExitBoundary.ts",
+    "check:tournament-legacy-client": "tsx scripts/checkTournamentLegacyClient.ts",
     "check:belot-financial-real": "tsx scripts/checkBelotFinancialReal.ts",
     "check:belot-free-replay-real": "tsx scripts/checkBelotFreeReplayReal.ts",
     "check:belot-replay-refusal-notice": "tsx scripts/checkBelotReplayRefusalNotice.ts",
