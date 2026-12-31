@@ -7726,7 +7726,8 @@ function listConnectedConnectionIdsForProfile(profileId: string): ConnectionId[]
  * чакаща стая (ludoRoomsStore.leaveRoomByProfile: същото ядро като
  * leave_ludo_room, но работи и когато сокетът е затворен). Идемпотентно.
  * Нови финансови операции няма — залогът/изплащането остават в runtime-а.
- * НЕ е свързано с никакъв тригер (Етап 1 на docs/tournament-priority.md).
+ * Вика се от leaveAllOrdinaryGamesForProfile (Етап 1; от Етап 3 — и от автоматичното
+ * извеждане при старт на турнира, docs/tournament-priority.md).
  */
 function leaveLudoGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
   const outcomes: VoluntaryLeaveOutcome[] = []
@@ -7772,7 +7773,8 @@ function leaveLudoGamesForProfile(profileId: string, _options: { source: Volunta
  * напусналият остава под бот) и чакаща маса (dominoLobby.store.leaveRoomByProfile:
  * същото ядро като leave_domino_room, но работи и за член без връзка).
  * Идемпотентно: `already-left` = вече напуснал. Нови финансови операции няма.
- * НЕ е свързано с никакъв тригер (Етап 1 на docs/tournament-priority.md).
+ * Вика се от leaveAllOrdinaryGamesForProfile (Етап 1; от Етап 3 — и от автоматичното
+ * извеждане при старт на турнира, docs/tournament-priority.md).
  */
 function leaveDominoGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
   const outcomes: VoluntaryLeaveOutcome[] = []
@@ -7823,7 +7825,8 @@ function leaveDominoGamesForProfile(profileId: string, _options: { source: Volun
  * Напуска Свара по profileId — чакаща маса (leave-seat) или започнал мач (exit с
  * правилата на играта за напусналия), през същото ядро като leave_svara_table.
  * Финансови операции няма: входовете се удържат само при старт, уреждането е в
- * publish() и е идемпотентно. НЕ е свързано с никакъв тригер (Етап 1).
+ * publish() и е идемпотентно. Вика се от leaveAllOrdinaryGamesForProfile (Етап 1; от
+ * Етап 3 — и от автоматичното извеждане при старт на турнира).
  */
 function leaveSvaraGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
   const result = svaraLobby.leaveForProfile(profileId)
@@ -7839,9 +7842,9 @@ function leaveSvaraGamesForProfile(profileId: string, _options: { source: Volunt
  * Единен вход за напускане на ВСИЧКИ обикновени (нетурнирни) игри на профила —
  * Белот, Човече, Свара, Домино — по profileId, без клиентска връзка.
  *
- * ВАЖНО (Етап 1 на docs/tournament-priority.md): тази функция НЕ се вика от
- * никого. Автоматичното извеждане не е активирано; тя е входът, който Етап 2
- * ще свърже с турнирния старт. Всички игри се опитват независимо (отказът в
+ * Вика се от releaseProfileFromOrdinaryGamesForTournament (Етап 3 на
+ * docs/tournament-priority.md: автоматично извеждане на участник при реален старт
+ * на турнира; тригерът е в координатора). Всички игри се опитват независимо (отказът в
  * една не спира другите); профилът е свободен само ако `combined` е
  * `left`/`not_participating`.
  */
@@ -10467,7 +10470,7 @@ function findCrossGameCommitment(profileId: string, forGame: CrossGameCommitment
 //  • „Отказ“  → пазената заявка се изхвърля;
 //  • „Продължи“ → пазената заявка се изпълнява ЕДНОКРАТНО (вж.
 //    resolveTournamentStartWarning). Автоматичното извеждане от текущи игри
-//    при реален старт на турнира НЕ е част от този етап.
+//    при реален старт на турнира е отделно (Етап 3, в координатора) и не минава оттук.
 // Връщането във вече започната игра (resume/reconnect) не се пази тук.
 const TOURNAMENT_START_WARNING_TTL_MS = 5 * 60_000
 const pendingTournamentStartWarnings = new Map<ConnectionId, {
@@ -10838,7 +10841,7 @@ function leaveBelotRoomForParticipant(input: {
  * игри (същият път като бутона „Изход“, но без клиентска връзка: работи и за
  * прекъснати/офлайн участници), както и опашката за случайна маса и мястото на
  * чакаща частна маса. Турнирни стаи НЕ се докосват. Идемпотентно: вече
- * напусналите места не се намират повторно. НЕ е свързано с тригер (Етап 1).
+ * напусналите места не се намират повторно. Вика се от leaveAllOrdinaryGamesForProfile.
  */
 function leaveBelotOrdinaryGamesForProfile(
   profileId: string,
