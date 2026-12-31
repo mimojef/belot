@@ -39,9 +39,25 @@ export type BelotPresenceIndexStats = {
   roomRebuilds: number
 }
 
+/**
+ * Само за диагностика (diagnostics/tournamentAttendanceDiagnostics.ts): коя
+ * стая прави профила „зает“. Отговаря НА СЪЩИЯ въпрос като
+ * isProfileBusyInOtherBelotMatch — `getBusyReference(...) !== null` е точно
+ * равно на него (проверява се в checkBelotPresenceIndex.ts); не го заменя и не
+ * участва в никакво решение.
+ */
+export type BelotBusyReference = {
+  /** 'active_match' — място в друг играещ се мач; 'replayable_ended_room' — прикачена приключила стая с „Преиграй“. */
+  source: 'active_match' | 'replayable_ended_room'
+  roomId: string
+  /** Само при 'replayable_ended_room': връзката, която е прикачена към приключилата стая. */
+  connectionId: string | null
+}
+
 export type BelotPresenceIndex = {
   isProfileOnline: (profileId: string) => boolean
   isProfileBusyInOtherBelotMatch: (profileId: string, exceptRoomId: string) => boolean
+  getBusyReference: (profileId: string, exceptRoomId: string) => BelotBusyReference | null
   getStats: () => BelotPresenceIndexStats
 }
 
@@ -132,9 +148,39 @@ export function createBelotPresenceIndex(deps: BelotPresenceIndexDeps): BelotPre
     return false
   }
 
+  // Огледало на isProfileBusyInOtherBelotMatch (същият ред на проверките, същият
+  // „първа съвпадаща връзка решава“), но връща КОЯ стая блокира. Не пипа
+  // броячите на заявките — диагностиката не бива да изкривява измерванията.
+  function getBusyReference(profileId: string, exceptRoomId: string): BelotBusyReference | null {
+    const state = deps.getState()
+    ensureRooms(state)
+    const playingRoomIds = playingRoomIdsByProfile.get(profileId)
+    if (playingRoomIds !== undefined) {
+      for (const roomId of playingRoomIds) {
+        if (roomId !== exceptRoomId) return { source: 'active_match', roomId, connectionId: null }
+      }
+    }
+    ensureConnections(state)
+    const list = connectionsByProfile.get(profileId)
+    if (list === undefined) return null
+    for (const connection of list) {
+      if (connection.status !== 'connected' || connection.currentRoomId == null || connection.currentSeat == null) continue
+      const room = state.rooms[connection.currentRoomId] ?? null
+      if (room === null || !deps.isReplayableMatchEndedRoom(room)) continue
+      const participant = room.seats[connection.currentSeat].participant
+      if (participant?.kind === 'human' && participant.permanentlyLeftAt == null) {
+        return room.id !== exceptRoomId
+          ? { source: 'replayable_ended_room', roomId: room.id, connectionId: connection.id }
+          : null
+      }
+    }
+    return null
+  }
+
   return {
     isProfileOnline,
     isProfileBusyInOtherBelotMatch,
+    getBusyReference,
     getStats: () => ({ ...stats }),
   }
 }

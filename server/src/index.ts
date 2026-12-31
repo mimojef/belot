@@ -42,6 +42,7 @@ import {
   formatWsHandlerErrorLogLine,
   type ResumeRoomDiagnostic,
 } from './diagnostics/reconnectDiagnostics.js'
+import { describeAttendanceBlocker } from './diagnostics/tournamentAttendanceDiagnostics.js'
 import { createSkipBackoff } from './db/sqliteSkipBackoff.js'
 import { SqliteBusyTimeoutRestoreError } from './db/sqliteBusyTimeout.js'
 import { classifySqliteError, createSqliteErrorDiagnostics, type SqliteGuardedOperation } from './diagnostics/sqliteErrorDiagnostics.js'
@@ -35511,6 +35512,16 @@ try {
 
 try {
   const createTournamentCoordinatorStartedAt = startupTimeline.now()
+  // Диагностика на турнирното присъствие (само наблюдение, `[tournament-attendance]`):
+  // редове само при започване / промяна / край на изчакването (не на всеки 5-секунден
+  // тик), най-много 400 реда в минута с един обобщаващ ред за пропуснатите. Без имена,
+  // e-mail, IP и токени — само опаки идентификатори (profileId, roomId, connectionId).
+  const writeTournamentAttendanceLine = createRateLimitedLogWriter({
+    tag: '[tournament-attendance]',
+    maxPerWindow: 400,
+    windowMs: 60_000,
+    write: (line) => console.log(line),
+  })
   tournamentCoordinator = await createTournamentCoordinator({
     databaseFilePath: databaseBootstrap.databaseFilePath,
     intervalMs: localTournamentTestPollIntervalMs,
@@ -35559,6 +35570,14 @@ try {
     // Едно Белот участие (Вариант Б) — зает в друг Belot мач = неявил се.
     isProfileBusyInOtherBelotMatch: (profileId, tournamentRoomId) =>
       belotPresenceIndex.isProfileBusyInOtherBelotMatch(profileId, tournamentRoomId),
+    // САМО диагностика: коя точно стая/връзка държи профила „зает“ (вид/статус на
+    // стаята, активна игра или приключила стая с „Преиграй“). Вика се само за вече
+    // липсващ участник; не влияе на решението за присъствие.
+    getProfileBusyDetail: (profileId, tournamentRoomId) => {
+      const reference = belotPresenceIndex.getBusyReference(profileId, tournamentRoomId)
+      return reference === null ? null : describeAttendanceBlocker(reference, serverState.rooms[reference.roomId] ?? null)
+    },
+    logAttendanceDiagnostic: writeTournamentAttendanceLine,
     onMatchRoomCreated: (room) => {
       releaseBelotCommitmentsForTournamentRoom(room)
     },
