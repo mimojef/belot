@@ -594,6 +594,28 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
   }
 
   /**
+   * Излизане от масата по профил — за член без активна връзка (след detachConnection
+   * мястото се пази, но byConnection вече не го намира и leaveRoom(connectionId) отказва).
+   * Същите правила и последици като leaveRoom (reason 'left'; създателят закрива масата);
+   * разликата от releaseProfile е, че това е доброволно напускане, а не системно освобождаване.
+   * Масата с жив старт не се променя (domino_room_start_pending) — викащият опитва по-късно.
+   */
+  function leaveRoomByProfile(profileId: string): { ok: true; room: DominoWaitingRoom; closed: boolean } | DominoRoomFailure {
+    return run(() => {
+      const roomId = byProfile.get(profileId)
+      const room = roomId === undefined ? undefined : rooms.get(roomId)
+      if (room === undefined) return fail('domino_room_not_found')
+      if (expireIfDue(room.id)) return fail('domino_room_expired')
+      if (room.start !== null) return fail('domino_room_start_pending')
+      const member = room.members.find((item) => item.profileId === profileId)
+      if (member === undefined) return fail('domino_room_not_found')
+      const before = snapshot(room)
+      const { closed } = removeMember(room, member, 'left')
+      return { ok: true as const, room: closed ? before : snapshot(room), closed }
+    })
+  }
+
+  /**
    * Освобождаване на седнал участник БЕЗ наказание по решение на системата (D1: активен мач/друга игра има приоритет; несъответствие при старта).
    * Не засяга масата с жив старт (претенция/задържане): оркестраторът на 5Д първо прекратява претенцията (abortStart) и после освобождава.
    */
@@ -825,6 +847,7 @@ export function createDominoWaitingRoomsStore(deps: DominoWaitingRoomsDeps) {
     createRoom,
     joinRoom,
     leaveRoom,
+    leaveRoomByProfile,
     releaseProfile,
     kickMember,
     startRoom,

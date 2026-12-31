@@ -275,19 +275,49 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     return { ok: true, room, readyToStart }
   }
 
-  function leaveRoom(connectionId: string): LudoRoom | null {
-    const room = findByConnection(connectionId)
-    if (!room) return null
-    if (startHolds.has(room.id)) return room // Етап 9Д.3Б: задържан старт — без промяна (викащият отказва)
-    const player = room.players.find((item) => item.connectionId === connectionId)
+  /**
+   * Общото ядро на напускането на чакаща стая (стаята и играчът са вече намерени,
+   * стартът не е задържан). connectionId е връзката, чието съответствие се маха —
+   * при напускане по профил това е последната записана връзка на играча (може да
+   * е остаряла след затворен сокет).
+   */
+  function removePlayerFromRoom(room: LudoRoom, player: LudoRoomPlayer | undefined, connectionId: string): LudoRoom | null {
     connectionToRoom.delete(connectionId)
-    room.players = room.players.filter((item) => item.connectionId !== connectionId)
+    room.players = room.players.filter((item) => item !== player)
     if (room.players.length === 0) { rooms.delete(room.id); cancelExpiry(room.id) }
     else if (player?.profileId === room.hostProfileId) room.hostProfileId = room.players[0]!.profileId
     if (player) callbacks.onMemberLeft?.(room, player)
     callbacks.onRoomsChanged()
     if (!rooms.has(room.id)) callbacks.onRoomRemoved?.(room, 'empty')
     return rooms.get(room.id) ?? null
+  }
+
+  function leaveRoom(connectionId: string): LudoRoom | null {
+    const room = findByConnection(connectionId)
+    if (!room) return null
+    if (startHolds.has(room.id)) return room // Етап 9Д.3Б: задържан старт — без промяна (викащият отказва)
+    const player = room.players.find((item) => item.connectionId === connectionId)
+    return removePlayerFromRoom(room, player, connectionId)
+  }
+
+  /**
+   * Напускане на чакаща стая по профил — за участник без активна връзка
+   * (след затворен сокет removeConnection маха съответствието, но играчът остава
+   * в стаята с остаряла връзка, затова leaveRoom(connectionId) не го намира).
+   * Същото ядро и същите последствия като leaveRoom; идемпотентно —
+   * not_in_room при повторно извикване. Задържан старт (Етап 9Д.3Б) не се
+   * променя: връща start_held и викащият опитва по-късно.
+   */
+  function leaveRoomByProfile(profileId: string):
+    | { status: 'left'; room: LudoRoom | null; player: LudoRoomPlayer }
+    | { status: 'start_held'; room: LudoRoom }
+    | { status: 'not_in_room' } {
+    const room = findByProfile(profileId)
+    if (!room) return { status: 'not_in_room' }
+    if (startHolds.has(room.id)) return { status: 'start_held', room }
+    const player = room.players.find((item) => item.profileId === profileId)
+    if (!player) return { status: 'not_in_room' }
+    return { status: 'left', room: removePlayerFromRoom(room, player, player.connectionId), player }
   }
 
   /** Етап 3А: приета покана → право за сядане на заключената чакаща стая. false — няма такава/не е заключена. */
@@ -349,6 +379,7 @@ export function createLudoRoomsStore(callbacks: Callbacks, clock: LudoRoomsClock
     createRoom,
     joinRoom,
     leaveRoom,
+    leaveRoomByProfile,
     kickMember,
     startRoom,
     reconnectMember,

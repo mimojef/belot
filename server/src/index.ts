@@ -466,11 +466,14 @@ import { handleCreateRoom } from './core/handleCreateRoom.js'
 import { handleDisconnect } from './core/handleDisconnect.js'
 import { releaseClosedConnection } from './core/releaseClosedConnection.js'
 import { handleJoinRoom } from './core/handleJoinRoom.js'
-import { markHumanParticipantDisconnected } from './core/markHumanParticipantDisconnected.js'
+import { buildBelotLeaveCandidate, decideBelotLeavePenalty, findBelotLeaveTargets, getBelotParticipantProfileId } from './core/belotVoluntaryLeave.js'
+import { combineVoluntaryLeaveOutcomes, voluntaryLeaveRefused, voluntaryLeaveRetryLater, VOLUNTARY_LEAVE_LEFT, VOLUNTARY_LEAVE_NOT_PARTICIPATING, VOLUNTARY_LEAVE_PENDING } from './core/voluntaryLeave.js'
+import type { VoluntaryLeaveOutcome, VoluntaryLeaveSource } from './core/voluntaryLeave.js'
 import { rawDataToText } from './core/rawDataToText.js'
 import { sendJsonMessage, sendSerializedJsonMessage, setWsRequestContext } from './core/sendJsonMessage.js'
 import type {
   ConnectionId,
+  HumanRoomParticipant,
   PlayerPublicProfileSnapshot,
   RoomId,
   RoomParticipant,
@@ -7704,6 +7707,151 @@ function sendLudoRoomUpdate(room: LudoRoom): void {
   room.players.forEach((player) => safeSendToConnection(player.connectionId, ludoRoomUpdatedMessageFor(room, player.profileId)))
 }
 
+/** Свързаните (не изместени) връзки на профила — само за уведомяване при напускане по профил. */
+function listConnectedConnectionIdsForProfile(profileId: string): ConnectionId[] {
+  const ids: ConnectionId[] = []
+  for (const conn of Object.values(serverState.connections)) {
+    if (conn.profileId === profileId && conn.status === 'connected') ids.push(conn.id)
+  }
+  return ids
+}
+
+/**
+ * Напуска ВСИЧКИ Ludo участия на профила по profileId — активен мач
+ * (ludoMatchRuntime.leave: същият „Изход“ forfeit като leave_ludo_match) и
+ * чакаща стая (ludoRoomsStore.leaveRoomByProfile: същото ядро като
+ * leave_ludo_room, но работи и когато сокетът е затворен). Идемпотентно.
+ * Нови финансови операции няма — залогът/изплащането остават в runtime-а.
+ * НЕ е свързано с никакъв тригер (Етап 1 на docs/tournament-priority.md).
+ */
+function leaveLudoGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
+  const outcomes: VoluntaryLeaveOutcome[] = []
+
+  const activeMatch = ludoMatchRuntime.requestState(profileId)
+  if (activeMatch !== null) {
+    const result = ludoMatchRuntime.leave(activeMatch.matchId, profileId)
+    if (result.ok) {
+      outcomes.push(VOLUNTARY_LEAVE_LEFT)
+      for (const connectionId of listConnectedConnectionIdsForProfile(profileId)) {
+        safeSendToConnection(connectionId, { type: 'ludo_match_left', matchId: activeMatch.matchId })
+      }
+    } else if (result.code === 'ludo_match_not_found' || result.code === 'ludo_match_not_participant') {
+      // Мачът вече го няма / профилът вече не е в него — намерението е изпълнено.
+      outcomes.push(VOLUNTARY_LEAVE_LEFT)
+    } else if (result.code === 'ludo_match_unavailable') {
+      // Трайният запис е в ход/неясен — повторното извикване е идемпотентно.
+      outcomes.push(voluntaryLeaveRetryLater('ludo_match_unavailable'))
+    } else {
+      outcomes.push(voluntaryLeaveRefused(result.code))
+    }
+  }
+
+  const roomResult = ludoRoomsStore.leaveRoomByProfile(profileId)
+  if (roomResult.status === 'left') {
+    const notified = new Set<ConnectionId>([roomResult.player.connectionId, ...listConnectedConnectionIdsForProfile(profileId)])
+    for (const connectionId of notified) {
+      safeSendToConnection(connectionId, { type: 'ludo_room_left', ludoRoomId: roomResult.room?.id ?? '' })
+    }
+    if (roomResult.room !== null) sendLudoRoomUpdate(roomResult.room)
+    outcomes.push(VOLUNTARY_LEAVE_LEFT)
+  } else if (roomResult.status === 'start_held') {
+    // Етап 9Д.3Б: стартът с неясен резултат не позволява напускане, докато не се провери базата.
+    outcomes.push(voluntaryLeaveRetryLater('ludo_room_start_pending'))
+  }
+
+  return combineVoluntaryLeaveOutcomes(outcomes)
+}
+
+/**
+ * Напуска ВСИЧКИ Домино участия на профила по profileId — активен мач
+ * (клиентската команда `leave` през модула: същият изход като бутона „Изход“;
+ * напусналият остава под бот) и чакаща маса (dominoLobby.store.leaveRoomByProfile:
+ * същото ядро като leave_domino_room, но работи и за член без връзка).
+ * Идемпотентно: `already-left` = вече напуснал. Нови финансови операции няма.
+ * НЕ е свързано с никакъв тригер (Етап 1 на docs/tournament-priority.md).
+ */
+function leaveDominoGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
+  const outcomes: VoluntaryLeaveOutcome[] = []
+
+  const active = dominoMatchModule.findActiveMatchOf(profileId)
+  if (active.status === 'unavailable') {
+    // Не може да се докаже дали има мач (fail-closed): профилът не се смята за свободен.
+    outcomes.push(voluntaryLeaveRetryLater('domino_commitment_unavailable'))
+  } else if (active.matchId !== null) {
+    const result = dominoMatchModule.submitCommand(active.matchId, profileId, {
+      type: 'leave',
+      matchId: active.matchId,
+      playerId: profileId,
+    })
+    if (result.status === 'accepted') {
+      outcomes.push(VOLUNTARY_LEAVE_LEFT)
+    } else if (result.status === 'pending') {
+      outcomes.push(VOLUNTARY_LEAVE_PENDING)
+    } else if (result.reason === 'already-left' || result.reason === 'match-finished') {
+      outcomes.push(VOLUNTARY_LEAVE_LEFT)
+    } else if (
+      result.reason === 'module-not-ready' ||
+      result.reason === 'server-unavailable' ||
+      result.reason === 'overloaded' ||
+      result.reason === 'runtime-busy' ||
+      result.reason === 'runtime-stopped' ||
+      result.reason === 'unknown-match' ||
+      result.reason === 'match-unavailable'
+    ) {
+      outcomes.push(voluntaryLeaveRetryLater(`domino_${result.reason}`))
+    } else {
+      outcomes.push(voluntaryLeaveRefused(`domino_${result.reason}`))
+    }
+  }
+
+  const roomResult = dominoLobby.store.leaveRoomByProfile(profileId)
+  if (roomResult.ok) {
+    outcomes.push(VOLUNTARY_LEAVE_LEFT)
+  } else if (roomResult.code === 'domino_room_start_pending') {
+    outcomes.push(voluntaryLeaveRetryLater('domino_room_start_pending'))
+  }
+  // domino_room_not_found / domino_room_expired: няма (вече) място в чакаща маса.
+
+  return combineVoluntaryLeaveOutcomes(outcomes)
+}
+
+/**
+ * Напуска Свара по profileId — чакаща маса (leave-seat) или започнал мач (exit с
+ * правилата на играта за напусналия), през същото ядро като leave_svara_table.
+ * Финансови операции няма: входовете се удържат само при старт, уреждането е в
+ * publish() и е идемпотентно. НЕ е свързано с никакъв тригер (Етап 1).
+ */
+function leaveSvaraGamesForProfile(profileId: string, _options: { source: VoluntaryLeaveSource }): VoluntaryLeaveOutcome {
+  const result = svaraLobby.leaveForProfile(profileId)
+  switch (result.status) {
+    case 'left': return VOLUNTARY_LEAVE_LEFT
+    case 'not_participating': return VOLUNTARY_LEAVE_NOT_PARTICIPATING
+    case 'retry_later': return voluntaryLeaveRetryLater(result.reason)
+    case 'refused': return voluntaryLeaveRefused(result.reason)
+  }
+}
+
+/**
+ * Единен вход за напускане на ВСИЧКИ обикновени (нетурнирни) игри на профила —
+ * Белот, Човече, Свара, Домино — по profileId, без клиентска връзка.
+ *
+ * ВАЖНО (Етап 1 на docs/tournament-priority.md): тази функция НЕ се вика от
+ * никого. Автоматичното извеждане не е активирано; тя е входът, който Етап 2
+ * ще свърже с турнирния старт. Всички игри се опитват независимо (отказът в
+ * една не спира другите); профилът е свободен само ако `combined` е
+ * `left`/`not_participating`.
+ */
+function leaveAllOrdinaryGamesForProfile(
+  profileId: string,
+  options: { acceptPenalty: boolean; source: VoluntaryLeaveSource },
+): Record<'belot' | 'ludo' | 'svara' | 'domino' | 'combined', VoluntaryLeaveOutcome> {
+  const belot = leaveBelotOrdinaryGamesForProfile(profileId, options)
+  const ludo = leaveLudoGamesForProfile(profileId, options)
+  const svara = leaveSvaraGamesForProfile(profileId, options)
+  const domino = leaveDominoGamesForProfile(profileId, options)
+  return { belot, ludo, svara, domino, combined: combineVoluntaryLeaveOutcomes([belot, ludo, svara, domino]) }
+}
+
 // ─── "Играещи"/"Приключили" lobby listing за /games/ludo (виж
 // ludoRoomMatchStore.ts) — mirror на private-room-ите PrivateGamesListMessage
 // pattern-а. Individual game — един players масив, без team A/B.
@@ -10359,6 +10507,219 @@ const belotPresenceIndex = createBelotPresenceIndex({
  */
 function findOtherActiveBelotControl(profileId: string, targetRoomId: string): ServerRoom | null {
   return findOtherActiveBelotMatchSeat(profileId, targetRoomId)
+}
+
+// ─── Доброволно напускане на Белот маса (общо ядро) ─────────────────────
+// Ядрото на `leave_active_room`, извлечено без промяна на поведението, за да
+// се ползва и по profileId (без клиентска връзка) — виж
+// docs/tournament-priority.md, Етап 1. Финансовите последствия (санкцията за
+// напускане) се начисляват САМО тук и САМО през tableExitPenaltyStore —
+// идемпотентно по (стая, профил); нов финансов път няма.
+type BelotLeaveResult =
+  | { readonly status: 'rejected'; readonly message: string }
+  | { readonly status: 'applied' | 'frozen' | 'refused' }
+
+function leaveBelotRoomForParticipant(input: {
+  room: ServerRoom
+  seat: Seat
+  participant: HumanRoomParticipant
+  /** Връзката, по която идва искането; null = напускане по профил. */
+  requestConnectionId: ConnectionId | null
+  /** Съгласие за санкцията (при ръчен „Изход“ идва от клиента). */
+  acceptPenalty: boolean
+  source: VoluntaryLeaveSource
+}): BelotLeaveResult {
+  const { room, seat, participant, requestConnectionId } = input
+
+  const penaltyDecision = decideBelotLeavePenalty({
+    shouldApplyPenalty: shouldApplyTableExitPenalty(room),
+    participantProfileId: getBelotParticipantProfileId(participant),
+    acceptPenalty: input.acceptPenalty,
+    stakeAmount: room.config.stakeAmount ?? null,
+  })
+
+  if (!penaltyDecision.ok) {
+    return { status: 'rejected', message: penaltyDecision.message }
+  }
+
+  // Етап 9Д.4Б: санкцията се начислява едва СЛЕД трайно записания изход
+  // (виж onConfirmed по-долу) — при отказан запис няма финансов ефект.
+  const penaltyProfileId = penaltyDecision.penalty?.profileId ?? null
+  const penaltyStakeAmount = penaltyDecision.penalty?.stakeAmount ?? 0
+
+  const { room: disconnectedRoom, seatConnectionId } = buildBelotLeaveCandidate({
+    room,
+    seat,
+    participant,
+    requestConnectionId,
+    atMatchEnded: isRoomAtMatchEndedPhase(room),
+  })
+  // Връзката, до която се връща резултатът и която се откача след записа.
+  const leaverConnectionId = requestConnectionId ?? seatConnectionId
+
+  // Турнирни мачове вече ползват СЪЩИЯ mid-match bot-handoff механизъм
+  // (controlledByBot флаг върху human participant-а) като нормалните
+  // маси — explicit "Напусни" по време на активен турнирен мач трябва
+  // веднага да предаде хода на бота, а не да чака следващия bid/play
+  // timeout. Самата икономика остава изолирана (§11 в task spec-а):
+  // shouldApplyTableExitPenalty вече изключва турнирни стаи по-горе,
+  // защото те се създават с stakeAmount:0 — тук само seat control
+  // handoff, никаква tournament-related такса.
+  const abandonResult = activeRoomRuntime.abandonHumanControl({
+    room: disconnectedRoom,
+    seat,
+  })
+  const nextRoom = abandonResult.ok ? abandonResult.room : disconnectedRoom
+
+  if (!abandonResult.ok) {
+    console.error(
+      `[leave-active-room] failed to hand seat to bot room=${room.id} seat=${seat}: ${abandonResult.message}`,
+    )
+  }
+
+  // Етап 9Д.4Б: строг commit — участникът се освобождава и санкцията се
+  // начислява едва след трайния запис на изхода.
+  // Етап 9Д.4В: санкцията и трайният изход — в ЕДНА транзакция (точно
+  // еднократно; правилата на санкцията — непроменени). Приключил мач
+  // (status=finished) не минава оттук: неговият ред е маркер за финала.
+  const atomicPenaltyProfileId = penaltyProfileId !== null && nextRoom.status !== 'finished' ? penaltyProfileId : null
+  const leaveSnapshotJson = atomicPenaltyProfileId !== null ? JSON.stringify(nextRoom) : ''
+  const commitResult = commitDirectRoomAction({
+    candidate: nextRoom,
+    action: 'leave_active_room',
+    connectionId: leaverConnectionId,
+    ...(atomicPenaltyProfileId !== null
+      ? {
+          persist: (candidate: ServerRoom) => persistLeaveWithPenalty(candidate, atomicPenaltyProfileId, penaltyStakeAmount),
+          verify: () => tableExitPenaltyStore.verifyPenaltyWithRoomSnapshot(atomicPenaltyProfileId, nextRoom.id, nextRoom, leaveSnapshotJson),
+        }
+      : {}),
+    onConfirmed: (appliedRoom) => {
+      let exitPenalty:
+        | {
+            penaltyAmount: number
+            chargedAmount: number
+            balanceAfter: number
+          }
+        | undefined
+
+      if (atomicPenaltyProfileId !== null) {
+        // Санкцията вече е записана атомарно с изхода — само се прочита.
+        try {
+          const charged = tableExitPenaltyStore.getPenalty(room.id, atomicPenaltyProfileId)
+          if (charged !== null) {
+            exitPenalty = { penaltyAmount: charged.penaltyAmount, chargedAmount: charged.chargedAmount, balanceAfter: charged.balanceAfter }
+          }
+        } catch (error) {
+          console.error(`[leave-active-room] exit penalty read failed room=${room.id} profile=${atomicPenaltyProfileId}`, error)
+        }
+      } else if (penaltyProfileId !== null) {
+        try {
+          const penaltyResult = tableExitPenaltyStore.applyPenalty(
+            penaltyProfileId,
+            room.id,
+            penaltyStakeAmount,
+          )
+          if (penaltyResult.ok) {
+            exitPenalty = {
+              penaltyAmount: penaltyResult.penalty.penaltyAmount,
+              chargedAmount: penaltyResult.penalty.chargedAmount,
+              balanceAfter: penaltyResult.penalty.balanceAfter,
+            }
+          } else {
+            console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}: ${penaltyResult.message}`)
+          }
+        } catch (error) {
+          console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}`, error)
+        }
+      }
+
+      // Връзката се откача само ако още е закачена за тази стая (при
+      // потвърждение след замразяване връзката може вече да липсва).
+      if (leaverConnectionId !== null) {
+        const connectionToDetach = getConnectionById(serverState, leaverConnectionId)
+        if (connectionToDetach !== null && connectionToDetach.currentRoomId === room.id) {
+          serverState = updateServerConnectionInState(
+            serverState,
+            leaverConnectionId,
+            detachConnectionFromRoomSeat(connectionToDetach, leaverConnectionId),
+          )
+        }
+      }
+
+      // Гласов чат — окончателното напускане прекратява участието и правото
+      // за говорене веднага (без 120 s), с ротация при издаден токен.
+      const leftVoiceTableId = room.config.voiceTableId ?? null
+      const leftProfileId = getBelotParticipantProfileId(participant)
+      if (leftVoiceTableId !== null && leftProfileId !== null) {
+        voiceChatService.onMemberRemoved(leftVoiceTableId, leftProfileId, 'permanently_left')
+      }
+
+      const roomWasRemoved = cleanupInactiveRoomIfNeeded(room.id)
+
+      if (leaverConnectionId !== null) {
+        safeSendToConnection(leaverConnectionId, {
+          type: 'left_active_room',
+          roomId: room.id,
+          removed: roomWasRemoved,
+          penalty: exitPenalty,
+        })
+      }
+
+      if (!roomWasRemoved) {
+        broadcastRoomSnapshots(appliedRoom, socketRegistry)
+      }
+    },
+  })
+
+  return { status: commitResult }
+}
+
+/**
+ * Напуска ВСИЧКИ обикновени Белот участия на профила по profileId — започнали
+ * игри (същият път като бутона „Изход“, но без клиентска връзка: работи и за
+ * прекъснати/офлайн участници), както и опашката за случайна маса и мястото на
+ * чакаща частна маса. Турнирни стаи НЕ се докосват. Идемпотентно: вече
+ * напусналите места не се намират повторно. НЕ е свързано с тригер (Етап 1).
+ */
+function leaveBelotOrdinaryGamesForProfile(
+  profileId: string,
+  options: { acceptPenalty: boolean; source: VoluntaryLeaveSource },
+): VoluntaryLeaveOutcome {
+  const targets = findBelotLeaveTargets({
+    rooms: serverState.rooms,
+    connections: serverState.connections,
+    profileId,
+    seatOrder: SERVER_SEAT_ORDER,
+    isTournamentRoom: isTournamentMatchRoom,
+    isReplayableEndedRoom: isReplayableMatchEndedRoom,
+  })
+
+  const outcomes: VoluntaryLeaveOutcome[] = []
+
+  // Преди старта (още не е игра, без парични последици): опашка за случайна маса и място на чакаща частна
+  // маса — същите профилни механизми, които турнирният старт вече ползва (releaseBelotCommitmentsForTournamentRoom).
+  if (matchmakingState.queueEntries.some((entry) => entry.profileId === profileId)) {
+    removeProfileFromMatchmakingForConflict(profileId, null)
+    outcomes.push(VOLUNTARY_LEAVE_LEFT)
+  }
+  if (privateRoomsStore.releaseMemberForConflict(profileId)) outcomes.push(VOLUNTARY_LEAVE_LEFT)
+
+  for (const target of targets) {
+    const result = leaveBelotRoomForParticipant({
+      room: target.room,
+      seat: target.seat,
+      participant: target.participant,
+      requestConnectionId: null,
+      acceptPenalty: options.acceptPenalty,
+      source: options.source,
+    })
+    if (result.status === 'rejected') outcomes.push(voluntaryLeaveRefused(result.message))
+    else if (result.status === 'applied') outcomes.push(VOLUNTARY_LEAVE_LEFT)
+    else if (result.status === 'frozen') outcomes.push(VOLUNTARY_LEAVE_PENDING)
+    else outcomes.push(voluntaryLeaveRetryLater('belot_room_write_refused'))
+  }
+  return combineVoluntaryLeaveOutcomes(outcomes)
 }
 
 /** Турнирната стая е построена — турнирът има предимство пред опашката и чакащите частни маси. */
@@ -32259,178 +32620,21 @@ function handleWsConnectionAuthenticated(
           return
         }
 
-        const shouldApplyPenalty = shouldApplyTableExitPenalty(room)
-        const stakeAmount = room.config.stakeAmount ?? null
-        let penaltyProfileId: string | null = null
-        let penaltyStakeAmount = 0
-
-        if (shouldApplyPenalty) {
-          const participantProfileId =
-            participant.identity.profileId ?? participant.publicProfile?.profileId ?? null
-
-          if (participantProfileId === null) {
-            safeSendToConnection(connection.id, {
-              type: 'error',
-              message: 'Само регистриран профил може да напусне активна маса.',
-            })
-            return
-          }
-
-          if (message.acceptPenalty !== true) {
-            safeSendToConnection(connection.id, {
-              type: 'error',
-              message: 'Потвърди санкцията за напускане на активната маса.',
-            })
-            return
-          }
-
-          if (!Number.isInteger(stakeAmount) || stakeAmount === null || stakeAmount <= 0) {
-            safeSendToConnection(connection.id, {
-              type: 'error',
-              message: 'Невалиден залог за санкция при напускане.',
-            })
-            return
-          }
-
-          // Етап 9Д.4Б: санкцията се начислява едва СЛЕД трайно записания изход
-          // (виж onConfirmed по-долу) — при отказан запис няма финансов ефект.
-          penaltyProfileId = participantProfileId
-          penaltyStakeAmount = stakeAmount
-        }
-
-        const currentLeaveVotes = room.leaveVotes ?? []
-        const roomWithLeaveVote =
-          isRoomAtMatchEndedPhase(room) && !currentLeaveVotes.includes(seat)
-            ? {
-                ...room,
-                leaveVotes: [...currentLeaveVotes, seat],
-                updatedAt: Date.now(),
-              }
-            : room
-
-        const disconnectedParticipant = {
-          ...markHumanParticipantDisconnected(
-            participant,
-            connection.id,
-          ),
-          reconnectToken: null,
-          permanentlyLeftAt: Date.now(),
-        }
-        const disconnectedRoom = updateHumanParticipantInRoom(
-          roomWithLeaveVote,
+        const leaveResult = leaveBelotRoomForParticipant({
+          room,
           seat,
-          disconnectedParticipant,
-        )
-        // Турнирни мачове вече ползват СЪЩИЯ mid-match bot-handoff механизъм
-        // (controlledByBot флаг върху human participant-а) като нормалните
-        // маси — explicit "Напусни" по време на активен турнирен мач трябва
-        // веднага да предаде хода на бота, а не да чака следващия bid/play
-        // timeout. Самата икономика остава изолирана (§11 в task spec-а):
-        // shouldApplyTableExitPenalty вече изключва турнирни стаи по-горе,
-        // защото те се създават с stakeAmount:0 — тук само seat control
-        // handoff, никаква tournament-related такса.
-        const abandonResult = activeRoomRuntime.abandonHumanControl({
-          room: disconnectedRoom,
-          seat,
-        })
-        const nextRoom = abandonResult.ok ? abandonResult.room : disconnectedRoom
-
-        if (!abandonResult.ok) {
-          console.error(
-            `[leave-active-room] failed to hand seat to bot room=${room.id} seat=${seat}: ${abandonResult.message}`,
-          )
-        }
-
-        // Етап 9Д.4Б: строг commit — участникът се освобождава и санкцията се
-        // начислява едва след трайния запис на изхода.
-        // Етап 9Д.4В: санкцията и трайният изход — в ЕДНА транзакция (точно
-        // еднократно; правилата на санкцията — непроменени). Приключил мач
-        // (status=finished) не минава оттук: неговият ред е маркер за финала.
-        const atomicPenaltyProfileId = penaltyProfileId !== null && nextRoom.status !== 'finished' ? penaltyProfileId : null
-        const leaveSnapshotJson = atomicPenaltyProfileId !== null ? JSON.stringify(nextRoom) : ''
-        commitDirectRoomAction({
-          candidate: nextRoom,
-          action: 'leave_active_room',
-          connectionId: connection.id,
-          ...(atomicPenaltyProfileId !== null
-            ? {
-                persist: (candidate: ServerRoom) => persistLeaveWithPenalty(candidate, atomicPenaltyProfileId, penaltyStakeAmount),
-                verify: () => tableExitPenaltyStore.verifyPenaltyWithRoomSnapshot(atomicPenaltyProfileId, nextRoom.id, nextRoom, leaveSnapshotJson),
-              }
-            : {}),
-          onConfirmed: (appliedRoom) => {
-        let exitPenalty:
-          | {
-              penaltyAmount: number
-              chargedAmount: number
-              balanceAfter: number
-            }
-          | undefined
-
-        if (atomicPenaltyProfileId !== null) {
-          // Санкцията вече е записана атомарно с изхода — само се прочита.
-          try {
-            const charged = tableExitPenaltyStore.getPenalty(room.id, atomicPenaltyProfileId)
-            if (charged !== null) {
-              exitPenalty = { penaltyAmount: charged.penaltyAmount, chargedAmount: charged.chargedAmount, balanceAfter: charged.balanceAfter }
-            }
-          } catch (error) {
-            console.error(`[leave-active-room] exit penalty read failed room=${room.id} profile=${atomicPenaltyProfileId}`, error)
-          }
-        } else if (penaltyProfileId !== null) {
-          try {
-            const penaltyResult = tableExitPenaltyStore.applyPenalty(
-              penaltyProfileId,
-              room.id,
-              penaltyStakeAmount,
-            )
-            if (penaltyResult.ok) {
-              exitPenalty = {
-                penaltyAmount: penaltyResult.penalty.penaltyAmount,
-                chargedAmount: penaltyResult.penalty.chargedAmount,
-                balanceAfter: penaltyResult.penalty.balanceAfter,
-              }
-            } else {
-              console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}: ${penaltyResult.message}`)
-            }
-          } catch (error) {
-            console.error(`[leave-active-room] EXIT PENALTY NOT CHARGED after durable leave room=${room.id} profile=${penaltyProfileId}`, error)
-          }
-        }
-
-        // Връзката се откача само ако още е закачена за тази стая (при
-        // потвърждение след замразяване връзката може вече да липсва).
-        const connectionToDetach = getConnectionById(serverState, connection.id)
-        if (connectionToDetach !== null && connectionToDetach.currentRoomId === message.roomId) {
-          serverState = updateServerConnectionInState(
-            serverState,
-            connection.id,
-            detachConnectionFromRoomSeat(connectionToDetach, connection.id),
-          )
-        }
-
-        // Гласов чат — окончателното напускане прекратява участието и правото
-        // за говорене веднага (без 120 s), с ротация при издаден токен.
-        const leftVoiceTableId = room.config.voiceTableId ?? null
-        const leftProfileId = participant.identity.profileId ?? participant.publicProfile?.profileId ?? null
-        if (leftVoiceTableId !== null && leftProfileId !== null) {
-          voiceChatService.onMemberRemoved(leftVoiceTableId, leftProfileId, 'permanently_left')
-        }
-
-        const roomWasRemoved = cleanupInactiveRoomIfNeeded(message.roomId)
-
-        safeSendToConnection(connection.id, {
-          type: 'left_active_room',
-          roomId: message.roomId,
-          removed: roomWasRemoved,
-          penalty: exitPenalty,
+          participant,
+          requestConnectionId: connection.id,
+          acceptPenalty: message.acceptPenalty === true,
+          source: 'user',
         })
 
-        if (!roomWasRemoved) {
-          broadcastRoomSnapshots(appliedRoom, socketRegistry)
+        if (leaveResult.status === 'rejected') {
+          safeSendToConnection(connection.id, {
+            type: 'error',
+            message: leaveResult.message,
+          })
         }
-          },
-        })
 
         return
       }

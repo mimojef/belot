@@ -102,6 +102,13 @@ export type SvaraLinkEvent = {
   revision?: number
 }
 
+/** Резултат от напускане по профил (виж leaveForProfile). Без пари: само дали мястото е освободено. */
+export type SvaraLeaveForProfileResult =
+  | { status: 'left' }
+  | { status: 'not_participating' }
+  | { status: 'retry_later'; reason: string }
+  | { status: 'refused'; reason: string }
+
 export function createSvaraLobby(deps: {
   /** purpose 'recovery' — бариерата при рестарт (виж initializeRecovery). */
   hasOtherGameCommitment: (profileId: string, purpose?: 'admission' | 'recovery') => boolean
@@ -721,6 +728,58 @@ export function createSvaraLobby(deps: {
         deps.onError?.(cause)
         return { matchId: '' }
       }
+    }
+  }
+  /**
+   * Общото ядро на „напускам масата“ (Етап 1 на docs/tournament-priority.md): едно и също за бутона „Изход“
+   * (handle) и за напускане по профил (leaveForProfile). Нито теглене, нито връщане на пари тук — входовете се
+   * удържат само при старт, а уреждането е в publish() (идемпотентно). Чакаща маса → leave-seat; започнал мач → exit.
+   */
+  function executeLeaveCommand(matchId: string, playerId: string, requestId: string, type: 'leave-seat' | 'exit'): void {
+    // ВРЕМЕННО — тестови ботове: изричен изход на последния човек от маса с ботове прекратява мача веднага.
+    if (type === 'exit' && testBots && isLastHumanLeavingTestBotMatch(runtime, matchId, playerId, testBots.isBot)) {
+      exitAndAbortTestBotMatch(runtime, matchId, playerId, requestId, testBots.isBot)
+    } else runtime.executeParticipantCommand(matchId, { playerId }, requestId, { type })
+  }
+  /**
+   * Напускане по профил, без клиентска връзка (за участник с прекъсната връзка). Същият път като handle():
+   * лобито → leave-seat, започнал мач → exit (с правилата на играта за напусналия), после refresh/publish/progress.
+   * Идемпотентно: вече излязъл/без място = left/not_participating. Недостъпно хранилище или неготов мач =
+   * retry_later (fail-closed: профилът не се смята за свободен).
+   */
+  function leaveTableForProfile(profileId: string): SvaraLeaveForProfileResult {
+    if (stopped || recoveryState !== 'ready') return { status: 'retry_later', reason: 'svara_not_ready' }
+    const commitment = findCommitment(profileId)
+    if (commitment === null) return { status: 'not_participating' }
+    const matchId = commitment.matchId
+    if (!matchId) return { status: 'retry_later', reason: 'svara_commitment_unavailable' }
+    if (!runtime.hasMatch(matchId)) return { status: 'retry_later', reason: 'svara_match_not_loaded' }
+    try {
+      lifecycle.sync(matchId)
+      // Срокът за изчакване печели (като в handle): масата е закрита от изтичането.
+      if (expireWaitingIfDue(matchId)) return { status: 'left' }
+      const before = runtime.getPublicTable(matchId)
+      const seated = before.players.find((p) => p.playerId === profileId)
+      if (!seated || seated.status === 'exited' || before.phase === 'finished') return { status: 'not_participating' }
+      const type = before.phase === 'lobby' ? 'leave-seat' : 'exit'
+      // Нов идентификатор при всеки опит (като при изтичане на чакането): повторен опит след неясен запис вижда вече приложената промяна и се пропуска по-горе.
+      executeLeaveCommand(matchId, profileId, `profile-leave:${randomUUID()}`, type)
+      lifecycle.refresh(matchId)
+      for (const other of connections.values()) {
+        if (other.profileId === profileId && currentViews.get(other) === matchId) currentViews.delete(other)
+      }
+      // publish() праща svara_table_left на всички връзки на излезлия.
+      publish(matchId, before.players.map((p) => p.playerId))
+      progress(matchId)
+      return { status: 'left' }
+    } catch (cause) {
+      if (cause instanceof SvaraRuntimeError || cause instanceof SvaraMatchError) {
+        if (cause.code === 'not-a-participant' || cause.code === 'unknown-player') return { status: 'not_participating' }
+        if (cause.code === 'match-not-found' || cause.code === 'stale-action' || cause.code === 'match-paused') return { status: 'retry_later', reason: `svara_${cause.code}` }
+        return { status: 'refused', reason: `svara_${cause.code}` }
+      }
+      deps.onError?.(cause)
+      return { status: 'retry_later', reason: 'svara_server_unavailable' }
     }
   }
   function error(transport: Transport, code: SvaraLobbyErrorCode, requestId?: string, gameplay = false, commandId?: string) {
@@ -1395,6 +1454,8 @@ export function createSvaraLobby(deps: {
       return false
     },
     findCommitment,
+    /** Напускане по профил без връзка (Етап 1 на docs/tournament-priority.md) — не е свързано с тригер. */
+    leaveForProfile: leaveTableForProfile,
     createCommitmentLookup,
     isContinuingParticipant,
     /**
@@ -1813,11 +1874,7 @@ export function createSvaraLobby(deps: {
         const type = message.type === 'join_svara_table' ? 'join-seat'
           : message.type === 'start_svara_table' ? 'start-match'
           : before.phase === 'lobby' ? 'leave-seat' : 'exit'
-        // ВРЕМЕННО — тестови ботове: изричен изход на последния човек от маса с
-        // ботове прекратява мача веднага, без победител. Маси само с хора — без промяна.
-        if (type === 'exit' && testBots && isLastHumanLeavingTestBotMatch(runtime, message.matchId, playerId, testBots.isBot)) {
-          exitAndAbortTestBotMatch(runtime, message.matchId, playerId, message.requestId, testBots.isBot)
-        } else if (type === 'join-seat' || type === 'start-match') {
+        if (type === 'join-seat' || type === 'start-match') {
           // Нов мач само ако ВСИЧКИ човешки участници имат достъп в момента
           // (напр. публичният достъп е изключен, докато обикновен играч чака на масата).
           const starters = participantsIfCommandStartsMatch(before, playerId, type)
@@ -1845,7 +1902,7 @@ export function createSvaraLobby(deps: {
           } finally {
             refundIfNotStarted(message.matchId) // no-op, ако мачът е започнал или няма удържане
           }
-        } else runtime.executeParticipantCommand(message.matchId, { playerId }, message.requestId, { type })
+        } else executeLeaveCommand(message.matchId, playerId, message.requestId, type)
         lifecycle.refresh(message.matchId)
         if (message.type === 'join_svara_table') deps.onAdmission?.(playerId)
         if (message.type === 'join_svara_table') currentViews.set(transport, message.matchId)

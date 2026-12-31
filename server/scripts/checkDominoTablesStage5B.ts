@@ -208,7 +208,7 @@ await check('[2] само 2 или 4 играча, без отбори, без �
   const ctx = makeCtx()
   eq(Object.keys(ctx.store).sort(), [
     'abortStart', 'authorizeProfile', 'clearDeferredClose', 'closeAllWaiting', 'createRoom', 'detachConnection', 'expireIfDue', 'finalizeStart', 'getRoomByConnectionId', 'getRoomById', 'getRoomByProfileId', 'holdStart',
-    'joinRoom', 'kickMember', 'leaveRoom', 'listRooms', 'reconnectMember', 'releaseProfile', 'releaseStartHold', 'retryAutoStart', 'shutdown', 'startRoom', 'stats',
+    'joinRoom', 'kickMember', 'leaveRoom', 'leaveRoomByProfile', 'listRooms', 'reconnectMember', 'releaseProfile', 'releaseStartHold', 'retryAutoStart', 'shutdown', 'startRoom', 'stats',
   ].sort(), 'the whole surface: no way to add a bot, form a team, fill a table or open a random one')
   // 4-местна маса: нито ръчен, нито автоматичен старт с 2 или 3 играчи; старт само при точно 4.
   for (const startMode of ['manual', 'auto'] as const) {
