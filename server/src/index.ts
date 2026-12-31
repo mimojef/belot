@@ -7864,10 +7864,29 @@ function leaveAllOrdinaryGamesForProfile(
  * (fail-closed) — липсата на данни не е свобода.
  */
 function isProfileBusyInOtherGame(profileId: string): boolean {
-  if (findActiveBelotCommitment(profileId) !== null) return true
-  if (findActiveLudoCommitment(profileId) !== null) return true
-  if (findSvaraCommitmentResult(profileId) !== null) return true
-  return dominoCommitments.find(profileId).status !== 'free'
+  return getProfileOrdinaryGameOccupancy(profileId) !== 'free'
+}
+
+/**
+ * Етап 5: същата заетост с трето състояние. 'busy' = ДОКАЗАН ангажимент в някоя игра
+ * (има приоритет); 'unknown' = нито един доказан, но Свара/Домино не могат да кажат
+ * (недостъпно хранилище); 'free' = всички четири игри доказано свободни. Гейтът
+ * (isProfileBusyInOtherGame) брои и 'unknown' за заето; екранът за изчакване не го
+ * показва нито като „Онлайн“, нито като „В друга игра“.
+ */
+function getProfileOrdinaryGameOccupancy(profileId: string): 'free' | 'busy' | 'unknown' {
+  if (findActiveBelotCommitment(profileId) !== null) return 'busy'
+  if (findActiveLudoCommitment(profileId) !== null) return 'busy'
+  let unknown = false
+  const svara = findSvaraCommitmentResult(profileId)
+  if (svara !== null) {
+    if (toSvaraCommitmentLocation(svara) !== null) return 'busy'
+    unknown = true
+  }
+  const domino = dominoCommitments.find(profileId)
+  if (domino.status === 'committed') return 'busy'
+  if (domino.status === 'unavailable') unknown = true
+  return unknown ? 'unknown' : 'free'
 }
 
 /**
@@ -9308,6 +9327,47 @@ function disconnectConnectionsForSession(sessionId: string): void {
 
 function isTournamentMatchRoom(room: ServerRoom): boolean {
   return room.config.isTournamentMatchOrigin === true && !!room.config.tournamentMatchId
+}
+
+// Етап 5: известието „Турнирът започна! Бяхте изведени …“ се изпраща САМО след реално
+// успешно автоматично извеждане. Офлайн участник го получава при следващото свързване
+// (в паметта, ограничено във времето: след рестарт или изтичане се губи — самото
+// извеждане вече е станало и не зависи от известието).
+const TOURNAMENT_AUTO_EXIT_NOTICE_TTL_MS = 6 * 60 * 60_000
+const pendingTournamentAutoExitNotices = new Map<string, {
+  tournamentId: string
+  matchId: string
+  expiresAt: number
+}>()
+
+function notifyTournamentAutoExit(profileId: string, tournamentId: string, matchId: string): void {
+  const sent = sendToOpenProfileConnections(profileId, {
+    type: 'tournament_auto_exit_notice',
+    tournamentId,
+    matchId,
+  })
+  if (sent > 0) {
+    pendingTournamentAutoExitNotices.delete(profileId)
+    return
+  }
+  pendingTournamentAutoExitNotices.set(profileId, {
+    tournamentId,
+    matchId,
+    expiresAt: Date.now() + TOURNAMENT_AUTO_EXIT_NOTICE_TTL_MS,
+  })
+}
+
+// Вика се при (повторно) свързване на профила — веднъж, след изпращането на назначението.
+function flushPendingTournamentAutoExitNotice(profileId: string, socket: WebSocket): void {
+  const pending = pendingTournamentAutoExitNotices.get(profileId)
+  if (pending === undefined) return
+  pendingTournamentAutoExitNotices.delete(profileId)
+  if (pending.expiresAt < Date.now()) return
+  sendJsonMessage(socket, {
+    type: 'tournament_auto_exit_notice',
+    tournamentId: pending.tournamentId,
+    matchId: pending.matchId,
+  })
 }
 
 function sendTournamentMatchAssignment(
@@ -30572,6 +30632,10 @@ function handleWsConnectionAuthenticated(
         }
       }
 
+      // Етап 5: офлайн участник, изведен автоматично при старта на турнира, получава
+      // известието веднъж — след назначението (редът на съобщенията е като при онлайн).
+      flushPendingTournamentAutoExitNotice(connection.profileId, socket)
+
       // "Рекламни кампании" delivery Checkpoint A (connect/bootstrap/reconnect)
       // — виж delivery state machine брифа. Ако профилът в момента е в активна
       // игра, НЕ push-ваме тук — ще го хване Checkpoint B при реален Lobby
@@ -35929,6 +35993,8 @@ try {
       belotPresenceIndex.isProfileBusyInOtherBelotMatch(profileId, tournamentRoomId),
     // Етап 3: заетост във всички игри + автоматично извеждане при старт на турнира.
     isProfileBusyInOtherGame: (profileId) => isProfileBusyInOtherGame(profileId),
+    getProfileOrdinaryGameOccupancy: (profileId) => getProfileOrdinaryGameOccupancy(profileId),
+    notifyAutoExit: (profileId, tournamentId, matchId) => notifyTournamentAutoExit(profileId, tournamentId, matchId),
     releaseProfileFromOrdinaryGames: (profileId) => releaseProfileFromOrdinaryGamesForTournament(profileId),
     onMatchRoomCreated: (room) => {
       releaseBelotCommitmentsForTournamentRoom(room)

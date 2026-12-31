@@ -8,6 +8,8 @@
  *   [G3] за отпаднал участник (entry = eliminated);
  *   [G4] за отменен турнир;
  *  и `pending` / `retry_later` / `refused` не се броят за освобождаване (мачът чака), а успехът — да.
+ *  Етап 5 [P]: roster `presence` (online / in_other_game / offline / unknown) и известието за автоматично извеждане
+ *  (само при реално освобождаване със статус `left`; не при pending / още заето / not_participating; еднократно).
  *
  *   cd server && node node_modules/tsx/dist/cli.mjs scripts/checkTournamentAutoExitBoundary.ts
  */
@@ -18,7 +20,7 @@ import { dirname, extname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import type { PlayerPublicProfileSnapshot, ServerRoom } from '../src/core/serverTypes.js'
-import { VOLUNTARY_LEAVE_LEFT, VOLUNTARY_LEAVE_PENDING, voluntaryLeaveRetryLater, voluntaryLeaveRefused, type VoluntaryLeaveOutcome } from '../src/core/voluntaryLeave.js'
+import { VOLUNTARY_LEAVE_LEFT, VOLUNTARY_LEAVE_NOT_PARTICIPATING, VOLUNTARY_LEAVE_PENDING, voluntaryLeaveRetryLater, voluntaryLeaveRefused, type VoluntaryLeaveOutcome } from '../src/core/voluntaryLeave.js'
 import { createTournamentEconomyStore } from '../src/db/tournamentEconomyStore.js'
 import { createTournamentStore } from '../src/db/tournamentStore.js'
 import { createTournamentCoordinator } from '../src/tournament/tournamentCoordinator.js'
@@ -80,7 +82,10 @@ const rooms = new Map<string, ServerRoom>()
 const online = new Set<string>()
 const busyOrdinary = new Set<string>()
 const releaseCalls: string[] = []
-let releaseMode: 'pending' | 'retry' | 'refused' | 'left' = 'pending'
+let releaseMode: 'pending' | 'retry' | 'refused' | 'left' | 'not_participating' = 'pending'
+// Етап 5: профили, чиято заетост „не може да се установи“ (недостъпно хранилище) — за roster presence.
+const occupancyUnknown = new Set<string>()
+const autoExitNotices: string[] = []
 
 const coordinator = await createTournamentCoordinator({
   databaseFilePath: dbPath,
@@ -97,10 +102,13 @@ const coordinator = await createTournamentCoordinator({
   isConnectionAttached: () => false,
   isProfileOnline: (profileId) => online.has(profileId),
   isProfileBusyInOtherBelotMatch: () => false,
-  isProfileBusyInOtherGame: (profileId) => busyOrdinary.has(profileId),
+  isProfileBusyInOtherGame: (profileId) => busyOrdinary.has(profileId) || occupancyUnknown.has(profileId),
+  getProfileOrdinaryGameOccupancy: (profileId) => (busyOrdinary.has(profileId) ? 'busy' : occupancyUnknown.has(profileId) ? 'unknown' : 'free'),
+  notifyAutoExit: (profileId) => { autoExitNotices.push(profileId) },
   releaseProfileFromOrdinaryGames: (profileId): VoluntaryLeaveOutcome => {
     releaseCalls.push(profileId)
     if (releaseMode === 'left') { busyOrdinary.delete(profileId); return VOLUNTARY_LEAVE_LEFT }
+    if (releaseMode === 'not_participating') { busyOrdinary.delete(profileId); return VOLUNTARY_LEAVE_NOT_PARTICIPATING }
     if (releaseMode === 'pending') return VOLUNTARY_LEAVE_PENDING
     if (releaseMode === 'retry') return voluntaryLeaveRetryLater('storage_unavailable')
     return voluntaryLeaveRefused('rule')
@@ -198,6 +206,56 @@ const callsFor = (profileId: string): number => releaseCalls.filter((p) => p ===
   check('[G4] след отмяна на турнира извеждане не продължава', callsFor(x) === before, `${callsFor(x)} vs ${before}`)
   check('[G4] отменен турнир: getStartedTournamentIdForProfile → null (няма забрана)', coordinator.getStartedTournamentIdForProfile(x) === null)
   busyOrdinary.delete(x)
+}
+
+// ── P (Етап 5): roster presence + известие за автоматично извеждане ──
+{
+  autoExitNotices.length = 0 // известията от G1 (валидно успешно извеждане) не се броят тук
+  releaseMode = 'pending'
+  const { tournamentId, participants } = startTournament('Exit P')
+  const anchor = matchOf(tournamentId, participants[0]!)
+  const matchRow = db.prepare(`SELECT room_id AS roomId, team_a_id AS a, team_b_id AS b FROM tournament_matches WHERE match_id = ?`).get(anchor.matchId) as { roomId: string | null; a: string; b: string }
+  const four = (db.prepare(`SELECT profile_id AS p FROM tournament_entries WHERE tournament_id = ? AND team_id IN (?, ?)`).all(tournamentId, matchRow.a, matchRow.b) as Array<{ p: string }>).map((r) => r.p)
+  check('[P] мачът има четирима участници', four.length === 4, String(four.length))
+  const [busy, offline, unknown, free] = four as [string, string, string, string]
+  busyOrdinary.add(busy); online.delete(offline); occupancyUnknown.add(unknown)
+  const rosterOf = (): Map<string, { presence: string; isOnline: boolean }> => {
+    const room = [...rooms.values()].find((r) => r.config.tournamentMatchId === anchor.matchId) ?? null
+    const roster = room?.config.tournamentAttendance?.roster ?? []
+    const byName = new Map(roster.map((entry) => [entry.displayName, { presence: entry.presence as string, isOnline: entry.isOnline }]))
+    return new Map(four.map((p) => [p, byName.get(profiles.get(p)!.displayName) ?? { presence: 'missing', isOnline: false }]))
+  }
+  coordinator.tickNow()
+  let roster = rosterOf()
+  check('[P] зает в друга игра → in_other_game (не „Онлайн“, не „Офлайн“)', roster.get(busy)?.presence === 'in_other_game' && roster.get(busy)?.isOnline === false, JSON.stringify(roster.get(busy)))
+  check('[P] без връзка → offline', roster.get(offline)?.presence === 'offline' && roster.get(offline)?.isOnline === false, JSON.stringify(roster.get(offline)))
+  check('[P] заетостта не може да се установи → unknown (не подвежда с „Онлайн“)', roster.get(unknown)?.presence === 'unknown' && roster.get(unknown)?.isOnline === false, JSON.stringify(roster.get(unknown)))
+  check('[P] свободен на линия → online (isOnline = true)', roster.get(free)?.presence === 'online' && roster.get(free)?.isOnline === true, JSON.stringify(roster.get(free)))
+  check('[P] pending / още зает: известие за извеждане няма', autoExitNotices.length === 0, JSON.stringify(autoExitNotices))
+  check('[P] мачът чака (има неналични) — таймерът не тръгва', matchOf(tournamentId, free).kind === null)
+
+  releaseMode = 'left'
+  coordinator.tickNow()
+  check('[P] успешно извеждане (left) → точно едно известие, само за освободения (unknown остава зает → без известие)', autoExitNotices.length === 1 && autoExitNotices[0] === busy, JSON.stringify(autoExitNotices))
+  roster = rosterOf()
+  check('[P] освободеният минава в online', roster.get(busy)?.presence === 'online', JSON.stringify(roster.get(busy)))
+  check('[P] unknown остава unknown, offline остава offline (нищо подвеждащо)', roster.get(unknown)?.presence === 'unknown' && roster.get(offline)?.presence === 'offline')
+  coordinator.tickNow(); coordinator.tickNow()
+  check('[P] повторни тикове не пращат второ известие', autoExitNotices.length === 1, JSON.stringify(autoExitNotices))
+
+  // not_participating (профилът не е бил в игра) → освободен, но БЕЗ известие.
+  occupancyUnknown.delete(unknown); busyOrdinary.add(unknown); releaseMode = 'not_participating'
+  coordinator.tickNow()
+  check('[P] not_participating: няма известие „изведени сте“', autoExitNotices.length === 1, JSON.stringify(autoExitNotices))
+
+  // Четири зелени → таймерът тръгва по сървърното състояние (all_present + 20 s).
+  online.add(offline)
+  coordinator.tickNow()
+  const all = matchOf(tournamentId, free)
+  const startAt = db.prepare(`SELECT attendance_resolved_at AS r, game_start_at AS g FROM tournament_matches WHERE match_id = ?`).get(anchor.matchId) as { r: string; g: string }
+  check('[P] четири „online“ → all_present, game_start_at = resolved + 20 s', all.kind === 'all_present' && Math.round((Date.parse(startAt.g) - Date.parse(startAt.r.includes('T') ? startAt.r : startAt.r.replace(' ', 'T') + 'Z')) / 1000) === 20, JSON.stringify({ all, startAt }))
+  roster = rosterOf()
+  check('[P] снимката: всички четири са online', four.every((p) => roster.get(p)?.presence === 'online'), JSON.stringify([...roster.values()]))
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

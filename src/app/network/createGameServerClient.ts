@@ -2307,8 +2307,14 @@ export type TournamentAttendancePlayerSummary = {
   avatarUrl: string | null
 }
 
+// Етап 5: online — на линия и реално свободен; in_other_game — на линия, но още зает в друга игра;
+// offline — без връзка; unknown — заетостта временно не може да се установи (не се показва подвеждащ статус).
+export type TournamentRosterPresence = 'online' | 'in_other_game' | 'offline' | 'unknown'
+
 export type TournamentAttendanceRosterEntry = TournamentAttendancePlayerSummary & {
   isOnline: boolean
+  // Липсва само при по-стар сървър — тогава се ползва isOnline.
+  presence?: TournamentRosterPresence
 }
 
 export type TournamentAttendanceSnapshot = {
@@ -2503,6 +2509,17 @@ export type TournamentParticipationBlockedMessage = {
   type: 'tournament_participation_blocked'
   tournamentId: string
   message: string
+}
+
+/**
+ * Етап 5: участникът е УСПЕШНО изведен автоматично от текущата си игра при
+ * реален старт на турнира. Сървърът вече е изпълнил напускането — клиентът НЕ
+ * праща повторна заявка „напусни“.
+ */
+export type TournamentAutoExitNoticeMessage = {
+  type: 'tournament_auto_exit_notice'
+  tournamentId: string
+  matchId: string
 }
 
 export type MatchFoundMessage = {
@@ -4152,6 +4169,7 @@ export type ServerMessage =
   | CrossGameCommitmentBlockedMessage
   | TournamentStartWarningMessage
   | TournamentParticipationBlockedMessage
+  | TournamentAutoExitNoticeMessage
   | EmojiReactionMessage
   | PhraseReactionMessage
   | TableGiftItemSentMessage

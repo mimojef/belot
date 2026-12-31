@@ -184,8 +184,19 @@ export type TournamentAttendancePlayerSummary = {
 // 3-MINUTE SCREEN" в task spec-а) — project-wide online семантика (виж
 // isProfileOnline dep в tournamentCoordinator.ts), не room-scoped
 // attachment. isOnline е computed at snapshot-time, не persisted.
+//
+// Етап 5: presence е точното състояние за екрана за изчакване —
+//   online        — на линия и РЕАЛНО свободен от други игри (единственото „зелено“);
+//   in_other_game — на линия, но все още зает в друга обикновена игра (оранжево);
+//   offline       — няма активна връзка (червено);
+//   unknown       — на линия, но заетостта временно не може да се установи
+//                   (недостъпно хранилище на Свара/Домино) — неутрално, не подвежда.
+// isOnline остава за обратна съвместимост и е true САМО при presence === 'online'.
+export type TournamentRosterPresence = 'online' | 'in_other_game' | 'offline' | 'unknown'
+
 export type TournamentAttendanceRosterEntry = TournamentAttendancePlayerSummary & {
   isOnline: boolean
+  presence: TournamentRosterPresence
 }
 
 export type TournamentAttendanceSnapshot = {

@@ -179,6 +179,7 @@ import { createChatMessageNotification } from './ui/notifications/chatMessageNot
 import { createPrivateRoomCreatedNotification } from './ui/notifications/privateRoomCreatedNotification'
 import { findPrivateTableNoticeGame } from './ui/notifications/privateTableNoticeGames'
 import { createTournamentEconomyNotification } from './ui/notifications/tournamentEconomyNotification'
+import { createTournamentAutoExitNotice } from './ui/notifications/tournamentAutoExitNotice'
 import type { TournamentEconomyNoticeReason } from './ui/notifications/tournamentEconomyNotificationQueue'
 import { createTournamentPartnerInvitePopup } from './ui/notifications/tournamentPartnerInvitePopup'
 import { createTournamentMatchStartPopup } from './ui/notifications/tournamentMatchStartPopup'
@@ -8892,9 +8893,16 @@ const tournamentMatchStartPopup = createTournamentMatchStartPopup({
     client.resumeRoom(assignment.roomId, assignment.reconnectToken)
   },
   onLeaveAndEnterTournamentMatch: (assignment, conflictRoomId) => {
-    pendingTournamentEntryAfterLeave = assignment
     deferredTournamentReturnId = null
     tournamentAutoResumeBlockedRoomId = null
+    // Етап 5: сървърът вече може да е извел играча от тази игра (автоматично извеждане при
+    // старта на турнира) — тогава НЕ се праща повторна заявка „напусни“, влиза се директно.
+    if (activeRoom.getActiveNonTournamentRoomInfo()?.roomId !== conflictRoomId) {
+      pendingTournamentEntryAfterLeave = null
+      if (assignment.reconnectToken !== null) client.resumeRoom(assignment.roomId, assignment.reconnectToken)
+      return
+    }
+    pendingTournamentEntryAfterLeave = assignment
     client.leaveActiveRoom(conflictRoomId, true)
   },
 })
@@ -9017,11 +9025,17 @@ async function acceptTournamentJoinPrompt(): Promise<void> {
   await routeTournamentJoin(target.tournamentId)
 }
 
+// Етап 5: известие след успешно автоматично извеждане от игра при старта на турнира.
+const tournamentAutoExitNoticeContainer = document.createElement('div')
+tournamentAutoExitNoticeContainer.id = 'global-tournament-auto-exit-notice'
+document.body.appendChild(tournamentAutoExitNoticeContainer)
+const tournamentAutoExitNotice = createTournamentAutoExitNotice({ container: tournamentAutoExitNoticeContainer })
+
 // Телефон: турнирните известия под светлия хедър / над долната навигация,
 // без застъпване помежду им (desktop — без промяна).
 installMobileNoticeLayout({
   appRoot: rootElement,
-  topContainers: [tournamentEconomyNotifContainer, tournamentPartnerInviteNotifContainer, tournamentMatchStartNotifContainer, tournamentJoinPromptContainer],
+  topContainers: [tournamentAutoExitNoticeContainer, tournamentEconomyNotifContainer, tournamentPartnerInviteNotifContainer, tournamentMatchStartNotifContainer, tournamentJoinPromptContainer],
   bottomContainers: [tournamentFeederWaitingStripContainer],
 })
 
@@ -11411,6 +11425,25 @@ client = observeBelotLagClient(belotLagDiagnostics, createGameServerClient(obser
     if (message.type === 'tournament_partner_invite_resolved') {
       lobby.handleServerMessage(message)
       tournamentPartnerInvitePopup.remove(message.inviteId)
+      return
+    }
+
+    // Етап 5: сървърът вече изведе играча от текущата му игра (left_active_room /
+    // ludo_match_left / svara_table_left / domino_room_left са стигнали преди това).
+    // Тук: известие + чистене на остатъците от „Напусни и влез“; Домино (активен
+    // мач) няма отделно съобщение за напускане — полето му се затваря безмълвно,
+    // без команда „leave“. Следва tournament_match_assigned със самото прехвърляне.
+    if (message.type === 'tournament_auto_exit_notice') {
+      if (otherGameTournamentPopupTarget !== null) {
+        tournamentMatchStartPopup.clearAssignmentForRoom(otherGameTournamentPopupTarget.roomId)
+        otherGameTournamentPopupTarget = null
+      }
+      const dominoScreen = dominoMatchScreenRef
+      if (dominoScreen !== null && dominoScreen.isOpen() && dominoScreen.getView()?.phase !== 'finished') {
+        void withDominoMatchScreen((screen) => screen.close())
+      }
+      dominoMandatoryRef?.clear()
+      tournamentAutoExitNotice.show({ tournamentId: message.tournamentId, matchId: message.matchId })
       return
     }
 

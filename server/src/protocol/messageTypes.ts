@@ -1506,6 +1506,17 @@ export type TournamentParticipationBlockedMessage = {
   message: string
 }
 
+/**
+ * Етап 5 „приоритет на турнирите“: участникът е УСПЕШНО изведен автоматично от
+ * текущата си игра при реален старт на турнира (сървърът вече е изпълнил
+ * напускането — клиентът НЕ праща повторна заявка „напусни“). Показва се еднократно.
+ */
+export type TournamentAutoExitNoticeMessage = {
+  type: 'tournament_auto_exit_notice'
+  tournamentId: string
+  matchId: string
+}
+
 export type EmojiReactionMessage = {
   type: 'emoji_reaction'
   roomId: RoomId
@@ -2351,6 +2362,7 @@ export type ServerMessage =
   | CrossGameCommitmentBlockedMessage
   | TournamentStartWarningMessage
   | TournamentParticipationBlockedMessage
+  | TournamentAutoExitNoticeMessage
   | PlayerProfileMessage
   | RoomCreatedMessage
   | RoomJoinedMessage

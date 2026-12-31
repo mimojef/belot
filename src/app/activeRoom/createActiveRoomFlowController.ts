@@ -547,6 +547,11 @@ export function createActiveRoomFlowController(
   // renderActiveRoomScreen() rebuild всяка секунда (старото поведение).
   let tournamentAttendanceTickerIntervalId: number | null = null
   let tournamentAttendanceTickerRenderKey: string | null = null
+  // Етап 5: кога е получен последният сървърен снимък на явяването — таймерът тече
+  // между снимките (сървърът праща нов само при промяна/тик на координатора), като
+  // оставащите секунди на снимъка се намаляват с изминалото локално време (без
+  // зависимост от разликата между часовниците).
+  let tournamentAttendanceSnapshotReceivedAtMs: number | null = null
 
   function getMatchEndedCountdownSeconds(): number {
     if (matchEndedCountdownDeadlineAt === null) {
@@ -2100,6 +2105,27 @@ export function createActiveRoomFlowController(
     `
   }
 
+  // Етап 5: точният статус на играч в екрана за изчакване. Онлайн (зелено) — реално
+  // наличен; В друга игра (оранжево) — на линия, но още зает; Офлайн (червено) — без
+  // връзка; неизвестно (липсва запис или сървърът не може да установи заетостта) —
+  // неутрално „Проверка…“, никога подвеждащо „Онлайн“/„Офлайн“.
+  function getTournamentRosterStatusDisplay(
+    rosterEntry: { isOnline: boolean; presence?: 'online' | 'in_other_game' | 'offline' | 'unknown' } | undefined,
+  ): { text: string; color: string } {
+    if (rosterEntry === undefined) return { text: 'Проверка…', color: 'rgba(248,250,252,0.55)' }
+    const presence = rosterEntry.presence ?? (rosterEntry.isOnline ? 'online' : 'offline')
+    switch (presence) {
+      case 'online':
+        return { text: 'Онлайн', color: '#22c55e' }
+      case 'in_other_game':
+        return { text: 'В друга игра', color: '#f97316' }
+      case 'offline':
+        return { text: 'Офлайн', color: '#ef4444' }
+      default:
+        return { text: 'Проверка…', color: 'rgba(248,250,252,0.55)' }
+    }
+  }
+
   // Нов dedicated 3-минутен/pre-game tournament attendance екран (§"НОВ
   // 3-MINUTE WAITING SCREEN" в task spec-а) — заменя старата generic room
   // waiting card. Пълен rebuild само когато roster/state/resolutionKind
@@ -2129,13 +2155,13 @@ export function createActiveRoomFlowController(
         const rosterEntry = tournamentAttendance.roster.find((item) => item.seat === seat)
         const isBotReplaced = botReplacementBySeat.has(seat)
         const displayName = rosterEntry?.displayName ?? 'Играч'
-        const isOnline = isBotReplaced || (rosterEntry?.isOnline ?? false)
-        const statusText = isBotReplaced ? 'БОТ' : isOnline ? 'Онлайн' : 'Офлайн'
-        const statusColor = isBotReplaced ? '#facc15' : isOnline ? '#22c55e' : 'rgba(248,250,252,0.45)'
+        const { text: statusText, color: statusColor } = isBotReplaced
+          ? { text: 'БОТ', color: '#facc15' }
+          : getTournamentRosterStatusDisplay(rosterEntry)
         return `
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0;">
-            <span style="font-size:13px;font-weight:700;color:#f1f5f9;overflow-wrap:anywhere;">${escapeHtml(displayName)}</span>
-            <span style="font-size:11px;font-weight:900;letter-spacing:0.03em;color:${statusColor};flex:0 0 auto;">${statusText}</span>
+          <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:1px 10px;padding:5px 0;">
+            <span style="font-size:13px;font-weight:700;color:#f1f5f9;overflow-wrap:anywhere;min-width:0;">${escapeHtml(displayName)}</span>
+            <span style="font-size:11px;font-weight:900;letter-spacing:0.03em;color:${statusColor};flex:0 0 auto;white-space:nowrap;">${statusText}</span>
           </div>
         `
       }).join('')
@@ -2197,9 +2223,12 @@ export function createActiveRoomFlowController(
   function getTournamentAttendanceCountdownSeconds(): number {
     const tournamentAttendance = activeRoomState?.tournamentAttendance ?? null
     if (tournamentAttendance === null) return 0
-    return tournamentAttendance.state === 'countdown'
+    const snapshotSeconds = tournamentAttendance.state === 'countdown'
       ? tournamentAttendance.startSecondsRemaining
       : tournamentAttendance.secondsRemaining
+    if (tournamentAttendanceSnapshotReceivedAtMs === null) return snapshotSeconds
+    const elapsedSeconds = Math.max(0, Math.floor((Date.now() - tournamentAttendanceSnapshotReceivedAtMs) / 1000))
+    return Math.max(0, snapshotSeconds - elapsedSeconds)
   }
 
   function syncTournamentAttendanceCountdownDisplay(): void {
@@ -6552,6 +6581,7 @@ export function createActiveRoomFlowController(
     activeRoomState.tournamentMatchId = message.tournamentMatchId ?? null
     activeRoomState.tournamentRoundType = message.tournamentRoundType ?? null
     activeRoomState.tournamentAttendance = message.tournamentAttendance ?? null
+    tournamentAttendanceSnapshotReceivedAtMs = message.tournamentAttendance ? Date.now() : null
     activeRoomState.tournamentBotReplacements = message.tournamentBotReplacements ?? []
     activeRoomState.tournamentBanners = message.tournamentBanners ?? []
     applyActiveTableGiftsFromSnapshot(message.activeTableGifts ?? [])
