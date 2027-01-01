@@ -1,5 +1,6 @@
 import { registerSW } from 'virtual:pwa-register'
 import { CURRENT_BUILD_ID } from './buildId'
+import { IS_NATIVE_APP } from './platform/runtimeConfig'
 
 export { CURRENT_BUILD_ID }
 
@@ -21,6 +22,10 @@ export type PwaInitOptions = {
 }
 
 export function initPwa(onUpdateAvailable: (applyFn: PwaUpdateCallback) => void, options: PwaInitOptions = {}): void {
+  // Native (Capacitor) билд: ресурсите са пакетирани в приложението — няма Service Worker, precache, нито PWA update
+  // поток (обновяването минава през магазина). swRegistration остава null → requestPwaUpdateCheck() е no-op.
+  if (IS_NATIVE_APP) return
+
   const onControllerChanged = options.onControllerChanged
   const updateSW = registerSW({
     ...(onControllerChanged === undefined ? {} : { onNeedReload: onControllerChanged }),
@@ -71,6 +76,8 @@ export function requestPwaUpdateCheck(): void {
 }
 
 export function isRunningAsStandalone(): boolean {
+  // Инсталираното native приложение е по дефиниция „standalone“ — без уеб лендинг прегледа при стартиране.
+  if (IS_NATIVE_APP) return true
   return window.matchMedia('(display-mode: standalone)').matches
     || ('standalone' in window.navigator && (window.navigator as { standalone?: boolean }).standalone === true)
 }

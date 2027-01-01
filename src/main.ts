@@ -1,4 +1,7 @@
 import './style.css'
+// Native-only инициализация (защита „без реални плащания“) — първи страничен ефект, преди каквато и да е мрежова заявка.
+import './platform/nativeBootstrap'
+import { getNativeServerOrigin } from './platform/runtimeConfig'
 
 import type { AdminSvaraHeldData } from './app/lobby/adminSvaraHeldPayouts'
 import {
@@ -1205,6 +1208,10 @@ type AdminMissionsApiResponse = {
 }
 
 function getApiBaseUrl(): string {
+  // Native (Capacitor) билд: страницата се сервира от самото приложение, затова API адресът е абсолютен (runtimeConfig).
+  const nativeServerOrigin = getNativeServerOrigin()
+  if (nativeServerOrigin !== null) return nativeServerOrigin
+
   const hostname = window.location.hostname
   if (hostname === 'localhost' || hostname === '127.0.0.1') {
     const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:'

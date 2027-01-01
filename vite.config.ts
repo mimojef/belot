@@ -1,5 +1,6 @@
 import { execSync } from 'node:child_process'
-import { defineConfig, type InlineConfig } from 'vite'
+import { fileURLToPath } from 'node:url'
+import { defineConfig, loadEnv, type InlineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
 function resolveBuildId(): string {
@@ -55,8 +56,51 @@ function isVoiceChunk(moduleIds: readonly string[]): boolean {
   return moduleIds.some((id) => VOICE_CHUNK_MODULE_PATTERN.test(id))
 }
 
-export default defineConfig({
+// ── Native (Capacitor) билд — `vite build --mode native` ────────────────────
+// Етап 1А: същият клиентски код, пакетиран ЛОКАЛНО в мобилното приложение
+// (webDir = dist-native), без Service Worker/PWA и с абсолютен адрес на сървъра.
+// Уеб билдът (всеки друг mode) не се променя: `__PIKA_NATIVE__` е false и
+// native клоновете се изрязват. Виж src/platform/runtimeConfig.ts и mobile/README.md.
+const NATIVE_MODE = 'native'
+const PRODUCTION_HOSTNAMES = new Set(['pika.bg', 'www.pika.bg'])
+
+function isNativeMode(mode: string): boolean {
+  return mode === NATIVE_MODE
+}
+
+// Абсолютният origin на game сървъра за native билда. Задължителен (без
+// подразбиране — никога мълчаливо към production), само https (Вариант А за
+// удостоверяване изисква HTTPS/WSS), чист origin без път.
+function resolveNativeServerOrigin(mode: string): string | null {
+  if (!isNativeMode(mode)) return null
+
+  const env = loadEnv(mode, process.cwd(), 'PIKA_NATIVE_')
+  const raw = (env.PIKA_NATIVE_SERVER_ORIGIN ?? '').trim()
+  if (raw.length === 0) {
+    throw new Error('[native build] PIKA_NATIVE_SERVER_ORIGIN е задължителна (напр. https://mobile-test.example.bg) — native билдът няма подразбиращ се сървър.')
+  }
+
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error(`[native build] PIKA_NATIVE_SERVER_ORIGIN не е валиден адрес: ${raw}`)
+  }
+  if (url.protocol !== 'https:') {
+    throw new Error('[native build] PIKA_NATIVE_SERVER_ORIGIN трябва да е https:// (HTTPS/WSS е условие за удостоверяването).')
+  }
+  if ((url.pathname !== '/' && url.pathname !== '') || url.search !== '' || url.hash !== '' || url.username !== '' || url.password !== '') {
+    throw new Error('[native build] PIKA_NATIVE_SERVER_ORIGIN трябва да е чист origin (без път, query, hash или credentials).')
+  }
+  if (PRODUCTION_HOSTNAMES.has(url.hostname.toLowerCase()) && env.PIKA_NATIVE_ALLOW_PRODUCTION !== '1') {
+    throw new Error('[native build] PIKA_NATIVE_SERVER_ORIGIN сочи към production сървъра — тестовият native билд е забранен срещу production.')
+  }
+  return url.origin
+}
+
+export default defineConfig(({ mode }) => ({
   build: {
+    ...(isNativeMode(mode) ? { outDir: 'dist-native' } : {}),
     rolldownOptions: {
       output: {
         // facadeModuleId покрива и фасадните re-export chunks без собствени модули.
@@ -71,7 +115,13 @@ export default defineConfig({
   },
   define: {
     __PWA_BUILD_ID__: JSON.stringify(resolveBuildId()),
+    __PIKA_NATIVE__: JSON.stringify(isNativeMode(mode)),
+    __PIKA_NATIVE_SERVER_ORIGIN__: JSON.stringify(resolveNativeServerOrigin(mode)),
   },
+  // Native: няма vite-plugin-pwa → виртуалният модул се заменя със заглушка (pwa.ts не регистрира SW в native).
+  ...(isNativeMode(mode)
+    ? { resolve: { alias: { 'virtual:pwa-register': fileURLToPath(new URL('./src/platform/pwaRegisterNativeStub.ts', import.meta.url)) } } }
+    : {}),
   server: {
     proxy: {
       '/uploads': 'http://localhost:3001',
@@ -80,7 +130,7 @@ export default defineConfig({
       '^/api/profiles/[^/]+/gallery/': 'http://localhost:3001',
     },
   },
-  plugins: [
+  plugins: isNativeMode(mode) ? [] : [
     VitePWA({
       registerType: 'prompt',
       injectRegister: null,
@@ -133,4 +183,4 @@ export default defineConfig({
       },
     }),
   ],
-})
+}))

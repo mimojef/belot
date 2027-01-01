@@ -1,0 +1,19 @@
+{
+  "name": "pika-mobile",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Capacitor обвивка (Android/iOS) за Pika.bg — само native проект, без бизнес логика (Етап 1А).",
+  "type": "module",
+  "scripts": {
+    "build:web": "npm --prefix .. run build:native",
+    "sync:android": "cap sync android",
+    "prepare:android": "npm run build:web && npm run sync:android"
+  },
+  "dependencies": {
+    "@capacitor/android": "9.2.1",
+    "@capacitor/core": "9.2.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "9.2.1"
+  }
+}

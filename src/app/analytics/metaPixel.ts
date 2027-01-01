@@ -6,6 +6,7 @@
 // без fbq инициализация.
 
 import { hasMarketingConsent } from '../consent/consentState'
+import { IS_NATIVE_APP } from '../../platform/runtimeConfig'
 
 type FbqFunction = {
   (...args: unknown[]): void
@@ -103,6 +104,7 @@ function sendPageViewOnce(): void {
  * SubscribedButtonClick), които не са explicit добавени тук.
  */
 export function initMetaPixelIfConsented(): void {
+  if (IS_NATIVE_APP) return
   if (pixelInitialized) return
   if (!hasMarketingConsent()) return
 

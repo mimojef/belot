@@ -15,6 +15,7 @@ import type { LudoGameState, LudoPieceSlot } from '../games/ludo/engine/ludoEngi
 import type { BundlePackageVisualKey } from '../../../server/src/shared/bundlePackageVisualKeys'
 import type { HumanTurnTimeoutMs } from '../../../server/src/shared/humanTurnTimeoutOptions'
 import { sharedServerClock } from './serverClock'
+import { getNativeServerWebSocketUrl } from '../../platform/runtimeConfig'
 import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/voiceProtocol'
 import type { NicknameHighlightRole } from '../lobby/roleNicknameColor'
 import type { ProfileCustomizationDisplay } from '../profileCustomization/customizationDisplay'
@@ -4619,6 +4620,10 @@ function withTournamentPriorityProtocol(rawUrl: string): string {
 }
 
 function getDefaultServerUrl(): string {
+  // Native (Capacitor) билд: WebSocket към абсолютния адрес на сървъра (wss://…/ws), не към origin-а на приложението.
+  const nativeServerUrl = getNativeServerWebSocketUrl()
+  if (nativeServerUrl !== null) return nativeServerUrl
+
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const hostname = window.location.hostname
   if (hostname === 'localhost' || hostname === '127.0.0.1') {

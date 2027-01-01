@@ -1,0 +1,14 @@
+{
+  "appId": "bg.pika.app",
+  "appName": "Pika.bg",
+  "webDir": "../dist-native",
+  "backgroundColor": "#0a0a0a",
+  "server": {
+    "hostname": "app.pika.bg",
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "webContentsDebuggingEnabled": true
+  }
+}

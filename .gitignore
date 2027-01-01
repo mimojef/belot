@@ -9,6 +9,8 @@ lerna-debug.log*
 
 node_modules
 dist
+# Етап 1А: native (Capacitor) билд — webDir на мобилното приложение, генерира се от build:native
+/dist-native
 dist-ssr
 *.local
 

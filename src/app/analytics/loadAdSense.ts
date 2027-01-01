@@ -3,6 +3,7 @@
 // зарежда статично (виж CLAUDE/GDPR consent задачата).
 
 import { hasMarketingConsent } from '../consent/consentState'
+import { IS_NATIVE_APP } from '../../platform/runtimeConfig'
 
 const ADSENSE_PUBLISHER_ID = 'ca-pub-4005564019331779'
 const ADSENSE_SCRIPT_SRC = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${ADSENSE_PUBLISHER_ID}`
@@ -21,6 +22,7 @@ function isScriptAlreadyPresent(): boolean {
  * поглъща тихо, без технически съобщения към потребителя.
  */
 export function enableAdSenseIfConsented(): void {
+  if (IS_NATIVE_APP) return
   if (!hasMarketingConsent()) return
   if (injected || isScriptAlreadyPresent()) return
 

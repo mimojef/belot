@@ -12,6 +12,7 @@
 import { getConsent, subscribeToConsentChanges } from '../consent/consentState'
 import { enableAdSenseIfConsented } from './loadAdSense'
 import { initMetaPixelIfConsented } from './metaPixel'
+import { IS_NATIVE_APP } from '../../platform/runtimeConfig'
 
 function applyCurrentConsent(): void {
   if (getConsent()?.marketing !== true) return
@@ -25,6 +26,10 @@ function applyCurrentConsent(): void {
  * промени (accept-all, save-choice), за да реагира без reload.
  */
 export function initializeAnalytics(): void {
+  // Native билд: без AdSense и Meta Pixel (уеб рекламните/проследяващи скриптове не се зареждат във WebView;
+  // loadAdSense.ts и metaPixel.ts имат същата защита като втора линия).
+  if (IS_NATIVE_APP) return
+
   applyCurrentConsent()
   subscribeToConsentChanges(() => applyCurrentConsent())
 }
