@@ -1,6 +1,6 @@
 import { execSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { defineConfig, loadEnv, type InlineConfig } from 'vite'
+import { defineConfig, loadEnv, type InlineConfig, type Plugin } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 
 function resolveBuildId(): string {
@@ -68,6 +68,25 @@ function isNativeMode(mode: string): boolean {
   return mode === NATIVE_MODE
 }
 
+// Само native билд: добавя `viewport-fit=cover` към viewport мета тага, за да получава страницата
+// `env(safe-area-inset-*)` (изрез, островче, лента за жестове) — компонентите вече ги ползват. Capacitor
+// SystemBars чете мета тага при зареждане на страницата, затова трябва да е статично в HTML-а, а не
+// добавен от скрипт. Уеб билдът не използва този плъгин и index.html остава непроменен.
+function nativeViewportFitCover(): Plugin {
+  const VIEWPORT_META = /(<meta\s+name="viewport"\s+content=")([^"]*)(")/i
+  return {
+    name: 'pika-native-viewport-fit-cover',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html) {
+        return html.replace(VIEWPORT_META, (whole, open: string, content: string, close: string) =>
+          /viewport-fit\s*=/.test(content) ? whole : `${open}${content}, viewport-fit=cover${close}`,
+        )
+      },
+    },
+  }
+}
+
 // Абсолютният origin на game сървъра за native билда. Задължителен (без
 // подразбиране — никога мълчаливо към production), само https (Вариант А за
 // удостоверяване изисква HTTPS/WSS), чист origin без път.
@@ -130,7 +149,7 @@ export default defineConfig(({ mode }) => ({
       '^/api/profiles/[^/]+/gallery/': 'http://localhost:3001',
     },
   },
-  plugins: isNativeMode(mode) ? [] : [
+  plugins: isNativeMode(mode) ? [nativeViewportFitCover()] : [
     VitePWA({
       registerType: 'prompt',
       injectRegister: null,

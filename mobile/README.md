@@ -65,11 +65,26 @@ cd android
 
 ## Известни ограничения на прототипа (очаквани, не са поправени в 1А)
 
-* Аватари и галерия: относителни `/uploads/…` и `/api/profiles/…/gallery/…` → счупени
-  картинки в native (нужен общ resolver, Етап 2).
+* Аватари и галерия: сървърът връща относителни `/uploads/…` и `/api/profiles/…/gallery/…`,
+  които в WebView не стигат до game сървъра. Поправено на входа на данните (виж „Мобилен
+  polish“ по-долу); галерията е защитена с бисквитката, така че се вижда само ако сесията
+  е налична (same-site `*.pika.bg`). Проверено с тестове, не и на устройство.
 * Микрофон/глас: манифестът съдържа само `INTERNET` — няма `RECORD_AUDIO` / `MODIFY_AUDIO_SETTINGS`.
-* `viewport-fit=cover` не е включен → safe-area стойностите са 0 (проверка на устройство).
+* `viewport-fit=cover` е включен само в native билда; поведението на изреза/лентите е
+  непроверено на устройство (особено сцената на масата в пейзажна ориентация).
 * Бутон „Назад“ на Android: поведение по подразбиране на Capacitor, без `@capacitor/app`.
 * `webContentsDebuggingEnabled: true` (chrome://inspect) — само за прототипа.
 * GDPR банерът за бисквитки остава видим (не е докосван).
 * iOS: схемата `capacitor://` е cross-site спрямо `https://…pika.bg` → Вариант А за iOS е недоказан.
+
+## Мобилен polish
+
+| Област | Какво е направено |
+|---|---|
+| Икона | Adaptive + legacy launcher икони, изведени от `public/icons/pwa-512x512.png` (байт по байт същият файл като `pwa-maskable-512x512.png`): кръгла изрезка около пиката върху плътен фон `#0C0C07`. Оригиналните PWA файлове не се променят. Генератор: `node mobile/tools/generate-android-assets.mjs` (ползва `sharp` от `server/node_modules`). |
+| Име | `Pika.bg` (`app_name`, `capacitor.config.json`). |
+| Splash | Тъмен фон + същата икона. Android 12+: `windowSplashScreenBackground/AnimatedIcon` на launch темата; преди 12: `drawable/splash.xml` (слой без разтягане; старите `splash.png` са премахнати). |
+| Safe-area | `viewport-fit=cover` се добавя само в native билда (Vite плъгин `pika-native-viewport-fit-cover`; уеб `index.html` е непроменен). Компонентите вече ползват `env(safe-area-inset-*)`. Capacitor `SystemBars`: `style: DARK`, `initialViewportFitValueHint: cover`; зад WebView-а прозорецът е тъмен. |
+| Медия | `src/platform/nativeMediaUrls.ts`: относителните медийни адреси в HTTP JSON отговорите и WS съобщенията стават абсолютни към game сървъра (само цели JSON низове, само `/uploads/…` и галерия; `/assets/…` остават локални). Уеб билдът не съдържа този код. |
+
+Проверки: `npm run check:native-platform` (A8–A11, B6, C6–C7 покриват полиша).

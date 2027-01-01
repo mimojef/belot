@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Тъмният фон на иконата на Pika.bg (взет от PWA иконата) — за splash и за прозореца. -->
+    <color name="pika_background">#0C0C07</color>
+</resources>

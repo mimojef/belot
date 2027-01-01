@@ -15,7 +15,8 @@ import type { LudoGameState, LudoPieceSlot } from '../games/ludo/engine/ludoEngi
 import type { BundlePackageVisualKey } from '../../../server/src/shared/bundlePackageVisualKeys'
 import type { HumanTurnTimeoutMs } from '../../../server/src/shared/humanTurnTimeoutOptions'
 import { sharedServerClock } from './serverClock'
-import { getNativeServerWebSocketUrl } from '../../platform/runtimeConfig'
+import { IS_NATIVE_APP, getNativeServerOrigin, getNativeServerWebSocketUrl } from '../../platform/runtimeConfig'
+import { absolutizeServerMediaUrlsInJson } from '../../platform/nativeMediaUrls'
 import type { VoicePresenceClientMessage, VoiceServerMessage } from '../voice/voiceProtocol'
 import type { NicknameHighlightRole } from '../lobby/roleNicknameColor'
 import type { ProfileCustomizationDisplay } from '../profileCustomization/customizationDisplay'
@@ -4642,9 +4643,16 @@ function isServerMessage(value: unknown): value is ServerMessage {
   return typeof value === 'object' && value !== null && 'type' in value
 }
 
+/** Native: относителните медийни адреси (/uploads/…, галерия) стават абсолютни към game сървъра (виж platform/nativeMediaUrls.ts). В уеб билда е no-op. */
+function normalizeServerMessageText(rawText: string): string {
+  if (!IS_NATIVE_APP) return rawText
+  const serverOrigin = getNativeServerOrigin()
+  return serverOrigin === null ? rawText : absolutizeServerMediaUrlsInJson(rawText, serverOrigin)
+}
+
 function safeParseServerMessage(rawText: string): ServerMessage | null {
   try {
-    const parsed = JSON.parse(rawText) as unknown
+    const parsed = JSON.parse(normalizeServerMessageText(rawText)) as unknown
 
     if (!isServerMessage(parsed)) {
       return null

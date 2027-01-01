@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Splash преди Android 12: тъмен фон + иконата на Pika.bg в центъра, без разтягане
+  (старите splash.png за всички плътности/ориентации бяха заменени с този ресурс).
+  На Android 12+ системният splash ползва същите цвят и икона през темата.
+-->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/pika_background" />
+    <item>
+        <bitmap
+            android:gravity="center"
+            android:src="@drawable/splash_icon" />
+    </item>
+</layer-list>
