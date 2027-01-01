@@ -16,6 +16,8 @@
  *   [11] Изолация и документация
  *   [13] Изключен флаг (Етап 5З): започнатите мачове се довършват; достъп само до собствения мач; нови мачове не стартират; ангажиментът пада само при трайно приключване
  *   [12] Канал (юнит, фалшив порт): граници на разпращането, откази при недостъпност, форма на състоянието, час на потвърждението, граници на модула
+ *   [15] „Белот като еталон“, Етап 2: регистриране на връзките при старт (връзка, отворена преди публичния достъп, получава първото състояние; проверките за достъп и сесия не се заобикалят)
+ *   [14] „Белот като еталон“, Етап 1: повторно известие при отваряне на лобито (само domino_active_match, ограничена честота), недостъпно хранилище без освобождаване (ограничена верига), нормален старт без известие
  *
  * Пускане: npm run check:domino-channel-stage5e (от папка server).
  */
@@ -24,7 +26,8 @@ import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { DominoMatchView } from '../src/games/domino/engine/index.js'
-import { createDominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { DOMINO_ANNOUNCE_RETRY_DELAYS_MS, DOMINO_REANNOUNCE_MIN_INTERVAL_MS, createDominoMatchChannel } from '../src/games/domino/integration/dominoMatchChannel.js'
+import { setDominoPublicAccessProvider } from '../src/games/domino/tables/dominoAccess.js'
 import { DOMINO_MATCH_MESSAGE_TYPES, parseDominoMatchMessage, parseDominoWireCommand, readDominoMatchRequestId } from '../src/games/domino/protocol/dominoMatchProtocol.js'
 import { E_BUSY, E_IOERR_FSYNC, SNAPSHOT_SELECT, isSql, sqliteError } from './dominoTestFaultDb.js'
 import { makeRng } from './dominoTestTable.js'
@@ -1119,6 +1122,445 @@ await check('[13] изключен флаг (Етап 5З): започнатит
     eq(w.proc.commitments.find(P(1)), { status: 'free' }, 'released only at the durable end')
     eq(w.proc.errors.map(String).filter((message) => !/store-closed/.test(message)), [])
   } finally { w.dispose() }
+})
+
+// ── [14] ────────────────────────────────────────────────────────────────────
+
+await check('[14] „Белот като еталон“ Етап 1: повторно известие при отваряне на лобито (само domino_active_match, ограничена честота), недостъпно хранилище без освобождаване, нормален старт без известие', async () => {
+  type Sent = { connectionId: string; message: Record<string, any> }
+  const T_RESULT = { matchId: 'old1', result: { winnerProfileId: 'p2', reason: 'score', winnerControlledByBot: false, finishedAt: 5 }, participant: { finalScore: 1, resultDue: true }, prizeAmount: null }
+  const T_CANCEL = { matchId: 'old2', cancelledAt: 6, refunded: true, amount: 100 }
+  function build() {
+    const sent: Sent[] = []
+    const errors: unknown[] = []
+    const conns = new Map<string, { profileId: string | null; status: string }>()
+    const sessionProfile = new Map<string, string | null>()
+    const timers: Array<{ at: number; cb: () => void; live: boolean }> = []
+    const state = { now: 10_000, down: false, served: true, bot: false, matches: new Map<string, string>(), results: [] as unknown[], cancellations: [] as unknown[], reads: 0 }
+    const module = {
+      submitCommand: () => ({ status: 'accepted', revision: 7 }),
+      getDelivery: (matchId: string, viewerId: string) => (state.served
+        ? { matchId, revision: 9, prevRevision: 8, audience: 'participant', view: { phase: 'playing', players: [{ playerId: viewerId, status: 'active', control: state.bot ? 'bot' : 'human' }] }, events: [] }
+        : null),
+      getMatchPlayers: () => ['p1', 'p2'],
+      findActiveMatchOf: (profileId: string) => { state.reads += 1; return state.down ? { status: 'unavailable' } : { status: 'ok', matchId: state.matches.get(profileId) ?? null } },
+      findUnseenResults: () => (state.down ? { status: 'unavailable', reason: 'io-error', retryable: true } : { status: 'ok', value: state.results }),
+      findUnseenCancellations: () => (state.down ? { status: 'unavailable', reason: 'io-error', retryable: true } : { status: 'ok', value: state.cancellations }),
+      markCancellationSeen: () => ({ status: 'done', value: 'marked' }),
+      markResultSeen: () => ({ status: 'done', value: 'marked' }),
+    }
+    const channel = createDominoMatchChannel({
+      getConnection: (id) => conns.get(id) ?? null,
+      getSession: (id) => { const profileId = sessionProfile.get(id); return profileId === undefined || profileId === null ? null : { account: { role: 'admin' }, profile: { profileId } } },
+      send: (connectionId, message) => { sent.push({ connectionId, message: message as unknown as Record<string, any> }) },
+      module: module as never,
+      schedule: (callback, delayMs) => { const timer = { at: state.now + delayMs, cb: callback, live: true }; timers.push(timer); return () => { timer.live = false } },
+      nowMs: () => state.now,
+      isFeatureEnabled: () => true,
+      onError: (cause) => { errors.push(cause) },
+    })
+    const open = (id: string, profileId: string): void => { conns.set(id, { profileId, status: 'connected' }); sessionProfile.set(id, profileId) }
+    const to = (id: string, type?: string): Sent[] => sent.filter((item) => item.connectionId === id && (type === undefined || item.message.type === type))
+    const timersLive = (): number => timers.filter((timer) => timer.live).length
+    /** Движи фалшивия часовник; изпълнява изтеклите таймери по ред. */
+    const advance = (ms: number): void => {
+      const target = state.now + ms
+      for (;;) {
+        const due = timers.filter((timer) => timer.live && timer.at <= target).sort((a, b) => a.at - b.at)[0]
+        if (due === undefined) break
+        state.now = due.at
+        due.live = false
+        due.cb()
+      }
+      state.now = target
+    }
+    return { channel, sent, errors, conns, sessionProfile, state, open, to, timersLive, advance }
+  }
+
+  // а) Повторно известие: само `domino_active_match` (без резултати/анулирания), по профил; без мач — нищо (и никога „няма мач“).
+  {
+    const t = build()
+    t.open('c1', 'p1'); t.open('c2', 'p2')
+    t.state.matches.set('p1', 'm1')
+    t.state.results = [T_RESULT]; t.state.cancellations = [T_CANCEL]
+    t.channel.reannounce('c1')
+    eq(t.to('c1').map((item) => item.message.type), ['domino_active_match'], 'only the active-match notice (results and cancellations are not repeated)')
+    eq([t.to('c1')[0]!.message.matchId, t.to('c1')[0]!.message.phase, t.to('c1')[0]!.message.botControlled], ['m1', 'playing', false])
+    t.channel.reannounce('c2')
+    eq(t.to('c2').length, 0, 'a profile without a match gets nothing — no "none" message either')
+    t.state.bot = true
+    t.advance(3000)
+    t.channel.reannounce('c1')
+    eq(t.to('c1', 'domino_active_match').map((item) => item.message.botControlled), [false, true], 'the bot-controlled flag is carried; the commitment is the same match')
+    eq(t.errors, [])
+  }
+  // б) Ограничена честота: най-много едно на връзка за DOMINO_REANNOUNCE_MIN_INTERVAL_MS; друга връзка не е засегната.
+  {
+    const t = build()
+    t.open('c1', 'p1'); t.open('c3', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.channel.reannounce('c1')
+    t.advance(DOMINO_REANNOUNCE_MIN_INTERVAL_MS - 1)
+    t.channel.reannounce('c1'); t.channel.reannounce('c1')
+    eq(t.to('c1', 'domino_active_match').length, 1, 'requests inside the interval add no message and no read')
+    eq(t.state.reads, 1, 'and no read of the store')
+    t.advance(1)
+    t.channel.reannounce('c1')
+    eq(t.to('c1', 'domino_active_match').length, 2, 'after the interval the notice is renewed')
+    t.channel.reannounce('c3')
+    eq(t.to('c3', 'domino_active_match').length, 1, 'the interval is per connection')
+    eq([t.channel.stats().reannounced, t.channel.stats().reannounceThrottled], [3, 2])
+  }
+  // в) Временно недостъпно хранилище: нищо не се праща (нито „няма мач“, нито освобождаване); една ограничена верига; не се трупат таймери.
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    eq(t.sent.length, 0, 'unavailable: no message at all')
+    eq([t.channel.stats().retrying, t.timersLive()], [1, 1], 'one bounded chain')
+    // Хранилището се връща преди първия опит: точно едно известие, веригата изчезва.
+    t.state.down = false
+    t.advance(DOMINO_ANNOUNCE_RETRY_DELAYS_MS[0]!)
+    eq(t.to('c1').map((item) => [item.message.type, item.message.matchId]), [['domino_active_match', 'm1']], 'the notice arrives once the store is back')
+    eq([t.channel.stats().retrying, t.timersLive()], [0, 0])
+    t.advance(60_000)
+    eq(t.to('c1').length, 1, 'nothing more later')
+  }
+  {
+    // Нова заявка на лобито, докато веригата още тече: обединява се с нея — без втори таймер.
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    t.advance(DOMINO_REANNOUNCE_MIN_INTERVAL_MS) // първият опит изтича (още недостъпно) и веригата е презаредена за втория
+    eq([t.channel.stats().retrying, t.timersLive()], [1, 1])
+    t.channel.reannounce('c1')
+    eq([t.channel.stats().retrying, t.timersLive(), t.sent.length], [1, 1, 0], 'a request while the chain is pending joins it — no second timer, nothing sent')
+  }
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    const readsAfterFirst = t.state.reads
+    t.advance(120_000)
+    eq(t.state.reads - readsAfterFirst, DOMINO_ANNOUNCE_RETRY_DELAYS_MS.length, 'a store that stays down: exactly the bounded number of retries, no more')
+    eq([t.sent.length, t.channel.stats().retrying, t.timersLive(), t.channel.stats().announceRetriesExhausted], [0, 0, 0, 1], 'nothing is sent, the chain is exhausted and gone')
+    // Нова заявка на лобито след изчерпването започва нова ограничена верига (хранилището вече е налично).
+    t.state.down = false
+    t.channel.reannounce('c1')
+    eq(t.to('c1', 'domino_active_match').length, 1, 'the next lobby request renews the notice')
+  }
+  // г) Свързване при недостъпност: липсващите части се опитват наново; вече доставена част не се праща втори път.
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.results = [T_RESULT]; t.state.cancellations = [T_CANCEL]
+    t.state.down = true
+    t.channel.onConnectionOpened('c1')
+    eq(t.sent.length, 0, 'connect with an unavailable store announces nothing')
+    eq(t.channel.stats().live, 1, 'the connection is still registered for state delivery')
+    t.state.down = false
+    t.advance(DOMINO_ANNOUNCE_RETRY_DELAYS_MS[0]!)
+    eq(t.to('c1').map((item) => item.message.type), ['domino_active_match', 'domino_results', 'domino_cancellations'], 'the three parts arrive once after the recovery')
+    t.advance(60_000)
+    eq(t.to('c1').length, 3, 'and never again')
+  }
+  {
+    // Част, която вече е доставена, не се повтаря: резултатите са прочетени, мачът — недостъпен (различен отказ по части).
+    // Частичен отказ: само активният мач е недостъпен, резултатите се четат.
+    let matchDown = true
+    const sent: Sent[] = []
+    const timers: Array<{ at: number; cb: () => void; live: boolean }> = []
+    let now = 0
+    const partial = createDominoMatchChannel({
+      getConnection: () => ({ profileId: 'p1', status: 'connected' }),
+      getSession: () => ({ account: { role: 'admin' }, profile: { profileId: 'p1' } }),
+      send: (connectionId, message) => { sent.push({ connectionId, message: message as unknown as Record<string, any> }) },
+      module: {
+        submitCommand: () => ({ status: 'accepted', revision: 1 }),
+        getDelivery: (matchId: string, viewerId: string) => ({ matchId, revision: 1, prevRevision: 0, audience: 'participant', view: { phase: 'playing', players: [{ playerId: viewerId, status: 'active', control: 'human' }] }, events: [] }),
+        getMatchPlayers: () => ['p1'],
+        findActiveMatchOf: () => (matchDown ? { status: 'unavailable' } : { status: 'ok', matchId: 'm1' }),
+        findUnseenResults: () => ({ status: 'ok', value: [T_RESULT] }),
+        findUnseenCancellations: () => ({ status: 'ok', value: [] }),
+        markCancellationSeen: () => ({ status: 'done', value: 'marked' }),
+        markResultSeen: () => ({ status: 'done', value: 'marked' }),
+      } as never,
+      schedule: (callback, delayMs) => { const timer = { at: now + delayMs, cb: callback, live: true }; timers.push(timer); return () => { timer.live = false } },
+      nowMs: () => now,
+      isFeatureEnabled: () => true,
+      onError: () => undefined,
+    })
+    partial.onConnectionOpened('c1')
+    eq(sent.map((item) => item.message.type), ['domino_results'], 'the readable part is delivered at once')
+    matchDown = false
+    now += DOMINO_ANNOUNCE_RETRY_DELAYS_MS[0]!
+    for (const timer of timers.filter((item) => item.live)) { timer.live = false; timer.cb() }
+    eq(sent.map((item) => item.message.type), ['domino_results', 'domino_active_match'], 'only the missing part is retried — the results are not duplicated')
+  }
+  // д) Затваряне/изместване/смяна на профила: веригата се прекратява; нищо не остава за профила и нищо не отива към чужда връзка.
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    t.channel.onConnectionClosed('c1')
+    eq([t.channel.stats().retrying, t.timersLive(), t.channel.stats().live], [0, 0, 0], 'closing the connection cancels the chain and forgets the connection')
+    t.state.down = false
+    t.advance(60_000)
+    eq(t.sent.length, 0, 'nothing is sent to a closed connection')
+  }
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1'); t.state.matches.set('p9', 'm9')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    t.state.down = false
+    t.conns.get('c1')!.status = 'displaced'
+    t.advance(60_000)
+    eq(t.sent.length, 0, 'a displaced connection gets nothing from a pending chain')
+  }
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1'); t.state.matches.set('p9', 'm9')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    t.state.down = false
+    // Връзката вече принадлежи на друг профил: нито мачът на стария, нито на новия профил се праща от остаряла верига.
+    t.conns.set('c1', { profileId: 'p9', status: 'connected' })
+    t.sessionProfile.set('c1', 'p9')
+    t.advance(60_000)
+    eq(t.sent.length, 0, 'data of the previous profile never reaches a connection of another profile')
+    eq(t.channel.stats().retrying, 0)
+  }
+  // е) Повторното известие не обявява мач, който хранилището познава, но работещият процес още не обслужва (задържан старт/възстановяване) — иначе нормалният старт би поискал „Върни се“; свързването го обявява както досега.
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.state.served = false
+    t.channel.reannounce('c1')
+    eq(t.sent.length, 0, 'not served yet: no premature notice')
+    eq(t.channel.stats().retrying, 1, 'it is tried again shortly')
+    t.state.served = true
+    t.advance(DOMINO_ANNOUNCE_RETRY_DELAYS_MS[0]!)
+    eq(t.to('c1', 'domino_active_match').map((item) => item.message.phase), ['playing'], 'once served the notice carries the real phase')
+    const u = build()
+    u.open('c1', 'p1')
+    u.state.matches.set('p1', 'm1')
+    u.state.served = false
+    u.channel.onConnectionOpened('c1')
+    eq(u.to('c1', 'domino_active_match').map((item) => item.message.phase), ['recovering'], 'the connect-time notice is unchanged (a recovering match is announced)')
+  }
+  // ж) Нормален старт: само първото състояние (без известие и без зависимост от заявка) — полето се отваря само, без допълнителен клик.
+  {
+    const t = build()
+    t.open('c1', 'p1'); t.open('c2', 'p2')
+    t.channel.onConnectionOpened('c1'); t.channel.onConnectionOpened('c2')
+    t.state.matches.set('p1', 'm1'); t.state.matches.set('p2', 'm1')
+    t.sent.length = 0
+    t.channel.onMatchStarted('m1')
+    eq([t.to('c1', 'domino_match_state').length, t.to('c2', 'domino_match_state').length], [1, 1])
+    eq(t.sent.filter((item) => item.message.type === 'domino_active_match').length, 0, 'the start sends no active-match notice (it would demand an extra click)')
+    t.advance(60_000)
+    eq(t.sent.filter((item) => item.message.type === 'domino_active_match').length, 0, 'and no timer sends one later')
+  }
+  // з) Спиране и изключване.
+  {
+    const t = build()
+    t.open('c1', 'p1')
+    t.state.matches.set('p1', 'm1')
+    t.channel.reannounce('c1', true)
+    eq(t.sent.length, 0, 'no notice while the server is shutting down')
+    t.state.down = true
+    t.channel.reannounce('c1')
+    t.channel.shutdown()
+    eq([t.channel.stats().retrying, t.timersLive()], [0, 0], 'shutdown cancels the chains')
+    t.state.down = false
+    t.channel.reannounce('c1')
+    t.advance(60_000)
+    eq(t.sent.length, 0, 'a stopped channel sends nothing')
+  }
+  // и) Реалното хранилище: нормален старт без известие; повторното известие по профил; без мач след края (обвързването пада само при трайно приключване).
+  {
+    const w = createStartWorld({ ledger: true })
+    try {
+      w.boot()
+      const { matchId, c1, c2 } = startedPair(w)
+      for (const connectionId of [c1, c2]) {
+        ok(framesOn(w, connectionId, 'domino_match_state').length >= 1, 'the first state arrived with the start')
+        eq(framesOn(w, connectionId, 'domino_active_match').length, 0, 'the normal start carried no active-match notice')
+      }
+      w.proc.channel.reannounce(c1)
+      eq(framesOn(w, c1, 'domino_active_match').map((frame) => frame.matchId), [matchId], 'the renewed notice comes from the durable store')
+      eq(framesOn(w, c1, 'domino_results').length + framesOn(w, c1, 'domino_cancellations').length, 0)
+      w.proc.channel.reannounce(c1)
+      eq(framesOn(w, c1, 'domino_active_match').length, 1, 'throttled')
+      w.pump(DOMINO_REANNOUNCE_MIN_INTERVAL_MS + 100)
+      w.proc.channel.reannounce(c1)
+      eq(framesOn(w, c1, 'domino_active_match').length, 2, 'renewed after the interval')
+      const c3 = w.openConnection(3)
+      w.proc.channel.reannounce(c3)
+      eq((w.proc.frames.get(c3) ?? []).length, 0, 'a profile without a match gets nothing')
+      // Край на мача: обвързването пада (трайно) → повече известие няма.
+      eq(act(w, 2, c2, matchId, { type: 'leave' })?.status, 'accepted')
+      eq(w.proc.commitments.find(P(1)), { status: 'free' }, 'released at the durable end')
+      w.pump(DOMINO_REANNOUNCE_MIN_INTERVAL_MS + 100)
+      const before = framesOn(w, c1, 'domino_active_match').length
+      w.proc.channel.reannounce(c1)
+      eq(framesOn(w, c1, 'domino_active_match').length, before, 'no notice after the match has ended')
+    } finally { w.dispose() }
+  }
+  // й) Свързване в кода: само двете заявки на лобито, след обработката им и със знака за спиране; нищо не се праща при старт.
+  {
+    const index = readFileSync(resolve(serverRoot, 'src/index.ts'), 'utf8')
+    const lobbyAt = index.indexOf('if (DOMINO_LOBBY_MESSAGE_TYPES.has(message.type)) {')
+    const handleAt = index.indexOf('dominoLobby.handle(connection.id, message as DominoLobbyClientMessage, isServerShuttingDown)', lobbyAt)
+    const hook = "if (message.type === 'request_domino_rooms_list' || message.type === 'request_domino_games_list') dominoMatchChannel.reannounce(connection.id, isServerShuttingDown)"
+    const hookAt = index.indexOf(hook, handleAt)
+    ok(lobbyAt > 0 && handleAt > lobbyAt && hookAt > handleAt && hookAt - handleAt < 700, 'the renewal follows the lobby handling of the two list requests (after the list is answered)')
+    eq(index.split('dominoMatchChannel.reannounce(').length - 1, 1, 'exactly one call site')
+    const channelSource = readFileSync(resolve(serverRoot, 'src/games/domino/integration/dominoMatchChannel.ts'), 'utf8')
+    const startAt = channelSource.indexOf('function onMatchStarted(matchId: string): void {')
+    const startFn = channelSource.slice(startAt, channelSource.indexOf('/** Към живите връзки на участниците на мача', startAt))
+    ok(startAt > 0 && !startFn.includes('domino_active_match') && !startFn.includes('announce'), 'the match start sends no active-match notice')
+  }
+})
+
+// ── [15] ────────────────────────────────────────────────────────────────────
+
+await check('[15] „Белот като еталон“ Етап 2: регистриране на връзките при старт — профил с връзка, отворена ПРЕДИ публичния достъп, получава първото състояние; проверките за достъп и сесия не се заобикалят', async () => {
+  // а) Реалният сървърен код: двама профили без роля с връзки, отворени, докато режимът „Достъпно за всички“ е ИЗКЛЮЧЕН; режимът се включва; маса → старт.
+  {
+    const w = createStartWorld({ ledger: true })
+    try {
+      w.boot()
+      w.ports.noRole.add(P(5)); w.ports.noRole.add(P(6))
+      setDominoPublicAccessProvider(() => false)
+      const c5 = w.openConnection(5)
+      const c6 = w.openConnection(6)
+      eq(w.proc.channel.stats().live, 0, 'без право на Домино връзката не е регистрирана при свързването')
+      setDominoPublicAccessProvider(() => true) // собственикът включва режима без рестарт
+      const room = w.create(5, { turnSeconds: 5, voiceEnabled: false })
+      ok(room !== null, 'the lobby lets the profile create a table after the switch')
+      w.join(6, room!)
+      const matchId = w.activeMatchOf(5)
+      ok(matchId !== null, 'the match started')
+      for (const connectionId of [c5, c6]) {
+        const frames = w.proc.frames.get(connectionId) ?? []
+        const leftAt = frames.findIndex((frame) => frame.type === 'domino_room_left' && frame.reason === 'started' && frame.matchId === matchId)
+        const stateAt = frames.findIndex((frame) => frame.type === 'domino_match_state' && frame.matchId === matchId)
+        ok(leftAt >= 0 && stateAt > leftAt, `${connectionId}: the first state follows the table closing (${leftAt} < ${stateAt})`)
+        eq(frames.filter((frame) => frame.type === 'domino_match_state' && frame.matchId === matchId).length, 1, `${connectionId}: exactly one first state (no double delivery)`)
+        eq(frames.filter((frame) => frame.type === 'domino_active_match').length, 0, `${connectionId}: a normal start carries no active-match notice`)
+      }
+      eq(w.proc.channel.stats().startRegistered, 2, 'both connections were registered at the start')
+      eq(w.proc.errors.map(String), [])
+    } finally { setDominoPublicAccessProvider(() => false); w.dispose() }
+  }
+  // б) Проверките не се заобикалят (юнит, фалшив порт): жива връзка, същият профил, валидна сесия; без право → само със собствения активен мач; чужда жива връзка не се измества.
+  {
+    type Sent = { connectionId: string; message: Record<string, any> }
+    function build(role: string) {
+      const sent: Sent[] = []
+      const conns = new Map<string, { profileId: string | null; status: string }>()
+      const sessions = new Map<string, string | null>()
+      const state = { ownMatch: null as string | null }
+      const channel = createDominoMatchChannel({
+        getConnection: (id) => conns.get(id) ?? null,
+        getSession: (id) => { const profileId = sessions.get(id); return profileId === undefined || profileId === null ? null : { account: { role }, profile: { profileId } } },
+        send: (connectionId, message) => { sent.push({ connectionId, message: message as unknown as Record<string, any> }) },
+        module: {
+          submitCommand: () => ({ status: 'accepted', revision: 1 }),
+          getDelivery: (matchId: string, viewerId: string) => ({ matchId, revision: 1, prevRevision: 0, audience: 'participant', view: { phase: 'round-active', players: [{ playerId: viewerId, status: 'active', control: 'human' }] }, events: [] }),
+          getMatchPlayers: () => ['p1', 'p2'],
+          findActiveMatchOf: () => ({ status: 'ok', matchId: state.ownMatch }),
+          findUnseenResults: () => ({ status: 'ok', value: [] }),
+          findUnseenCancellations: () => ({ status: 'ok', value: [] }),
+          markCancellationSeen: () => ({ status: 'done', value: 'marked' }),
+          markResultSeen: () => ({ status: 'done', value: 'marked' }),
+        } as never,
+        nowMs: () => 0,
+        isFeatureEnabled: () => true,
+        onError: () => undefined,
+      })
+      const open = (id: string, profileId: string): void => { conns.set(id, { profileId, status: 'connected' }); sessions.set(id, profileId) }
+      const states = (id: string): number => sent.filter((item) => item.connectionId === id && item.message.type === 'domino_match_state').length
+      return { channel, conns, sessions, state, open, states }
+    }
+    setDominoPublicAccessProvider(() => false)
+    // право има (роля в списъка): регистрира се дори без собствен мач в хранилището
+    {
+      const t = build('admin')
+      t.open('c1', 'p1')
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'c1' }])
+      t.channel.onMatchStarted('m1')
+      eq(t.states('c1'), 1, 'an entitled connection is registered')
+    }
+    // изместена/затворена връзка; чужд профил на връзката; невалидна сесия; липсваща връзка → нищо
+    for (const [label, mutate] of [
+      ['displaced connection', (t: ReturnType<typeof build>) => { t.conns.get('c1')!.status = 'displaced' }],
+      ['connection now belongs to another profile', (t: ReturnType<typeof build>) => { t.conns.set('c1', { profileId: 'p9', status: 'connected' }); t.sessions.set('c1', 'p9') }],
+      ['invalid session', (t: ReturnType<typeof build>) => { t.sessions.delete('c1') }],
+      ['session of another profile', (t: ReturnType<typeof build>) => { t.sessions.set('c1', 'p9') }],
+      ['unknown connection', (t: ReturnType<typeof build>) => { t.conns.delete('c1') }],
+    ] as const) {
+      const t = build('admin')
+      t.state.ownMatch = 'm1' // дори хранилището да казва „това е негов мач“, връзката без валидна сесия/профил не се регистрира
+      t.open('c1', 'p1')
+      mutate(t)
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'c1' }])
+      t.channel.onMatchStarted('m1')
+      eq(t.states('c1'), 0, `${label}: not registered — nothing is delivered`)
+      eq(t.channel.stats().live, 0, `${label}: no live connection`)
+    }
+    {
+      const t = build('admin')
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: null }])
+      eq(t.channel.stats().live, 0, 'a member without a connection is skipped')
+    }
+    // без право на Домино: само със собствения активен мач, който е ТОЗИ мач
+    {
+      const t = build('player')
+      t.open('c1', 'p1')
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'c1' }])
+      eq(t.channel.stats().live, 0, 'no right and no own active match → not registered (the access check is not bypassed)')
+      t.state.ownMatch = 'other'
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'c1' }])
+      eq(t.channel.stats().live, 0, 'an active match that is another one does not qualify')
+      t.state.ownMatch = 'm1'
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'c1' }])
+      t.channel.onMatchStarted('m1')
+      eq([t.channel.stats().live, t.states('c1')], [1, 1], 'the durable own active match of THIS match qualifies')
+    }
+    // друга жива връзка на профила не се измества
+    {
+      const t = build('admin')
+      t.open('old', 'p1'); t.open('new', 'p1')
+      t.channel.onConnectionOpened('old')
+      t.channel.registerMatchConnections('m1', [{ profileId: 'p1', connectionId: 'new' }])
+      t.channel.onMatchStarted('m1')
+      eq([t.states('old'), t.states('new')], [1, 0], 'an existing live connection of the profile is not stolen')
+    }
+  }
+  // в) Източникът в кода: регистрирането е само при затваряне на масата с причина „started“, преди първото състояние.
+  {
+    const index = readFileSync(resolve(serverRoot, 'src/index.ts'), 'utf8')
+    const hookAt = index.indexOf("if (reason === 'started' && room.startMatchId !== null) {")
+    ok(hookAt > 0 && index.indexOf('dominoMatchChannel.registerMatchConnections(room.startMatchId,', hookAt) > hookAt, 'the lobby closing with reason started registers the member connections')
+    const orchestrator = readFileSync(resolve(serverRoot, 'src/games/domino/integration/dominoMatchOrchestrator.ts'), 'utf8')
+    const started = orchestrator.slice(orchestrator.indexOf('function resolveStarted('), orchestrator.indexOf('/** Задържан старт, доказано незаписан'))
+    ok(started.indexOf('deps.rooms.finalizeStart(') > 0 && started.indexOf('deps.rooms.finalizeStart(') < started.indexOf('deps.onMatchStarted?.('), 'the table is closed (registration) BEFORE the first state is delivered')
+  }
 })
 
 console.log(`\n${passedChecks} passed, ${failedChecks} failed, ${assertions} assertions, ${((Date.now() - startedAt) / 1000).toFixed(1)} s`)

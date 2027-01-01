@@ -7,6 +7,9 @@
 //     преход и при възстановяване на мача; при заявка — пълно състояние. Старите игрови команди никога не се повтарят автоматично: неясен запис → `pending`, окончателният изход идва със следващо съобщение.
 //   • Активният мач се открива по ПРОФИЛ в трайното хранилище (не по връзка, браузър, устройство или сесия, и независимо от продължителността на прекъсването); при удостоверяване на връзката сървърът праща
 //     `domino_active_match` (задължителното известие за връщане в играта — визуалният попъп е Етап 7), а при непоказани резултати — `domino_results`.
+//     Връщане като в Белот (Етап 1 на „Белот като еталон“): известието се подновява и при отваряне на лобито (`reannounce`: само `domino_active_match`, ограничена честота), а временно недостъпно хранилище
+//     никога не е „няма мач“ — липсващите части се опитват наново в ограничена верига (най-много `DOMINO_ANNOUNCE_RETRY_DELAYS_MS.length` опита на връзка; затварянето на връзката я прекратява).
+//     При нормален старт на мач известие НЕ се праща: първото състояние отваря полето само (известието би поискало допълнително „Върни се“).
 //   • Потвърждението на резултата от играча (`acknowledge_domino_result` → `markResultSeen`) е отделно от потвърждението на outbox към финансите.
 //   • Етап 9А: известието за АНУЛИРАН мач е трайно по профил (записано с анулирането) и се праща като `domino_cancellations` при удостоверяване на връзката, при заявка и на живо (`onMatchCancelled`, от потребителя на outbox);
 //     сумата е от финансовия ledger (идва готова от хранилището); потвърждава се от играча (`acknowledge_domino_cancellation` → `markCancellationSeen`) и повече не се праща.
@@ -23,6 +26,18 @@ import type { DominoSpectatorServerMessage } from '../protocol/dominoSpectatorPr
 import { DOMINO_GIFT_OVERLAY_DURATION_MS, readDominoMatchRequestId } from '../protocol/dominoMatchProtocol.js'
 
 export type DominoChannelConnection = { profileId: string | null; status: string }
+
+/** Повторно известие за активен мач (`reannounce`): най-много едно на връзка за този интервал — заявките на лобито не трупат четения от хранилището. */
+export const DOMINO_REANNOUNCE_MIN_INTERVAL_MS = 2_000
+/**
+ * Временно недостъпно хранилище (или мач, който още не се обслужва за повторно известие): най-много толкова ПОВТОРНИ опита на верига, с тези закъснения; една верига на връзка. След изчерпването новото
+ * известие идва само със свързване или заявка на лобито. Недостъпността НИКОГА не означава „няма мач“ — нищо не се праща и нищо не се освобождава.
+ */
+export const DOMINO_ANNOUNCE_RETRY_DELAYS_MS: readonly number[] = [1_500, 5_000]
+
+/** Частите на известието при удостоверяване: активният мач, непоказаните резултати, непотвърдените анулирания. */
+type AnnouncePart = 'match' | 'results' | 'cancellations'
+const ALL_ANNOUNCE_PARTS: readonly AnnouncePart[] = ['match', 'results', 'cancellations']
 
 /** Какво каналът иска от модула на мачовете (структурно; `DominoMatchModule` го изпълнява). */
 export type DominoChannelModulePort = {
@@ -136,7 +151,14 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   /** Активните подаръци: мач → получател → подаръкът (най-много един върху аватар; новият замества стария) и отмяната на таймера му. Пази се само докато мачът тече. */
   const activeGifts = new Map<string, Map<string, { gift: DominoActiveGift; cancel: () => void }>>()
   const schedule = deps.schedule ?? ((): (() => void) => () => undefined)
-  const counters = { commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0, emojis: 0, emojisDropped: 0, gifts: 0, giftReplays: 0, giftsRefused: 0 }
+  /** Връзка → часът на последното повторно известие (честотата; чисти се със затварянето на връзката). */
+  const lastReannounceAt = new Map<string, number>()
+  /** Връзка → единствената висяща верига от повторни опити на известието (профилът е този, за който е започнала; проверява се наново при всеки опит). */
+  const announceRetries = new Map<string, { cancel: () => void; profileId: string; parts: Set<AnnouncePart>; attempt: number; servedOnly: boolean }>()
+  const counters = {
+    commands: 0, accepted: 0, rejected: 0, pending: 0, ignoredDisplaced: 0, deliveries: 0, stateRequests: 0, announced: 0, errors: 0, emojis: 0, emojisDropped: 0, gifts: 0, giftReplays: 0, giftsRefused: 0,
+    reannounced: 0, reannounceThrottled: 0, announceRetries: 0, announceRetriesExhausted: 0, startRegistered: 0,
+  }
   let stopped = false
 
   function report(cause: unknown): void {
@@ -269,25 +291,123 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
   }
 
   // ── Връщане в играта ──
-  /** Задължителното известие за активен мач (по профил) и непоказаните резултати: при удостоверяване на връзката и при заявка. */
-  function announce(connectionId: string, profileId: string): boolean {
-    const found = deps.module.findActiveMatchOf(profileId)
-    const hasMatch = found.status === 'ok' && found.matchId !== null
-    if (found.status === 'ok' && found.matchId !== null) {
-      let botControlled = false
-      let phase = 'recovering'
+  /**
+   * Известието по профил от трайното хранилище (не от връзка, устройство или сесия), по части: активният мач (`domino_active_match`), непоказаните резултати и непотвърдените анулирания.
+   * Всяка част е независима и „недостъпно“ ≠ „няма“: част, която не може да се прочете (или хвърли), се връща в `missing` за ограничено повторение — нищо не се праща вместо нея и нищо не се освобождава.
+   * `servedOnly` (повторно известие): мач, който хранилището познава, но работещият процес още не обслужва (задържан старт или възстановяване), НЕ се обявява — първото състояние ще дойде самó, а
+   * преждевременното известие би поискало допълнително „Върни се“ при нормален старт; частта се връща в `missing` и се опитва наново.
+   */
+  function announceParts(connectionId: string, profileId: string, parts: readonly AnnouncePart[], servedOnly: boolean): { hasMatch: boolean; missing: AnnouncePart[] } {
+    const missing: AnnouncePart[] = []
+    let hasMatch = false
+    if (parts.includes('match')) {
       try {
-        const delivery = deps.module.getDelivery(found.matchId, profileId)
-        if (delivery !== null) { botControlled = botControlledOf(delivery.view, profileId); phase = delivery.view.phase }
-      } catch (cause) { report(cause) }
-      counters.announced += 1
-      send(connectionId, { type: 'domino_active_match', matchId: found.matchId, botControlled, phase })
+        const found = deps.module.findActiveMatchOf(profileId)
+        if (found.status !== 'ok') missing.push('match')
+        else if (found.matchId !== null) {
+          let botControlled = false
+          let phase = 'recovering'
+          let served = false
+          try {
+            const delivery = deps.module.getDelivery(found.matchId, profileId)
+            if (delivery !== null) { served = true; botControlled = botControlledOf(delivery.view, profileId); phase = delivery.view.phase }
+          } catch (cause) { report(cause) }
+          if (servedOnly && !served) missing.push('match')
+          else {
+            hasMatch = true
+            counters.announced += 1
+            send(connectionId, { type: 'domino_active_match', matchId: found.matchId, botControlled, phase })
+          }
+        }
+      } catch (cause) {
+        report(cause)
+        missing.push('match')
+      }
     }
-    const results = unseenResults(profileId)
-    if (results !== null && results.length > 0) send(connectionId, { type: 'domino_results', results })
-    const cancellations = unseenCancellations(profileId)
-    if (cancellations !== null && cancellations.length > 0) send(connectionId, { type: 'domino_cancellations', cancellations })
-    return hasMatch
+    if (parts.includes('results')) {
+      try {
+        const results = unseenResults(profileId)
+        if (results === null) missing.push('results')
+        else if (results.length > 0) send(connectionId, { type: 'domino_results', results })
+      } catch (cause) {
+        report(cause)
+        missing.push('results')
+      }
+    }
+    if (parts.includes('cancellations')) {
+      try {
+        const cancellations = unseenCancellations(profileId)
+        if (cancellations === null) missing.push('cancellations')
+        else if (cancellations.length > 0) send(connectionId, { type: 'domino_cancellations', cancellations })
+      } catch (cause) {
+        report(cause)
+        missing.push('cancellations')
+      }
+    }
+    return { hasMatch, missing }
+  }
+
+  /** Ограничена верига от повторни опити за недостъпните части: една на връзка (новите липсващи части се добавят към нея), най-много `DOMINO_ANNOUNCE_RETRY_DELAYS_MS.length` опита. */
+  function scheduleAnnounceRetry(connectionId: string, profileId: string, parts: readonly AnnouncePart[], servedOnly: boolean): void {
+    const existing = announceRetries.get(connectionId)
+    if (existing !== undefined) {
+      for (const part of parts) existing.parts.add(part)
+      existing.servedOnly = existing.servedOnly && servedOnly
+      return
+    }
+    armAnnounceRetry(connectionId, profileId, new Set(parts), 0, servedOnly)
+  }
+
+  function armAnnounceRetry(connectionId: string, profileId: string, parts: Set<AnnouncePart>, attempt: number, servedOnly: boolean): void {
+    const delayMs = DOMINO_ANNOUNCE_RETRY_DELAYS_MS[attempt]
+    if (delayMs === undefined) { announceRetries.delete(connectionId); counters.announceRetriesExhausted += 1; return }
+    const entry = { cancel: (): void => undefined, profileId, parts, attempt, servedOnly }
+    announceRetries.set(connectionId, entry)
+    try { entry.cancel = schedule(() => runAnnounceRetry(connectionId), delayMs) } catch (cause) { announceRetries.delete(connectionId); report(cause) }
+  }
+
+  function runAnnounceRetry(connectionId: string): void {
+    const entry = announceRetries.get(connectionId)
+    if (entry === undefined) return
+    announceRetries.delete(connectionId)
+    try {
+      if (stopped) return
+      // Връзката още е жива и е на СЪЩИЯ профил (профил, сменен на връзката, никога не получава чужд мач): иначе веригата тихо отпада.
+      const connection = deps.getConnection(connectionId)
+      if (connection === null || connection.status !== 'connected' || connection.profileId !== entry.profileId) return
+      const access = accessOf(connectionId)
+      if (!access.allowed || access.profileId !== entry.profileId) return
+      counters.announceRetries += 1
+      const outcome = announceParts(connectionId, entry.profileId, [...entry.parts], entry.servedOnly)
+      if (outcome.hasMatch) liveByProfile.set(entry.profileId, connectionId)
+      if (outcome.missing.length > 0) armAnnounceRetry(connectionId, entry.profileId, new Set(outcome.missing), entry.attempt + 1, entry.servedOnly)
+    } catch (cause) {
+      report(cause)
+    }
+  }
+
+  /**
+   * Повторно известие за активен мач (отваряне на лобито): само `domino_active_match`, по профил от хранилището, с ограничена честота (`DOMINO_REANNOUNCE_MIN_INTERVAL_MS` на връзка). Клиентът вече пази
+   * известие с един и същ `matchId` идемпотентно (един прозорец); без мач — нищо (никога „няма мач“ от недостъпност); временна недостъпност → ограничена верига от повторни опити.
+   */
+  function reannounce(connectionId: string, shuttingDown = false): void {
+    try {
+      if (stopped || shuttingDown) return
+      const connection = deps.getConnection(connectionId)
+      if (connection === null || connection.status !== 'connected') return
+      const access = accessOf(connectionId)
+      if (!access.allowed) return
+      const now = deps.nowMs()
+      const last = lastReannounceAt.get(connectionId)
+      if (last !== undefined && now - last < DOMINO_REANNOUNCE_MIN_INTERVAL_MS) { counters.reannounceThrottled += 1; return }
+      lastReannounceAt.set(connectionId, now)
+      counters.reannounced += 1
+      const outcome = announceParts(connectionId, access.profileId, ['match'], true)
+      if (outcome.hasMatch) liveByProfile.set(access.profileId, connectionId)
+      if (outcome.missing.length > 0) scheduleAnnounceRetry(connectionId, access.profileId, outcome.missing, true)
+    } catch (cause) {
+      report(cause)
+    }
   }
 
   /** Етап 9А: непотвърдените известия за анулиран мач (null — хранилището е недостъпно; празният списък е „няма“). Сумите са от леджъра на финансите. */
@@ -638,8 +758,39 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       if (!access.allowed) return
       if (access.entitled) liveByProfile.set(access.profileId, connectionId)
       // Профил без право на Домино се регистрира като жива връзка само ако има собствен активен мач (иначе каналът не пази нищо за него).
-      const hasMatch = announce(connectionId, access.profileId)
-      if (!access.entitled && hasMatch) liveByProfile.set(access.profileId, connectionId)
+      // Недостъпно хранилище не е „няма мач“: липсващите части се опитват наново (ограничена верига), а не се губят.
+      const outcome = announceParts(connectionId, access.profileId, ALL_ANNOUNCE_PARTS, false)
+      if (!access.entitled && outcome.hasMatch) liveByProfile.set(access.profileId, connectionId)
+      if (outcome.missing.length > 0) scheduleAnnounceRetry(connectionId, access.profileId, outcome.missing, false)
+    } catch (cause) {
+      report(cause)
+    }
+  }
+
+  /**
+   * Старт на мач: връзките, които лобито вече ползва за членовете на масата (същите, към които отива `domino_room_left`), стават живи връзки за състоянието на мача. Без това участник, чиято връзка е била
+   * отворена ПРЕДИ профилът му да получи право на Домино (режимът „Достъпно за всички“ и ролите се сменят в движение, а `onConnectionOpened` оценява правото само при свързването), сяда на масата, но първото
+   * състояние на мача никога не му се праща. Нищо не се заобикаля: връзката трябва да е жива (`connected`), на СЪЩИЯ профил и със валидна сесия (`accessOf`); профил без право на Домино се приема само със
+   * собствения си активен мач (като при `onConnectionOpened`); друга жива връзка на профила не се измества. Вика се от затварянето на масата с причина „started“ — след доказания запис и ПРЕДИ първото състояние.
+   */
+  function registerMatchConnections(matchId: string, members: ReadonlyArray<{ profileId: string; connectionId: string | null }>): void {
+    try {
+      if (stopped) return
+      for (const member of members) {
+        if (member.connectionId === null) continue
+        const connection = deps.getConnection(member.connectionId)
+        if (connection === null || connection.status !== 'connected' || connection.profileId !== member.profileId) continue
+        const access = accessOf(member.connectionId)
+        if (!access.allowed || access.profileId !== member.profileId) continue
+        const existing = liveConnectionOf(member.profileId)
+        if (existing !== undefined && existing !== member.connectionId) continue
+        if (!access.entitled) {
+          const own = deps.module.findActiveMatchOf(member.profileId)
+          if (own.status !== 'ok' || own.matchId !== matchId) continue
+        }
+        if (existing === undefined) counters.startRegistered += 1
+        liveByProfile.set(member.profileId, member.connectionId)
+      }
     } catch (cause) {
       report(cause)
     }
@@ -650,6 +801,10 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     try { deps.spectators?.onConnectionClosed(connectionId) } catch (cause) { report(cause) }
     for (const [profileId, live] of liveByProfile) if (live === connectionId) { liveByProfile.delete(profileId); lastEmojiAt.delete(profileId) }
     for (const [key, entry] of pending) if (entry.connectionId === connectionId) pending.delete(key)
+    // Повторното известие е на тази връзка: затварянето прекратява веригата и честотата ѝ (нищо не остава за профила).
+    const retry = announceRetries.get(connectionId)
+    if (retry !== undefined) { announceRetries.delete(connectionId); try { retry.cancel() } catch (cause) { report(cause) } }
+    lastReannounceAt.delete(connectionId)
   }
 
   /** Известията на runtime (през модула): състоянието към участниците; окончателният изход на команда с неясен запис. */
@@ -757,12 +912,19 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
     lastEmojiAt.clear()
     for (const entries of activeGifts.values()) for (const { cancel } of entries.values()) cancel()
     activeGifts.clear()
+    for (const retry of announceRetries.values()) { try { retry.cancel() } catch (cause) { report(cause) } }
+    announceRetries.clear()
+    lastReannounceAt.clear()
   }
 
   return {
     handle,
     rejectInvalid,
     onConnectionOpened,
+    /** Етап 1 (връщане като в Белот): повторно известие за активен мач при отваряне на лобито (само `domino_active_match`; ограничена честота; без мач — нищо). */
+    reannounce,
+    /** Старт на мач: връзките на членовете на масата стават живи връзки за състоянието на мача (през проверките за достъп и сесия). */
+    registerMatchConnections,
     onConnectionClosed,
     onNotification,
     onMatchStarted,
@@ -780,7 +942,7 @@ export function createDominoMatchChannel(deps: DominoMatchChannelDeps) {
       return false
     },
     shutdown,
-    stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size }),
+    stats: () => ({ ...counters, live: liveByProfile.size, pending: pending.size, cachedMatches: players.size, chatProfiles: matchOfProfile.size, retrying: announceRetries.size }),
   }
 }
 

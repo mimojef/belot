@@ -219,7 +219,7 @@ async function main(): Promise<void> {
     const main = readFileSync(join(process.cwd(), 'src/main.ts'), 'utf8')
     assert(main.includes('acknowledgeCancellation: (matchId) => { if (client.isConnected()) client.acknowledgeDominoCancellation(matchId) }'), 'main.ts acknowledges the notice')
     assert(main.includes('requestCancellations: () => { if (client.isConnected()) client.requestDominoCancellations() }'), 'main.ts requests the notices')
-    assert(main.includes('onCancellations: (message) => { void withDominoMatchScreen((screen) => screen.applyCancellations(message)) }'), 'main.ts hands the notices to the screen')
+    assert(/onCancellations: \(message\) => \{[\s\S]{0,420}void withDominoMatchScreen\(\(screen\) => screen\.applyCancellations\(message\)\)/.test(main), 'main.ts hands the notices to the screen')
     const client = readFileSync(join(process.cwd(), 'src/app/network/createGameServerClient.ts'), 'utf8')
     for (const needle of ["'domino_cancellations'", "'domino_cancellation_acknowledged'", "type: 'request_domino_cancellations'", "type: 'acknowledge_domino_cancellation'"]) assert(client.includes(needle), `network layer: ${needle}`)
     const reconnect = readFileSync(join(process.cwd(), 'src/app/network/reconnect/dominoReconnect.ts'), 'utf8')

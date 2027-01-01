@@ -11,6 +11,8 @@ export type MandatoryReturnOverlayOptions = {
   returnAttribute: string
   /** Вика се при натискане на бутона (прозорецът вече е премахнат). */
   onReturn: () => void
+  /** Кратко пояснение под заглавието (напр. предишният опит за връщане е неуспешен). Без него — изгледът е непроменен. */
+  noticeText?: string
 }
 
 export function isMandatoryReturnShown(id: string): boolean {
@@ -36,6 +38,7 @@ export function showMandatoryReturn(options: MandatoryReturnOverlayOptions): voi
       <div data-mobile-notice-part="title" style="font-size:20px;font-weight:900;color:#ffffff;text-align:center;max-width:420px;line-height:1.4;">
         В момента се играе игра с този профил.
       </div>
+      ${options.noticeText === undefined ? '' : `<div data-mandatory-return-notice="1" role="alert" style="font-size:14px;color:#fbbf24;text-align:center;max-width:380px;line-height:1.4;">${options.noticeText.replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch] ?? ch)}</div>`}
       <button ${options.returnAttribute}="1" data-mobile-notice-part="primary" style="margin-top:8px;padding:14px 32px;border:0;border-radius:8px;background:#d4a520;color:#000000;font-size:16px;font-weight:900;cursor:pointer;letter-spacing:0.04em;">
         Върни се в играта
       </button>

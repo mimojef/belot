@@ -185,7 +185,8 @@
     "check:domino-winner-window": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoWinnerWindow.ts",
     "check:domino-spectator-browser": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoSpectatorBrowser.ts",
     "check:domino-spectator-indicator": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoSpectatorIndicator.ts",
-    "check:domino-gifts-ui": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoGiftsUi.ts"
+    "check:domino-gifts-ui": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoGiftsUi.ts",
+    "check:domino-start-flow": "node server/node_modules/tsx/dist/cli.mjs scripts/checkDominoStartFlow.ts"
   },
   "devDependencies": {
     "playwright": "^1.61.1",

@@ -124,6 +124,8 @@ import {
   type BelotSpectateDeniedMessage,
   type PlayerCampaignProfileSummary,
   type PlayerGender,
+  type DominoMatchStateMessage,
+  type DominoActiveMatchMessage,
 } from './app/network/createGameServerClient'
 import {
   buildOfflineReloadUrl,
@@ -156,6 +158,7 @@ import { createPwaReloadController, type PwaReloadVia } from './app/network/reco
 import { createLudoReconnect, type LudoReconnect } from './app/network/reconnect/ludoReconnect'
 import { createDominoReconnect, type DominoReconnect } from './app/network/reconnect/dominoReconnect'
 import { createDominoMandatoryReturn, type DominoMandatoryReturn } from './app/games/domino/dominoMandatoryReturn'
+import { createDominoMatchBridge, createDominoScreenRunner } from './app/games/domino/dominoScreenRunner'
 import type { DominoMatchAudioPort } from './app/games/domino/board/createDominoMatchScreen'
 import { isGameSoundsEnabled, playGameSound, setGameSoundsEnabled } from './app/audio/gameSoundSettings'
 import type { DominoLobbyCommunicationInput, DominoLobbyEvent } from './app/games/domino/createDominoLobbyController'
@@ -583,6 +586,10 @@ let dominoMandatoryRef: DominoMandatoryReturn | null = null
  * (тогава го държат задължителният прозорец „Върни се“ / отвореното поле) — никога не остава „залепнал“.
  */
 let dominoActiveMatchUnsettled = false
+/** Профилът, за който се следи мач на Домино (прозорец „Върни се“, следена сесия, поле): смяната/излизането изчиства всичко за предишния профил (виж `resetDominoForProfileChange`). */
+let dominoSyncedProfileId: string | null = null
+/** Изпълнителят на екрана на мача (създава се по-долу; обявен тук, за да го вижда `resetDominoForProfileChange`, който може да се вика рано). */
+let dominoScreenRunnerRef: { invalidate: () => void } | null = null
 /** Игровото поле на Домино (създава се лениво — виж `loadDominoMatchScreen`). Обявено тук, а не при екрана, защото общото известие „създаде маса“ го чете през `getActiveGame` (който чете и `activeRoom`, обявен по-късно). */
 let dominoMatchScreenRef: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen | null = null
 let ludoRecoveryRef: LudoReconnect | null = null
@@ -1232,15 +1239,34 @@ function stopSupportUnreadPolling(): void {
   supportUnreadIntervalId = null
 }
 
+/**
+ * Излизане или смяна на профила (`nextProfileId` — новият профил или null): прозорецът „Върни се“, следената сесия на мача и отвореното поле на предишния профил отпадат — нищо за активен мач не се
+ * пренася към следващия. Първото свързване на профила (нищо не е било следено за друг профил) не изчиства нищо: фактът от студен старт е за същия профил.
+ */
+function resetDominoForProfileChange(nextProfileId: string | null): void {
+  const previous = dominoSyncedProfileId
+  dominoSyncedProfileId = nextProfileId
+  if (previous === null && nextProfileId !== null) return
+  dominoMandatoryRef?.clear()
+  dominoRecoveryRef?.forget()
+  // Още неизпълнени действия на предишния профил (чакат зареждането на екрана) не се изпълняват, дори вносът да завърши по-късно.
+  dominoScreenRunnerRef?.invalidate()
+  try { dominoMatchScreenRef?.close() } catch { /* полето никога не спира смяната на профила */ }
+}
+
 function syncLobbyWithAuthSession(): void {
   if (currentAuthSession === null) {
     lobby.setFriendships(null)
     lobby.setChatConversations([])
     lobby.clearTopicsDirectoryMetadata()
     // Сървърният факт за активен мач е за предишния профил и не се пренася към следващия влязъл.
-    dominoMandatoryRef?.clear()
+    resetDominoForProfileChange(null)
     return
   }
+
+  // Друг профил в същия таб (без излизане между тях): нищо за мача на предишния не остава. Същият профил — само показва отложения прозорец „Върни се“ (студен старт: фактът е пристигнал преди сесията).
+  if (dominoSyncedProfileId !== currentAuthSession.profile.profileId) resetDominoForProfileChange(currentAuthSession.profile.profileId)
+  dominoMandatoryRef?.sync()
 
   saveSessionCache(currentAuthSession)
   lobby.setDisplayName(currentAuthSession.profile.displayName)
@@ -8170,7 +8196,7 @@ lobby = createLobbyFlowController({
   isAuthSessionConfirmed: () => isAuthSessionServerConfirmed,
   getIsInGame: () => activeRoom.hasActiveRoom(),
   // „Домино“: отвореното поле ИЛИ мач, към който играчът още не се е върнал (задължителният прозорец) — кампанийният попъп чака в опашката, докато има активна игра (виж isAnyGameViewActive в лобито).
-  getIsInDominoMatch: () => dominoMatchScreenRef?.isOpen() === true || (dominoMandatoryRef?.getMatchId() ?? null) !== null || dominoActiveMatchUnsettled,
+  getIsInDominoMatch: () => dominoMatchScreenRef?.isOpen() === true || (dominoMandatoryRef?.getMatchId() ?? null) !== null || (dominoMandatoryRef?.getExpectedMatchId() ?? null) !== null || dominoActiveMatchUnsettled,
   getIsCoinRewardOverlayActive: () => isStripeCoinRewardOverlayActive,
   onShowInGameProfileAccessBlockPopup: (profileId, code) => activeRoom.showProfileAccessBlockPopup(profileId, code),
   onShowModerationForcedExitPopup: (input) => {
@@ -9385,17 +9411,26 @@ dominoRecoveryRef = createDominoReconnect({
     return true
   },
   // Игровото поле (Етап 7Б): защитеното състояние, известието за активен мач, изходът на команда и непоказаните резултати. Екранът се зарежда динамично (само при мач) и получава съобщенията по ред.
-  onState: (message) => { void withDominoMatchScreen((screen) => screen.applyState(message)) },
+  // Състоянията и известията минават ПО РЕД през моста (известие след първото състояние намира вече отворено поле — без прозорец „Върни се“ при нормален старт); ако екранът не може да се зареди, мачът не остава
+  // без път назад: вдига се прозорецът „Върни се“ с повторен опит.
+  onState: (message) => { void dominoMatchBridge.onState(message) },
   onActiveMatch: (message) => {
     if (message.phase !== 'finished') dominoActiveMatchUnsettled = true
-    void withDominoMatchScreen((screen) => screen.applyActiveMatch(message)).then(() => { dominoActiveMatchUnsettled = false; lobby.syncCampaignRewardCongratulationsWithGameState() })
+    void dominoMatchBridge.onActiveMatch(message).then(() => { dominoActiveMatchUnsettled = false; lobby.syncCampaignRewardCongratulationsWithGameState() })
   },
   // Етап 7Г: сървърът не познава мача на профила — задължителният прозорец отпада; за отворен мач — проверка за анулиране.
-  onMatchGone: (info) => { void withDominoMatchScreen((screen) => screen.applyMatchGone(info)).then(() => lobby.syncCampaignRewardCongratulationsWithGameState()) },
+  onMatchGone: (info) => {
+    // Фактът за мача пада ВЕДНАГА (независимо от опашката за зареждане на екрана): зависнал внос не оставя прозорец „Върни се“ за мач, който сървърът не познава.
+    dominoMandatoryRef?.clear(info.matchId ?? undefined)
+    void withDominoMatchScreen((screen) => screen.applyMatchGone(info)).then(() => lobby.syncCampaignRewardCongratulationsWithGameState())
+  },
   onCommandResult: (message) => { void withDominoMatchScreen((screen) => screen.applyCommandResult(message)) },
   onResults: (message) => { void withDominoMatchScreen((screen) => screen.applyResults(message)) },
   // Етап 9А: трайно известие за анулиран мач (при удостоверяване, при заявка и на живо) — със сумата от финансовия ledger на сървъра.
-  onCancellations: (message) => { void withDominoMatchScreen((screen) => screen.applyCancellations(message)) },
+  onCancellations: (message) => {
+    for (const notice of message.cancellations) dominoMandatoryRef?.clear(notice.matchId) // анулираният мач няма какво да се „връща“ — и без зареден екран
+    void withDominoMatchScreen((screen) => screen.applyCancellations(message))
+  },
   // Етап 7В: емотикон на играч към масата.
   onEmojiReaction: (message) => { void withDominoMatchScreen((screen) => screen.applyEmojiReaction(message)) },
 })
@@ -9410,8 +9445,6 @@ function isDominoRecoveryContext(): boolean {
 const dominoKnownProfiles = new Map<string, { displayName: string; avatarUrl: string | null }>()
 /** Полът на профилите (за гласа „Пас“ — мъжки/женски): публична част от профила; сървърът на Домино не го праща. Зарежда се веднъж на профил. */
 const dominoProfileGenders = new Map<string, PlayerGender | null>()
-let dominoMatchScreenLoading: Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> | null = null
-let dominoMatchScreenQueue: Promise<void> = Promise.resolve()
 
 /**
  * Етап 7Г: след край/напускане/анулиране на мача изплащането или връщането на входа е асинхронно (трайна опашка на сървъра), затова балансът се опреснява веднага и още два пъти (без да се трупат
@@ -9429,7 +9462,8 @@ dominoMandatoryRef = createDominoMandatoryReturn({
   isSignedIn: () => currentAuthSession !== null,
   isLandingShown: () => document.getElementById('pwa-landing-overlay') !== null,
   isBoardOpen: (matchId) => dominoMatchScreenRef !== null && dominoMatchScreenRef.isOpen() && dominoMatchScreenRef.getMatchId() === matchId,
-  onReturn: (matchId) => { void withDominoMatchScreen((screen) => screen.reopen(matchId)) },
+  // „Върни се“: полето се зарежда (при предишен неуспех — наново) и иска състояние; неуспехът връща прозореца веднага, с пояснение.
+  onReturn: (matchId) => dominoScreenRunner.run((screen) => screen.reopen(matchId), { explicit: true }),
 })
 
 /** Етап 7Г: кратките звукови ефекти на мача — общият контролер на игровите звуци (Белот) и общата настройка „Звуци по време на игра“; нови файлове няма. */
@@ -9494,12 +9528,18 @@ async function loadDominoProfileGender(profileId: string): Promise<PlayerGender 
   return gender
 }
 
+/**
+ * Зарежда (динамичен внос) и създава екрана на мача — САМО за `dominoScreenRunner`, който не кешира неуспеха (следващото използване опитва наново) и пази реда на съобщенията.
+ * Профилът на екрана се чете при всяко ползване (getter), а не се хваща при създаването: създаден преди сесията или преди смяна на профила, екранът иначе би пропускал всяко състояние (`me === undefined`).
+ */
 async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen> {
   if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
-  dominoMatchScreenLoading ??= import('./app/games/domino/board/createDominoMatchScreen').then(({ createDominoMatchScreen }) => {
-    const localProfileId = currentAuthSession?.profile.profileId ?? ''
+  {
+    const { createDominoMatchScreen } = await import('./app/games/domino/board/createDominoMatchScreen')
+    // Закъсняло завършване на изоставен (изтекъл) внос, докато нов опит вече е създал екрана: един екран — втори не се създава.
+    if (dominoMatchScreenRef !== null) return dominoMatchScreenRef
     const screen = createDominoMatchScreen({
-      localProfileId,
+      get localProfileId(): string { return currentAuthSession?.profile.profileId ?? '' },
       getServerNow: () => sharedServerClock.getServerNow(),
       startClockSync: acquireDominoClock,
       knownProfiles: dominoKnownProfilesView,
@@ -9560,8 +9600,10 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
         // Полето на Домино се отвори/затвори: отворен кампанийен попъп се връща в опашката, а при край на мача опашката се опитва да се покаже (потвърденият резултат е затворен преди това).
         try { lobby.syncCampaignRewardCongratulationsWithGameState() } catch { /* попъпът никога не спира играта */ }
       },
-      onClose: (reason) => {
+      onClose: (reason, closedMatchId) => {
         refreshDominoBalanceStaged()
+        // Потвърдено напускане: за напусналия сървърът вече не праща състояния на този мач (публичен изглед), а следената сесия иначе остава и би погълнала първото състояние на СЛЕДВАЩИЯ му мач.
+        if (reason === 'left') dominoRecoveryRef?.forget(closedMatchId)
         // Етап 7В: екранът на мача е затворен (напуснах/край/затворен): гласът на мача не остава в контекста (напусналият не получава последно състояние; сървърът вече го е махнал от гласовата маса).
         if (dominoVoice?.phase === 'match') { dominoVoice = null; if (!isVoiceContextSyncQueued) { isVoiceContextSyncQueued = true; queueMicrotask(syncVoiceContext) } }
         // След края/напускането — обратно в лобито на Домино (списъкът се опреснява от сървъра).
@@ -9570,16 +9612,34 @@ async function loadDominoMatchScreen(): Promise<import('./app/games/domino/board
     })
     dominoMatchScreenRef = screen
     return screen
-  })
-  return dominoMatchScreenLoading
+  }
 }
+
+/** Опашката и зареждането на екрана на мача (виж `dominoScreenRunner.ts`): ред на съобщенията, без кеширане на неуспех, резултат „изпълнено или не“. */
+const dominoScreenRunner = createDominoScreenRunner({
+  load: loadDominoMatchScreen,
+  onError: (error) => console.error('[domino-board] failed', error instanceof Error ? error.message : String(error)),
+})
+dominoScreenRunnerRef = dominoScreenRunner
+
+/** Мостът от мрежовия слой към екрана: състояния и известия по ред; неприложено съобщение за неприключил мач вдига „Върни се“. */
+const dominoMatchBridge = createDominoMatchBridge<import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen, DominoMatchStateMessage, DominoActiveMatchMessage>({
+  runner: dominoScreenRunner,
+  // Фактът за активния мач се записва ВЕДНАГА (`expect`), преди зареждането на екрана; прозорецът „Върни се“ се показва, ако полето не се отвори в срок (зависнал внос) или зареждането пропадне.
+  mandatory: { expect: (matchId) => dominoMandatoryRef?.expect(matchId), note: (matchId) => dominoMandatoryRef?.note(matchId), clear: (matchId) => dominoMandatoryRef?.clear(matchId) },
+  // Само авторитетният (следеният) мач: закъсняло съобщение за приключил/напуснат/сменен мач не се прилага.
+  isCurrent: (matchId) => dominoRecoveryRef?.getSession().matchId === matchId,
+  applyState: (screen, message) => screen.applyState(message),
+  applyActiveMatch: (screen, message) => screen.applyActiveMatch(message),
+  isLiveState: (message) => message.view.phase !== 'finished',
+  matchIdOfState: (message) => message.matchId,
+  isLiveActive: (message) => message.phase !== 'finished',
+  matchIdOfActive: (message) => message.matchId,
+})
 
 /** Подава съобщение на екрана по ред (динамичното зареждане не размества съобщенията). Грешка в екрана никога не спира останалото приложение. */
 function withDominoMatchScreen(action: (screen: import('./app/games/domino/board/createDominoMatchScreen').DominoMatchScreen) => void): Promise<void> {
-  dominoMatchScreenQueue = dominoMatchScreenQueue.then(async () => {
-    try { action(await loadDominoMatchScreen()) } catch (error) { console.error('[domino-board] failed', error instanceof Error ? error.message : String(error)) }
-  })
-  return dominoMatchScreenQueue
+  return dominoScreenRunner.run(action).then(() => undefined)
 }
 
 // ── Домино: наблюдение („Гледай“) ──

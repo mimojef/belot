@@ -306,6 +306,10 @@ export function createStartWorld(options: StartWorldOptions = {}) {
       // Общият попъп „Вече участвате в друга игра“ (с местоположение) — записва се като кадър към връзката.
       sendCrossGameBlocked: (connectionId, location) => { const list = frames.get(connectionId) ?? []; list.push({ type: 'cross_game_commitment_blocked', location }); frames.set(connectionId, list); return true },
       onStartClaimed: (claim) => { proc.claims.push(claim); module.onStartClaimed(claim) },
+      // Както в index.ts: при старт връзките на членовете на масата стават живи връзки за състоянието на мача (през проверките за достъп и сесия), преди първото състояние.
+      onRoomClosed: (room, reason) => {
+        if (reason === 'started' && room.startMatchId !== null) channel.registerMatchConnections(room.startMatchId, room.members.map((member) => ({ profileId: member.profileId, connectionId: member.connectionId })))
+      },
       onError,
     })
     module = createDominoMatchModule({

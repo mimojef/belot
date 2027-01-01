@@ -57,6 +57,9 @@ export type DominoReconnectDeps = {
 
 type Waiter = { matchId: string | null; resolve: (result: AdapterRestoreResult) => void; attempts: number; timer: unknown }
 
+/** Най-много толкова приключили/напуснати/отпаднали мача се помнят (късно съобщение от тях не прекъсва следения мач). */
+export const DOMINO_RETIRED_MATCHES_LIMIT = 16
+
 export type DominoReconnect = {
   adapter: ReconnectAdapter
   /** Има следен активен мач И ефективен `dominoCtx` — основание за пътя `domino-reconnect`/`domino-resync`. */
@@ -69,12 +72,19 @@ export type DominoReconnect = {
   onSocketOpened: () => void
   /** `connected` с проверен профил (решението за възстановяване се взема от адаптера). */
   onConnected: (handshake: Handshake) => void
-  /** Екранът е напуснат/мачът е затворен локално. */
-  forget: () => void
+  /**
+   * Следенето спира. С `matchId` — мачът е ПОТВЪРДЕНО напуснат/приключил за този играч: ако е следеният, сесията се изчиства, а самият мач се помни като „приключил“ (късно съобщение от него не
+   * връща следенето назад); друг следен мач не се пипа. Без аргумент — всичко (смяна/излизане от профила): нищо от предишния профил не остава.
+   */
+  forget: (matchId?: string) => void
 }
 
 export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnect {
   let session: DominoSessionSnapshot = { matchId: null, revision: 0, phase: null, botControlled: false }
+  /** Мачове, за които знаем, че вече не са активни за този играч (край, потвърдено напускане, сървърът не го познава): неискано съобщение от тях (`cause !== 'request'`) се игнорира. */
+  let retired: string[] = []
+  /** Профилът, за който е това следене; различен/излязъл профил изчиства всичко. */
+  let trackedProfileId: string | null = null
   /** Команди с неясен изход (по requestId; „без requestId“ → един общ ключ): мръсно състояние за ReloadGate; никога не се повтарят. */
   const pendingCommands = new Set<string>()
   let cycleOpen = false
@@ -110,6 +120,34 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
     current.resolve(result)
   }
 
+  const emptySession = (): DominoSessionSnapshot => ({ matchId: null, revision: 0, phase: null, botControlled: false })
+  function retire(matchId: string): void {
+    if (retired.includes(matchId)) return
+    retired.push(matchId)
+    if (retired.length > DOMINO_RETIRED_MATCHES_LIMIT) retired.shift()
+  }
+  const unretire = (matchId: string): void => { if (retired.includes(matchId)) retired = retired.filter((id) => id !== matchId) }
+  /** Всичко за следения мач отпада (сесия, неясни команди, чакащо възстановяване, отворен цикъл). */
+  function dropSession(): void {
+    session = emptySession()
+    pendingCommands.clear()
+    settle('refused')
+    finish(null)
+  }
+  function forgetAll(): void {
+    retired = []
+    dropSession()
+  }
+  /** Смяна на профила (или излизане): следеното за предишния профил не се пренася към следващия. Неизвестният профил (още не е зареден) не е смяна. */
+  function syncProfile(): void {
+    let current: string | null = null
+    try { current = deps.getExpectedProfileId() } catch { current = null }
+    if (current === trackedProfileId) return
+    const previous = trackedProfileId
+    trackedProfileId = current
+    if (previous !== null) forgetAll()
+  }
+
   function ask(): void {
     const current = waiter
     if (current === null) return
@@ -125,28 +163,50 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
     ask()
   }
 
+  /** Следеният мач се сменя с друг, за който сървърът е авторитетен (известие/активно състояние): старият вече не е активен за играча. */
+  function switchTo(matchId: string): void {
+    if (session.matchId !== null && session.matchId !== matchId) {
+      retire(session.matchId)
+      pendingCommands.clear()
+    }
+    unretire(matchId)
+    // Чакащо възстановяване на стария мач вече няма предмет: авторитетният мач е новият.
+    if (waiter !== null && waiter.matchId !== matchId) waiter.matchId = matchId
+  }
+
   function onServerMessage(message: DominoMatchServerMessage): void {
+    syncProfile()
     switch (message.type) {
       case 'domino_active_match':
-        // Задължителното известие: профилът има активен мач (по профил). Следенето започва; състоянието идва със заявка/разпращане.
+        // Задължителното известие: профилът има активен мач (по профил). Следенето започва; състоянието идва със заявка/разпращане. Сървърът е авторитетен: за друг следен мач — сменя го.
+        switchTo(message.matchId)
         session = { matchId: message.matchId, revision: session.matchId === message.matchId ? session.revision : 0, phase: message.phase, botControlled: message.botControlled }
         safe(() => deps.onActiveMatch?.(message))
         return
       case 'domino_match_state': {
         // Авторитетното състояние: потвърждава възстановяването САМО за следения мач; по-старо от държаното не го измества.
-        if (session.matchId !== null && session.matchId !== message.matchId && waiter === null) return
         const view = message.view
+        const finished = view.phase === 'finished'
+        // Късно (неискано) съобщение от вече приключил/напуснат мач не прекъсва следения и не връща следенето назад. Отговор на собствена заявка (`request`) е винаги валиден.
+        if (retired.includes(message.matchId) && message.cause !== 'request') return
+        const foreign = session.matchId !== null && session.matchId !== message.matchId
+        // Край на ЧУЖД мач не засяга следения. Активно състояние на друг мач обаче е авторитетно (сървърът праща състояние само на активен участник, а един профил има най-много един активен мач) —
+        // старата сесия (напр. след напускане, когато повече състояния за стария мач не идват) не бива да го блокира.
+        if (foreign && finished) return
+        if (foreign) switchTo(message.matchId)
+        else if (!finished) unretire(message.matchId)
         const botControlled = view.players.some((player) => player.playerId === deps.getExpectedProfileId() && player.status === 'active' && player.control === 'bot')
         if (session.matchId === message.matchId && message.revision < session.revision && message.cause !== 'request') return
         session = { matchId: message.matchId, revision: message.revision, phase: view.phase, botControlled }
-        if (view.phase === 'finished') { pendingCommands.clear() }
+        if (finished) { pendingCommands.clear() }
         safe(() => deps.onState?.(message))
         if (waiter !== null && (waiter.matchId === null || waiter.matchId === message.matchId)) settle('resumed')
-        if (view.phase === 'finished') session = { matchId: null, revision: 0, phase: null, botControlled: false }
+        if (finished) { retire(message.matchId); session = emptySession() }
         return
       }
       case 'domino_match_none':
-        session = { matchId: null, revision: 0, phase: null, botControlled: false }
+        if (session.matchId !== null) retire(session.matchId)
+        session = emptySession()
         pendingCommands.clear()
         safe(() => deps.onMatchGone?.({ matchId: null, code: 'none' }))
         if (waiter !== null) settle('refused')
@@ -155,10 +215,13 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
         if (message.code === 'match_not_found' || message.code === 'not_a_participant' || message.code === 'domino_not_available') {
           const code = message.code
           safe(() => deps.onMatchGone?.({ matchId: message.matchId ?? null, code }))
+          // Сървърът изрично казва, че следеният мач не е мой/не съществува: следенето му пада и по-нататъшни негови съобщения се игнорират.
+          if (message.matchId !== undefined && message.matchId === session.matchId && waiter === null) { retire(message.matchId); session = emptySession(); pendingCommands.clear() }
         }
         if (waiter === null) return
         if (message.code === 'match_not_found' || message.code === 'not_a_participant' || message.code === 'domino_not_available' || message.code === 'unauthenticated') {
-          session = { matchId: null, revision: 0, phase: null, botControlled: false }
+          if (message.code !== 'unauthenticated' && session.matchId !== null) retire(session.matchId)
+          session = emptySession()
           settle('refused')
         } else if (message.code === 'server_unavailable' || message.code === 'busy') {
           // Сървърът още се възстановява: неблокиращо повторение (не веднага — без буря).
@@ -180,10 +243,13 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
       case 'domino_cancellations': {
         // Анулиран мач: следенето на ТОЗИ мач приключва (сървърът го е затворил за всички участници) — без повторно възстановяване и без „нужен е reload“.
         if (session.matchId !== null && message.cancellations.some((notice) => notice.matchId === session.matchId)) {
-          session = { matchId: null, revision: 0, phase: null, botControlled: false }
+          retire(session.matchId)
+          session = emptySession()
           pendingCommands.clear()
           if (waiter !== null) settle('refused')
         }
+        // Анулираният мач е приключил за всички: късно съобщение от него не връща следенето (за мач, който не е бил следен, също).
+        for (const notice of message.cancellations) retire(notice.matchId)
         safe(() => deps.onCancellations?.(message))
         return
       }
@@ -204,6 +270,7 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
       beginCycle()
     },
     onTransportRestored(handshake) {
+      syncProfile()
       if (!flagOn() || session.matchId === null) { finish(null); return Promise.resolve('resumed') }
       const expected = deps.getExpectedProfileId()
       // Връзка, чийто профил не е очакваният (друга сесия): никога не се присвоява чужд мач.
@@ -230,6 +297,7 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
     getSession: () => ({ ...session }),
     onServerMessage,
     handleLost(info) {
+      syncProfile()
       if (!flagOn() || session.matchId === null) return false
       adapter.onTransportLost(info)
       return true
@@ -238,14 +306,16 @@ export function createDominoReconnect(deps: DominoReconnectDeps): DominoReconnec
       // Отворен сокет не е възстановяване: потвърждава се само от `connected` + авторитетно състояние.
     },
     onConnected(handshake) {
+      syncProfile()
       if (!flagOn() || session.matchId === null || lostInfo === null) return
       void adapter.onTransportRestored(handshake)
     },
-    forget() {
-      session = { matchId: null, revision: 0, phase: null, botControlled: false }
-      pendingCommands.clear()
-      settle('refused')
-      finish(null)
+    forget(matchId) {
+      if (matchId === undefined) { forgetAll(); return }
+      // Потвърдено напускане/край на ТОЗИ мач: помни се като приключил (късно съобщение от него не връща следенето). Друг следен мач (напр. вече започнатият нов) не се пипа.
+      retire(matchId)
+      if (session.matchId === matchId) { dropSession(); return }
+      if (waiter !== null && waiter.matchId === matchId) settle('refused')
     },
   }
 }

@@ -8930,9 +8930,13 @@ const dominoLobby = createDominoLobby({
   sendCrossGameBlocked: (connectionId, location) => isKnownCrossGameLocation(location) && sendCrossGameCommitmentBlockedIfNeeded(connectionId, location as CrossGameCommitmentLocation),
   onRoomCreated: (room) => notifyPrivateTableCreated('domino', room.id, room.creatorProfileId),
   // Масата не е вече в чакалнята (старт, изтичане, затваряне) → поканите и чатът ѝ приключват.
-  onRoomClosed: (room) => {
+  onRoomClosed: (room, reason) => {
     tableInvites.clearTable('domino', room.id)
     tableChat.clearTable('domino', room.id)
+    // Старт: връзките на членовете (същите, към които отива `domino_room_left`) стават живи връзки за състоянието на мача — преди първото състояние, през проверките за достъп и сесия (виж registerMatchConnections).
+    if (reason === 'started' && room.startMatchId !== null) {
+      dominoMatchChannel.registerMatchConnections(room.startMatchId, room.members.map((member) => ({ profileId: member.profileId, connectionId: member.connectionId })))
+    }
   },
   onError: (error) => console.error('[domino-lobby] failed', error instanceof Error ? error.message : String(error)),
 })
@@ -30902,6 +30906,8 @@ function handleWsConnectionAuthenticated(
           }
         }
         dominoLobby.handle(connection.id, message as DominoLobbyClientMessage, isServerShuttingDown)
+        // Връщане като в Белот: отварянето на лобито подновява задължителното известие за активен мач (по профил, от трайното хранилище) — само `domino_active_match`, с ограничена честота и без известие, когато няма мач.
+        if (message.type === 'request_domino_rooms_list' || message.type === 'request_domino_games_list') dominoMatchChannel.reannounce(connection.id, isServerShuttingDown)
         return
       }
 

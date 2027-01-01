@@ -71,7 +71,7 @@ function viewOf(phase: 'round-active' | 'round-pause' | 'finished', control: 'hu
 const stateMessage = (revision: number, phase: 'round-active' | 'round-pause' | 'finished' = 'round-active', control: 'human' | 'bot' = 'human', matchId = 'm1'): DominoMatchStateMessage =>
   ({ type: 'domino_match_state', matchId, cause: 'request', revision, prevRevision: revision - 1, resync: true, view: { ...viewOf(phase, control), matchId }, events: [] })
 
-function harness(options: { enabled?: boolean; profile?: string | null } = {}) {
+function harness(options: { enabled?: boolean; profile?: string | null; profileRef?: { value: string | null } } = {}) {
   const clock = createClock()
   const storage = new Map<string, string>([['pika.net.bucket', '0']])
   const store = createNetFlagsStore({ getStorage: () => ({ getItem: (k) => storage.get(k) ?? null, setItem: (k, v) => { storage.set(k, v) } }), now: clock.now })
@@ -83,7 +83,7 @@ function harness(options: { enabled?: boolean; profile?: string | null } = {}) {
     flags: { isEnabled: api.isEnabled, beginCycle: () => { counts.begin += 1; api.beginCycle() }, endCycle: () => { counts.end += 1; api.endCycle() } },
     setTimeout: clock.setTimeout,
     clearTimeout: clock.clearTimeout,
-    getExpectedProfileId: () => (options.profile === undefined ? ME : options.profile),
+    getExpectedProfileId: () => (options.profileRef !== undefined ? options.profileRef.value : options.profile === undefined ? ME : options.profile),
     requestState: (matchId) => { counts.requests.push(matchId); return true },
     onState: () => { counts.states += 1 },
     onActiveMatch: () => { counts.notices += 1 },
@@ -134,8 +134,8 @@ await check('[R3] загуба → възстановяване: латч; пъ�
   assert.equal(h.counts.requests.length, 0, 'отворен сокет не е възстановяване')
   h.domino.onConnected(h.handshake)
   assert.deepEqual(h.counts.requests, ['m1'], 'пълно състояние за ТОЗИ мач, по нов connected')
-  // състояние за друг мач не потвърждава
-  h.domino.onServerMessage(stateMessage(1, 'round-active', 'human', 'other-match'))
+  // край на ЧУЖД мач не потвърждава възстановяването (активно състояние на друг мач е авторитетно и се разглежда в [R11])
+  h.domino.onServerMessage(stateMessage(1, 'finished', 'human', 'other-match'))
   assert.equal(h.counts.end, 0)
   h.domino.onServerMessage(stateMessage(4))
   await Promise.resolve()
@@ -322,6 +322,150 @@ await check('[R10] граници на възстановяването: отв�
     h.domino.handleLost(h.lost)
     h.domino.onConnected(h.handshake)
     assert.deepEqual(h.counts.requests, ['m1'])
+  }
+})
+
+// ─── [R11] „Белот като еталон“, Етап 2: следената сесия не блокира нов мач ───────────────────────────────────────────────────────────
+const updateOf = (revision: number, matchId: string, phase: 'round-active' | 'round-pause' | 'finished' = 'round-active'): DominoMatchStateMessage =>
+  ({ ...stateMessage(revision, phase, 'human', matchId), cause: 'update', resync: false })
+
+await check('[R11] напускам мач → стартирам нов: активното състояние на новия мач се приема, остарялата сесия не го блокира; потвърденото напускане чисти сесията', () => {
+  // А) Напусналият не получава повече състояния за стария мач (публичен изглед) → следената сесия остава `m1`; първото състояние на `m2` идва.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    assert.equal(h.domino.getSession().matchId, 'm1')
+    // (нищо повече за m1) — новият мач започва
+    h.domino.onServerMessage(updateOf(1, 'm2'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId, h.domino.getSession().revision], [2, 'm2', 1], 'първото състояние на новия мач стига до екрана и сменя следения мач')
+    h.domino.onServerMessage(updateOf(2, 'm2'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().revision], [3, 2], 'и следващите му състояния')
+  }
+  // Б) Потвърдено напускане: сесията се изчиства (и контекстът спира да е активен), а напуснатият мач се помни.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    h.domino.forget('m1')
+    assert.deepEqual([h.domino.getSession().matchId, h.domino.isContextActive()], [null, false], 'потвърденото напускане чисти следената сесия')
+    h.domino.onServerMessage(updateOf(1, 'm2'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [2, 'm2'])
+    // Закъсняло съобщение от стария мач не прекъсва новия и не връща следенето назад.
+    h.domino.onServerMessage(updateOf(9, 'm1'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [2, 'm2'], 'късно състояние от напуснат мач се игнорира')
+    h.domino.onServerMessage({ ...updateOf(9, 'm1', 'finished') })
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [2, 'm2'], 'и неговият край също')
+    // Искан отговор (cause=request) винаги е валиден.
+    h.domino.onServerMessage(stateMessage(4, 'round-active', 'human', 'm2'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().revision], [3, 4])
+  }
+  // В) forget на НЕ следения мач не пипа следения (напр. закъснял отчет за вече напуснат мач при вече започнал нов).
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(1, 'm2'))
+    h.domino.forget('m1')
+    assert.deepEqual([h.domino.getSession().matchId, h.domino.isContextActive()], ['m2', true], 'новият мач остава следен')
+    h.domino.onServerMessage(updateOf(7, 'm1'))
+    assert.equal(h.counts.states, 1, 'а напуснатият мач е приключил за този играч')
+  }
+  // Г) Край на чужд мач не засяга следения; край на собствения го затваря и късно съобщение не го връща.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(2, 'm2'))
+    h.domino.onServerMessage(updateOf(5, 'm1', 'finished'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [1, 'm2'], 'краят на чужд мач не е за следения')
+    h.domino.onServerMessage(updateOf(8, 'm2', 'finished'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [2, null], 'краят на следения мач се доставя и следенето спира')
+    h.domino.onServerMessage(updateOf(9, 'm2'))
+    assert.deepEqual([h.counts.states, h.domino.getSession().matchId], [2, null], 'късно съобщение след края не връща следенето')
+  }
+  // Д) Известието за активен мач е авторитетно: сменя следения мач и го прави отново валиден.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    h.domino.forget('m1')
+    h.domino.onServerMessage({ type: 'domino_active_match', matchId: 'm1', botControlled: false, phase: 'round-active' })
+    assert.deepEqual([h.domino.getSession().matchId, h.counts.notices], ['m1', 1], 'сървърът казва, че мачът е активен → следи се отново')
+    h.domino.onServerMessage(updateOf(4, 'm1'))
+    assert.equal(h.counts.states, 2)
+    h.domino.onServerMessage({ type: 'domino_active_match', matchId: 'm2', botControlled: false, phase: 'round-active' })
+    assert.equal(h.domino.getSession().matchId, 'm2')
+    h.domino.onServerMessage(updateOf(5, 'm1'))
+    assert.equal(h.counts.states, 2, 'старият мач, заменен от известието, вече не прекъсва')
+  }
+  // Е) Сървърът казва, че следеният мач не е мой — следенето пада и късни съобщения от него се игнорират (без чакащо възстановяване).
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    h.domino.onServerMessage({ type: 'domino_match_error', code: 'not_a_participant', message: 'x', matchId: 'm1' })
+    assert.deepEqual([h.domino.getSession().matchId, h.counts.gone.length], [null, 1])
+    h.domino.onServerMessage(updateOf(4, 'm1'))
+    assert.equal(h.counts.states, 1, 'късно съобщение от мач, който не е мой, се игнорира')
+  }
+})
+
+await check('[R11] смяна/излизане от профила: нищо от следеното за предишния профил не остава', () => {
+  const profile = { value: 'p1' as string | null }
+  const h = harness({ profileRef: profile })
+  h.domino.onServerMessage(updateOf(3, 'm1'))
+  h.domino.onServerMessage({ type: 'domino_command_result', matchId: 'm1', requestId: 'q1', status: 'pending' })
+  assert.deepEqual([h.domino.getSession().matchId, h.domino.adapter.isDirty()], ['m1', true])
+  // Друг профил в същия таб: следеното се изчиства със следващото съобщение (без изричен вик).
+  profile.value = 'p2'
+  h.domino.onServerMessage(updateOf(1, 'm7'))
+  assert.deepEqual([h.domino.getSession().matchId, h.domino.adapter.isDirty()], ['m7', false], 'мачът и неясните команди на предишния профил отпадат; новият се следи')
+  // Излизане: изричното forget() чисти всичко (вкл. помнените приключили мачове).
+  profile.value = null
+  h.domino.forget()
+  assert.deepEqual([h.domino.getSession().matchId, h.domino.isContextActive()], [null, false])
+  profile.value = 'p1'
+  h.domino.onServerMessage(updateOf(1, 'm1'))
+  assert.deepEqual([h.domino.getSession().matchId, h.counts.states], ['m1', 3], 'нищо от „приключилите“ на предишния профил не блокира новия')
+  // Излизане без изричен вик: смяната на очаквания профил сама изчиства.
+  profile.value = null
+  h.domino.onServerMessage(updateOf(2, 'm1'))
+  assert.equal(h.domino.getSession().revision, 2, 'неизвестен профил (още не е зареден) не е смяна — следенето продължава')
+})
+
+await check('[R11] възстановяване след прекъсване: следи се новият мач; закъснял старият не прекъсва; чакане за остарял мач се пренасочва към авторитетния', async () => {
+  // А) Нормално: напуснат m1, следен m2; загуба → нов connected → пълно състояние за m2 → resumed; късно състояние на m1 по пътя е игнорирано.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    h.domino.forget('m1')
+    h.domino.onServerMessage(updateOf(1, 'm2'))
+    assert.equal(h.domino.handleLost(h.lost), true)
+    h.domino.onConnected(h.handshake)
+    assert.deepEqual(h.counts.requests, ['m2'], 'заявява се състоянието на НОВИЯ мач')
+    h.domino.onServerMessage(updateOf(9, 'm1'))
+    assert.equal(h.counts.end, 0, 'късно състояние на стария мач не потвърждава възстановяването')
+    h.domino.onServerMessage(stateMessage(4, 'round-active', 'human', 'm2'))
+    await Promise.resolve()
+    assert.deepEqual([h.counts.end, h.counts.recovered, h.domino.getSession().matchId, h.domino.getSession().revision], [1, 1, 'm2', 4])
+    assert.equal(h.clock.pending(), 0)
+  }
+  // Б) Остаряла сесия (m1 не е напуснат изрично) и прекъсване: чакането е за m1, сървърът изпраща авторитетното активно състояние на m2 → resumed за m2.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(3, 'm1'))
+    assert.equal(h.domino.handleLost(h.lost), true)
+    h.domino.onConnected(h.handshake)
+    assert.deepEqual(h.counts.requests, ['m1'])
+    h.domino.onServerMessage(stateMessage(1, 'round-active', 'human', 'm2'))
+    await Promise.resolve()
+    assert.deepEqual([h.counts.end, h.counts.recovered, h.domino.getSession().matchId], [1, 1, 'm2'], 'възстановяването приключва с авторитетния мач')
+    h.domino.onServerMessage(updateOf(8, 'm1'))
+    assert.equal(h.domino.getSession().matchId, 'm2', 'а старият мач вече не прекъсва')
+    assert.equal(h.clock.pending(), 0, 'без висящи таймери')
+  }
+  // В) Сървърът още се възстановява: ограничените повторения са за следения (новия) мач.
+  {
+    const h = harness()
+    h.domino.onServerMessage(updateOf(1, 'm2'))
+    h.domino.handleLost(h.lost)
+    h.domino.onConnected(h.handshake)
+    h.domino.onServerMessage({ type: 'domino_match_error', code: 'server_unavailable', message: 'x', matchId: 'm2' })
+    h.clock.advance(DOMINO_SYNC_RETRY_MS)
+    assert.deepEqual(h.counts.requests, ['m2', 'm2'], 'повторението е за новия мач')
   }
 })
 

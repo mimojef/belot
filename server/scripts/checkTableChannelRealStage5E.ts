@@ -9,6 +9,7 @@
  *  [E4] ангажименти: активен мач в Домино отказва Белот (частна маса/търсене), Човече и Свара с общия попъп (location domino); профил без мач не е засегнат; мачът НЕ е анулиран
  *  [E5] рестарт на сървъра (SIGKILL): по профил от ново устройство — известие, състояние; без повторение на старите команди
  *  [E6] непоказани резултати: приключил мач на отсъстващ играч — от друго устройство; потвърждение на играча отделно от outbox
+ *  [E7] „Белот като еталон“, Етап 1: отварянето на лобито (списъци на масите/мачовете) подновява известието за активен мач — само domino_active_match, след списъка, с ограничена честота; без мач — нищо
  *
  * Пускане: npm run check:domino-channel-real-stage5e (от папка server; ~3 мин — студени стартирания на реалния сървър).
  */
@@ -383,6 +384,43 @@ try {
     assert(stillThere.results.length === 1, 'the other participant’s result is independent')
     const outbox = withDb((db) => db.prepare('SELECT COUNT(*) AS n FROM domino_outbox WHERE match_id = ? AND delivered_at_ms IS NULL').get(FINISHED) as { n: number })
     assert(outbox.n >= 1, 'the financial outbox event is still undelivered — the player’s acknowledgement is separate')
+  })
+
+  await check('[E7] „Белот като еталон“ Етап 1: отварянето на лобито подновява известието за активен мач (само domino_active_match, след списъка, с ограничена честота); профил без мач — нищо', async () => {
+    const device = c2 // a2: свързан след рестарта, участник в ACTIVE
+    const countActive = (from: number): number => device.frames.slice(from).filter((frame) => frame.type === 'domino_active_match').length
+    // Първата заявка на лобито: списъкът, после известието (по профил от трайното хранилище).
+    const from = mark(device)
+    send(device, { type: 'request_domino_games_list', requestId: 'e7a' })
+    const renewed = await until('renewed notice after the games list', device, (frames) => frames.slice(from).find((frame) => frame.type === 'domino_active_match'))
+    assert(renewed.matchId === ACTIVE && renewed.botControlled === false, JSON.stringify(renewed))
+    const slice = device.frames.slice(from)
+    const listAt = slice.findIndex((frame) => frame.type === 'domino_games_list')
+    const noticeAt = slice.findIndex((frame) => frame.type === 'domino_active_match')
+    assert(listAt >= 0 && listAt < noticeAt, `the list is answered first, the notice follows: ${slice.map((frame) => frame.type).join(',')}`)
+    assert(!slice.some((frame) => frame.type === 'domino_results' || frame.type === 'domino_cancellations' || frame.type === 'domino_match_none'), 'only the active-match notice is renewed')
+    // Втора заявка веднага (каквато и да е от двете): ограничена честота — без ново известие.
+    send(device, { type: 'request_domino_rooms_list', requestId: 'e7b' })
+    await until('rooms list answered', device, (frames) => frames.slice(from).find((frame) => frame.type === 'domino_rooms_list' && frame.requestId === 'e7b'))
+    await sleep(500)
+    assert(countActive(from) === 1, `no second notice inside the interval: ${countActive(from)}`)
+    // След интервала — ново известие (идемпотентно за клиента: един и същ matchId).
+    await sleep(2_100)
+    const again = mark(device)
+    send(device, { type: 'request_domino_rooms_list', requestId: 'e7c' })
+    const second = await until('notice after the interval', device, (frames) => frames.slice(again).find((frame) => frame.type === 'domino_active_match'))
+    assert(second.matchId === ACTIVE, JSON.stringify(second))
+    // Профил без мач (същата роля): списъкът идва, известие и „няма мач“ — не.
+    const free = await connectDevice(port, accounts.free)
+    clients.push(free)
+    const freeFrom = mark(free)
+    send(free, { type: 'request_domino_games_list', requestId: 'e7d' })
+    await until('games list for a profile without a match', free, (frames) => frames.slice(freeFrom).find((frame) => frame.type === 'domino_games_list'))
+    await sleep(500)
+    assert(!free.frames.some((frame) => frame.type === 'domino_active_match' || frame.type === 'domino_match_none'), 'a profile without a match gets neither a notice nor "none"')
+    // Обвързването не е докоснато от заявките на лобито.
+    assert(snapshotOf(ACTIVE).status === 'in-progress', 'the match is untouched')
+    assert(withDb((db) => (db.prepare('SELECT COUNT(*) AS n FROM domino_match_players WHERE match_id = ? AND commitment = 1').get(ACTIVE) as { n: number }).n) === 2, 'both commitments remain')
   })
 } catch (error) {
   failed += 1
