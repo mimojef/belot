@@ -7,19 +7,78 @@ def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
+// ── Версия: единствен източник е mobile/android/version.properties ────────────────────────────
+// (проверява се от mobile/tools/verify-release-artifact.mjs и от scripts/checkAndroidRelease.ts)
+def versionProps = new Properties()
+rootProject.file('version.properties').withInputStream { versionProps.load(it) }
+def appVersionCode = Integer.parseInt(versionProps.getProperty('VERSION_CODE').trim())
+def appVersionName = versionProps.getProperty('VERSION_NAME').trim()
+
+// ── Release подпис: САМО от външен файл (PIKA_KEYSTORE_PROPERTIES) ──────────────────────────────
+// Файлът keystore.properties (storeFile, storePassword, keyAlias, keyPassword) и самият keystore
+// живеят ИЗВЪН репото. Този скрипт никога не ги създава, не ги копира и не печата паролите.
+// Без валиден външен файл debug билдовете работят както досега, а release артефакт (bundle/assemble
+// Release) отказва да се изгради — виж gradle.taskGraph.whenReady по-долу.
+def repoRoot = rootProject.projectDir.parentFile.parentFile.canonicalFile
+def isInsideRepo = { File f -> f.canonicalFile.toPath().startsWith(repoRoot.toPath()) }
+def keystoreProps = null
+def keystoreStoreFile = null
+def keystoreProblem = 'PIKA_KEYSTORE_PROPERTIES не е зададена'
+def keystorePropsEnv = System.getenv('PIKA_KEYSTORE_PROPERTIES')
+if (keystorePropsEnv) {
+    def propsFile = new File(keystorePropsEnv)
+    if (!propsFile.isAbsolute()) {
+        keystoreProblem = 'пътят до keystore.properties трябва да е абсолютен'
+    } else if (!propsFile.isFile()) {
+        keystoreProblem = 'keystore.properties не съществува'
+    } else if (isInsideRepo(propsFile)) {
+        keystoreProblem = 'keystore.properties е вътре в репото — забранено'
+    } else {
+        def p = new Properties()
+        propsFile.withInputStream { p.load(it) }
+        def missing = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword'].findAll { !(p.getProperty(it) ?: '').trim() }
+        if (!missing.isEmpty()) {
+            keystoreProblem = "липсват ключове в keystore.properties: ${missing.join(', ')}"
+        } else {
+            def sf = new File(p.getProperty('storeFile').trim())
+            if (!sf.isAbsolute()) sf = new File(propsFile.parentFile, sf.path)
+            if (!sf.isFile()) {
+                keystoreProblem = 'storeFile не съществува'
+            } else if (isInsideRepo(sf)) {
+                keystoreProblem = 'keystore файлът е вътре в репото — забранено'
+            } else {
+                keystoreProps = p
+                keystoreStoreFile = sf
+                keystoreProblem = null
+            }
+        }
+    }
+}
+
 android {
     namespace = "bg.pika.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId "bg.pika.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode appVersionCode
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        // Създава се САМО при валиден външен keystore.properties; иначе release остава без подпис и guard-ът по-долу го спира.
+        if (keystoreProps != null) {
+            release {
+                storeFile keystoreStoreFile
+                storePassword keystoreProps.getProperty('storePassword').trim()
+                keyAlias keystoreProps.getProperty('keyAlias').trim()
+                keyPassword keystoreProps.getProperty('keyPassword').trim()
+            }
         }
     }
     buildTypes {
@@ -31,7 +90,20 @@ android {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (keystoreProps != null) {
+                signingConfig signingConfigs.release
+            }
         }
+    }
+}
+
+// Release артефакт (bundleRelease / assembleRelease / packageRelease / signReleaseBundle) без валиден външен
+// подпис НЕ се изгражда — иначе Gradle би произвел неподписан артефакт, който лесно се бърка с готов за качване.
+gradle.taskGraph.whenReady { graph ->
+    def releaseArtifactTasks = graph.allTasks.findAll { it.project == project && it.name ==~ /^(bundle|assemble|package|sign)Release.*/ }
+    if (!releaseArtifactTasks.isEmpty() && keystoreProps == null) {
+        throw new GradleException("Release артефакт не може да се подпише: ${keystoreProblem}. " +
+            "Задай PIKA_KEYSTORE_PROPERTIES към абсолютен път на keystore.properties ИЗВЪН репото (mobile/README.md → Release).")
     }
 }
 

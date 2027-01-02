@@ -1,0 +1,62 @@
+{
+  "_comment": "Единствен източник на политиката за Android release на Pika.bg. Чете се от mobile/tools/verify-release-artifact.mjs и от scripts/checkAndroidRelease.ts. Промяна тук (напр. ново разрешение при гласов чат или push) е умишлено решение и минава през преглед.",
+  "applicationId": "bg.pika.app",
+  "namespace": "bg.pika.app",
+  "debugApplicationIdSuffix": ".debug",
+  "minSdk": 26,
+  "minTargetSdk": 36,
+  "allowedPermissions": ["android.permission.INTERNET"],
+  "internalPermissionSuffix": ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+  "exportedComponents": ["bg.pika.app.MainActivity"],
+  "exportedProtectedComponents": {
+    "androidx.profileinstaller.ProfileInstallReceiver": "android.permission.DUMP"
+  },
+  "allowedFileNames": ["BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"],
+  "capacitor": {
+    "hostname": "app.pika.bg",
+    "androidScheme": "https"
+  },
+  "channels": {
+    "production": {
+      "origins": ["https://www.pika.bg", "https://pika.bg"],
+      "allowedHostsInWebBundle": ["www.pika.bg", "pika.bg", "app.pika.bg"]
+    },
+    "staging": {
+      "hostSuffix": ".pika.bg",
+      "excludedHosts": ["pika.bg", "www.pika.bg", "app.pika.bg"]
+    }
+  },
+  "forbiddenHostSubstrings": ["trycloudflare.com", "ngrok.io", "ngrok-free.app", "loca.lt", "localhost", "127.0.0.1", "10.0.2.2"],
+  "forbiddenInBundleText": ["trycloudflare.com", "ngrok.io", "ngrok-free.app", "loca.lt"],
+  "version": {
+    "codeMin": 1,
+    "codeMax": 2100000000,
+    "namePattern": "^\\d+\\.\\d+(\\.\\d+)?$"
+  },
+  "webBundle": {
+    "requiredMarkers": ["native_payments_disabled"],
+    "forbiddenFiles": ["sw.js", "manifest.webmanifest", "registerSW.js"],
+    "forbiddenFilePrefixes": ["workbox-"]
+  },
+  "forbiddenFileNamePatterns": [
+    "(^|/)\\.env($|\\.)",
+    "\\.(jks|keystore|p12|pfx|pem|key|sqlite|db|sqlite3)$",
+    "(^|/)keystore\\.properties$",
+    "(^|/)google-services\\.json$",
+    "(^|/)id_(rsa|ed25519|ecdsa)",
+    "\\.map$",
+    "(^|/)\\.git(/|$)"
+  ],
+  "binaryExtensionsSkippedBySecretScan": ["webp", "png", "jpg", "jpeg", "gif", "mp3", "ogg", "wav", "woff", "woff2", "ttf", "otf", "ico"],
+  "secretPatterns": [
+    { "name": "private-key-block", "regex": "-----BEGIN [A-Z ]*PRIVATE KEY-----" },
+    { "name": "stripe-secret-or-restricted-key", "regex": "\\b(sk|rk)_(live|test)_[0-9A-Za-z]{16,}" },
+    { "name": "stripe-webhook-secret", "regex": "\\bwhsec_[0-9A-Za-z]{16,}" },
+    { "name": "google-api-key", "regex": "\\bAIza[0-9A-Za-z_\\-]{35}" },
+    { "name": "brevo-api-key", "regex": "\\bxkeysib-[0-9a-f]{20,}" },
+    { "name": "aws-access-key-id", "regex": "\\bAKIA[0-9A-Z]{16}\\b" },
+    { "name": "github-token", "regex": "\\b(ghp|gho|ghu|ghs|ghr)_[0-9A-Za-z]{30,}|github_pat_[0-9A-Za-z_]{30,}" },
+    { "name": "server-env-assignment", "regex": "\\b(STRIPE_SECRET_KEY|STRIPE_WEBHOOK_SECRET|BREVO_API_KEY|LIVEKIT_API_SECRET|LIVEKIT_API_KEY|EMAIL_VERIFICATION_CODE_SECRET)\\s*[=:]\\s*['\"]?[A-Za-z0-9_\\-]{8,}" },
+    { "name": "gradle-signing-password", "regex": "\\b(storePassword|keyPassword)\\s*[=:]\\s*\\S+" }
+  ]
+}

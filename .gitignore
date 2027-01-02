@@ -59,6 +59,12 @@ server/dist-scripts/
 .env
 server/.env
 
+# Android release подпис — keystore и keystore.properties живеят ИЗВЪН репото (mobile/README.md → Release).
+# Тези правила са предпазна мрежа, ако файл случайно попадне в работното дърво.
+*.jks
+*.keystore
+keystore.properties
+
 # Runtime user uploads - не включвай в git
 server/uploads/*
 !server/uploads/.gitkeep

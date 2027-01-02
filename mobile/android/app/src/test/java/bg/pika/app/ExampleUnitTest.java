@@ -1,4 +1,4 @@
-package com.getcapacitor.myapp;
+package bg.pika.app;
 
 import static org.junit.Assert.*;
 

@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!--
+        allowBackup=false: приложението пази сесийния кеш (pika_session_cache) и настройки в WebView localStorage —
+        те не бива да попадат в облачен backup или трансфер към друго устройство. Важи и за debug (тестовете
+        ползват adb install -r / run-as, които не зависят от backup). usesCleartextTraffic=false е изрично: само HTTPS/WSS.
+    -->
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"

@@ -73,7 +73,8 @@ cd android
 * `viewport-fit=cover` е включен само в native билда; поведението на изреза/лентите е
   непроверено на устройство (особено сцената на масата в пейзажна ориентация).
 * Бутон „Назад“ на Android: поведение по подразбиране на Capacitor, без `@capacitor/app`.
-* `webContentsDebuggingEnabled: true` (chrome://inspect) — само за прототипа.
+* WebView debugging (`chrome://inspect`): конфигурацията НЕ задава `webContentsDebuggingEnabled`, а Capacitor го следва от
+  флага `debuggable` на приложението → включен в debug билда, изключен в release (проверява се от `check:android-release`).
 * GDPR банерът за бисквитки остава видим (не е докосван).
 * iOS: схемата `capacitor://` е cross-site спрямо `https://…pika.bg` → Вариант А за iOS е недоказан.
 
@@ -88,3 +89,43 @@ cd android
 | Медия | `src/platform/nativeMediaUrls.ts`: относителните медийни адреси в HTTP JSON отговорите и WS съобщенията стават абсолютни към game сървъра (само цели JSON низове, само `/uploads/…` и галерия; `/assets/…` остават локални). Уеб билдът не съдържа този код. |
 
 Проверки: `npm run check:native-platform` (A8–A11, B6, C6–C7 покриват полиша).
+
+## Release (Google Play AAB) — Етап 1: hardening и pipeline
+
+Само подготовка: Етап 1 **не** добавя push (FCM), Google Play Billing, гласов чат, `google-services.json` и не променя
+плащанията, логин логиката или production адреса. Нищо тук не качва, не комитва и не deploy-ва.
+
+### Какво е различно за release
+| Област | Настройка |
+|---|---|
+| WebView debugging | изключен (следва `debuggable`); debug остава инспектируем |
+| Backup | `allowBackup=false` (сесийният кеш не излиза от устройството); `usesCleartextTraffic=false` |
+| Разрешения | само `INTERNET` (списъкът е в `mobile/tools/release-policy.json`; промяна = умишлено решение) |
+| Версия | `mobile/android/version.properties` (`VERSION_CODE` расте при всяко качване; `VERSION_NAME` = `x.y[.z]`) |
+| Подпис | само от ВЪНШЕН `keystore.properties`; без него `bundleRelease`/`assembleRelease` отказват да се изградят |
+| Origin | задава се при билд (`-ServerOrigin`); канал `production` → само `https://www.pika.bg` или `https://pika.bg`; `staging` → `https://<име>.pika.bg` |
+
+### Keystore (извън репото — никога не се създава, копира или комитва от скриптовете)
+Upload ключът се създава веднъж от собственика (извън репото, напр. в защитена папка) и се пази с резервно копие.
+Файлът `keystore.properties` (също извън репото) съдържа 4 реда: `storeFile`, `storePassword`, `keyAlias`, `keyPassword`
+(пътят в `storeFile` е абсолютен; във Windows ползвай `/` или `\`). Скриптът отказва файл вътре в репото, `debug.keystore`
+и липсващи ключове; стойностите на паролите не се четат и не се печатат. `.gitignore` пази `*.jks`, `*.keystore`, `keystore.properties`.
+
+### Команда (PowerShell, от корена на репото, чисто работно дърво)
+```powershell
+.\mobile\tools\build-release-aab.ps1 -Channel production -ServerOrigin https://www.pika.bg -ConfirmProduction `
+    -KeystoreProperties C:\secure\pika\keystore.properties -LastUploadedVersionCode 0 `
+    -EnvScript D:\Android\scripts\env-android.ps1     # JAVA_HOME/ANDROID_HOME, ако не са зададени
+```
+Стъпки: preflight (канал/origin, версия, keystore) → `check:android-release` + `check:native-platform` → `npm run prepare:android`
+→ `gradlew bundleRelease` → проверка на AAB. Резултат: `mobile/android/app/build/outputs/bundle/release/app-release.aab`
+(+ `release-report.json` без тайни). `-AllowDirty` е само за тест; `-TestOnlyAllowDebugSigning` е само за проверка на самия pipeline
+(резултатът е с debug подпис и Google Play го отхвърля).
+
+### Проверки
+* `npm run check:android-release` — конфигурация (applicationId, версия, манифест, разрешения, `.gitignore`, тайни, Gradle подпис),
+  guardrails на скрипта и поведение на верификатора върху синтетични данни (без keystore и без Android SDK).
+* `node mobile/tools/verify-release-artifact.mjs --artifact <файл.aab> --channel <production|staging> --origin <https://…>` —
+  applicationId, versionCode/versionName, targetSdk, разрешения, `allowBackup`/cleartext/`debuggable`, exported компоненти,
+  `capacitor.config.json`, вграден origin (production: без чужди `*.pika.bg` адреси), забранени файлове, сканиране за тайни
+  (резултатът никога не съдържа намерената стойност) и подпис (не е debug сертификат).
