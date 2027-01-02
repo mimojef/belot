@@ -473,7 +473,7 @@ export function verifyArtifact(artifactPath, ctx, policy = loadPolicy()) {
     add('staging: вграденият origin е сред *.pika.bg адресите', pikaHosts.includes(new URL(ctx.origin).hostname), pikaHosts.join(', '), 'warn')
   }
   const missingMarkers = policy.webBundle.requiredMarkers.filter((m) => !jsText.includes(m))
-  add('native защита на плащанията е вградена (без реални плащания в native)', missingMarkers.length === 0, missingMarkers.length === 0 ? policy.webBundle.requiredMarkers.join(', ') : `липсва: ${missingMarkers.join(', ')}`)
+  add('guard срещу Stripe checkout в native е вграден (покупките в Android минават само през Google Play)', missingMarkers.length === 0, missingMarkers.length === 0 ? policy.webBundle.requiredMarkers.join(', ') : `липсва: ${missingMarkers.join(', ')}`)
   const pwa = names.filter((n) => n.startsWith(`${assets}public/`) && (policy.webBundle.forbiddenFiles.includes(basename(n)) || policy.webBundle.forbiddenFilePrefixes.some((p) => basename(n).startsWith(p))))
   add('няма PWA/Service Worker файлове', pwa.length === 0, pwa.length === 0 ? 'няма' : pwa.join(', '))
 

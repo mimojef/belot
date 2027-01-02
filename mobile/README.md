@@ -129,3 +129,52 @@ Upload ключът се създава веднъж от собственика
   applicationId, versionCode/versionName, targetSdk, разрешения, `allowBackup`/cleartext/`debuggable`, exported компоненти,
   `capacitor.config.json`, вграден origin (production: без чужди `*.pika.bg` адреси), забранени файлове, сканиране за тайни
   (резултатът никога не съдържа намерената стойност) и подпис (не е debug сертификат).
+
+## Google Play Billing v1 (Android) — Етап 2
+
+В Android се продават **жълтици, VIP дни и стандартни bundle-и** (еднократни, консумируеми продукти). Уеб (Stripe) е непроменен.
+Отложени: подаряване, оферти (banner), персонализация, кошници и динамични отстъпки. Промоциите са **отделни фиксирани Play
+продукти с бонус жълтици**. Библиотека: Play Billing Library **9.2.1** (`variables.gradle` → `playBillingVersion`).
+
+### Поток
+1. `POST /api/play/prepare` `{kind, packageId}` (или `{productId}`) — сървърът създава запис `prepared` в `play_purchases` и връща
+   `productId`, `obfuscatedAccountId` (HMAC на профила, без лични данни) и `obfuscatedProfileId` (= id на записа).
+2. Native: `isReady` → `queryProductDetails` → `launchPurchase` (Java мост `PikaBillingPlugin`; **никога** acknowledge/consume).
+3. `POST /api/play/verify` `{productId, purchaseToken, playPurchaseId}` — сървърът пита Google Play Developer API
+   (`purchases.productsv2`), проверява SKU, акаунт, токен и състояние; едва тогава начислява през **съществуващите**
+   `fulfillPaidPurchase` на coin/vip/bundle магазините (ledger ред с `provider='google_play'`), после консумира покупката.
+   Ledger редът **не** се създава при `prepare` и не е pending източник: единственият pending запис е `play_purchases`. Редът се
+   вмъква едва при `verify`, в един синхронен блок (insert → начисляване → `paid`), и при неуспех се изтрива (виж „Изолация“).
+4. `POST /api/play/recover` — при старт приложението праща непотребените покупки от Google Play (`queryUnconsumed`);
+   прекъснати покупки се довършват идемпотентно. `PENDING` не начислява нищо.
+5. Void/refund: таймерът `GOOGLE_PLAY_MAINTENANCE_INTERVAL_MS` чете Voided Purchases API и записва в **съществуващия** payment-review
+   поток (`not_creditable`, `provider='google_play'`). Няма дълг, clawback, отрицателен баланс или блокиране.
+
+### Изолация Stripe ↔ Google Play
+Stripe SQL заявките в coin/vip/bundle магазините **не филтрират по `provider`** и не са променяни. Затова изолацията е двупластова:
+1. **Код** (`playBillingService.ts`): `play_purchases` е единственият pending източник; pending Play ledger ред съществува само в
+   синхронния блок на `verify` (без `await`), при неуспех/изключение се изтрива (rollback), остатъци от срив се чистят при
+   стартиране и във всеки `runMaintenance`; ако `purchase_id` е зает от ред на друг доставчик, `verify` отказва, без да го пипа.
+2. **База** (миграция `20270102_002_play_billing_isolation.sql`, 9 тригера + таблица `play_credit_gate`): `provider='google_play'` ⇔
+   `provider_checkout_session_id` започва с `play:` (Stripe: `cs_…`); `provider` е неизменен; Play ред може да стане `paid` само докато
+   Play service-ът е отворил gate за този `purchase_id`. Условията са неверни за всеки легитимен Stripe ред → Stripe е непроменен.
+   Бъдеща миграция, която прекроява някоя от трите ledger таблици, губи тригерите — `check:play-billing-isolation` [K1] го хваща.
+Доказателства: `npm run check:play-billing-isolation` (в `server/`).
+
+### Product ID модел
+`pika_vip_30 | pika_vip_180 | pika_vip_365`, `pika_coin_<съдържание>`, `pika_bundle_<съдържание>` — малки букви, цифри, `_`, ≤ 64 знака;
+**никога не съдържат цена**. Ново съдържание/бонус = нов ID. Продуктите са в таблица `play_products` (няма seed): въвеждат се
+оперативно (SQL/скрипт), заедно със същите продукти в Play Console. Пакет от уеб каталога се свързва по `package_ref`
+(= `package_key`; за VIP — `vip_30|180|365`). Android-only промо продукт няма вход в текущия UI (достъпен е само по `productId`).
+
+### Конфигурация (само променливи на средата; в репото няма стойности)
+`GOOGLE_PLAY_BILLING_ENABLED`, `GOOGLE_PLAY_PACKAGE_NAME`, `GOOGLE_PLAY_SERVICE_ACCOUNT_FILE` (абсолютен път ИЗВЪН репото),
+`GOOGLE_PLAY_OBFUSCATION_KEY`, `GOOGLE_PLAY_ACCEPT_TEST_PURCHASES`, `GOOGLE_PLAY_MAINTENANCE_INTERVAL_MS` — виж `server/.env.example`.
+Без `GOOGLE_PLAY_BILLING_ENABLED=1` модулът не е активен и сървърът се държи както досега.
+
+### Какво е проверено и какво НЕ
+* Проверено: `npm run check:play-billing` и `npm run check:play-billing-isolation` (в `server/`, фалшив Google Play API върху
+  реалната схема и реалните Stripe магазини), `npm run check:native-billing`
+  (facade с фалшив native мост), `check:android-release`, `check:native-platform`; Java мостът се компилира срещу Billing 9.2.1.
+* **Не е проверено срещу реален Google**: REST пътищата/отговорите следват официалната справка, но нито една заявка не е изпълнявана с
+  реален service account; native потокът не е пускан на устройство. Нужни са Play Console акаунт, качен AAB и license testers.

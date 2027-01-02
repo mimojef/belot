@@ -6,6 +6,7 @@ def coreSplashScreenVersion = rootProject.ext.coreSplashScreenVersion
 def junitVersion = rootProject.ext.junitVersion
 def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
+def playBillingVersion = rootProject.ext.playBillingVersion
 
 // ── Версия: единствен източник е mobile/android/version.properties ────────────────────────────
 // (проверява се от mobile/tools/verify-release-artifact.mjs и от scripts/checkAndroidRelease.ts)
@@ -113,6 +114,8 @@ dependencies {
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')
+    // Google Play Billing (Етап 2): само еднократни продукти; валидацията е на сървъра (Google Play Developer API).
+    implementation "com.android.billingclient:billing:$playBillingVersion"
     testImplementation "junit:junit:$junitVersion"
     androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
     androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"

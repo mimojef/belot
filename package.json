@@ -10,6 +10,7 @@
     "build:native": "tsc && vite build --mode native",
     "check:native-platform": "npx tsx scripts/checkNativePlatform.ts",
     "check:android-release": "node server/node_modules/tsx/dist/cli.mjs scripts/checkAndroidRelease.ts",
+    "check:native-billing": "node server/node_modules/tsx/dist/cli.mjs scripts/checkNativeBilling.ts",
     "check:ludo-track-geometry": "npx tsx scripts/checkLudoTrackGeometry.ts",
     "check:svara-client-lobby": "npx tsx scripts/checkSvaraClientLobby.ts",
     "check:campaign-popup-game-gating": "node server/node_modules/tsx/dist/cli.mjs scripts/checkCampaignPopupGameGating.ts",

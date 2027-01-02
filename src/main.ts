@@ -1,7 +1,8 @@
 import './style.css'
 // Native-only инициализация (защита „без реални плащания“) — първи страничен ефект, преди каквато и да е мрежова заявка.
 import './platform/nativeBootstrap'
-import { getNativeServerOrigin } from './platform/runtimeConfig'
+import { IS_NATIVE_APP, getNativeServerOrigin } from './platform/runtimeConfig'
+import { NATIVE_GIFT_UNAVAILABLE_MESSAGE, createNativeBilling, getNativeBridge, type NativeCheckoutOutcome, type NativePurchaseKind } from './platform/nativeBilling'
 
 import type { AdminSvaraHeldData } from './app/lobby/adminSvaraHeldPayouts'
 import {
@@ -2261,6 +2262,62 @@ function buildCheckoutRequestBody(
   return body
 }
 
+// ─── Google Play Billing (Android, Етап 2): ОБЩА ТОЧКА за native checkout ─────────────────────────────
+// Вика се от стартерите САМО при IS_NATIVE_APP (в уеб билда клоновете се изрязват; Stripe пътят е непроменен).
+// Клиентът не начислява нищо: prepare → native покупка → verify (сървърът пита Google Play и начислява).
+// Подаряване, оферти и персонализация не са налични в мобилната версия (отложени).
+let nativeBillingInstance: ReturnType<typeof createNativeBilling> | null = null
+function getNativeBilling(): ReturnType<typeof createNativeBilling> {
+  if (nativeBillingInstance === null) {
+    nativeBillingInstance = createNativeBilling({ bridge: getNativeBridge(), fetchImpl: (...args) => fetch(...args), apiBase: getApiBaseUrl() })
+  }
+  return nativeBillingInstance
+}
+
+async function presentNativePlayPurchase(outcome: Extract<NativeCheckoutOutcome, { ok: true }>): Promise<void> {
+  if (outcome.status !== 'credited') return // pending → само съобщение; already_credited → нищо ново за показване
+  await loadAuthSession() // баланс и VIP статус идват от сървъра
+  if (outcome.kind === 'coin') {
+    showStripeCoinRewardOverlay(outcome.yellowCoinsAmount, () => {
+      lobby.maybeShowCampaignRewardCongratulations()
+    })
+    return
+  }
+  const sessionId = `play:${outcome.playPurchaseId}`
+  if (outcome.kind === 'bundle') {
+    const result = await loadBundlePurchases(sessionId)
+    const purchase = result.ok ? result.purchases.find((p) => p.providerCheckoutSessionId === sessionId) : undefined
+    if (purchase !== undefined) showBundlePurchaseSuccessMessage(purchase)
+    return
+  }
+  const vipResult = await loadVipPurchases()
+  const vipPurchase = vipResult.ok ? vipResult.purchases.find((p) => p.providerCheckoutSessionId === sessionId) : undefined
+  if (vipPurchase !== undefined) await showVipPurchaseSuccessMessage(vipPurchase)
+}
+
+async function startNativePlayPurchase(
+  kind: NativePurchaseKind,
+  packageId: string,
+  recipientProfileId?: string | null,
+): Promise<{ ok: true; message: string; purchases: CoinPurchaseSnapshot[] } | ShopPurchaseStartFailure> {
+  if (recipientProfileId) return { ok: false, message: NATIVE_GIFT_UNAVAILABLE_MESSAGE }
+  const outcome = await getNativeBilling().checkout({ kind, packageId })
+  if (!outcome.ok) return { ok: false, message: outcome.message }
+  await presentNativePlayPurchase(outcome)
+  const purchasesResult = kind === 'coin' ? await loadShopPurchases() : null
+  return { ok: true, message: outcome.message, purchases: purchasesResult !== null && purchasesResult.ok ? purchasesResult.purchases : [] }
+}
+
+// При старт (и след вход) довършва прекъснати Google Play покупки; сървърът решава какво да начисли.
+async function recoverNativePlayPurchases(): Promise<void> {
+  try {
+    const summary = await getNativeBilling().recover()
+    if (summary.credited > 0) await loadAuthSession()
+  } catch {
+    // Възстановяването е best-effort; покупките остават непотребени в Google Play и се опитват пак при следващ старт.
+  }
+}
+
 async function startShopPurchase(
   packageId: string,
   recipientProfileId?: string | null,
@@ -2269,6 +2326,7 @@ async function startShopPurchase(
   | { ok: true; purchases: CoinPurchaseSnapshot[]; message: string }
   | ShopPurchaseStartFailure
 > {
+  if (IS_NATIVE_APP) return startNativePlayPurchase('coin', packageId, recipientProfileId)
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/shop/checkout`, {
       method: 'POST',
@@ -2373,6 +2431,7 @@ async function startVipPurchase(
   | { ok: true; message: string }
   | ShopPurchaseStartFailure
 > {
+  if (IS_NATIVE_APP) return startNativePlayPurchase('vip', packageId, recipientProfileId)
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/vip/checkout`, {
       method: 'POST',
@@ -2470,6 +2529,7 @@ async function startBundlePurchase(
   | { ok: true; message: string }
   | ShopPurchaseStartFailure
 > {
+  if (IS_NATIVE_APP) return startNativePlayPurchase('bundle', packageId, recipientProfileId)
   try {
     const response = await fetch(`${getApiBaseUrl()}/api/shop/bundle-checkout`, {
       method: 'POST',
@@ -12641,6 +12701,7 @@ window.addEventListener('focus', () => {
 
 void loadPublicSettings()
 void loadAuthSession().then(() => {
+  if (IS_NATIVE_APP && currentAuthSession !== null) void recoverNativePlayPurchases()
   if (!_isStandaloneDedicatedPath) {
     lobby.navigateInitialPath()
   }

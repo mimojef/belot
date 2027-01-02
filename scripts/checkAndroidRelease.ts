@@ -101,7 +101,8 @@ await check('[A2] версията идва от version.properties и е вал
 
 await check('[A3] манифест: точно разрешеният списък разрешения', () => {
   const perms = [...manifest.matchAll(/<uses-permission[^>]*android:name="([^"]+)"/g)].map((m) => m[1]!)
-  assert(perms.length === policy.allowedPermissions.length && perms.every((p) => policy.allowedPermissions.includes(p)), `намерени: ${perms.join(', ')}`)
+  // Source манифестът декларира САМО INTERNET; BILLING идва от Play Billing Library при merge и е допуснат от политиката.
+  assert(perms.join() === 'android.permission.INTERNET' && perms.every((p) => policy.allowedPermissions.includes(p)), `намерени: ${perms.join(', ')}`)
   assert(!/POST_NOTIFICATIONS|BILLING|RECORD_AUDIO|MODIFY_AUDIO_SETTINGS|READ_EXTERNAL|WRITE_EXTERNAL|CAMERA|ACCESS_.*LOCATION/.test(manifest), 'в манифеста има разрешение извън Етап 1')
 })
 
@@ -159,12 +160,31 @@ await check('[A9] Gradle: release подпис само от външен PIKA_K
   assert(/minifyEnabled true/.test(gradle), 'release не е с minify')
 })
 
-await check('[A10] без FCM/push/Billing/google-services в Етап 1', () => {
+await check('[A10] без FCM/push/google-services; единствената нова native зависимост е Play Billing Library (Етап 2)', () => {
   const pkg = JSON.parse(read('mobile', 'package.json')) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
   const deps = Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).sort().join()
   assert(deps === '@capacitor/android,@capacitor/cli,@capacitor/core', `зависимости: ${deps}`)
-  assert(!/firebase|push-notifications|billing|com\.android\.vending/i.test(gradle + manifest), 'има firebase/push/billing в Gradle или манифеста')
-  assert(/apply plugin: 'com\.google\.gms\.google-services'/.test(gradle) && /google-services\.json/.test(gradle), 'очакваният условен шаблонен блок липсва (не се премахва в Етап 1)')
+  assert(!/firebase|push-notifications/i.test(gradle + manifest), 'има firebase/push в Gradle или манифеста')
+  assert(!/com\.android\.vending/i.test(manifest), 'разрешението BILLING идва от библиотеката (merge), не от source манифеста')
+  const implementations = [...gradle.matchAll(/implementation\s+"([^"]+)"/g)].map((m) => m[1]!).filter((d) => /billing/i.test(d))
+  assert(implementations.length === 1 && implementations[0] === 'com.android.billingclient:billing:$playBillingVersion', `billing зависимости: ${implementations.join(', ')}`)
+  assert(/apply plugin: 'com\.google\.gms\.google-services'/.test(gradle) && /google-services\.json/.test(gradle), 'очакваният условен шаблонен блок липсва')
+})
+
+await check('[A13] Play Billing: версия ≥ 8 от variables.gradle; плъгинът има точно 4 метода, никога не прави acknowledge/consume и е регистриран преди super.onCreate', () => {
+  const variables = read('mobile', 'android', 'variables.gradle')
+  const version = /playBillingVersion\s*=\s*'(\d+)\.(\d+)\.(\d+)'/.exec(variables)
+  assert(version !== null && Number(version[1]) >= 8, `playBillingVersion: ${version?.[0] ?? 'липсва'}`)
+  const plugin = read('mobile', 'android', 'app', 'src', 'main', 'java', 'bg', 'pika', 'app', 'billing', 'PikaBillingPlugin.java')
+  const methods = [...plugin.matchAll(/@PluginMethod\s+public void (\w+)\(/g)].map((m) => m[1]!).sort().join()
+  assert(methods === 'isReady,launchPurchase,queryProductDetails,queryUnconsumed', `native методи: ${methods}`)
+  assert(/@CapacitorPlugin\(name = "PikaBilling"\)/.test(plugin), 'име на плъгина')
+  const code = plugin.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+  assert(!/acknowledgePurchase|AcknowledgePurchaseParams|consumeAsync|ConsumeParams|\.consume\(/.test(code), 'плъгинът не бива да прави acknowledge/consume — това е на сървъра')
+  assert(!/https?:\/\//.test(code) && !/HttpURLConnection|OkHttp/.test(code), 'плъгинът не прави мрежови заявки')
+  const main = read('mobile', 'android', 'app', 'src', 'main', 'java', 'bg', 'pika', 'app', 'MainActivity.java')
+  const registerAt = main.indexOf('registerPlugin(PikaBillingPlugin.class)')
+  assert(registerAt > 0 && registerAt < main.indexOf('super.onCreate(savedInstanceState)'), 'регистрацията трябва да е преди super.onCreate')
 })
 
 await check('[A11] остатъчните тестове са в package bg.pika.app', () => {
@@ -400,6 +420,8 @@ await check('[C7] тайни: откриват се синтетични сто�
   for (const secret of [fakeStripe, fakeGoogle, 'abcd1234efgh5678', 'abc123']) assert(!serialized.includes(secret), 'резултатът съдържа намерена стойност')
   assert(scanSecrets('base/assets/public/assets/index.js', Buffer.from('const publishable="pk_live_notasecret"; fetch("/api/shop")'), policy).length === 0, 'фалшива тревога (publishable ключ/обикновен код)')
   assert(scanSecrets('base/assets/x.png', Buffer.from(text), policy).length === 0, 'медийните файлове не се сканират')
+  // Регресия: празна стойност следвана от нов ред (типично за .env.example) не е тайна — правилото не бива да прескача редове.
+  assert(scanSecrets('server/.env.example', Buffer.from('STRIPE_SECRET_KEY=\nSTRIPE_WEBHOOK_SECRET=\nBREVO_API_KEY=\nCONTACT_TO_EMAIL=\n'), policy).length === 0, 'фалшива тревога при празни стойности на отделни редове')
 })
 
 await check('[C8] забранени файлове: keystore, .env, google-services.json, sourcemaps, ключове — да; обикновени ресурси — не', () => {

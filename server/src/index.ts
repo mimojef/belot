@@ -207,6 +207,11 @@ import {
   recordPurchaseForCampaign,
   reconcileMissingPurchaseCampaignCredits,
 } from './campaigns/campaignPurchaseHooks.js'
+import { readPlayBillingConfig } from './playBilling/playBillingConfig.js'
+import { createGooglePlayApi } from './playBilling/googlePlayApiClient.js'
+import { createPlayBillingService, type PlayBillingService } from './playBilling/playBillingService.js'
+import { createPlayBillingHttpHandler } from './playBilling/playBillingHttp.js'
+import { createPlayCampaignCreditHook } from './playBilling/playBillingCampaignHook.js'
 import {
   SERVER_ANTI_BAD_LUCK_THRESHOLD_VALUES,
   isServerAntiBadLuckThreshold,
@@ -4776,6 +4781,55 @@ const vipPurchaseStore = await createVipPurchaseStore(databaseBootstrap.database
 // „Празнични оферти“ (Етап 2): единното ценово ядро и за VIP (виж блока при shopPromotionService).
 vipPurchaseStore.setPurchasePricingResolver((product) => shopPromotionService.resolvePurchasePricing(product))
 const paymentReviewIssueStore = await createPaymentReviewIssueStore(databaseBootstrap.databaseFilePath)
+
+// ─── Google Play Billing v1 (Android) ──────────────────────────────────────────────────────────────
+// ИЗКЛЮЧЕН по подразбиране: без GOOGLE_PLAY_BILLING_ENABLED=1 модулът не се създава и нито един /api/play/* маршрут не е активен.
+// Не променя Stripe, webhook-а, портфейла, refund/payment-review логиката или логина: начислява през същите публични
+// fulfillPaidPurchase, а void/refund отива в същия paymentReviewIssueStore. Credentials — само от външни env променливи.
+const playBillingConfigResult = readPlayBillingConfig()
+if (!playBillingConfigResult.enabled && playBillingConfigResult.reason === 'invalid') {
+  console.error(`[play-billing] модулът остава ИЗКЛЮЧЕН — невалидна конфигурация: ${playBillingConfigResult.problems.join('; ')}`)
+}
+const playBillingService: PlayBillingService | null = playBillingConfigResult.enabled
+  ? await createPlayBillingService({
+      databaseFilePath: databaseBootstrap.databaseFilePath,
+      api: createGooglePlayApi({
+        packageName: playBillingConfigResult.config.packageName,
+        serviceAccountFile: playBillingConfigResult.config.serviceAccountFile,
+      }),
+      obfuscationKey: playBillingConfigResult.config.obfuscationKey,
+      acceptTestPurchases: playBillingConfigResult.config.acceptTestPurchases,
+      fulfill: {
+        coin: (params) => runFulfillment(() => coinPurchaseStore.fulfillPaidPurchase(params)),
+        vip: (params) => runFulfillment(() => vipPurchaseStore.fulfillPaidPurchase(params)),
+        bundle: (params) => runFulfillment(() => bundlePurchaseStore.fulfillPaidPurchase(params)),
+      },
+      paymentReviewIssueStore,
+      onCredited: createPlayCampaignCreditHook({
+        campaignCreditStore,
+        onRewardNotification: pushCampaignRewardNotificationRealtime,
+      }),
+    })
+  : null
+const handlePlayBillingRequest = createPlayBillingHttpHandler({
+  service: playBillingService,
+  getProfileId: (req) => {
+    const session = authStore.getSession(getSessionTokenFromCookieHeader(req.headers.cookie))
+    return session === null || session.profile.profileId === null ? null : session.profile.profileId
+  },
+  rejectInPreviewMode: (res, profileId) => rejectPurchaseInPreviewMode(res, profileId),
+  readJsonBody: (req) => readJsonRequestBody(req),
+  sendJson: (res, status, body) => sendJsonResponse(res, status, body),
+})
+if (playBillingService !== null && playBillingConfigResult.enabled && playBillingConfigResult.config.maintenanceIntervalMs > 0) {
+  const playMaintenanceTimer = setInterval(() => {
+    playBillingService.runMaintenance().catch((error: unknown) => {
+      console.error(`[play-billing] maintenance error: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }, playBillingConfigResult.config.maintenanceIntervalMs)
+  playMaintenanceTimer.unref()
+}
+
 const missionStore = await createMissionStore(databaseBootstrap.databaseFilePath)
 const supportStore = await createSupportStore(databaseBootstrap.databaseFilePath, {
   // Round 3 корекция — "запазване на evidence до terminal state" (виж
@@ -29725,6 +29779,10 @@ async function handleHttpRequest(
   }
 
   if (await handleAdminTournamentsRequest(req, res, requestUrl.pathname, requestUrl)) {
+    return
+  }
+
+  if (await handlePlayBillingRequest(req, res, requestUrl.pathname)) {
     return
   }
 
